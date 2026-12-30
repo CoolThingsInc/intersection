@@ -242,5 +242,7 @@ pub fn migrations() -> Vec<sql.Migration> {
             """ },
         // Sealed, so that a key can be copied again. Only of devices of the kind `server`: nobody copies the secret of a computer.
         sql.Migration { version: 12, name: "keys that can be copied again", up: "ALTER TABLE device ADD COLUMN secret BLOB;" },
+        // Deleting a provider left it behind until now.
+        sql.Migration { version: 13, name: "no proxy passwords of deleted providers", up: "UPDATE provider SET proxy_secret = NULL WHERE deleted_ms IS NOT NULL;" },
     ]
 }

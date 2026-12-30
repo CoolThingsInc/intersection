@@ -105,7 +105,7 @@ The comments in `ix/src/store/schema.blood` say what each table holds.
 | Sums for the limits, by the hour | `spend`, `spend_part` | 400 days |
 | Sums for the reports, by the day | `day` | Always |
 | Who changed what | `audit` | Always |
-| People, keys, projects, providers | `person`, `key`, `device`, `project`, `provider`, `account` | Always, with a date when deleted. Deleting a key erases its secrets and fingerprints. Deleting a provider erases the keys of its accounts, but not the encrypted password of its own proxy |
+| People, keys, projects, providers | `person`, `key`, `device`, `project`, `provider`, `account` | Always, with a date when deleted. Deleting a key erases its secrets and fingerprints. Deleting a provider erases the keys of its accounts and the password of its own proxy |
 | Sessions, connection lines | `session`, `connect` | Until they expire |
 | What was already notified | `notice` | 50 days after it was last true |
 | Processes | `instance` | Until a clean exit. After a crash, until a day has passed and the sums are complete |

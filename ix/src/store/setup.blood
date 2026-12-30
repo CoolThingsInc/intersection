@@ -305,7 +305,7 @@ pub fn delete_provider(mut tx: sql.Tx, by: Author, id: str) needs { sql.Db } fai
         fail Refused.InUse { why: "The alias $alias leads to ${was.name}. Change or delete it first." }
     }
     let _ = tx.exec(sql"UPDATE account SET deleted_ms = ${by.now_ms}, secret = NULL WHERE provider = $id AND deleted_ms IS NULL")?
-    let _ = tx.exec(sql"UPDATE provider SET deleted_ms = ${by.now_ms} WHERE id = $id")?
+    let _ = tx.exec(sql"UPDATE provider SET deleted_ms = ${by.now_ms}, proxy_secret = NULL WHERE id = $id")?
     let _ = tx.exec(sql"DELETE FROM provider_model WHERE provider = $id")?
     let d = Diff.new()
     d.json("name", std.json.encode(was.name), "null")

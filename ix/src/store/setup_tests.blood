@@ -80,9 +80,10 @@ test "a provider leaves with its secrets, and comes back empty under the same ID
             assert held == "The alias fast leads to OpenAI. Change or delete it first."
             sql.tx_write(|mut tx: sql.Tx| -> () {
                 delete_alias(mut tx, owner(), "fast")?
+                let _ = tx.exec(sql"UPDATE provider SET proxy = 'http://proxy.example:3128', proxy_secret = x'01'")?
                 delete_provider(mut tx, owner(), "openai")?
             })?
-            assert sql"SELECT count(*) FROM account WHERE secret IS NOT NULL".scalar<i64>()? == 0
+            assert sql"SELECT count(*) FROM account WHERE secret IS NOT NULL".scalar<i64>()? == 0 && sql"SELECT count(*) FROM provider WHERE proxy_secret IS NOT NULL".scalar<i64>()? == 0
             sql.tx_write(|mut tx: sql.Tx| -> () { create_provider(mut tx, owner(), openai())? })?
             assert sql"SELECT count(*) FROM provider WHERE deleted_ms IS NULL".scalar<i64>()? == 1
             assert sql"SELECT count(*) FROM account WHERE deleted_ms IS NULL".scalar<i64>()? == 0
