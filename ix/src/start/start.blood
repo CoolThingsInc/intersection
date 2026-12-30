@@ -1,0 +1,385 @@
+/// The first process of an installation. It owns the listening socket and hands it to the gateway, so a
+/// gateway that crashes is replaced while new connections wait in the kernel instead of failing.
+///
+/// Signals: TERM and INT end everything after the running answers, a second one at once. HUP replaces the
+/// program with the one now on the disk without breaking an answer: this process becomes the new version,
+/// keeps its number, the socket and the children, and starts a new gateway beside the old one.
+/// A gateway sends its supervisor USR1 when it is ready to serve.
+namespace ix.start
+
+/// How often a dead child and an errand are looked for. A signal wakes the loop at once.
+priv const BEAT_NS: u64 = 20_000_000
+
+/// A new gateway beside an old one must be ready by then. The old one serves meanwhile.
+priv const PATIENCE_NS: u64 = 120_000_000_000
+
+/// Where systemd hands over a socket and where the gateway looks for it.
+priv const SOCKET: i32 = 3
+
+pub struct Setup {
+    /// How this program was called. After an upgrade the same path leads to the new version.
+    pub program: str
+    pub data: str
+    pub port: u16
+    pub any_address: bool
+    pub place: ix.backup.Place
+}
+
+struct Post {
+    setup: Setup
+    crew: Crew
+    start_at: Option<u64> = .None
+    coming_since: u64 = 0
+    /// The hourly copy under way.
+    copying: Option<i32> = .None
+    copied_hour: i64 = 0
+    errand_at: u64 = 0
+    has_let_go: bool = false
+    /// Held shared for as long as we live, so that `ix restore` knows whether somebody runs on this data.
+    lock: i32
+}
+
+pub extern service Descriptors {
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn fcntl(fd: i32, command: i32, ...value: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn getrlimit(what: i32, mut limit: Limit) -> i32 fails { std.os.Errno } = "getrlimit";
+    fn setrlimit(what: i32, limit: Limit) -> i32 fails { std.os.Errno } = "setrlimit";
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Limit { usual: u64, highest: u64 }
+
+/// How many files and connections the gateway may have open when everything it allows is used at once.
+priv const ENOUGH: u64 = 65_536
+
+/// Docker and shells often allow 1,024, though they let a program ask for more. A few hundred answers at once
+/// would use that up. Children inherit it.
+/// Answers how many there may be now. `.None`: the system does not say.
+pub fn open_more() -> Option<u64> needs { Descriptors } {
+    let what: i32 = if std.os.linux() { 7 } else { 8 }
+    let limit = Limit { usual: 0, highest: 0 }
+    let _ = Descriptors.getrlimit(what, mut limit) ?? return .None
+    if limit.usual >= ENOUGH { return .Some(limit.usual) }
+    let more = Limit { usual: std.num.min(limit.highest, ENOUGH), highest: limit.highest }
+    // Refused: it stays as it was.
+    let _ = Descriptors.setrlimit(what, more) ?? return .Some(limit.usual)
+    .Some(more.usual)
+}
+
+pub fn run(move setup: Setup) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.ProcSys, Descriptors }
+{
+    let _ = open_more()
+    if (try open_socket(setup)) is .Err(e) { say("cannot open port ${setup.port}: ${e.kind.message()}"); return 1 }
+    let lock = take_lock(setup.data) catch { e => { say("cannot lock ${e.path}: ${e.kind.message()}"); return 1 } }
+    let now = std.sys.Clock.now()
+    let crew = Crew.of(pids("SUPERVISOR_SERVING"), pids("SUPERVISOR_FINISHING"), now)
+    let post = Post { setup: move setup, crew, start_at: .Some(now), lock }
+    let signals = std.sys.Signals.open(watched()) catch { e => { say("cannot watch signals: ${e.kind.message()}"); return 1 } }
+    let status: Option<u8> = .None
+    while status is .None {
+        let deed: Deed = .Nothing
+        match std.sys.Signals.wait(signals, .Some(BEAT_NS)) ?? .None {
+            .Some(.Term) | .Some(.Int) => {
+                say("asked to end")
+                post.start_at = .None
+                deed = post.crew.leave()
+                post.let_go()
+            },
+            .Some(.Usr1) => { deed = post.crew.ready(); say("the gateway is ready") },
+            .Some(.Hup) => if post.may_upgrade() {
+                say("SIGHUP came: a new gateway starts from ${post.setup.program}, then the old one ends")
+                // Closed first: signals held back here would stay held back in the new program.
+                signals.close() ?? ()
+                post.become_new()
+                signals = std.sys.Signals.open(watched()) catch { e => { say("cannot watch signals: ${e.kind.message()}"); return 1 } }
+            },
+            _ => (),
+        }
+        status = post.carry_out(deed)
+        while status is .None {
+            let Some((pid, exit)) = reap() else { break }
+            status = post.buried(pid, exit)
+        }
+        if status is .None { post.look_around() }
+        if status is .None && post.is_asked_to_restore() { status = post.restore(signals) }
+    }
+    signals.close() ?? ()
+    status ?? 1
+}
+
+priv fn watched() -> Vec<std.sys.Signal> { [.Term, .Int, .Hup, .Usr1] }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("ix start: $line") }
+
+/// Makes sure the listening socket is descriptor 3 and stays open in children. It may be there already:
+/// from systemd, or from the version this process was before an upgrade.
+priv fn open_socket(setup: Setup)
+    needs { std.sys.Net, std.sys.Env, Descriptors } fails { std.sys.IoError }
+{
+    if (std.sys.Env.var("LISTEN_FDS") ?? "") != "1" {
+        let address: std.sys.SocketAddr = if setup.any_address { .v4(std.sys.Ipv4Addr.from_bits(0), setup.port) } else { .localhost(setup.port) }
+        // After an upgrade or a restart of the proxy in front of us everybody comes back at the same moment.
+        let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 4_096 })?
+        let raw = std.os.into_raw(move listener)
+        if raw != SOCKET {
+            let _ = Descriptors.dup2(raw, SOCKET) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+            std.sys.Net.close_quiet(move std.os.from_raw(raw))
+        }
+    }
+    // Descriptors are closed in children unless told otherwise.
+    let _ = Descriptors.fcntl(SOCKET, std.os.F_SETFD, 0) catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+}
+
+/// Closes our copy of the listening socket when nobody will be started again. The gateway closes its own when
+/// it stops accepting. While ours was open, the system would go on taking connections nobody answers, and
+/// clients would hang instead of being refused.
+priv fn Post.let_go(mut p: Post) needs { std.sys.Net } {
+    if p.has_let_go { return }
+    p.has_let_go = true
+    std.sys.Net.close_quiet(move std.os.from_raw(SOCKET))
+}
+
+/// Numbers of processes the version before an upgrade left in the environment.
+priv fn pids(name: str) -> Vec<i32> needs { std.sys.Env } {
+    let out: Vec<i32> = []
+    for word in std.text.split(std.sys.Env.var(name) ?? "", ",") {
+        let pid = std.num.parse_i32(word) ?? continue
+        if pid > 0 { out.push(pid) }
+    }
+    out
+}
+
+/// A child that ended, ours or an orphan the container's first process inherited. `waitpid` buries it and
+/// answers in one step, and only about the dead. `waitid` is no help: macOS also reports children that were
+/// merely stopped or continued, and one of those would hide a dead one behind it.
+priv fn reap() -> Option<(i32, std.sys.Exit)> needs { std.sys.ProcSys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        match (try std.sys.ProcSys.wait(-1, mut status, std.sys.WNOHANG)) {
+            .Ok(pid) => return if pid > 0 { .Some((pid, std.sys.wait_exit(status.value))) } else { .None },
+            .Err(std.os.Errno { code }) => if code != std.os.EINTR { return .None },
+        }
+    }
+}
+
+/// Starts this same program with another command. It keeps the socket and writes to our output.
+priv fn Post.spawn(p: Post, command: Vec<str>) -> Option<i32> needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let environment: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if !is_ours(name) { environment.push("$name=$value") }
+    }
+    environment.push("LISTEN_FDS=1")
+    environment.push("SUPERVISOR_PID=${std.sys.Process.pid()}")
+    let c = std.sys.command(p.setup.program)
+    c.args = command.clone()
+    c.env = .Some(environment)
+    // A session of its own: Ctrl-C reaches only us, and we pass it on.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: false, detached: true }
+    let child = std.sys.spawn_io(c, options) catch {
+        std.sys.IoError { path, kind } => { say("cannot run $path: ${kind.message()}"); return .None },
+    }
+    match child.detach() {
+        .Ok(pid) => .Some(pid.to_i32()),
+        // Only Windows can refuse this.
+        .Err(std.sys.IoDetachError { child, .. }) => { child.abort(); .None },
+    }
+}
+
+/// Variables between supervisors and gateways. They must not reach the next one by accident.
+priv fn is_ours(name: str) -> bool { name == "LISTEN_FDS" || name == "LISTEN_PID" || name.starts_with("SUPERVISOR_") }
+
+priv fn send(pid: i32, signal: i32) needs { std.sys.Process } { std.sys.Process.kill(pid.to_u64(), signal) ?? () }
+
+priv fn Post.carry_out(mut p: Post, deed: Deed) -> Option<u8> needs { std.sys.Process, std.sys.Stdio } {
+    match deed {
+        .Start { at_ns } => p.start_at = .Some(at_ns),
+        .Finish { pids, replaced } => {
+            let signal: std.sys.Signal = if replaced { .Int } else { .Term }
+            for pid in pids { send(pid, signal.number()) }
+            say("${if pids.len() == 1 { "a gateway finishes" } else { "${pids.len()} gateways finish" }} running answers and will end")
+        },
+        .Leave { status } => return .Some(status),
+        .Nothing => (),
+    }
+    .None
+}
+
+priv fn Post.buried(mut p: Post, pid: i32, exit: std.sys.Exit) -> Option<u8> needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if p.copying == .Some(pid) { p.copying = .None; return .None }
+    let status: Option<u8> = if exit is .Code { code } { .Some(code) } else { .None }
+    if status != .Some(0) { say("process $pid ended: ${told(exit)}") }
+    let deed = p.crew.ended(pid, status, std.sys.Clock.now())
+    p.carry_out(deed)
+}
+
+priv fn told(exit: std.sys.Exit) -> str {
+    match exit {
+        // Blood's own status for a program error; the reason stands in the lines before.
+        .Code { code: 101 } => "it crashed",
+        .Code { code } => "status $code",
+        .Signal { number: 9 } => "killed, probably because memory ran out",
+        .Signal { number } => "signal $number",
+        .Unknown => "nobody knows how",
+    }
+}
+
+/// What is done between signals: a start that is due, a new gateway that takes too long, errands.
+priv fn Post.look_around(mut p: Post)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let now = std.sys.Clock.now()
+    if p.start_at is .Some(at) && now >= at {
+        p.start_at = .None
+        if p.spawn(["serve"]) is .Some(pid) {
+            p.coming_since = now
+            p.crew.started(pid, now)
+        } else {
+            // The program is not there or the system is out of processes.
+            p.start_at = .Some(now.saturating_add(1_000_000_000))
+        }
+    }
+    if p.crew.coming is .Some(g) && !p.crew.serving.is_empty() && now.saturating_sub(p.coming_since) > PATIENCE_NS {
+        say("the new gateway is not ready after two minutes, the old one goes on")
+        send(g.pid, std.sys.SIGKILL)
+        p.coming_since = now
+    }
+    let hour = std.sys.Clock.wall().ns / 3_600_000_000_000
+    if hour != p.copied_hour && p.copying is .None && !p.crew.serving.is_empty() {
+        p.copied_hour = hour
+        p.copying = p.spawn(["backup", "--hourly"])
+    }
+}
+
+pub const LOCK: str = "lock"
+
+/// Fails while `ix restore` moves files with nobody running, which takes a moment.
+priv fn take_lock(data: str) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("$data/$LOCK", .ReadWriteCreate)?
+    // An error here would leave it open, but then the program ends anyway.
+    let raw = std.os.into_raw(move fd)
+    relock(raw, .SharedNonBlocking)?
+    raw
+}
+
+priv fn relock(raw: i32, how: std.os.FlockMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Fs.lock(fd, how)?
+}
+
+/// `ix restore` leaves a checked copy here and waits until it is gone.
+pub const RESTORE: str = "restore.db"
+/// And why it could not be used, if so.
+pub const REFUSED: str = "restore.refused"
+
+/// Asked once a second: `ix restore` runs in the same container or beside it and cannot signal us for certain.
+priv fn Post.is_asked_to_restore(mut p: Post) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if now < p.errand_at { return false }
+    p.errand_at = now.saturating_add(1_000_000_000)
+    std.sys.Fs.exists("${p.setup.data}/$RESTORE") ?? false
+}
+
+/// Ends every gateway, swaps the database and starts again. If the gateway does not get ready with the copy,
+/// the database from before comes back.
+priv fn Post.restore(mut p: Post, signals: std.sys.SignalWatcher) -> Option<u8>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let asked = "${p.setup.data}/$RESTORE"
+    if (try relock(p.lock, .ExclusiveNonBlocking)) is .Err(_) {
+        return p.give_up_restoring("another copy of this program runs on the same data, stop it first. The database is as it was", true)
+    }
+    defer relock(p.lock, .SharedNonBlocking) ?? ()
+    say("restoring a copy of the database; running answers end now")
+    p.end_everybody()
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let aside = ix.backup.swap(p.setup.place, asked, now_ms) catch {
+        ix.backup.Trouble { why } => return p.give_up_restoring(why, std.sys.Fs.exists("${p.setup.data}/ix.db") ?? false),
+    }
+    if p.starts_well(signals) { say("the copy works. The database from before is in $aside"); return .None }
+    p.end_everybody()
+    ix.backup.swap_back(p.setup.place, aside) catch {
+        ix.backup.Trouble { why } => return p.give_up_restoring("the gateway does not start with this copy, and then $why", false),
+    }
+    p.give_up_restoring("the gateway does not start with this copy. The database is as it was", true)
+}
+
+/// `is_back`: the database from before is in its place. Otherwise nobody is started, who would begin with an empty one.
+fn Post.give_up_restoring(mut p: Post, why: str, is_back: bool) -> Option<u8> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    say("the copy was not used: $why")
+    std.sys.Fs.write_atomic("${p.setup.data}/$REFUSED", why) ?? ()
+    std.sys.Fs.remove("${p.setup.data}/$RESTORE") ?? ()
+    if is_back && p.crew.serving.is_empty() { p.start_at = .Some(std.sys.Clock.now()) }
+    .None
+}
+
+/// Two signals mean "now" to a gateway. Whoever is still there after five seconds is killed: nobody may write
+/// to the database while it is replaced.
+priv fn Post.end_everybody(mut p: Post) needs { std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+    let left = [g.pid for g in p.crew.serving]
+    if p.crew.coming is .Some(g) { left.push(g.pid) }
+    for pid in p.crew.finishing { left.push(pid) }
+    if p.copying is .Some(pid) { left.push(pid) }
+    let deadline = std.sys.Clock.now().saturating_add(5_000_000_000)
+    for pid in left { send(pid, std.sys.Signal.Term.number()) }
+    std.sys.Clock.sleep(PAUSE)
+    for pid in left { send(pid, std.sys.Signal.Term.number()) }
+    while !left.is_empty() {
+        while true {
+            let Some((dead, _)) = reap() else { break }
+            left = [pid for pid in left if pid != dead]
+        }
+        if left.is_empty() { break }
+        if std.sys.Clock.now() > deadline { for pid in left { send(pid, std.sys.SIGKILL) } }
+        std.sys.Clock.sleep(PAUSE)
+    }
+    p.crew = Crew { was_ready: true }
+    p.copying = .None
+    p.start_at = .None
+}
+
+priv const PAUSE: std.time.Duration = std.time.Duration { ns: 50_000_000 }
+
+/// Starts a gateway and waits until it says that it is ready.
+priv fn Post.starts_well(mut p: Post, signals: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let Some(pid) = p.spawn(["serve"]) else { return false }
+    let now = std.sys.Clock.now()
+    p.coming_since = now
+    p.crew.started(pid, now)
+    while std.sys.Clock.now().saturating_sub(now) < PATIENCE_NS {
+        // Somebody who wants the program to end meanwhile has to ask again.
+        if (std.sys.Signals.wait(signals, .Some(BEAT_NS)) ?? .None) == .Some(.Usr1) { let _ = p.crew.ready(); return true }
+        while true {
+            let Some((dead, _)) = reap() else { break }
+            if dead == pid { p.crew.coming = .None; return false }
+        }
+    }
+    false
+}
+
+priv fn Post.may_upgrade(p: Post) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    if p.crew.serving.is_empty() || p.crew.coming is .Some(_) { say("an upgrade has to wait: no gateway is ready"); return false }
+    let command = std.sys.command(p.setup.program)
+    command.args = ["version"]
+    let ok = match (try std.sys.Process.run_status(command)) { .Ok(out) => out.status is .Code { code: 0 }, .Err(_) => false }
+    if !ok { say("${p.setup.program} does not run, so nothing was replaced") }
+    ok
+}
+
+priv fn numbers(list: Vec<i32>) -> str { std.text.join(["$pid" for pid in list], ",") }
+
+/// Becomes the program that is on the disk now. Returns only if that failed.
+priv fn Post.become_new(p: Post) needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
+    let environment = std.sys.Env.snapshot()
+    // Refused is only what a variable cannot hold. These are digits and commas.
+    environment = environment.set("LISTEN_FDS", "1") ?? return
+    environment = environment.set("SUPERVISOR_SERVING", numbers([g.pid for g in p.crew.serving])) ?? return
+    environment = environment.set("SUPERVISOR_FINISHING", numbers(p.crew.finishing)) ?? return
+    std.sys.exec_replace(p.setup.program, [p.setup.program.clone(), "start"], environment) catch {
+        e => say("cannot become ${p.setup.program}: ${e.message()}"),
+    }
+}

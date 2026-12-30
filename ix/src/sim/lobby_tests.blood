@@ -1,0 +1,197 @@
+namespace ix.sim
+
+// The gateway holds only so many connections. When all of them are taken and somebody comes, somebody else has to go. A
+// small model reckons who that is, and after every move it has to be right about everybody.
+
+/// What somebody at the door does.
+@derive(Copy, Eq, Show)
+enum Deed {
+    Comes
+    /// Says the first half of a head, or the rest of it, and hears the answer.
+    Begins
+    Ends
+    /// Says a whole one and hears the answer.
+    Asks
+    /// Asks the console for something that never comes.
+    Hangs
+    Leaves
+}
+
+/// `open`: who has a connection afterwards, in the order in which they came.
+@derive(Eq, Show)
+struct Move { at_ms: u64, who: u64, deeds: Vec<Deed>, open: Vec<bool> }
+
+/// What the gateway has to think of somebody.
+@derive(Copy, Eq)
+enum Mood {
+    /// He has not brought one whole head yet.
+    New
+    /// He has been served and may ask again.
+    Idle
+    /// His next head has begun, or he waits for an answer.
+    Busy
+    Gone
+}
+
+@derive(Copy)
+struct Known { mood: Mood, since_ms: u64, is_half: bool = false }
+
+/// Nobody holds it against a newcomer that he has not brought a head in his first moment.
+const MOMENT_MS: u64 = 1_000
+
+/// Who has to go when somebody comes at `at` and nothing is free. `.None`: all are at work, and the newcomer goes himself.
+fn who_goes(all: Vec<Known>, at: u64) -> Option<u64> {
+    for (mood, has_just_come) in [(Mood.New, false), (Mood.Idle, false), (Mood.New, true)] {
+        let first: Option<u64> = .None
+        for i in 0..all.len() {
+            if all[i].mood != mood || (mood is .New && (all[i].since_ms + MOMENT_MS > at) != has_just_come) { continue }
+            if !(first is .Some(j) && all[j].since_ms <= all[i].since_ms) { first = .Some(i) }
+        }
+        if first is .Some(_) { return first }
+    }
+    .None
+}
+
+/// More come than leave, so it soon gets crowded. It is over before anybody has waited too long for his first head.
+fn draw_lobby(mut t: std.Tape, most: u64) -> Vec<Move> {
+    let all: Vec<Known> = []
+    let out: Vec<Move> = []
+    let (at, rests, is_joined) = (0u64, 0u64, false)
+    for _ in 0..t.uint_span(20, 80) {
+        // Now and then nobody moves until everybody has had his moment.
+        if !is_joined && rests < 4 && t.pick(12) == 11 {
+            rests += 1
+            at += MOMENT_MS
+        }
+        if !is_joined { at += t.uint_span(2, 6) }
+        let here = [i for i in 0..all.len() if all[i].mood != .Gone]
+        let who = all.len()
+        let deeds: Vec<Deed> = []
+        if is_joined || here.is_empty() || t.pick(5) < 2 {
+            let is_in = here.len() < most
+            if !is_in && who_goes(all, at) is .Some(i) {
+                all[i].mood = .Gone
+                is_in = true
+            }
+            let one = Known { mood: .New, since_ms: at }
+            deeds.push(.Comes)
+            match t.pick(5) {
+                0 => (),
+                1 => { deeds.push(.Begins); one.is_half = true },
+                2 | 3 => { deeds.push(.Asks); one.mood = .Idle },
+                _ => { deeds.push(.Hangs); one.mood = .Busy },
+            }
+            if !is_in { one.mood = .Gone }
+            all.push(one)
+        } else {
+            who = here[t.pick(here.len())]
+            let one = all[who]
+            let does: Deed = if t.pick(4) == 3 || (one.mood is .Busy && !one.is_half) { .Leaves } else if one.is_half { .Ends } else { [Deed.Begins, .Asks, .Hangs][t.pick(3)] }
+            all[who] = match does {
+                .Begins => Known { mood: if one.mood is .New { .New } else { .Busy }, since_ms: one.since_ms, is_half: true },
+                .Ends | .Asks => Known { mood: .Idle, since_ms: at },
+                .Hangs => Known { mood: .Busy, since_ms: at },
+                .Comes | .Leaves => Known { mood: .Gone, since_ms: at },
+            }
+            deeds.push(does)
+        }
+        out.push(Move { at_ms: at, who, deeds: move deeds, open: [k.mood != .Gone for k in all] })
+        // The next move may come in this very moment: before a newcomer is let in, everybody else has been heard. Only not
+        // somebody who has come in this moment too, so it must not be him who has to go.
+        let is_full = all.count({ k => k.mood != .Gone }) == most
+        let is_clear = !is_full || (who_goes(all, at) is .Some(i) && !out.any({ m => m.at_ms == at && m.who == i && m.deeds[0] is .Comes }))
+        is_joined = is_clear && t.pick(3) == 2
+    }
+    out
+}
+
+/// Plays the moves one after the other.
+struct Lobby {
+    moves: Vec<Move> = []
+    at: u64 = 0
+    begun_ns: Option<u64> = .None
+    /// `.None`: he has left.
+    guests: Vec<Option<Caller>> = []
+    links: Vec<u64> = []
+    bad: Vec<str> = []
+}
+
+const FIRST_HALF: str = "GET /healthz HTTP/1.1\r\nHost:"
+
+fn Lobby.is_over(l: Lobby) -> bool { l.at > l.moves.len() || l.moves.is_empty() }
+
+fn Lobby.turn(mut l: Lobby, now: u64) needs { std.sys.Net, Links } {
+    if l.is_over() { return }
+    let begun = l.begun_ns ?? now
+    l.begun_ns = .Some(begun)
+    for i in 0..l.guests.len() { l.with_guest(i, .None) }
+    // The last look comes a moment after the last move.
+    while !l.is_over() && now >= begun + l.due_ms() * MS {
+        if l.at > 0 && l.due_ms() > l.moves[l.at - 1].at_ms { l.look() }
+        if l.at < l.moves.len() {
+            let (who, deeds) = (l.moves[l.at].who, l.moves[l.at].deeds.clone())
+            for does in deeds { l.with_guest(who, .Some(does)) }
+        }
+        l.at += 1
+    }
+    if l.is_over() { for i in 0..l.guests.len() { l.with_guest(i, .Some(.Leaves)) } }
+}
+
+priv fn Lobby.due_ms(l: Lobby) -> u64 { if l.at < l.moves.len() { l.moves[l.at].at_ms } else { l.moves[l.moves.len() - 1].at_ms + 2 } }
+
+/// `.None`: he only listens.
+priv fn Lobby.with_guest(mut l: Lobby, who: u64, does: Option<Deed>) needs { std.sys.Net, Links } {
+    if does is .Some(.Comes) {
+        let one = call_with(.Visitor { n: who }, 0, "")
+        l.links.push(if one is .Some(c) { c.link } else { 0 })
+        l.guests.push(move one)
+        return
+    }
+    let taken = std.mem.replace<Option<Caller>>(mut l.guests[who], .None)
+    let .Some(c) = move taken else { return }
+    if does is .Some(deed) {
+        // What he hears from now on is the answer to this.
+        c.rx.truncate(0)
+        match deed {
+            .Begins => c.say(FIRST_HALF),
+            .Ends => c.say(" llm.sim\r\n\r\n"),
+            .Asks => c.say(ARE_YOU_THERE),
+            .Hangs => c.say("GET /api/requests HTTP/1.1\r\nHost: llm.sim\r\nX-Forwarded-For: 10.2.0.$who\r\n\r\n"),
+            .Comes => (),
+            .Leaves => {
+                c.hang_up()
+                return
+            },
+        }
+    }
+    c.listen()
+    let empty = std.mem.replace<Option<Caller>>(mut l.guests[who], .Some(move c))
+    if move empty is .Some(x) { x.hang_up() }
+}
+
+/// Compares everybody with what the model says after the last moment.
+priv fn Lobby.look(mut l: Lobby) needs { Links } {
+    let last: view Move = l.moves[l.at - 1]
+    let bad: Vec<str> = []
+    for i in 0..last.open.len() {
+        if Links.is_open(l.links[i]) != last.open[i] { bad.push("guest $i ${if last.open[i] { "was sent away" } else { "should have gone" }}") }
+    }
+    let done: Vec<str> = []
+    for m in l.moves[0..l.at] {
+        if m.at_ms != last.at_ms { continue }
+        done.push("${m.deeds} by guest ${m.who}")
+        let has_asked = m.deeds[m.deeds.len() - 1] is .Asks | .Ends && last.open[m.who]
+        if has_asked && !(l.guests[m.who] is .Some(c) && c.status() == 200) { bad.push("guest ${m.who} got no answer") }
+    }
+    if !bad.is_empty() && l.bad.is_empty() { l.bad.push("at the door at ${last.at_ms} ms, after ${std.text.join(done, ", ")}: ${std.text.join(bad, ", ")}") }
+}
+
+fn Lobby.next_due(l: Lobby, now: u64) -> Option<u64> {
+    if l.is_over() { return .None }
+    .Some(if l.begun_ns is .Some(begun) { std.num.max(now, begun + l.due_ms() * MS) } else { now })
+}
+
+fn Lobby.close(move l: Lobby) needs { std.sys.Net, Links } {
+    let Lobby { guests, .. } = move l
+    for g in move guests { if move g is .Some(c) { c.hang_up() } }
+}

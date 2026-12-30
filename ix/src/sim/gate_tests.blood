@@ -1,0 +1,262 @@
+namespace ix.sim
+
+const PROXY: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([10, 9, 9, 9]))
+
+layer BehindProxy: ix.gate.Peers { fn address(_socket: i32) -> Option<std.sys.IpAddr> { .Some(PROXY) } }
+
+/// Every broken rule in words, how many connections to providers there were, and how many of the crowd hung at the
+/// console.
+struct Played { bad: Vec<str>, lines: u64, crowd: u64 }
+
+/// Plays one script against the gateway.
+fn perform(move script: Script) -> Played
+    needs { std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.Native }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    std.sim.Env.seed(script.seed)
+    std.sim.Env.set_net_faults(script.faults)
+    let bad: Vec<str> = []
+    let (lines, crowd) = (0u64, 0u64)
+    let plan = script.clone()
+    let cuts: std.sync.Channel<ix.core.Cut> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move cuts)
+    let setup = ix.gate.Setup {
+        console: "127.0.0.1:$CONSOLE",
+        // Clients come through a reverse proxy we believe, so each can have an address of its own.
+        proxies: [ix.core.Network { base: PROXY, bits: 32 }],
+        size: plan.size,
+    }
+    // The last ones belong to the crowd that comes after the play.
+    let standing = plan.keys.clone()
+    for _ in 0..PROJECT_KEYS + OWN_KEYS { standing.push(.Good) }
+    let now = std.sys.Clock.now()
+    let lags = [(now + l.0 * MS, now + l.1 * MS) for l in plan.lags]
+    provide { Links.Counted(), DeskWatch(move standing, plan.scenes.clone(), lags.clone()) } {
+        provide { Stage.Play(move script) } {
+            let listener = ix.gate.listener(ix.core.Config { listen: GATEWAY }, plan.size, 3_600_000)
+            listener.tick_ms = .Some(if plan.has_orders() { 10 } else { 1_000 })
+            let (server, handle) = http.BoundServer.bind(move listener)?
+            defer handle.release()
+            let balancer = ix.gate.Balancer.new()
+            provide {
+                NarrowNet, StagedPoll, BehindProxy, ix.gate.Streams.Live(cuts.sink(), handle.share()), Curtain(handle), http.LiteralLookup,
+                Paths(plan.scenes.clone()),
+            } { ix.gate.run(move server, setup, cuts, balancer)? }
+            Stage.gateway_left()
+            play_out()
+            if Stage.trouble() is .Some(why) { bad.push("the run: $why") }
+            let run = Run { notes: Backroom.notes(), taped: [], revoked_ns: Stage.revoked_ns(), leave: Stage.leave(), lags: lags.clone() }
+            let ids = [s.id.clone() for n in run.notes if n.told is .Started { s }]
+            for id in ids { if Backroom.taped(id) is .Some(x) { run.taped.push(move x) } }
+            let truths = [Stage.truth(i) for i in 0..plan.scenes.len()]
+            let common = judge_run(plan, truths, run)
+            for i in 0..plan.scenes.len() {
+                for line in judge(plan, i, truths[i], run, fit_of(plan, truths, run, i)) { bad.push("request $i: $line") }
+            }
+            for line in common { bad.push("the run: $line") }
+            lines = lines_of(truths).len()
+            crowd = Stage.crowd()
+            for line in Stage.missing() { bad.push("after the play, $line") }
+            let lines_there = run.notes.count({ n => n.told is .Refused { s, .. } && s.ip == CROWD })
+            if lines_there != Stage.crowd_lines() { bad.push("after the play, the journal has $lines_there lines about ${Stage.crowd_lines()} requests") }
+            if !bad.is_empty() { for i in 0..plan.scenes.len() { bad.push("  $i: ${tell(truths[i], run.notes, i)}") } }
+        }
+    }
+    let left = std.sim.NetCtrl.open_socket_count()
+    if left > 0 { bad.push("$left sockets left open") }
+    if !bad.is_empty() {
+        for i in 0..plan.scenes.len() { bad.push("  $i ${plan.scenes[i]} key ${plan.keys[plan.scenes[i].key]}") }
+        bad.push("  ${plan.faults}, revoked ${plan.revoked}, warns ${plan.warns_ms}, closes ${plan.closes_ms}, lingers ${plan.lingers}, ${plan.size}, lags ${plan.lags}")
+    }
+    Played { bad, lines, crowd }
+}
+
+/// The gateway has gone. Slow clients still read what it left in the network, late ones find nobody.
+fn play_out() needs { Stage, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    for turn in 0..PATIENCE_TURNS {
+        Stage.turn()
+        if Stage.is_empty() { return }
+        let now = std.sys.Clock.now()
+        // The network may have told somebody to try again, and nothing announces when. At the very end only the last
+        // connections are closing, and nobody wakes us for them either.
+        let next = now + (if turn < 1_000 || Stage.is_over() { MS } else { 60_000 * MS })
+        for due in [Stage.next_due(), std.sim.NetCtrl.next_delivery_ns()] { if due is .Some(at) { next = std.num.min(next, at) } }
+        std.sim.Env.advance_ns(next.saturating_sub(now))
+    }
+}
+
+fn expect_clean_play(move script: Script) -> Played
+    needs { std.test.Asserts, std.sys.Stdio, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.Native }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let played = perform(move script)?
+    for line in played.bad { std.sys.Stdio.eprintln(line) }
+    assert played.bad.is_empty()
+    played
+}
+
+test "whatever happens, every request ends the way the spec says" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native, std.sys.SystemStdio } {
+        // Seed 0 is one plain request.
+        let _ = expect_clean_play(if seed == 0 { Script { seed, scenes: [Scene {}] } } else { Script.draw(seed) })?
+    }
+}
+
+test "a console that never answers takes no place from requests to models" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native, std.sys.SystemStdio } {
+        // The crowd fills every place the console has, and not one more.
+        let play = Script { seed: 1, crowd: 2 * WIDE.visits, scenes: [Scene { calls_ms: 50 }] }
+        assert expect_clean_play(move play)?.crowd == WIDE.visits
+    }
+}
+
+test "a connection to a provider serves requests for four minutes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native, std.sys.SystemStdio } {
+        let scenes = [Scene { calls_ms: 20_000 * i } for i in 0..16u64]
+        assert expect_clean_play(Script { seed: 1, lingers: true, scenes })?.lines == 2
+    }
+}
+
+test "a quarter of the places is how many connections to providers wait, and the longest waiting goes first" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native, std.sys.SystemStdio } {
+        // Six answers end one after the other, one of them the console's, and only three connections may wait.
+        let scenes = [
+            Scene { call: if n == 2 { .Console } else { .Messages }, key: n % 2, events: 10 * (n + 1), writes: Pace { piece: 60, pause_ms: 40 } } for n in 0..6u64
+        ]
+        let size = ix.gate.Size { running: 12, visits: 16, connections: 64, bodies: MUCH }
+        let _ = expect_clean_play(Script { seed: 1, size, keys: [.Good, .Good], lingers: true, scenes })?
+    }
+}
+
+test "after a crowd every place is free again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native, std.sys.SystemStdio } {
+        // As on a small server, and more than a listener takes at once.
+        let size = ix.gate.Size { running: 1_024, visits: 256, connections: 4_096, bodies: MUCH }
+        let _ = expect_clean_play(Script { seed: 1, size, scenes: [Scene {}] })?
+    }
+}
+
+test "whoever is missed least makes room when all connections are taken" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native, std.sys.SystemStdio } {
+        let t = std.tape.fresh(seed)
+        let connections = t.uint_span(3, 9)
+        // Everybody may hang at the console.
+        let size = ix.gate.Size { running: 4, visits: 64, connections, bodies: MUCH }
+        let _ = expect_clean_play(Script { seed, size, scenes: [Scene {}], lobby: draw_lobby(mut t, connections) })?
+    }
+}
+
+test "newcomers who come together do not push each other out" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native, std.sys.SystemStdio } {
+        let connections: u64 = 6
+        // All are taken by people who have been served and wait for nothing. Three come in one moment, each with a question.
+        let lobby: Vec<Move> = []
+        for who in 0..connections { lobby.push(Move { at_ms: 2 * who, who, deeds: [.Comes, .Asks], open: [true for _ in 0..who + 1] }) }
+        for who in connections..connections + 3 { lobby.push(Move { at_ms: 100, who, deeds: [.Comes, .Asks], open: [i > who - connections for i in 0..who + 1] }) }
+        let size = ix.gate.Size { running: 4, visits: 8, connections, bodies: MUCH }
+        let _ = expect_clean_play(Script { seed: 1, size, scenes: [Scene {}], lobby })?
+    }
+}
+
+test "a visitor who does not read loses the connection after a minute" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native, std.sys.SystemStdio } {
+        let sleeper = Scene { call: .Console, events: 40, event_bytes: 20_000, room: 70_000, leaves: .Deafens { bytes: 1_000 } }
+        let _ = expect_clean_play(Script { seed: 1, scenes: [sleeper] })?
+    }
+}
+
+test "a client that falls asleep in a large answer gets the rest as soon as it wakes up" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native, std.sys.SystemStdio } {
+        // All at the same time, so that each has to be remembered for itself. Some providers have said everything before
+        // their client sleeps, others go on.
+        let scenes: Vec<Scene> = []
+        for room in [2_000u64, 70_000, 300_000] {
+            for ms in [300u64, 100_000] {
+                for writes in [Pace {}, Pace { piece: 40_000, pause_ms: 40 }] {
+                    scenes.push(Scene { calls_ms: scenes.len(), events: 40, event_bytes: 20_000, room, naps: Nap { every: 200_000, ms }, writes })
+                }
+            }
+        }
+        let _ = expect_clean_play(Script { seed: 1, scenes })?
+    }
+}
+
+test "a request that meets a closing connection is never sent twice" {
+    provide { std.sys.SystemStdio } {
+        for ms in 0..8u64 {
+            provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native } {
+                // The network takes three milliseconds, so the goodbye and the request pass each other on the way.
+                let slow = std.sim.NetFaults { base_delay_ns: 3 * MS }
+                // Only a part of the second request fits into the connection before that shows.
+                let last = Scene { quits_ms: .Some(100 + ms), intake: 2_000 }
+                let _ = expect_clean_play(Script { seed: 1, faults: slow, scenes: [last, Scene { calls_ms: 100, words: 40_000 }] })?
+            }
+        }
+    }
+}
+
+test "a body gives its room back when the answer begins, and not before" {
+    provide { std.sys.SystemStdio } {
+        // The first provider says half a sentence, or nothing. Two such bodies of one key do not fit.
+        for (after, unsized, moves_on) in [(1_000u64, false, false), (1_000, false, true), (0, false, false), (0, true, false)] {
+            provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native } {
+                let rebuffs: Vec<Fate> = if moves_on { [.Refuses { word: .TooFast }] } else { [] }
+                let first = Scene { words: 400_000, rebuffs, fate: .Silent { after }, leaves: .After { ms: 3_000 } }
+                let second = Scene { words: 400_000, calls_ms: 1_000, unsized }
+                let _ = expect_clean_play(Script { seed: 1, size: NARROW, scenes: [first, second] })?
+            }
+        }
+    }
+}
+
+test "whoever is turned away in the middle of a body gives everything back at once" {
+    provide { std.sys.SystemStdio } {
+        // Both read the bad news byte by byte, so their connections live on for seconds.
+        let reads = Pace { piece: 3, pause_ms: 40 }
+        // One steps over the share of its key, because another body waits beside it for an answer. One runs out of time.
+        let waits = Scene { words: 40_000, fate: .Silent { after: 0 }, leaves: .After { ms: 5_000 } }
+        let steps_over = Scene { words: 400_000, calls_ms: 100, sends: Pace { piece: 80_000, pause_ms: 40 }, reads }
+        let stalls = Scene { words: 400_000, leaves: .Stalls { bytes: 200_000 }, reads }
+        let plays: Vec<Vec<Scene>> = [
+            [waits, steps_over, Scene { words: 200_000, calls_ms: 1_000 }],
+            [stalls, Scene { words: 200_000, calls_ms: 10_500 }],
+        ]
+        for scenes in move plays {
+            provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native } {
+                let _ = expect_clean_play(Script { seed: 1, size: NARROW, scenes: move scenes })?
+            }
+        }
+    }
+}
+
+test "a request waits until the disk has caught up with the journal, but no longer than five seconds" {
+    provide { std.sys.SystemStdio } {
+        let on_time = Scene { events: 12, writes: Pace { piece: 60, pause_ms: 40 } }
+        // They come while the disk is behind: one goes on two seconds later, one leaves, one is stopped, one loses its key,
+        // and the console has nothing to do with it.
+        let first: Vec<Scene> = [
+            on_time, Scene { calls_ms: 100 }, Scene { calls_ms: 200, leaves: .After { ms: 500 } }, Scene { calls_ms: 300, stopped_ms: .Some(800) },
+            Scene { calls_ms: 400, key: 1 }, Scene { calls_ms: 500, call: .Console },
+            // The second time the first one waits too long, and the other goes on after four seconds.
+            Scene { calls_ms: 3_100, words: 400_000 }, Scene { calls_ms: 5_000, rebuffs: [.Unreached { barrier: .NoCredential }] },
+        ]
+        // A dozen goes on in one moment, in the order in which they came. The gate looks at the disk every five
+        // milliseconds, and whoever asks between two looks waits behind them, though the disk has caught up. He has to come
+        // over a connection that is open already: a knock at the door would make the gate look.
+        let dozen: Vec<Scene> = [Scene { says_close: true }]
+        for n in 0..12u64 { dozen.push(Scene { calls_ms: 100 + n }) }
+        dozen.push(Scene { calls_ms: 2_998, follows: true })
+        for ms in 2_999..3_003u64 { dozen.push(Scene { calls_ms: ms }) }
+        let plays: Vec<Script> = [
+            Script { seed: 1, scenes: move first, keys: [.Good, .Good], lags: [(50, 2_000), (3_000, 9_000)], revoked: .Some((900, 1)) },
+            Script { seed: 1, scenes: move dozen, lags: [(50, 2_997)] },
+            // The gateway is told to go and takes along whoever waits.
+            Script { seed: 1, scenes: [Scene { calls_ms: 100 }, Scene { calls_ms: 200 }], lags: [(50, 3_000)], closes_ms: .Some(1_000) },
+        ]
+        for play in move plays {
+            provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, ossl.Native } {
+                let _ = expect_clean_play(move play)?
+            }
+        }
+    }
+}

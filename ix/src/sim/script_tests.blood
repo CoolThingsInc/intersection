@@ -1,0 +1,428 @@
+/// The real gateway against made-up clients and providers, on a simulated network and clock.
+/// Everything happens in one thread and depends on the seed alone, so a failure can be played again.
+namespace ix.sim
+
+/// How bytes move: the longest piece at once and the longest pause before the next one.
+@derive(Copy, Eq, Show)
+struct Pace { piece: u64 = 1_000_000, pause_ms: u64 = 0 }
+
+/// What a client asks for. `Console`: a page or a call of its API, which another thread of the program answers.
+@derive(Copy, Eq, Show)
+enum Call { Messages, MessagesWhole, Chat, Responses, Models, Console }
+
+/// When a client gives up.
+@derive(Copy, Eq, Show)
+enum Leaves {
+    Never
+    After { ms: u64 }
+    /// Once it has sent this many bytes of its request.
+    Sent { bytes: u64 }
+    /// Once it has heard this many bytes of the answer.
+    Heard { bytes: u64 }
+    /// Stops sending after this many bytes and waits, connection open.
+    Stalls { bytes: u64 }
+    /// Stops reading after this many bytes and keeps the connection.
+    Deafens { bytes: u64 }
+}
+
+/// What a provider does with a request.
+@derive(Copy, Eq, Show)
+enum Fate {
+    Whole
+    /// Closes the connection after this many bytes of its answer.
+    Breaks { after: u64 }
+    /// Says nothing more after this many bytes and keeps the connection.
+    Silent { after: u64 }
+    /// An error with these words.
+    Refuses { word: Word }
+    /// Answers 413 and hangs up having read only this much of the request.
+    Early { after: u64 }
+    /// An error event inside a 200 stream.
+    ErrorInside
+    /// The gateway does not get as far as the provider.
+    Unreached { barrier: Barrier }
+    /// Something that is not HTTP.
+    Garbage
+    /// The thread that serves the console is down.
+    Absent
+}
+
+/// Errors as real providers write them, one of each meaning. `WrongKey` and `OddKey` say the same with 401 and
+/// 400, `TooFast` says how long to wait and `Quiet` says nothing at all.
+@derive(Copy, Eq, Show)
+enum Word { Moved, BadRequest, Filter, NoSuchModel, Gone, Broken, Closed, WrongKey, OddKey, NoMoney, TooFast, Quiet, Resting, Overloaded }
+
+/// Whose business an error is.
+@derive(Copy, Eq, Show)
+enum Means {
+    Client
+    /// Another account may have the request, and this one goes on.
+    Next
+    /// Another account may have the request, and this one rests.
+    Rest { trouble: ix.desk.Trouble }
+}
+
+fn Word.status(w: Word) -> u16 {
+    match w {
+        .Moved => 302,
+        .BadRequest | .OddKey | .NoMoney => 400,
+        .WrongKey => 401,
+        .Filter | .Closed => 403,
+        .NoSuchModel => 404,
+        .Gone => 410,
+        .TooFast | .Quiet => 429,
+        .Broken => 500,
+        .Resting => 503,
+        .Overloaded => 529,
+    }
+}
+
+fn Word.means(w: Word) -> Means {
+    match w {
+        .BadRequest | .Filter | .Broken => .Client,
+        .Closed => .Next,
+        .NoSuchModel | .Gone => .Rest { trouble: .Missing },
+        // It wants us to ask somebody else, and a client that followed would take its key along.
+        .Moved => .Rest { trouble: .Away },
+        .WrongKey | .OddKey => .Rest { trouble: .Refused },
+        .NoMoney => .Rest { trouble: .Unpaid },
+        .TooFast => .Rest { trouble: .Limited { retry_after_s: 7 } },
+        .Quiet => .Rest { trouble: .Limited { retry_after_s: 0 } },
+        .Resting => .Rest { trouble: .Overloaded { retry_after_s: 30 } },
+        .Overloaded => .Rest { trouble: .Overloaded { retry_after_s: 0 } },
+    }
+}
+
+/// For how many seconds it asks to be left alone. 0: it names no time.
+fn Word.wait_s(w: Word) -> u64 {
+    let .Rest { trouble } = w.means() else { return 0 }
+    match trouble {
+        .Limited { retry_after_s } | .Overloaded { retry_after_s } => retry_after_s,
+        .Refused | .Unpaid | .Away | .Missing => 0,
+    }
+}
+
+/// Why a request does not reach a provider.
+@derive(Copy, Eq, Show)
+enum Barrier {
+    NoCredential
+    /// Nobody knows its name.
+    NoName
+    /// Nobody listens there.
+    NoDoor
+}
+
+/// The word that the record has for it.
+fn Barrier.word(b: Barrier) -> str {
+    match b { .NoCredential => "no_credential", .NoName => "dns_failed", .NoDoor => "connect_failed" }
+}
+
+/// How a provider marks the end of its body.
+@derive(Copy, Eq, Show)
+enum Framing { Chunked, Length, Close }
+
+/// What the desk thinks of a key.
+@derive(Copy, Eq, Show)
+enum Standing { Good, Recorded, Unknown, Spent, Listed }
+
+/// After every so many bytes nothing for so long, but not more often than [[MOST_NAPS]]: whoever sleeps for ten minutes
+/// all together may have lost the connection.
+@derive(Copy, Eq, Show)
+struct Nap { every: u64 = 0, ms: u64 = 0 }
+
+const MOST_NAPS: u64 = 4
+
+/// One request, from the client's first byte to the last thing anybody does about it.
+@derive(Eq, Show)
+struct Scene {
+    call: Call = .Messages
+    key: u64 = 0
+    /// Bytes of text in the request body, and events and bytes per event in the answer.
+    words: u64 = 20
+    events: u64 = 3
+    event_bytes: u64 = 40
+    calls_ms: u64 = 0
+    sends: Pace = Pace {}
+    reads: Pace = Pace {}
+    /// Falls asleep in the middle of the answer, and reads on when it wakes up.
+    naps: Nap = Nap {}
+    /// Bytes that fit between the gateway and a client that is not reading.
+    room: u64 = 1_000_000
+    /// Comes over the connection of an earlier request if the gateway left it open, as a reverse proxy does.
+    follows: bool = false
+    /// Asks for `100 Continue` before it sends the body.
+    asks_first: bool = false
+    /// Sends the body in chunks and does not say how long it is.
+    unsized: bool = false
+    /// Sends the head byte by byte, which takes longer than a new connection has for it.
+    crawls: bool = false
+    /// Sends the body so slowly that it may run out of time.
+    drips: Pace = Pace {}
+    leaves: Leaves = .Never
+    /// Leaves with a reset instead of a goodbye.
+    slams: bool = false
+    /// Calls the common address and names an alias, so that every account knows the model by another name.
+    alias: bool = false
+    /// Names a second model in the body, so that nobody can tell which of the two an error is about.
+    second: bool = false
+    /// How the first accounts turn the request down. The next one meets it with `fate`.
+    rebuffs: Vec<Fate> = []
+    /// Those accounts answer as soon as they have read the head, and hang up on the rest.
+    hasty: bool = false
+    /// Errors break off one byte before their end.
+    tears: bool = false
+    fate: Fate = .Whole
+    /// Accounts behind that one. They would all work.
+    spares: u64 = 0
+    framing: Framing = .Chunked
+    writes: Pace = Pace {}
+    /// Announces that it closes the connection after its answer.
+    says_close: bool = false
+    /// Closes the connection, once it is idle, at this moment of the run and without a word.
+    quits_ms: Option<u64> = .None
+    /// How a provider takes the request, and how much it lets wait.
+    takes: Pace = Pace {}
+    intake: u64 = 1_000_000
+    /// Somebody stops this request in the console.
+    stopped_ms: Option<u64> = .None
+}
+
+/// What an answer says about the account. `.Client`: nothing.
+fn Fate.means(f: Fate) -> Means {
+    match f {
+        .Refuses { word } => word.means(),
+        .Unreached { barrier: .NoCredential } => .Rest { trouble: .Refused },
+        .Unreached { .. } => .Rest { trouble: .Away },
+        _ => .Client,
+    }
+}
+
+/// Nothing can have cost money, so the next account may have the request.
+fn Fate.is_rebuff(f: Fate) -> bool { !(f.means() is .Client) }
+
+/// Whether the error breaks off.
+fn Scene.is_torn(s: Scene) -> bool { s.tears && !s.hasty && s.fate is .Refuses { word } && !(word is .Quiet | .Moved) }
+
+/// Whether the provider answers before it has the whole request, and does not read the rest.
+fn Scene.cuts_in(s: Scene) -> bool { s.fate is .Early { .. } || (s.hasty && s.fate.is_rebuff()) }
+
+/// Whether the provider reads the next request on the same connection.
+fn Scene.keeps_line(s: Scene) -> bool {
+    let whole = match s.fate { .Whole | .Refuses { .. } | .ErrorInside => true, _ => false }
+    whole && !s.cuts_in() && !s.is_torn() && !(s.framing is .Close) && !s.says_close
+}
+
+fn Scene.accounts(s: Scene) -> u64 { s.rebuffs.len() + 1 + s.spares }
+
+/// The scene as account `n` plays it.
+fn Scene.at(s: Scene, n: u64) -> Scene {
+    let one = s.clone()
+    one.fate = if n < s.rebuffs.len() { s.rebuffs[n] } else if n == s.rebuffs.len() { s.fate } else { Fate.Whole }
+    one
+}
+
+/// Whether the gateway gets as far as account `n`.
+fn Scene.reaches(s: Scene, n: u64) -> bool { !(s.at(n).fate is .Unreached { .. }) }
+
+/// The first account that the gateway would call. It passes over those without a credential before it calls anybody.
+fn Scene.blind(s: Scene) -> u64 {
+    let n: u64 = 0
+    while n + 1 < s.accounts() && s.at(n).fate is .Unreached { barrier: .NoCredential } { n += 1 }
+    n
+}
+
+/// The account that has the last word, when nobody interferes.
+fn Scene.last_account(s: Scene) -> u64 {
+    let n: u64 = 0
+    while n + 1 < s.accounts() && s.at(n).fate.is_rebuff() { n += 1 }
+    n
+}
+
+/// More than any play brings, and one key or all visitors together find enough in a quarter of it.
+const MUCH: u64 = 8 << 20
+/// Everybody in a play finds a place in it, and afterwards a small crowd fills it.
+const WIDE: ix.gate.Size = ix.gate.Size { running: 64, visits: 32, connections: 4 * 64 + 32, bodies: MUCH }
+/// One large body is more than the share of its key, two do not fit with one key, and three not at all.
+const NARROW: ix.gate.Size = ix.gate.Size { running: 64, visits: 32, connections: 4 * 64 + 32, bodies: 1 << 20 }
+
+/// One run.
+struct Script {
+    seed: u64
+    scenes: Vec<Scene>
+    keys: Vec<Standing> = [.Good]
+    /// This key is switched off at this moment.
+    revoked: Option<(u64, u64)> = .None
+    /// The gateway says that it is leaving and serves on, and then it is told to finish what it has and go.
+    warns_ms: Option<u64> = .None
+    closes_ms: Option<u64> = .None
+    /// From when to when the disk does not keep up with the journal.
+    lags: Vec<(u64, u64)> = []
+    /// So many requests for the console hang from the start: it takes them and never answers.
+    crowd: u64 = 0
+    /// How much the gateway takes at once.
+    size: ix.gate.Size = WIDE
+    /// What goes on at the door when the play is over. No crowd comes after that.
+    lobby: Vec<Move> = []
+    /// Goes on until the gateway has let go of every idle connection. Otherwise it is stopped before.
+    lingers: bool = false
+    faults: std.sim.NetFaults = std.sim.NetFaults.none()
+}
+
+/// Whether anybody at the console has anything to do in it.
+fn Script.has_orders(s: Script) -> bool {
+    s.revoked is .Some(_) || s.closes_ms is .Some(_) || s.scenes.any({ x => x.stopped_ms is .Some(_) })
+}
+
+fn pick_pace(mut t: std.Tape, size: u64) -> Pace {
+    if t.pick(2) == 0 { return Pace {} }
+    // A few hundred pieces at most: a run stays short, whatever the size.
+    let least = size / 300 + 1
+    Pace {
+        piece: match t.pick(4) { 0 => least, 1 => least * 7, 2 => least * 60, _ => least * 300 },
+        pause_ms: [0u64, 1, 5, 40][t.pick(4)],
+    }
+}
+
+/// A place in something `size` long, often at its very edges.
+fn pick_place(mut t: std.Tape, size: u64) -> u64 {
+    match t.pick(6) {
+        0 => 0
+        1 => std.num.min(size, t.pick(30))
+        2 => size.saturating_sub(t.pick(30))
+        _ => t.uint_span(0, size)
+    }
+}
+
+/// `from`: 3 leaves out what the client has to hear.
+fn pick_word(mut t: std.Tape, from: u64) -> Word {
+    let all = [Word.BadRequest, .Filter, .Broken, .NoSuchModel, .Gone, .Moved, .Closed, .WrongKey, .OddKey, .NoMoney, .TooFast, .Quiet, .Resting, .Overloaded]
+    all[from + t.pick(all.len() - from)]
+}
+
+/// `heavy`: a large body more often than not.
+fn pick_scene(mut t: std.Tape, keys: u64, heavy: bool) -> Scene {
+    let call: Call = match t.pick(9) { 0 | 1 | 2 => .Messages, 3 => .MessagesWhole, 4 | 5 => .Chat, 6 => .Responses, 7 => .Models, _ => .Console }
+    let s = Scene {
+        call, key: t.pick(keys), calls_ms: t.pick(300),
+        words: (if heavy { [400_000u64, 20, 400_000, 40_000] } else { [20u64, 900, 40_000, 400_000] })[t.pick(4)],
+        events: [3u64, 0, 1, 12, 40][t.pick(5)],
+        event_bytes: [40u64, 1, 700, 20_000][t.pick(4)],
+        follows: t.pick(3) == 2, asks_first: t.pick(8) == 7,
+        slams: t.bool(), unsized: !(call is .Models) && t.pick(6) == 5, crawls: t.pick(20) == 19,
+        framing: match t.pick(4) { 0 | 1 => .Chunked, 2 => .Length, _ => .Close },
+    }
+    // Whoever sleeps while a large answer comes keeps the provider waiting, and has to be thought of afterwards.
+    let sleeps = t.pick(6) == 5
+    if sleeps && t.bool() {
+        s.events = 40
+        s.event_bytes = 20_000
+    }
+    let asked = request_of(s, 0).len()
+    let told = answer_of(s).len()
+    s.sends = pick_pace(mut t, asked)
+    s.takes = pick_pace(mut t, asked)
+    s.writes = pick_pace(mut t, told)
+    s.reads = pick_pace(mut t, told)
+    if sleeps || t.pick(4) == 3 { s.room = [2_000u64, 70_000, 300_000][t.pick(3)] }
+    if t.pick(4) == 3 { s.intake = [2_000u64, 70_000][t.pick(2)] }
+    s.leaves = match t.pick(18) {
+        11 => .After { ms: t.uint_span(1, 500) }
+        12 => .Sent { bytes: pick_place(mut t, asked) }
+        13 | 14 => .Heard { bytes: pick_place(mut t, told) }
+        15 => .Stalls { bytes: pick_place(mut t, asked) }
+        16 | 17 => .Deafens { bytes: pick_place(mut t, told) }
+        _ => .Never
+    }
+    // The console gives a visitor a minute for all of it, so whoever stops reading for good does not sleep before.
+    if sleeps && !(s.leaves is .Deafens { .. }) {
+        s.naps = Nap { every: told / [2u64, 8][t.pick(2)] + 1, ms: (if call is .Console { [50u64, 1_000, 3_000, 10_000] } else { [50u64, 3_000, 30_000, 110_000] })[t.pick(4)] }
+    }
+    s.fate = match t.pick(22) {
+        9 | 10 | 11 => .Breaks { after: pick_place(mut t, told) }
+        12 | 13 => .Silent { after: pick_place(mut t, told) }
+        14 | 15 => .Refuses { word: pick_word(mut t, 0) }
+        16 => .Early { after: pick_place(mut t, asked) }
+        17 => if call is .MessagesWhole | .Models { Fate.Whole } else { .ErrorInside }
+        18 => .Garbage
+        19 | 20 | 21 => .Unreached { barrier: [Barrier.NoCredential, Barrier.NoName, Barrier.NoDoor][t.pick(3)] }
+        _ => .Whole
+    }
+    // Silent after its last byte, a provider has answered.
+    if s.fate is .Silent { after } && after >= told { s.fate = .Whole }
+    if call is .Console {
+        // It has one address and no accounts, and says what it wants with any status.
+        s.fate = match s.fate { .Breaks { .. } | .Silent { .. } => s.fate, _ => .Whole }
+    } else if !(call is .Models) {
+        s.alias = t.pick(3) == 2
+        s.second = t.pick(4) == 3
+        for _ in 0..[0u64, 0, 0, 1, 2][t.pick(5)] {
+            s.rebuffs.push(match t.pick(3) {
+                0 => .Refuses { word: pick_word(mut t, 3) }
+                1 => .Unreached { barrier: [Barrier.NoCredential, Barrier.NoName, Barrier.NoDoor][t.pick(3)] }
+                _ => .Refuses { word: .TooFast }
+            })
+        }
+        s.spares = [0u64, 0, 1, 2][t.pick(4)]
+        s.hasty = t.pick(5) == 4
+        s.tears = t.pick(5) == 4
+    }
+    if t.pick(8) == 7 { s.stopped_ms = .Some(t.uint_span(0, 500)) }
+    s
+}
+
+fn Script.draw(seed: u64) -> Script {
+    let t = std.tape.fresh(seed)
+    let keys: Vec<Standing> = [.Good]
+    for _ in 0..t.pick(3) { keys.push(match t.pick(8) { 0 => .Unknown, 1 => .Spent, 2 => .Listed, 3 | 4 => .Recorded, _ => .Good }) }
+    let scenes: Vec<Scene> = []
+    let is_narrow = t.pick(5) == 4
+    // One key may have one, two or three requests at once.
+    let is_tight = t.pick(4) == 3
+    for _ in 0..t.uint_span(1, 5) { scenes.push(pick_scene(mut t, keys.len(), is_narrow)) }
+    // Most of them in the very moment in which another request may be on its way.
+    let calls = [s.calls_ms for s in scenes]
+    for s in mut scenes {
+        s.says_close = t.pick(8) == 7
+        if t.pick(12) == 11 {
+            let size = question_of(s, 0).len()
+            s.drips = Pace { piece: size / [4u64, 24][t.pick(2)] + 1, pause_ms: [4_000u64, 9_000, 12_000][t.pick(3)] }
+        }
+        s.quits_ms = match t.pick(8) {
+            5 | 6 => .Some(calls[t.pick(calls.len())] + t.pick(6))
+            7 => .Some(t.uint_span(0, 600))
+            _ => .None
+        }
+    }
+    // The network has no way out, or that thread has died.
+    let (no_way_out, no_console) = (t.pick(20) == 19, t.pick(10) == 9)
+    for s in mut scenes {
+        if !(if s.call is .Console { no_console } else { no_way_out }) { continue }
+        s.fate = if s.call is .Console { .Absent } else { .Unreached { barrier: .NoDoor } }
+        s.rebuffs = []
+        s.spares = 0
+    }
+    let closes_ms: Option<u64> = if t.pick(6) == 5 { .Some(t.uint_span(0, 500)) } else { .None }
+    // Often about as long as a request may wait for that.
+    let lags: Vec<(u64, u64)> = []
+    if t.pick(5) == 4 {
+        let from = t.uint_span(0, 350)
+        for _ in 0..t.uint_span(1, 3) {
+            let to = from + match t.pick(4) { 0 => t.uint_span(1, 40), 1 => t.uint_span(40, 600), 2 => t.uint_span(4_900, 5_200), _ => t.uint_span(5_200, 9_000) }
+            lags.push((from, to))
+            from = to + t.uint_span(30, 300)
+        }
+    }
+    let running = if is_tight { [4u64, 8, 12][t.pick(3)] } else { WIDE.running }
+    let visits = if is_tight { [8u64, 16, 32][t.pick(3)] } else { WIDE.visits }
+    Script {
+        seed, scenes: move scenes, closes_ms, lags: move lags, lingers: t.pick(4) == 3,
+        // In the rush of the crowd some still leave while others come, and whoever finds no place has to be told so.
+        size: ix.gate.Size { running, visits, connections: 2 * (running + visits) + 8, bodies: if is_narrow { NARROW.bodies } else { MUCH } },
+        warns_ms: if closes_ms is .Some(at) && t.bool() { .Some(at.saturating_sub(t.uint_span(1, 300))) } else { .None },
+        revoked: if t.pick(5) == 4 { .Some((t.uint_span(0, 500), t.pick(keys.len()))) } else { .None },
+        faults: std.sim.NetFaults {
+            short_io: t.pick(4) == 3, eagain_one_in: [0u64, 0, 3][t.pick(3)], base_delay_ns: [0u64, 0, 1, 3][t.pick(4)] * 1_000_000,
+        },
+        keys: move keys,
+    }
+}

@@ -1,0 +1,6 @@
+namespace ix.cli
+
+pub fn reasons() -> u8 needs { std.sys.Host } {
+    print(ix.refusal.rows())
+    0
+}

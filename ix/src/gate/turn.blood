@@ -1,0 +1,99 @@
+/// A request to a provider that does not speak the client's format. The body is translated on its way out, the answer on
+/// its way back, and what was spent is read from the provider's own bytes.
+namespace ix.gate
+
+/// The format in which the provider was asked.
+fn Flight.spoken(f: Flight) -> ix.core.Family { f.targets[f.at].through ?? f.started.family }
+
+/// Where the call stands at the provider.
+fn Flight.way(f: Flight) -> ix.wire.Route {
+    let .Some(family) = f.targets[f.at].through else { return f.route.clone() }
+    let target = match family { .Messages => "/v1/messages", .Chat => "/v1/chat/completions", _ => "/v1/responses" }
+    ix.wire.Route { family, format: family.word(), target, ..f.route.clone() }
+}
+
+/// The body as the account that has the flight wants it. `upload`: as the one before it got it, or as the client has sent
+/// it. Not one byte changes for a provider that speaks the client's format and calls the model by the same name.
+fn Flight.body_for(mut f: Flight, move upload: Vec<u8>) -> Result<Vec<u8>, ix.refusal.Refusal> {
+    let kept = std.mem.replace<Option<Vec<u8>>>(mut f.original, .None)
+    let given: Vec<u8> = if move kept is .Some(own) { own } else { upload }
+    let model = f.model()
+    f.dropped = []
+    let vertex = f.targets[f.at].kind is .Vertex
+    if f.targets[f.at].through is .None {
+        let named = f.name.put(move given, if vertex { ix.wire.vertex_name(f.started.family, model) } else { model })
+        if vertex {
+            // Whoever comes next wants it as the client has sent it.
+            let clean = ix.translate.without_ours(named) ?? named.clone()
+            if f.at + 1 < f.targets.len() { f.original = .Some(move named) }
+            return .Ok(ix.wire.vertex_body(f.started.family, move clean, f.version))
+        }
+        let .Some(clean) = ix.translate.without_ours(named) else { return .Ok(named) }
+        if f.at + 1 < f.targets.len() { f.original = .Some(move named) }
+        return .Ok(clean)
+    }
+    let able = ix.translate.Able { model: if vertex { ix.wire.vertex_name(f.spoken(), model) } else { model }, efforts: f.targets[f.at].efforts.clone(), most: f.targets[f.at].longest, conversation: talk_of(f.started) }
+    let turned: Result<ix.translate.Turned, ix.refusal.Refusal> = try { .Ok(ix.translate.ask(f.started.family, f.spoken(), given, able)?) } catch {
+        ix.translate.Untranslatable { what } => .Err(.FormatUnsupported { provider: f.targets[f.at].provider.clone(), what }),
+        std.json.Bad { .. } => .Err(.ModelUnreadable { why: "the body breaks its own format" }),
+    }
+    // Whoever comes next may speak the client's format, and nothing leads back from a translation.
+    if f.at + 1 < f.targets.len() { f.original = .Some(move given) }
+    let ix.translate.Turned { body, dropped, names } = (move turned)?
+    f.dropped = move dropped
+    f.tools = move names
+    .Ok(if vertex { ix.wire.vertex_body(f.spoken(), move body, "") } else { body })
+}
+
+/// Gives the call its body, see [[Flight.body_for]]. An account whose provider has nothing like a part of it is passed
+/// over: the next one may read it as it came.
+fn Flight.load(mut f: Flight, move call: http.ClientRequest, move upload: Vec<u8>, now_ns: u64) -> Result<http.ClientRequest, ix.refusal.Refusal>
+    needs { ix.egress.Ways, ix.desk.Desk, std.sys.Clock }
+{
+    let why = match f.body_for(move upload) {
+        .Ok(body) => return .Ok(if body.len() > 0 { call.with_bytes_body(move body) } else { call }),
+        .Err(why) => why,
+    }
+    let deaf = f.provider()
+    if !(why is .FormatUnsupported { .. }) || !f.pass_over(0, ix.core.Reason.FormatUnsupported.code(), now_ns) { return .Err(why) }
+    // Its other accounts would say the same.
+    while f.targets[f.at].provider == deaf && f.is_turned() {
+        if f.at + 1 >= f.targets.len() { return .Err(why) }
+        f.at += 1
+    }
+    let .Some(next) = f.reopen(now_ns) else { return .Err(why) }
+    // The body waits in `original`.
+    f.load(move next, [], now_ns)
+}
+
+/// Whether the provider was asked in another format than the client's.
+fn Flight.is_turned(f: Flight) -> bool { f.targets[f.at].through is .Some(_) }
+
+/// Begins the translation of an answer and answers what its content type is now.
+fn Flight.begin_turn(mut f: Flight, status: u16) -> str {
+    let in_events = f.started.stream && status < 400
+    f.turning = .Some(std.Box.new(ix.translate.Answer.new(f.started.family, f.spoken(), in_events, f.tools.clone(), f.started.at_ms / 1000)))
+    if in_events { "text/event-stream" } else { "application/json" }
+}
+
+/// Writes what the client gets for a piece of the answer. `false`: the answer cannot be read, or it broke off, and must not
+/// look like one that is over.
+fn Flight.turn(mut f: Flight, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> bool {
+    let held = std.mem.replace<Option<std.Box<ix.translate.Answer>>>(mut f.turning, .None)
+    let .Some(t) = move held else { return true }
+    let fine = t.slot[0].feed(f.status, chunk, done, mut out) catch { std.json.Bad { .. } | ix.translate.TooLong { .. } => false }
+    f.turning = .Some(move t)
+    fine
+}
+
+/// For the journal: what the client was not told.
+fn note_turn(through: ix.core.Family, dropped: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"translated\":\"${through.word()}\",\"dropped\":[")
+    for i in 0..dropped.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, dropped[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}

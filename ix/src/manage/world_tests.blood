@@ -1,0 +1,113 @@
+/// What the tests of the API share: a clock that stands still, chance that repeats itself and a small company in
+/// a real database file.
+namespace ix.manage
+
+/// 24 December 2026, 09:02:11 UTC.
+priv const NOW: i64 = 1_798_102_931_204
+
+priv layer Still(ms: i64): std.sys.Clock {
+    fn now() -> u64 { ms.to_u64() * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// Different bytes for every call, the same ones in every run.
+priv layer Dice(move calls: std.sync.Atomic<u64>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> {
+        let call = rolled(calls)
+        Vec.from_fn(n) { i => ((call * 37 + i * 11) % 251).to_u8() }
+    }
+}
+
+priv fn rolled(calls: std.sync.Atomic<u64>) -> u64 { calls.fetch_add(1, .Relaxed) }
+
+priv fn prices() -> ix.price.Book fails { ix.price.BadPrices } {
+    let list = "{\"source\":\"test\",\"fetched\":\"2026-12-23\",\"lists\":{\"openai\":[{\"model\":\"text-embedding-3-small\",\"in\":20000}]},\"models\":{\"meta/llama\":{\"context\":131072,\"output\":8192,\"reads\":\"text image\",\"makes\":\"text\",\"effort\":\"low high\"}}}"
+    ix.price.Book.read(list, "{\"lists\":{}}")?
+}
+
+priv fn settings(data: str) -> ix.core.Config {
+    ix.core.Config { name: "Acme", public_url: "https://llm.example.com", data: data.clone(), assets: "." }
+}
+
+/// Somebody at the door, by the token they show: `alice` is an owner, `ann` an admin, `bob` a member, `vic` only looks.
+priv layer Door(): ix.access.Access {
+    fn who(req: http.Request, _now_ms: i64) -> Option<ix.access.Actor> {
+        match req.bearer() ?? "" {
+            "alice" => .Some(ix.access.Actor { person: "per_alice", name: "Alice", role: .Owner }),
+            "ann" => .Some(ix.access.Actor { person: "per_ann", name: "Ann", role: .Admin }),
+            "bob" => .Some(ix.access.Actor { person: "per_bob", name: "Bob", role: .Member }),
+            "vic" => .Some(ix.access.Actor { person: "per_vic", name: "Vic", role: .Viewer }),
+            _ => .None,
+        }
+    }
+    fn is_ours(req: http.Request) -> bool { (req.header("content-type") ?? "") == "application/json" }
+}
+
+/// One call. Nobody has no token.
+priv fn ask(s: http.TestServer, who: str, method: http.Method, target: str, body: str) -> http.TestRes needs { http.Exchange } {
+    let r = http.TestReq.new(method, target).header("content-type", "application/json").header("x-ix-client-ip", "10.0.0.7").body_text(body)
+    s.call(if who == "" { r } else { r.bearer(who) })
+}
+
+/// `200 {…}`: what a test compares.
+priv fn told(r: http.TestRes) -> str fails { std.Malformed } { "${r.status} ${r.body_text()?}" }
+
+/// A database file with the tables, before anything is in it.
+priv fn fresh() needs { sql.Db } fails { sql.Error } { let _ = sql.migrate(ix.store.migrations())? }
+
+/// Four people, an open project and one for Ann alone, a key of each kind of owner.
+priv fn company() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO person(id, name, email, role, created_ms) VALUES
+            ('per_alice', 'Alice', 'alice@example.com', 'owner', 1), ('per_ann', 'Ann', 'ann@example.com', 'admin', 1),
+            ('per_bob', 'Bob', 'bob@example.com', 'member', 1), ('per_vic', 'Vic', 'vic@example.com', 'viewer', 1)
+        """.exec()?
+    let _ = sql"INSERT INTO project(id, name, open, created_ms) VALUES('support', 'Support', 1, 1), ('secret', 'Secret', 0, 1)".exec()?
+    let _ = sql"INSERT INTO project_member(project, person) VALUES('secret', 'per_ann')".exec()?
+    let _ = sql"INSERT INTO provider(id, name, kind, address, formats, billing, prices, enabled, position, created_ms) VALUES('openai', 'OpenAI', 'openai', 'https://api.openai.com', '[]', 0, 'openai', 1, 1, 1)".exec()?
+    let _ = sql"""
+        INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES
+            ('key_ann', 'Laptop', 1, 'per_ann', 1, 1798102800000), ('key_bob', 'Laptop', 1, 'per_bob', 1, 1798102800000),
+            ('key_bot', 'Support bot', 2, 'support', 1, 1798102800000)
+        """.exec()?
+}
+
+/// One line of the journal. What a test does not name is what an ordinary answered request has.
+priv struct Entry {
+    id: str
+    at_ms: i64 = NOW
+    key: str = "key_bot"
+    person: Option<str> = .None
+    project: Option<str> = .Some("support")
+    provider: str = "openai"
+    model: str = "gpt-5.5"
+    billing: i64 = 0
+    state: i64 = 1
+    reason: Option<str> = .None
+    status: Option<i64> = .Some(200)
+    served: Option<str> = .None
+    provider_id: Option<str> = .None
+    cost: Option<i64> = .Some(0)
+    done_us: Option<i64> = .Some(3100)
+    details: Option<str> = .None
+    session: str = ""
+    client: str = "claude-cli/2.1.300"
+    more: i64 = 0
+}
+
+priv fn insert(r: Entry) needs { sql.Db } fails { sql.Error } {
+    let running = r.state == 0
+    let ended: Option<i64> = if running { .None } else { .Some(r.at_ms + 4) }
+    let usage: Option<i64> = if running { .None } else { .Some(0) }
+    let path = "/${r.provider}/v1/messages"
+    let _ = sql"""
+        INSERT INTO request(id, started_ms, instance, key, device, person, project, project_from, provider, family, billing, method,
+            path, model, stream, client, ip, session, more, request_bytes, recorded, state, reason, http_status, ended_ms, done_us,
+            served_model, provider_request_id, usage_state, cost, details)
+        VALUES(${r.id}, ${r.at_ms}, 'i1', ${r.key}, 'dev_1', ${r.person}, ${r.project}, 1, ${r.provider}, 'messages', ${r.billing}, 'POST',
+            $path, ${r.model}, 1, ${r.client}, '10.0.0.1', ${r.session}, ${r.more}, 100, 0, ${r.state}, ${r.reason},
+            ${r.status}, $ended, ${r.done_us}, ${r.served}, ${r.provider_id}, $usage, ${r.cost}, ${r.details})
+        """.exec()?
+}

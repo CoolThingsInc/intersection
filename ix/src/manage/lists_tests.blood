@@ -1,0 +1,149 @@
+namespace ix.manage
+
+/// Every page of a list, one row at a time: what stands on two pages or on none is seen here.
+priv fn walked(s: http.TestServer, target: str) -> Vec<str> needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let out: Vec<str> = []
+    let next: Option<str> = .None
+    loop {
+        let (found, after) = ids(s, "ann", "$target&limit=1&cursor=${next ?? ""}")?
+        for id in found { out.push(id.clone()) }
+        if after is .None || out.len() > 20 { break }
+        next = after
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Heads { sections: Vec<Head> }
+
+@derive(std.Json)
+priv struct Head { kind: str, id: str, name: str, rows: i64, cost_nusd: i64 }
+
+priv fn heads(s: http.TestServer, target: str) -> Vec<str> needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let all = std.json.decode<Heads>(ask(s, "ann", .Get, target, "").body_text()?)?.sections
+    ["${x.kind} ${x.name} ${x.rows} ${x.cost_nusd}" for x in all]
+}
+
+test "lists are sorted, narrowed and grouped, and pages of one row show the same" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            let _ = sql"INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms, models) VALUES('key_old', 'Zebra', 2, 'support', 0, 1, '[\"cpa/*\"]')".exec()?
+            let day = NOW / ONE_DAY_MS
+            let used: [(str, str, i64); 3] = [("key_ann", "", 5_000), ("key_bot", "support", 3_000), ("key_old", "support", 4_000)]
+            for (key, project, cost) in used {
+                let _ = sql"""
+                    INSERT INTO day(day, key, project, provider, model, client, billing, requests, failed, unpriced, cost, saved, tokens, input, cache_read, cache_write, output)
+                    VALUES($day, $key, $project, 'openai', 'gpt-5.5', '', 0, 1, 0, 0, $cost, 0, 0, 0, 0, 0, 0)
+                    """.exec()?
+            }
+            let (now, long_ago) = (NOW, NOW - 40 * ONE_DAY_MS)
+            let _ = sql"""
+                INSERT INTO device(id, key, kind, name, sha256, tail, created_ms, last_used_ms) VALUES
+                    ('d1', 'key_bot', 1, 'One', x'01', 'aaaa', 1, $now), ('d2', 'key_old', 1, 'Two', x'02', 'bbbb', 1, $long_ago)
+                """.exec()?
+            let _ = sql"INSERT INTO limits(scope, subject, unit, amount, period) VALUES(0, 'key_bot', 0, 1000000000000, 2)".exec()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                for (query, want) in [
+                    ("", "key_ann key_bob key_bot key_old"), ("sort=-name", "key_old key_bot key_ann key_bob"),
+                    ("sort=-spent", "key_ann key_old key_bot key_bob"), ("sort=spent", "key_bob key_bot key_old key_ann"),
+                    ("sort=-used", "key_bot key_old key_ann key_bob"), ("sort=owner", "key_ann key_bob key_bot key_old"),
+                    ("sort=-owner", "key_bot key_old key_bob key_ann"),
+                    // What nothing limits stands last both ways.
+                    ("sort=limit", "key_bot key_ann key_bob key_old"), ("sort=-limit", "key_bot key_ann key_bob key_old"),
+                    // Projects before people, unless it goes by money: then whoever has spent most as a whole.
+                    ("group=owner", "key_bot key_old key_ann key_bob"), ("group=owner&sort=-spent", "key_old key_bot key_ann key_bob"),
+                    ("group=state", "key_ann key_bob key_bot key_old"),
+                    // Never used is unused too.
+                    ("unused_days=30", "key_ann key_bob key_old"), ("unused_days=60", "key_ann key_bob"),
+                    ("has_limit=true", "key_bot"), ("has_limit=false", "key_ann key_bob key_old"),
+                    ("provider=openai", "key_ann key_bob key_bot"), ("provider=cpa&project=support", "key_bot key_old"),
+                ] {
+                    let got = std.text.join(walked(s, "/api/keys?$query")?, " ")
+                    std.test.assert_eq("keys, $query", got, want)
+                    std.test.assert_eq("keys on one page, $query", std.text.join(ids(s, "ann", "/api/keys?$query")?.0, " "), want)
+                }
+                assert heads(s, "/api/keys?group=owner&sort=-spent&limit=1")? == ["project Support 2 7", "person Ann 1 5", "person Bob 1 0"]
+                assert heads(s, "/api/keys?group=state")? == ["state ok 3 8", "state off 1 4"] && heads(s, "/api/keys")?.is_empty()
+
+                let _ = sql"UPDATE project SET blocked = 1 WHERE id = 'secret'".exec()?
+                for (query, want) in [
+                    ("", "secret support"), ("sort=-name", "support secret"), ("sort=-spent", "support secret"), ("sort=keys", "secret support"),
+                    ("sort=-keys", "support secret"), ("group=state", "support secret"), ("group=open_to", "support secret"), ("state=blocked", "secret"),
+                    ("person=per_bob", "support"), ("person=per_ann", "secret support"), ("has_limit=true", ""),
+                ] { std.test.assert_eq("projects, $query", std.text.join(walked(s, "/api/projects?$query")?, " "), want) }
+                assert heads(s, "/api/projects?group=open_to")? == ["open_to everybody 1 7", "open_to chosen 1 0"]
+
+                // Vic has never been here, and nobody pays for the keys of projects.
+                let _ = sql"UPDATE person SET seen_ms = $now WHERE id = 'per_ann'".exec()?
+                let _ = sql"UPDATE person SET seen_ms = $long_ago WHERE id = 'per_bob'".exec()?
+                let _ = sql"INSERT INTO limits(scope, subject, unit, amount, period) VALUES(1, 'per_bob', 0, 1000000000000, 2)".exec()?
+                for (query, want) in [
+                    ("", "per_alice per_ann per_bob per_vic"), ("sort=-name", "per_vic per_bob per_ann per_alice"), ("sort=-spent", "per_ann per_alice per_bob per_vic"),
+                    ("sort=-seen", "per_ann per_bob per_alice per_vic"), ("sort=role", "per_alice per_ann per_bob per_vic"), ("sort=-role", "per_vic per_bob per_ann per_alice"),
+                    ("sort=limit", "per_bob per_alice per_ann per_vic"), ("group=role&sort=-name", "per_alice per_ann per_bob per_vic"), ("role=admin", "per_ann"),
+                    ("unseen_days=30", "per_alice per_bob per_vic"), ("has_limit=true", "per_bob"),
+                ] { std.test.assert_eq("people, $query", std.text.join(walked(s, "/api/people?$query")?, " "), want) }
+                assert heads(s, "/api/people?group=role")? == ["role owner 1 0", "role admin 1 5", "role member 1 0", "role viewer 1 0"]
+
+                for (target, why) in [
+                    ("/api/people?role=boss", "There is no role"), ("/api/people?unseen_days=x", "unseen_days must be a number of days."),
+                    ("/api/keys?sort=cost", "sort must be one of name, owner, spent, limit, used, with - in front for the other way round."),
+                    ("/api/keys?group=model", "group must be one of owner, state."), ("/api/keys?has_limit=1", "has_limit must be true or false."),
+                    ("/api/keys?unused_days=0", "unused_days must be a number of days."), ("/api/projects?state=off", "There is no state \\\"off\\\"."),
+                ] {
+                    let r = ask(s, "ann", .Get, target, "")
+                    assert r.status == 400 && r.body_text()?.contains(why)
+                }
+            }
+        }
+    }
+}
+
+test "a project takes its keys with it only when somebody has seen how many" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            let _ = sql"INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES('key_two', 'Second', 2, 'support', 1, 1)".exec()?
+            let _ = sql"INSERT INTO device(id, key, kind, name, sha256, tail, created_ms) VALUES('d1', 'key_bot', 1, 'Server', x'01', 'aaaa', 1)".exec()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let refused: [(str, u16, str); 4] = [
+                    ("", 409, "Support still has 2 keys. Delete them first."), ("?keys=0", 409, "Support still has 2 keys. Delete them first."),
+                    ("?keys=1", 409, "Support has 2 keys now, not 1. Look at them again."), ("?keys=all", 400, "keys must be the number of keys"),
+                ]
+                for (query, status, why) in refused {
+                    let r = ask(s, "ann", .Delete, "/api/projects/support$query", "")
+                    assert r.status == status && r.body_text()?.contains(why)
+                }
+                assert ask(s, "bob", .Delete, "/api/projects/support?keys=2", "").status == 403
+                assert ids(s, "ann", "/api/keys?project=support")?.0 == ["key_two", "key_bot"]
+                assert ask(s, "ann", .Delete, "/api/projects/support?keys=2", "").status == 204
+                // Their secrets are gone with them, and nobody else's key is.
+                assert ids(s, "ann", "/api/keys")?.0 == ["key_ann", "key_bob"] && ask(s, "ann", .Get, "/api/projects/support", "").status == 404
+                assert sql"SELECT count(*) FROM device WHERE sha256 IS NOT NULL".scalar<i64>()? == 0
+                // The log names every one of them.
+                let deeds = ask(s, "vic", .Get, "/api/audit?limit=3", "").body_text()?
+                for id in ["support", "key_bot", "key_two"] { assert deeds.contains("\"id\":\"$id\"") }
+                assert ask(s, "ann", .Delete, "/api/projects/secret?keys=1", "").body_text()?.contains("Secret has no keys now, not 1.")
+            }
+        }
+    }
+}

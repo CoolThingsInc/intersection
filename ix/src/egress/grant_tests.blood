@@ -1,0 +1,54 @@
+namespace ix.egress
+
+priv fn wrong(secret: str) -> str { match (try grant_in(secret)) { .Ok(g) => if g is .Some(_) { "fits" } else { "a key" }, .Err(e) => e.why.clone() } }
+
+test "credentials for keys that do not last are told from a key" {
+    assert wrong("sk-ant-1") == "a key" && wrong("") == "a key"
+    assert wrong(r#"{"token_url":"https://login.example.com/token","client_id":"a","client_secret":"b"}"#) == "fits"
+    assert wrong(r#"{"token_url":"https://login.example.com/token","client_id":"a"}"#).contains("need token_url")
+    assert wrong(r#"{"token_url":"https://login.example.com/token","client_id":"a","client_secret":"b","more":1}"#).contains("need token_url")
+    assert wrong(r#"{"token_url":"https://login.example.com/token","client_id":"","client_secret":"b"}"#) == "The client ID is missing."
+    for url in ["login", "https://a b/", "https://x/\\r\\ny", "https://x/#y"] {
+        assert wrong("{\"token_url\":\"$url\",\"client_id\":\"a\",\"client_secret\":\"b\"}").contains("not an address")
+    }
+    // Where a cloud hands out the keys of the machine.
+    assert wrong(r#"{"token_url":"http://169.254.169.254/token","client_id":"a","client_secret":"b"}"#).contains("never calls those")
+}
+
+test "both halves are written so that nothing in them can add a field" {
+    let g = Client { token_url: "https://x/t", client_id: "a&b", client_secret: "p=q +", scope: "one two" }
+    let (_, body) = g.question(false)
+    assert body == "grant_type=client_credentials&client_id=a%26b&client_secret=p%3Dq+%2B&scope=one+two"
+    let (headers, other) = g.question(true)
+    assert !other.contains("client_id") && !other.contains("client_secret") && headers.any({ h => h.0 == "authorization" && h.1 == "Basic ${std.enc.base64_str("a%26b:p%3Dq+%2B", .Standard)}" })
+}
+
+priv fn reply(status: u16, body: str) -> Reply {
+    let raw: [u8] = body
+    Reply { status, headers: [], body: raw.to_vec() }
+}
+
+test "a token is renewed before it ends, and an answer without one says who has to act" {
+    let .Ok(t) = token_in(reply(200, r#"{"access_token":"abc","token_type":"bearer","expires_in":100}"#), 5 * S) else { assert false; return }
+    assert t.next_ns == 55 * S && t.is_good(94 * S) && !t.is_good(95 * S)
+    let .Ok(u) = token_in(reply(200, r#"{"access_token":"abc","expires_in":"3600"}"#), 0) else { assert false; return }
+    assert u.until_ns == 3590 * S
+    let .Ok(v) = token_in(reply(200, r#"{"access_token":"abc"}"#), 0) else { assert false; return }
+    assert v.until_ns == 290 * S
+    // However short it is, the next one is asked for while it is still good.
+    for lasts in [4u64, 12, 49, 60] {
+        let .Ok(w) = token_in(reply(200, "{\"access_token\":\"a\",\"expires_in\":$lasts}"), 0) else { assert false; return }
+        assert w.is_good(w.next_ns)
+    }
+    for (status, body, words, person) in [
+        (401u16, r#"{"error":"invalid_client","error_description":"Unknown client"}"#, "Unknown client", true), (503u16, "", "status 503", false),
+        (429u16, r#"{"error":"slow_down"}"#, "slow_down", false), (200u16, "<html>", "no access_token", true),
+        (200u16, r#"{"access_token":"a\r\nb: c"}"#, "no access_token", true), (200u16, r#"{"access_token":"a","token_type":"mac"}"#, "only Bearer", true),
+    ] {
+        let .Err(e) = token_in(reply(status, body), 0) else { assert false; return }
+        assert e.0.contains(words) && e.1 == person
+    }
+    // The old one goes on until its end.
+    let kept = Token.of_failure(.Some(t), false, 86 * S)
+    assert kept.is_good(90 * S) && kept.next_ns == 96 * S
+}

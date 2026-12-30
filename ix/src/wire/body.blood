@@ -1,0 +1,300 @@
+namespace ix.wire
+
+/// Different models that one request may call. The desk holds each against the key.
+priv const MAX_OTHERS: u64 = 64
+
+/// What a request body says, as far as rules and money care.
+@derive(Eq, Show)
+pub struct Body {
+    /// `.None` too when the path names the model.
+    pub model: Option<str> = .None
+    /// Why the models in the body cannot be told, in words that end a sentence: `the body names a model twice`. Counts
+    /// also when the path names the model: such a body may name another one.
+    pub trouble: str = ""
+    /// Fallback models, models of tools and whatever else the request may call.
+    pub others: Vec<str> = []
+    pub stream: bool = false
+    /// `background` or `deferred` when the provider is asked to go on after its answer. Its result and its cost would
+    /// never come through here.
+    pub later: str = ""
+    /// Where the body names the model of the request, for [[rename]].
+    pub places: Places = Places {}
+    /// Bytes of text the model will read, without images and files: the base of an estimate.
+    pub text_bytes: u64 = 0
+    /// Letters to be read aloud.
+    pub characters: u64 = 0
+    /// The files of a request to write down what is said, and how long they last together. `.None`: one of them does not say.
+    pub sound_bytes: u64 = 0
+    pub sound_ms: Option<u64> = .None
+    /// This is JSON, and the client calls it something else or nothing. It has to go on with [[call_it_json]].
+    pub as_json: bool = false
+}
+
+/// Reads the body of a client's request, and the header lines that decide what a provider makes of it.
+pub fn read_request(req: http.Request, route: Route) -> Body {
+    let lines = header_lines(req)
+    let types: Vec<str> = []
+    let packings: Vec<str> = []
+    let images: Vec<str> = []
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end {
+            let name = lines[at..colon]
+            let value = std.text.from_utf8_lossy(std.bytes.trim_ascii(lines[colon + 1..end]))
+            if is(name, "content-type") { types.push(value) }
+            else if is(name, "content-encoding") { packings.push(value) }
+            // Azure takes the model that draws images from here.
+            else if is(name, "x-ms-oai-image-generation-deployment") { images.push(value) }
+        }
+        at = end + 1
+    }
+    let out = read_body(route.family, route.model, std.text.join(types, ", "), packings.get_cloned(0) ?? "", req.body_bytes())
+    // Of two such lines a provider may believe the other one. JSON goes on with a single one of ours.
+    if types.len() > 1 && !out.as_json { out.give_up("the header content-type comes twice") }
+    if packings.len() > 1 { out.give_up("the header content-encoding comes twice") }
+    for name in images { out.call(name) }
+    if out.trouble != "" { out.give_up(out.trouble.clone()) }
+    out
+}
+
+/// The header lines of a request whose body is JSON by another name: one `content-type` says so, and the provider reads
+/// what we have read. `curl -d` calls every body a form, and in a form `{"model":"a","x":"&model=b&"}` names `b`.
+pub fn call_it_json(lines: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(lines.len() + 48)
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find(lines, at, lines.len(), "\r\n")
+        if !is(lines[at..std.bytes.find_byte(lines, at, end, ':')], "content-type") {
+            out.push_bytes(lines[at..end])
+            out.push_str("\r\n")
+        }
+        at = end + 2
+    }
+    out.push_str("content-type: application/json\r\n")
+    out.into_vec()
+}
+
+/// Never fails: a request that needs no check passes with any body. `model` is set only when every parser would find
+/// the same one. `in_path`: the model that the path names.
+pub fn read_body(family: ix.core.Family, in_path: Option<str>, content_type: str, content_encoding: str, body: [u8]) -> Body {
+    // What cannot be read is taken for text as a whole: an estimate should not be a way around a limit.
+    let out = Body { text_bytes: body.len() }
+    let by_path = family is .Gemini | .GeminiOther
+    let is_edit = family is .ImagesEdit | .Transcribe
+    let packing = content_encoding.trim()
+    if packing != "" && !packing.eq_ignore_ascii_case("identity") {
+        out.trouble = "the body is compressed"
+        return out
+    }
+    // The first sign tells JSON from a form, whatever the client says about it.
+    let is_object = std.bytes.starts_with(std.bytes.trim_ascii(body), "{")
+    out.as_json = is_object && !is_plain_json(content_type)
+    let boundary: Option<str> = if is_edit && !is_object { form_boundary(content_type) } else { .None }
+    if boundary is .Some(_) && std.text.ascii_lower_str(content_type).contains("charset") && !has_known_charset(content_type) {
+        out.trouble = "content-type names another charset than UTF-8"
+        return out
+    }
+    if by_path && body.len() == 0 { return out }
+    let found = if boundary is .Some(b) { read_form(b, body) } else { read_json(body) }
+    out.stream = found.stream
+    let is_picture = family is .ImagesGenerate | .ImagesEdit
+    out.later = if !found.later.is_empty() || is_picture { found.later.clone() } else { found.later_in_words.clone() }
+    if !found.whole {
+        out.trouble = if body.len() == 0 { "the body is empty" } else { "the body breaks off or is not a JSON object, see byte ${found.stopped_at}" }
+        return out
+    }
+    out.text_bytes = body.len() - found.file_bytes
+    if family is .Speech { out.characters = letters_in(body) }
+    if family is .Transcribe {
+        out.sound_bytes = found.file_bytes
+        out.sound_ms = found.sound_ms
+    }
+    out.trouble = if found.odd_key { "the body writes a key with escapes or unusual signs" }
+        else if found.other_case { "the body writes the key \"model\" in another case" }
+        else if found.models > 1 { "the body names a model twice" }
+        else if found.odd_name { "a model in the body is not a plain name" }
+        else if found.crowded { "the body names too many models" }
+        else if found.models == 0 && !by_path { "the body names no model" }
+        else { "" }
+    let Found { model, others, from, to, .. } = move found
+    for m in others { out.note(m, in_path) }
+    if !by_path {
+        out.model = move model
+        out.places.list.push(Named { from, to })
+    } else if model is .Some(name) {
+        out.note(Mention { name: name.clone(), from, to }, in_path)
+    }
+    if out.trouble != "" { out.give_up(out.trouble.clone()) }
+    out
+}
+
+/// Signs of the text that is to be read aloud, as people count them.
+priv fn letters_in(body: [u8]) -> u64 {
+    try {
+        let at = std.json.Cursor.new(body)
+        std.text.char_count(at.str_or("input", "")?)
+    } catch { std.json.Bad { .. } => 0 }
+}
+
+/// Notes one more name in the body. Google's clients repeat the one of the path in every entry of a batch.
+priv fn Body.note(mut b: Body, m: Mention, in_path: Option<str>) {
+    let in_models = in_path is .Some(_) && m.name.starts_with("models/")
+    let name = if in_models { m.name["models/".len()..].clone() } else { m.name.clone() }
+    if in_path == .Some(name.clone()) { b.places.list.push(Named { from: m.from, to: m.to, in_models }) } else { b.call(name) }
+}
+
+/// Notes a model that the request may call besides its own.
+priv fn Body.call(mut b: Body, name: str) {
+    if b.others.contains(name) { return }
+    if b.others.len() == MAX_OTHERS { b.trouble = "the body names too many models" } else { b.others.push(name.clone()) }
+}
+
+/// Nothing in this body can be relied on.
+priv fn Body.give_up(mut b: Body, why: str) {
+    b.trouble = why.clone()
+    b.model = .None
+    b.places = Places {}
+}
+
+/// `application/json`, alone or with nothing but a charset that we know.
+priv fn is_plain_json(content_type: str) -> bool {
+    if is(content_type, "application/json") { return true }
+    let raw: [u8] = content_type
+    let end = std.bytes.find_byte(raw, 0, raw.len(), ';')
+    if !is(std.bytes.trim_ascii(raw[..end]), "application/json") || !has_known_charset(content_type) { return false }
+    std.bytes.find_byte(raw, end + 1, raw.len(), ';') == raw.len()
+}
+
+/// Whether the type names a charset that agrees with UTF-8 on every sign of ASCII. In UTF-7 the same bytes can be other keys.
+priv fn has_known_charset(content_type: str) -> bool {
+    let raw: [u8] = content_type
+    let named = parameter(raw[std.bytes.find_byte(raw, 0, raw.len(), ';')..], "charset") ?? ""
+    for known in ["utf-8", "utf8", "us-ascii", "iso-8859-1"] { if named.eq_ignore_ascii_case(known) { return true } }
+    false
+}
+
+/// The boundary of `multipart/form-data; boundary=…`. `.None` for every other type.
+priv fn form_boundary(content_type: str) -> Option<str> {
+    let raw: [u8] = content_type
+    let kind = std.bytes.find_byte(raw, 0, raw.len(), ';')
+    if !is(std.bytes.trim_ascii(raw[..kind]), "multipart/form-data") { return .None }
+    .Some(parameter(raw[kind..], "boundary") ?? "")
+}
+
+/// The value of `; name=value` or `; name="value"`. `.None` when it is missing, repeated or hard to read.
+priv fn parameter(raw: [u8], name: str) -> Option<str> {
+    let value: Option<str> = .None
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw[at] != ';' { return .None }
+        let equals = std.bytes.find_byte(raw, at, raw.len(), '=')
+        let key = std.bytes.trim_ascii(raw[at + 1..std.num.max(equals, at + 1)])
+        if equals == raw.len() { return if key.len() == 0 { value } else { .None } }
+        let from = equals + 1
+        let end = from
+        if from < raw.len() && raw[from] == '"' {
+            from += 1
+            end = std.bytes.find_byte2(raw, from, raw.len(), '"', '\\')
+            // An escape is legal here. Nobody sends one but to be read in two ways.
+            if end == raw.len() || raw[end] == '\\' { return .None }
+            at = end + 1
+            while at < raw.len() && (raw[at] == ' ' || raw[at] == '\t') { at += 1 }
+        } else {
+            end = std.bytes.find_byte(raw, from, raw.len(), ';')
+            at = end
+        }
+        // Some read `name*=utf-8''model` or `name*0=mo; name*1=del`, and believe it more.
+        if begins(key, name) && key.len() > name.len() && key[name.len()] == '*' { return .None }
+        if is(key, name) {
+            if value is .Some(_) { return .None }
+            value = .Some(std.text.from_utf8_lossy(std.bytes.trim_ascii(raw[from..end])))
+        }
+    }
+    value
+}
+
+/// Reads `multipart/form-data`: every field that names a model, `stream`, and how much of the rest is files. Stricter than
+/// the standard, which lets text stand around the parts: such a body could be read in two ways.
+priv fn read_form(boundary: str, body: [u8]) -> Found {
+    let found = Found {}
+    let line = "\r\n--$boundary"
+    let first: view str = line[2..]
+    if boundary == "" || boundary.len() > 70 || !std.bytes.starts_with(body, first) { return found }
+    let at = first.len()
+    loop {
+        found.stopped_at = at
+        // After a boundary comes `--` at the end of the form, or a line end and the next part.
+        if std.bytes.starts_with(body[at..], "--") {
+            found.whole = std.bytes.trim_ascii(body[at + 2..]).len() == 0
+            return found
+        }
+        if !std.bytes.starts_with(body[at..], "\r\n") { return found }
+        // Its header begins with a line end, so a part without one is found as well.
+        let head_end = std.bytes.find(body, at, body.len(), "\r\n\r\n")
+        if head_end == body.len() { return found }
+        let from = head_end + 4
+        // An empty part has its boundary right after the header.
+        let end = std.bytes.find(body, head_end + 2, body.len(), line)
+        if end == body.len() { return found }
+        let value = if end < from { b"" } else { body[from..end] }
+        let part = part_of(body[at + 2..std.num.max(head_end, at + 2)])
+        if part.is_file {
+            found.file_bytes += value.len()
+            if part.name == "file" && found.sound_ms is .None { found.sound_ms = sound_ms(value) }
+            if part.name == "model" { note_model(mut found, .None, 0, 0) }
+        } else if part.name == "model" {
+            note_model(mut found, plain_name(value), from, from + value.len())
+        } else if is_nearly(part.name, "model") {
+            found.other_case = true
+        } else if meaning(last_word(part.name)) is .Names | .Fallbacks {
+            note_other(mut found, plain_name(value), from, from + value.len())
+        } else if part.name == "stream" {
+            found.stream = std.bytes.eq(value, "true")
+        } else if part.name == "" {
+            return found
+        }
+        at = end + line.len()
+    }
+}
+
+/// `Model`, and `model[]`, which some frameworks read as a list with that name.
+priv fn is_nearly(name: [u8], word: str) -> bool { is(name[..std.bytes.find_byte(name, 0, name.len(), '[')], word) }
+
+/// What a field inside another one is called: `model` for `svg[model]` and `svg.model`, `models` for `models[0]`.
+priv fn last_word(field: str) -> str {
+    let raw: [u8] = field
+    let end = raw.len()
+    while end > 0 && !std.text.is_ascii_alpha(raw[end - 1]) { end -= 1 }
+    let from = end
+    while from > 0 && (std.text.is_ascii_alnum(raw[from - 1]) || raw[from - 1] == '_') { from -= 1 }
+    field[from..end].clone()
+}
+
+priv struct Part {
+    /// Empty when the part does not say it plainly.
+    name: str = ""
+    is_file: bool = false
+}
+
+priv fn part_of(head: [u8]) -> Part {
+    let part = Part {}
+    let at: u64 = 0
+    let seen = false
+    while at < head.len() {
+        let end = std.bytes.find(head, at, head.len(), "\r\n")
+        let colon = std.bytes.find_byte(head, at, end, ':')
+        let value = std.bytes.trim_ascii(head[std.num.min(colon + 1, end)..end])
+        if is(head[at..colon], "content-disposition") {
+            // Two of them, or something else than a field of a form.
+            let kind = std.bytes.find_byte(value, 0, value.len(), ';')
+            if seen || !is(std.bytes.trim_ascii(value[..kind]), "form-data") { return Part {} }
+            seen = true
+            part.name = parameter(value[kind..], "name") ?? ""
+            if std.bytes.find(value, 0, value.len(), "filename") < value.len() { part.is_file = true }
+        }
+        at = std.num.min(end + 2, head.len())
+    }
+    part
+}

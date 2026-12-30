@@ -1,0 +1,190 @@
+/// Writing records. One call is one transaction, so a hundred records cost the disk about as much as one.
+///
+/// A row of `request` appears when the request is accepted and is completed once, by the process that
+/// ran it. What is unknown or did not happen is NULL, never 0 and never an empty text. Two columns tell
+/// how far a row has come:
+/// - `response_bytes IS NOT NULL`: the request has ended, in whatever way.
+/// - `usage_state IS NOT NULL`: it went to a provider. Our own refusals have NULL there.
+namespace ix.store
+
+/// Requests that count as usage, for a `WHERE` over `request`: they went to a provider and were not
+/// model lists or token counting. The table `day` holds the same ones.
+pub const COUNTED: str = "usage_state IS NOT NULL AND family NOT IN ('models', 'count_tokens')"
+
+/// Writes the records of `ops`, all or nothing, and answers what they cost. The sums get it with the next [[settle]].
+///
+/// The same record written twice changes nothing and adds nothing. That matters: a commit can reach the
+/// disk although it was reported as failed, and then the same records come again.
+pub fn record(mut t: Totals, ops: [ix.scribe.Op], calendar: ix.desk.Calendar) -> ix.desk.Sums needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    durable()?
+    let (was_in_doubt, before) = (t.in_doubt, t.nth)
+    // The numbers are gone even if nobody ever knows whether these records came to the disk.
+    t.nth += ops.len().to_i64()
+    t.in_doubt = true
+    let cost = sql.tx_write { mut tx => write_in(tx, mut t.added, ops, t.instance, .Some(before), calendar)? }?
+    t.in_doubt = was_in_doubt
+    cost
+}
+
+/// The same with the sums at once, for whoever writes a few records and goes.
+pub fn write(ops: [ix.scribe.Op], instance: str, calendar: ix.desk.Calendar) -> Vec<ix.desk.Spent>
+    needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error }
+{
+    durable()?
+    let added = Added.new()
+    let cost = sql.tx_write { mut tx =>
+        let cost = write_in(tx, mut added, ops, instance, .None, calendar)?
+        add_up(tx, added)?
+        cost
+    }?
+    cost.rows()
+}
+
+/// `before`: the number of the last end before these. `.None`: the sums get them in this transaction, so they need none.
+priv fn write_in(tx: sql.Tx, mut added: Added, ops: [ix.scribe.Op], instance: str, before: Option<i64>, calendar: ix.desk.Calendar) -> ix.desk.Sums
+    needs { sql.Db } fails { sql.Error }
+{
+    let cost = ix.desk.Sums.new()
+    // What begins and ends in one batch, as short answers do, is written once, as it ended.
+    let ended: Set<str> = Set.new()
+    for op in ops { if op is .Finish { started, .. } { let _ = ended.insert(started.id.clone()) } }
+    let nth = before
+    for op in ops {
+        nth = nth.map({ move n => n + 1 })
+        match op {
+            .Start { started } => {
+                if !ended.contains(started.id) { put_started(tx, instance, started)? }
+                added.see(started.device, started.at_ms)
+            },
+            .Answer { started, finished } => {
+                let _ = put_finished(tx, instance, started, finished, Ended.of(started, finished), false, .None)?
+                added.see(started.device, started.at_ms)
+            },
+            .Finish { started, finished } => {
+                let e = Ended.of(started, finished)
+                if put_finished(tx, instance, started, finished, e, true, nth)? {
+                    let shares = e.shares(calendar)
+                    for s in shares { cost.add(s) }
+                    added.end(e, shares, calendar)
+                }
+            },
+            // The whole number each time: written again it adds nothing.
+            .More { id, more } => { let _ = tx.exec(sql"UPDATE request SET more = $more WHERE id = $id AND more < $more")? },
+            .Tape { .. } | .Reread => {},
+        }
+    }
+    cost
+}
+
+/// Who answered in the end: the first target, unless another attempt took over.
+priv struct Answered { provider: str, account: str, model: str, billing: ix.core.Billing }
+
+priv fn answered(s: ix.core.Started, f: ix.core.Finished) -> Answered {
+    if f.provider.is_empty() {
+        Answered { provider: s.provider.clone(), account: s.account.clone(), model: s.model.clone(), billing: s.billing }
+    } else {
+        Answered { provider: f.provider.clone(), account: f.account.clone(), model: f.model.clone(), billing: f.billing ?? s.billing }
+    }
+}
+
+/// Without a bill nothing was used: we refused, or the provider never answered.
+priv fn bill_of(f: ix.core.Finished) -> ix.core.Bill {
+    f.bill.clone() ?? ix.core.Bill {
+        usage: .Nothing, tokens: ix.core.Tokens {}, cost: .Some(0), charge_cost: 0, charge_tokens: 0, price_match: .Free, tier: "",
+    }
+}
+
+priv fn Ended.of(s: ix.core.Started, f: ix.core.Finished) -> Ended {
+    let (who, bill) = (answered(s, f), bill_of(f))
+    // The tokens, when the provider named any.
+    let t: Option<ix.core.Tokens> = if bill.usage is .Final | .Partial { .Some(bill.tokens) } else { .None }
+    Ended {
+        started_ms: s.at_ms, key: s.key.clone(), person: s.person.clone(), project: s.project.clone(), pays_alone: s.pays_alone, provider: who.provider.clone(),
+        model: who.model.clone(), client: s.client.clone(), billing: who.billing.number(), counts: !(s.family is .Models | .CountTokens),
+        failed: f.state is .Failed, cost: bill.cost.map({ move c => ix.desk.sane(c) }),
+        saved: .Some(std.num.clamp(bill.saved, -ix.desk.MAX_CHARGE, ix.desk.MAX_CHARGE)),
+        charge_cost: ix.desk.sane(bill.charge_cost), charge_tokens: ix.desk.sane(bill.charge_tokens),
+        input: t.map({ move x => x.input }), cache_read: t.map({ move x => x.cache_read }), cache_write_short: t.map({ move x => x.cache_write_short }),
+        cache_write_long: t.map({ move x => x.cache_write_long }), output: t.map({ move x => x.output }),
+        image_input: t.map({ move x => x.image_input }), image_output: t.map({ move x => x.image_output }),
+        audio_input: t.map({ move x => x.audio_input }), audio_output: t.map({ move x => x.audio_output }),
+        first_token_us: happened(f.marks.first_token), done_us: happened(f.marks.done),
+    }
+}
+
+priv fn put_started(tx: sql.Tx, instance: str, s: ix.core.Started) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO request(id, started_ms, instance, key, device, person, project, project_from, pays_alone, provider, account, family,
+            billing, method, path, model, asked, stream, client, ip, session, request_bytes, recorded, state)
+        VALUES(${s.id}, ${s.at_ms}, $instance, ${s.key}, ${s.device}, ${s.person}, ${s.project}, ${s.project_from.number()}, ${s.pays_alone},
+            ${s.provider}, ${s.account}, ${s.family.word()}, ${s.billing.number()}, ${s.method}, ${s.path}, ${s.model}, ${s.asked},
+            ${s.stream}, ${s.client}, ${s.ip}, ${s.session}, ${count_of(s.request_bytes)}, ${s.recorded},
+            ${ix.core.State.Running.number()})
+        ON CONFLICT(id) DO NOTHING
+        """)?
+}
+
+/// Completes the row, or writes it whole when it is not there. `false`: it was complete already.
+/// A row that another process has given up as interrupted is still completed: its money was spent.
+priv fn put_finished(tx: sql.Tx, instance: str, s: ix.core.Started, f: ix.core.Finished, e: Ended, sent: bool, nth: Option<i64>) -> bool
+    needs { sql.Db } fails { sql.Error }
+{
+    let bill = bill_of(f)
+    let usage: Option<i64> = if sent { .Some(bill.usage.number()) } else { .None }
+    let t: Option<ix.core.Tokens> = if e.input is .Some(_) { .Some(bill.tokens) } else { .None }
+    let found: Option<str> = if f.bill is .Some(_) { .Some(bill.price_match.word()) } else { .None }
+    let who = answered(s, f)
+    tx.exec(sql"""
+        INSERT INTO request(id, started_ms, instance, key, device, person, project, project_from, pays_alone, provider, account, family,
+            billing, method, path, model, asked, stream, client, ip, session, request_bytes, recorded, attempts,
+            state, reason, details, http_status, ended_ms, checked_us, sent_us, head_us, first_token_us, done_us,
+            response_bytes, served_model, provider_request_id, stop_reason, provider_error, stopped_by,
+            usage_state, input, cache_read, cache_write_short, cache_write_long, output, reasoning, image_input, image_output,
+            searches, audio_input, audio_output, audio_ms, characters, segments, cost, saved, charge_cost, charge_tokens, price_match, tier, zone,
+            estimated, approx, unpriced_tools, nth)
+        VALUES(${s.id}, ${s.at_ms}, $instance, ${s.key}, ${s.device}, ${s.person}, ${s.project}, ${s.project_from.number()}, ${s.pays_alone},
+            ${who.provider}, ${who.account}, ${s.family.word()}, ${who.billing.number()}, ${s.method}, ${s.path}, ${who.model}, ${s.asked},
+            ${s.stream}, ${s.client}, ${s.ip}, ${s.session}, ${count_of(s.request_bytes)}, ${s.recorded}, ${known(f.attempts)},
+            ${f.state.number()}, ${f.reason.map({ move r => r.code() })}, ${details_of(f)}, ${happened(f.http_status.to_u64())}, ${f.at_ms},
+            ${happened(f.marks.checked)}, ${happened(f.marks.sent)}, ${happened(f.marks.head)}, ${e.first_token_us}, ${e.done_us},
+            ${count_of(f.response_bytes)}, ${known(f.served_model)}, ${known(f.provider_request_id)}, ${known(f.stop_reason)},
+            ${known(f.provider_error)}, ${known(f.stopped_by)},
+            $usage, ${e.input}, ${e.cache_read}, ${e.cache_write_short}, ${e.cache_write_long}, ${e.output}, ${t.map({ move x => x.reasoning })},
+            ${e.image_input}, ${e.image_output}, ${t.map({ move x => x.searches })},
+            ${e.audio_input}, ${e.audio_output}, ${t.map({ move x => x.audio_ms })}, ${t.map({ move x => x.characters })},
+            ${known(bill.segments)}, ${e.cost}, ${e.saved}, ${e.charge_cost}, ${e.charge_tokens}, $found,
+            ${known(bill.tier)}, ${known(bill.zone)}, ${bill.estimated}, ${bill.approx}, ${bill.unpriced_tools}, $nth)
+        ON CONFLICT(id) DO UPDATE SET
+            provider = excluded.provider, account = excluded.account, model = excluded.model, billing = excluded.billing,
+            attempts = excluded.attempts, state = excluded.state, reason = excluded.reason, details = excluded.details, http_status = excluded.http_status,
+            ended_ms = excluded.ended_ms, checked_us = excluded.checked_us, sent_us = excluded.sent_us, head_us = excluded.head_us,
+            first_token_us = excluded.first_token_us, done_us = excluded.done_us, response_bytes = excluded.response_bytes,
+            served_model = excluded.served_model, provider_request_id = excluded.provider_request_id,
+            stop_reason = excluded.stop_reason, provider_error = excluded.provider_error, stopped_by = excluded.stopped_by,
+            usage_state = excluded.usage_state, input = excluded.input, cache_read = excluded.cache_read,
+            cache_write_short = excluded.cache_write_short, cache_write_long = excluded.cache_write_long, output = excluded.output,
+            reasoning = excluded.reasoning, image_input = excluded.image_input, image_output = excluded.image_output,
+            audio_input = excluded.audio_input, audio_output = excluded.audio_output, audio_ms = excluded.audio_ms, characters = excluded.characters,
+            searches = excluded.searches, segments = excluded.segments, cost = excluded.cost, saved = excluded.saved, charge_cost = excluded.charge_cost,
+            charge_tokens = excluded.charge_tokens, price_match = excluded.price_match, tier = excluded.tier, zone = excluded.zone,
+            estimated = excluded.estimated, approx = excluded.approx, unpriced_tools = excluded.unpriced_tools, nth = excluded.nth
+        WHERE response_bytes IS NULL
+        """)? == 1
+}
+
+/// How `details` says [[ix.core.Finished.passed_over]]. Quotes inside a text have a backslash there, so no text looks like it.
+const PASSED_OVER: str = "\"passed_over\":true"
+
+priv fn details_of(f: ix.core.Finished) -> Option<str> {
+    if !f.passed_over { return known(f.details) }
+    .Some(if f.details.starts_with("{\"") { "{$PASSED_OVER,${f.details[1..]}" } else { "{$PASSED_OVER}" })
+}
+
+/// Our own counters cannot get near the end of the range, and a wrong one must not stop the journal.
+priv fn count_of(n: u64) -> i64 { std.num.min(n, std.i64.MAX.to_u64()).to_i64() }
+
+/// 0 stands for «did not happen».
+priv fn happened(n: u64) -> Option<i64> { if n == 0 { .None } else { .Some(count_of(n)) } }
+
+/// An empty text stands for «not known».
+priv fn known(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }

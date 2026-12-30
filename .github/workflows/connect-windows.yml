@@ -1,0 +1,43 @@
+# connect.ps1 on the system it is made for, in both PowerShells. A minute here costs money, so nothing else starts it.
+name: Connect on Windows
+on:
+  push:
+    # Without this a tag starts it too: GitHub looks at no paths there.
+    branches: ['**']
+    paths: ['connect/**', 'tests/connect/**', 'tests/clients/versions.ts', '.github/workflows/connect-windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: connect-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    name: ${{ matrix.shell }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      # The scripts are compared letter by letter.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - run: bun test ./tests/connect
+        env:
+          SHELLS: ${{ matrix.shell }}
+          # Nothing on this computer is worth a sandbox, and no secret is here. The token reads what is public anyway: which
+          # files the makers of the real programs have published.
+          UNGUARDED: 1
+          GITHUB_TOKEN: ${{ github.token }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}

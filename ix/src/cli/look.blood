@@ -1,0 +1,44 @@
+/// What the commands for finding out have in common: they only look, at the database and nothing else, so they
+/// work beside a running gateway and without one.
+namespace ix.cli
+
+/// Whether there is a database to look at. Says what to do when there is none.
+fn is_there(command: str, path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if std.sys.Fs.exists(path) ?? false { return true }
+    std.sys.Stdio.eprintln("ix $command: there is no database at $path. The first start of the gateway makes it. If yours is somewhere else, IX_DATA must name its folder; for a container say: docker exec intersection ix $command …")
+    false
+}
+
+/// Why the database could not be read, for a person.
+fn unreadable(command: str, path: str, e: sql.Error) -> u8 needs { std.sys.Stdio } {
+    let why = match e {
+        .Connection => "it cannot be opened. Does it belong to the user who runs this?",
+        .Busy => "another program keeps it locked. Try again",
+        .Syntax { .. } | .Decode | .NotFound => "its tables are not those of this version. ix doctor says more",
+        .Internal => "the file is damaged. ix doctor says more",
+        _ => "${std.text.show(e)}",
+    }
+    refuse(command, "$path: $why.")
+}
+
+/// This installation, as the database and the settings describe it.
+fn here_of(config: ix.core.Config) -> ix.look.Here needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let s = ix.settings.load()?
+    ix.look.Here {
+        data: config.data.clone(),
+        public_url: (if s.public_url == "" { config.public_url } else { s.public_url }).clone(),
+        calendar: (try ix.desk.Calendar.load(config.assets, s.time_zone)).ok() ?? ix.desk.Calendar.utc(),
+        text_days: s.text_days, now_ms: now_ms(),
+    }
+}
+
+/// The price list, for what can do without it.
+fn prices_if_any(command: str, config: ix.core.Config) -> Option<ix.price.Book> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match (try ix.providers.price_book(config, now_ms())) {
+        .Ok(book) => .Some(book),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("ix $command: ${e.why}, so the lines behind an amount are missing")
+            .None
+        },
+    }
+}

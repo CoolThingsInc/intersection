@@ -1,0 +1,39 @@
+namespace ix.wire
+
+priv const AT: str = "/v1/projects/acme/locations/us"
+
+priv fn sent(ours: str, model: str, stream: bool) -> str {
+    let .Ok(r) = (try route("POST", ours)) else { return "no route" }
+    vertex_target(AT, r, model, stream)
+}
+
+test "the address names the model, as Anthropic's own library writes it" {
+    assert sent("/v1/messages", "claude-opus-5-6", false) == "$AT/publishers/anthropic/models/claude-opus-5-6:rawPredict"
+    assert sent("/v1/messages?beta=true", "claude-opus-5-6", true) == "$AT/publishers/anthropic/models/claude-opus-5-6:streamRawPredict"
+    assert sent("/v1/messages/count_tokens?beta=true", "claude-opus-5-6", false) == "$AT/publishers/anthropic/models/count-tokens:rawPredict"
+    assert sent("/v1/chat/completions", "gemini-3.5-flash", true) == "$AT/endpoints/openapi/chat/completions"
+    assert sent("/v1beta/models/x:streamGenerateContent?alt=sse", "gemini-3.5-flash", true) == "$AT/publishers/google/models/gemini-3.5-flash:streamGenerateContent?alt=sse"
+    // A name cannot lead anywhere else.
+    assert sent("/v1/messages", "a;b?c#d", false) == "$AT/publishers/anthropic/models/a%3Bb%3Fc%23d:rawPredict"
+}
+
+priv fn body(family: ix.core.Family, given: str, version: str) -> str {
+    let raw: [u8] = given
+    std.text.from_utf8_lossy(vertex_body(family, raw.to_vec(), version))
+}
+
+test "the body loses the model, gains a version, and keeps every other byte" {
+    assert body(.Messages, r#"{"model":"x","max_tokens":1.0,"messages":[ {"content":"\u00e9 {\"model\":1}"} ],"stream" : true}"#, "2023-06-01")
+        == r#"{"max_tokens":1.0,"messages":[ {"content":"\u00e9 {\"model\":1}"} ],"stream":true,"anthropic_version":"vertex-2023-10-16"}"#
+    assert body(.Messages, r#"{"model":"x"}"#, "2026-10-21") == r#"{"anthropic_version":"2026-10-21"}"#
+    assert body(.Messages, r#"{"anthropic_version":"own","model":"x"}"#, "") == r#"{"anthropic_version":"own"}"#
+    assert body(.CountTokens, r#"{"model":"x"}"#, "") == r#"{"model":"x","anthropic_version":"vertex-2023-10-16"}"#
+    for same in [r#"{"model":"google/x"}"#, "no json"] { assert body(.Chat, same, "") == same }
+    assert body(.Messages, "no json", "") == "no json"
+}
+
+test "Claude speaks one format there, and the others two" {
+    assert vertex_speaks("messages", "claude-opus-5-6") && !vertex_speaks("chat", "claude-opus-5-6") && !vertex_speaks("gemini", "claude-haiku-4-5@20251001")
+    assert vertex_speaks("chat", "gemini-3.5-flash") && vertex_speaks("gemini", "gemini-3.5-flash") && !vertex_speaks("messages", "gemini-3.5-flash")
+    assert vertex_name(.Chat, "gemini-3.5-flash") == "google/gemini-3.5-flash" && vertex_name(.Chat, "deepseek-ai/x-maas") == "deepseek-ai/x-maas" && vertex_name(.Gemini, "gemini-3.5-flash") == "gemini-3.5-flash"
+}

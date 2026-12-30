@@ -1,0 +1,122 @@
+namespace ix.price
+
+priv const NOW: i64 = 1_798_070_400_000 // 2026-12-24
+priv const ONE: str = "{\"fetched\":\"2026-12-24\",\"lists\":{\"openai\":[{\"model\":\"a\",\"in\":2,\"out\":10}]}}"
+
+/// A list with one vendor and these rows.
+priv fn file(fetched: str, rows: str) -> str { "{\"fetched\":\"$fetched\",\"lists\":{\"openai\":[$rows]}}" }
+
+priv fn why(prices: str, overrides: str) -> str {
+    let _ = Book.read(prices, overrides) catch { BadPrices { why } => return why }
+    "fine"
+}
+
+test "a broken list stops the start and says where" {
+    assert why(ONE, "{}") == "fine"
+    assert why("{}", "{}") == "fine"
+    for (prices, words) in [
+        ("{", "prices.json: "),
+        (file("yesterday", "{\"model\":\"a\",\"in\":1}"), "`yesterday` is not a day"),
+        (file("2026-12-24", ""), "list `openai`: empty"),
+        (file("2026-12-24", "{\"in\":1}"), "a row without a model"),
+        (file("2026-12-24", "{\"model\":\"a\"}"), "model `a`: a row without a price"),
+        (file("2026-12-24", "{\"model\":\"a\",\"inn\":1}"), "inn"),
+        (file("2026-12-24", "{\"model\":\"a\",\"in\":-1}"), "a price below zero"),
+        (file("2026-12-24", "{\"model\":\"a\",\"in\":0.5}"), "prices.json: "),
+        (file("2026-12-24", "{\"model\":\"a\",\"in\":10000000001}"), "beyond belief"),
+        (file("2026-12-24", "{\"model\":\"a\",\"in\":1,\"from\":\"2027-13-01\"}"), "`2027-13-01` is not a day"),
+        (file("2026-12-24", "{\"model\":\"a\",\"in\":1,\"over\":-5}"), "`over` below zero"),
+        (file("2026-12-24", "{\"model\":\"a\",\"in\":1},{\"model\":\"a\",\"in\":2}"), "two rows with the same terms"),
+        (file("2026-12-24", "{\"model\":\"a\",\"tier\":\"flex\",\"in\":1}"), "no row for the standard tier"),
+        (file("2026-12-24", "{\"model\":\"a\",\"in\":1},{\"model\":\"a\",\"tier\":\"flex\",\"over\":9,\"in\":1}"), "none for shorter ones"),
+    ] {
+        let said = why(prices, "{}")
+        std.test.assert_eq("$said has: $words", said.contains(words), true)
+    }
+    let alias = why(ONE, "{\"aliases\":[{\"list\":\"openai\",\"name\":\"b\",\"to\":\"c\"}]}")
+    assert alias.contains("alias `b`") && alias.contains("no model `c`")
+}
+
+priv fn input(b: Book, model: str) -> Option<i64> {
+    let found = b.search("openai", model, Terms { tier: "standard", zone: "", at_ms: NOW }, 1)?
+    found.price.input
+}
+
+test "our own row replaces the one with the same terms and joins the others" {
+    let rows = "{\"model\":\"a\",\"in\":100},{\"model\":\"a\",\"over\":50,\"in\":200},{\"model\":\"b\",\"in\":7}"
+    let own = "{\"lists\":{\"openai\":[{\"model\":\"a\",\"in\":300,\"why\":\"wrong there\"},{\"model\":\"c\",\"in\":9}]}}"
+    let b = Book.read(file("2026-12-24", rows), own)?
+    assert input(b, "a") == .Some(300) && input(b, "b") == .Some(7) && input(b, "c") == .Some(9)
+    let long = b.search("openai", "a", Terms { tier: "standard", zone: "", at_ms: NOW }, 51)
+    assert long is .Some(_)
+    if long is .Some(found) { assert found.price.input == .Some(200) }
+}
+
+test "a newer list brings new prices, keeps what it lacks and our own rows" {
+    let old = "{\"model\":\"a\",\"in\":100},{\"model\":\"b\",\"in\":100},{\"model\":\"gone\",\"in\":5},{\"model\":\"free\",\"in\":0},{\"model\":\"typo\",\"in\":30}"
+    let own = "{\"lists\":{\"openai\":[{\"model\":\"b\",\"in\":1}]},\"aliases\":[{\"list\":\"openai\",\"name\":\"nick\",\"to\":\"a\"}]}"
+    let b = Book.read(file("2026-12-20", old), own)?
+    let new = "{\"model\":\"a\",\"in\":50},{\"model\":\"b\",\"in\":90},{\"model\":\"new\",\"in\":8},{\"model\":\"free\",\"in\":40},{\"model\":\"typo\",\"in\":3000}"
+    let .Some(r) = b.renew(file("2026-12-24", new), b, NOW)? else { assert false; return }
+    // Ours is as new.
+    assert b.renew(file("2026-12-20", new), b, NOW)? is .None
+    assert r.book.fetched_ms == NOW
+    assert input(r.book, "a") == .Some(50) && input(r.book, "nick") == .Some(50)
+    assert input(r.book, "b") == .Some(1)
+    assert input(r.book, "gone") == .Some(5)
+    assert input(r.book, "new") == .Some(8)
+    // A free model may start to cost something.
+    assert input(r.book, "free") == .Some(40)
+    assert input(r.book, "typo") == .Some(30)
+    assert r.held == ["openai/typo: input from $$0.00003 to $$0.003 for a million tokens"]
+    // The old book is as it was.
+    assert input(b, "a") == .Some(100) && input(b, "new") == .None
+}
+
+priv fn many(count: u64, price: u64) -> str {
+    let rows = ""
+    for i in 0..count { rows.push("${if i > 0 { "," } else { "" }}{\"model\":\"m$i\",\"in\":$price}") }
+    rows
+}
+
+test "a newer list that looks broken is refused as a whole" {
+    let b = Book.read(file("2026-12-20", many(40, 100)), "{}")?
+    for (newer, words) in [
+        (file("2026-12-26", many(40, 100)), "still to come"),
+        (file("2026-12-24", many(29, 100)), "lacks 11 of our 40 models"),
+        (file("2026-12-24", many(40, 1000)), "40 of 40 prices jumped"),
+        (file("2026-12-24", many(40, 10)), "40 of 40 prices jumped"),
+        ("{\"fetched\":\"2026-12-24\",\"lists\":{\"google\":[{\"model\":\"g\",\"in\":1}]}}", "have no list `openai`"),
+        ("{\"fetched\":\"2026-12-24\"}", "have no list `openai`"),
+        ("<html>", "it goes wrong at byte 0"),
+        ("{\"fetched\":\"2026-12-24\",\"lists\":{\"openai\":[{\"model\":", "it breaks off after 52 bytes"),
+    ] {
+        let said = refusal(b, newer)
+        std.test.assert_eq("$said has: $words", said.contains(words), true)
+    }
+    assert refusal(b, file("2026-12-24", many(31, 999))) == "taken"
+    assert refusal(b, file("2026-12-24", many(40, 11))) == "taken"
+}
+
+test "however small the steps, no price goes far from the one that came with the program" {
+    let came = Book.read(file("2026-12-20", many(40, 100)), "{}")?
+    let .Some(near) = came.renew(file("2026-12-22", many(40, 900)), came, NOW)? else { assert false; return }
+    assert near.held.is_empty() && input(near.book, "m7") == .Some(900)
+    // Beside an old version many prices may be far for good reasons, so this is no mistake in the file.
+    let .Some(far) = near.book.renew(file("2026-12-24", "${many(40, 8000)},{\"model\":\"new\",\"in\":5}"), came, NOW)? else { assert false; return }
+    assert far.held.len() == 40 && input(far.book, "m7") == .Some(900) && input(far.book, "new") == .Some(5)
+}
+
+priv fn refusal(b: Book, newer: str) -> str {
+    let _ = b.renew(newer, b, NOW) catch { BadPrices { why } => return why }
+    "taken"
+}
+
+test "an owner's prices are checked when they are written" {
+    assert Custom.read("[{\"in\":1,\"out\":2}]")? is .Own(_)
+    for bad in ["[]", "[{}]", "{\"in\":1}", "[{\"in\":1},{\"in\":2}]", "[{\"in\":1,\"over\":10}]", "[{\"in\":-1}]"] {
+        let taken = true
+        let _ = Custom.read(bad) catch { BadPrices { .. } => { taken = false; Custom.SameAs { prices: "", model: "" } } }
+        std.test.assert_eq("$bad is taken", taken, false)
+    }
+}

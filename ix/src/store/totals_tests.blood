@@ -1,0 +1,213 @@
+namespace ix.store
+
+/// Everything in the sums.
+priv fn sums_now() -> str needs { sql.Db } fails { sql.Error } {
+    let days = line(sql"SELECT day, key, project, provider, model, client, billing, requests, failed, unpriced, cost, saved, tokens, input, cache_read, cache_write, output, first_token, pace FROM day ORDER BY 1, 2, 3, 4, 5, 6")?
+    "${spending()?}\n--\n$days\n--\n${line(sql"SELECT id, last_used_ms FROM device ORDER BY id")?}"
+}
+
+/// Where the sums say something else than the rows whose numbers they claim to hold. Empty: nowhere.
+priv fn off_by_now() -> str needs { sql.Db } fails { sql.Error } {
+    let rows = line(sql"SELECT coalesce(sum(r.charge_cost), 0), coalesce(sum(r.charge_tokens), 0) FROM request r JOIN instance i ON i.id = r.instance WHERE r.nth <= i.counted AND NOT r.pays_alone")?
+    let sums = line(sql"SELECT coalesce(sum(cost), 0), coalesce(sum(tokens), 0) FROM spend WHERE scope = 0")?
+    if sums == rows { "" } else { "the sums: $sums, the rows they hold: $rows" }
+}
+
+/// What becomes of a commit: it is done, it is done and reported as failed, or it has failed.
+@derive(Copy, Eq, Show)
+priv enum Fate { Done, SaidLost, Lost }
+
+priv shareable service Fates {
+    fn next(f: Fate)
+    fn take() -> Fate
+}
+
+/// The fate of the next commit. Those after it are done.
+priv layer Fates.One: Fates {
+    let fate: std.sync.Shared<std.sync.Mutex<Fate>> = std.sync.Shared.new_mutex<Fate>(.Done)
+    fn next(f: Fate) { std.sync.Shared.with_mutex(fate, { mut v => v = f }) }
+    fn take() -> Fate { std.sync.Shared.with_mutex(fate, { mut v => std.mem.replace(mut v, .Done) }) }
+}
+
+priv layer Fated: sql.Db needs { sql.Db, Fates } {
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let fate = Fates.take()
+        if fate == .Lost { sql.Db.rollback(tx_id)? } else { sql.Db.commit(tx_id)? }
+        if fate != .Done { fail sql.Error.Connection }
+    }
+    ..
+}
+
+/// One process of the gateway, as far as it writes.
+priv struct Process { sign: Sign, totals: Totals }
+
+priv fn Process.new(name: str) -> Process { Process { sign: Sign { instance: name.clone(), started_ms: 1 }, totals: Totals.new(name) } }
+
+priv fn Process.settle(mut p: Process, now_ms: i64) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error } {
+    settle(mut p.totals, p.sign, now_ms, plus_5())?
+}
+
+/// As the scribe writes: whoever was away signs first.
+priv fn Process.record(mut p: Process, ops: Vec<ix.scribe.Op>, now_ms: i64) -> bool needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error } {
+    if p.totals.has_slept(now_ms) { p.settle(now_ms)? }
+    !record(mut p.totals, ops, plus_5())?.rows().is_empty()
+}
+
+test "a request is in the journal at once and in the sums a second later, and a process that is killed owes nothing" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let _ = sql"INSERT INTO device(id, key, kind, name, tail, created_ms) VALUES('dev_a', 'key_a', 0, 'Mac', 'x7Qp', 1)".exec()?
+        let one = Process.new("one")
+        one.settle(NOON)?
+        assert one.record([start("r1"), finish("r1", bill(3 * USD, 100)), start("r2")], NOON)?
+        assert line(sql"SELECT id, state, nth FROM request ORDER BY id")? == "r1 1 2\nr2 0 NULL"
+        assert spending()?.is_empty() && days_now()?.is_empty()
+        one.settle(NOON + 1_000)?
+        let hour = NOON - 1_200_000
+        assert spending()? == "0 key_a $hour ${3 * USD} 100\n1 alice $hour ${3 * USD} 100\n2 support-bot $hour ${3 * USD} 100"
+        assert sql"SELECT last_used_ms FROM device".scalar<i64>()? == NOON
+        let _ = sql"INSERT INTO device(id, key, kind, name, tail, created_ms) VALUES('dev_b', 'key_a', 0, 'PC', 'x7Qq', 1)".exec()?
+        let before = sums_now()?
+        one.settle(NOON + 2_000)?
+        assert sums_now()? == before
+
+        // Killed with the end of a request that had been running for long, and with one of a machine nobody has seen before.
+        assert one.record([finish("r2", bill(USD, 5)), .Start { started: ix.core.Started { device: "dev_b", ..accepted("r3") } }], NOON + 2_500)?
+        assert sums_now()? == before
+        assert settle_others("two", NOON + 3_000, plus_5())?
+        assert spent_in(.Key, "key_a", plus_5().window(.Day, NOON))? == ix.desk.Amount { cost: 4 * USD, tokens: 105 }
+        assert line(sql"SELECT requests, cost FROM day")? == "2 ${4 * USD}"
+        assert line(sql"SELECT id, last_used_ms FROM device ORDER BY id")? == "dev_a $NOON\ndev_b $NOON"
+        assert !settle_others("two", NOON + 4_000, plus_5())?
+        // Whoever is silent for a minute is looked at once more and then never again.
+        assert !settle_others("two", NOON + 2_000 + SILENT_MS, plus_5())?
+        assert sql"SELECT open_ms FROM instance WHERE id = 'one'".scalar<Option<i64>>()? is .None
+    } }
+}
+
+test "a process that was taken for dead comes back, and nothing counts twice" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let one = Process.new("one")
+        one.settle(NOON)?
+        assert one.record([start("r1"), finish("r1", bill(USD, 1)), start("r2")], NOON)?
+        let later = NOON + 10 * SILENT_MS
+        assert settle_others("two", later, plus_5())?
+        assert one.record([finish("r2", bill(USD, 1))], later)?
+        // Killed before its next second. It has signed before it wrote, so the next one looks here again.
+        assert settle_others("two", later + 500, plus_5())?
+        assert line(sql"SELECT requests, cost FROM day")? == "2 ${2 * USD}"
+        // Or it goes on.
+        assert one.record([start("r3"), finish("r3", bill(USD, 1))], later + 600)?
+        one.settle(later + 1_000)?
+        assert line(sql"SELECT requests, cost FROM day")? == "3 ${3 * USD}"
+        assert off_by_now()?.is_empty()
+    } }
+}
+
+priv fn empty_tables() needs { sql.Db } fails { sql.Error } {
+    for table in ["request", "spend", "day", "instance", "device"] { let _ = sql"DELETE FROM ${sql.ident(table)}".exec()? }
+    for i in 0..3u64 { let _ = sql"INSERT INTO device(id, key, kind, name, tail, created_ms) VALUES(${"key_$i"}, 'k', 0, 'Mac', 'x7Qp', 1)".exec()? }
+}
+
+priv fn any_fate(mut t: std.Tape) -> Fate { match t.pick(6) { 0 => .SaidLost, 1 => .Lost, _ => .Done } }
+
+priv fn in_short(op: ix.scribe.Op) -> str {
+    match op {
+        .Start { started } => "${started.id} (${started.at_ms - NOON})",
+        .Finish { started, .. } => "end of ${started.id}",
+        .Answer { started, .. } => "answer ${started.id}",
+        _ => "",
+    }
+}
+
+/// One batch of a process, and whether it is killed right after it.
+priv struct Step { now_ms: i64, who: u64, ops: Vec<ix.scribe.Op>, killed: bool }
+
+/// What two processes do. Each ends only requests that it runs, and those of a killed one never end.
+priv fn any_history(mut t: std.Tape) -> Vec<Step> {
+    let now_ms = NOON
+    let steps: Vec<Step> = []
+    let running: Vec<Vec<ix.core.Started>> = [[], []]
+    let n: u64 = 0
+    for _ in 0..t.int_span(1, 9) {
+        now_ms += match t.pick(4) { 0 => t.int_span(0, 5_000_000), _ => t.int_span(0, 900) }
+        let who = t.pick(2)
+        let ops: Vec<ix.scribe.Op> = []
+        for _ in 0..t.int_span(1, 5) {
+            if t.bool() || running[who].is_empty() {
+                // It has waited in the line for a while.
+                let s = ix.core.Started { at_ms: now_ms - t.int_span(0, 20_000), ..any_request(mut t, "r$n") }
+                n += 1
+                ops.push(.Start { started: s.clone() })
+                running[who].push(s)
+            } else {
+                let started = running[who].swap_remove(t.pick(running[who].len())) ?? continue
+                let finished = any_end(mut t, started.id)
+                ops.push(if t.pick(5) == 0 { .Answer { started, finished } } else { .Finish { started, finished } })
+            }
+        }
+        let killed = t.pick(5) == 0
+        if killed { running[who] = [] }
+        steps.push(Step { now_ms, who, ops, killed })
+    }
+    steps
+}
+
+/// The processes are killed, called dead while they live, and told that a commit has failed, truly or not. In the end the
+/// sums have to be those of somebody who adds each request at once.
+priv fn trouble(mut t: std.Tape) -> str needs { sql.Db, sql.sqlite.Sqlite, Fates, std.sys.Fs } fails { sql.Error } {
+    let steps = any_history(mut t)
+    empty_tables()?
+    for s in steps { let _ = write(s.ops, "slow", plus_5())? }
+    let want = sums_now()?
+
+    empty_tables()?
+    let live = [Process.new("p0"), Process.new("p1")]
+    let born: u64 = 2
+    // What happened, for whoever has to find out why.
+    let told: Vec<str> = []
+    for p in mut live { p.settle(NOON)? }
+    for s in steps {
+        let (who, now_ms) = (s.who, s.now_ms)
+        // The other one finds the silent dead, and it may be wrong.
+        if t.pick(3) == 0 {
+            told.push("${now_ms - NOON} ${live[1 - who].sign.instance} settles others")
+            let _ = settle_others(live[1 - who].sign.instance, now_ms, plus_5())?
+        }
+        let fate = any_fate(mut t)
+        told.push("${now_ms - NOON} ${live[who].sign.instance} writes ${[in_short(op) for op in s.ops]}, $fate")
+        Fates.next(fate)
+        if fate != .Done && (try live[who].record(s.ops, now_ms)) is .Ok(_) { return "no error" }
+        let _ = live[who].record(s.ops, now_ms)?
+        if s.killed {
+            told.push("killed, now p$born")
+            live[who] = Process.new("p$born")
+            born += 1
+            live[who].settle(now_ms)?
+            let _ = settle_others(live[who].sign.instance, now_ms, plus_5())?
+        } else if t.pick(3) == 0 {
+            let fate = any_fate(mut t)
+            told.push("settles, $fate")
+            Fates.next(fate)
+            // The scribe tries again, or a second later.
+            if (try live[who].settle(now_ms)) is .Err(_) && t.bool() { live[who].settle(now_ms)? }
+        }
+        let off = off_by_now()?
+        if !off.is_empty() { return "$off\nafter:\n${std.text.join(told, "\n")}" }
+    }
+    let end_ms = steps[steps.len() - 1].now_ms
+    if t.bool() { for p in mut live { p.settle(end_ms)? } }
+    let _ = settle_others("last", end_ms + 5 * SILENT_MS, plus_5())?
+    let got = sums_now()?
+    if got == want { "" } else { "want:\n$want\ngot:\n$got\nafter:\n${std.text.join(told, "\n")}" }
+}
+
+test "whatever happens to those who write, the sums are those of the requests" {
+    // The journal is too large for the engine too.
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()), Fates.One } { provide { Crowded(3) } { provide { Fated } {
+        verify.property(.{ name: "totals", seed: 11, trials: 40 }) { mut t =>
+            let said = try { trouble(mut t)? } catch { e => "refused: $e" }
+            t.show("said", said)
+            said.is_empty()
+        }
+    } } } }
+}

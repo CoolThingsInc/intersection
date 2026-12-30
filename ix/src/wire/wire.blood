@@ -1,0 +1,367 @@
+/// Reads requests and decides what crosses the gateway. Pure functions over bytes.
+namespace ix.wire
+
+/// Where a request wants to go. Whether such a provider is there and speaks the format, the desk knows.
+@derive(Eq, Show)
+pub struct Route {
+    /// The provider that the path names. `.None` on the common address, where the model names it.
+    pub provider: Option<str>
+    pub family: ix.core.Family
+    /// The word in `Provider.formats` that opens this call. Empty: every provider has it.
+    pub format: str
+    /// Path and query behind the provider's name, as the client wrote them, with the credentials cut out of
+    /// the query. [[upstream_target]] turns it into the provider's own.
+    pub target: str
+    /// The client's whole path, without the query, for the journal.
+    pub path: str
+    /// The model when the path names it.
+    pub model: Option<str> = .None
+}
+
+/// A path that is served, as it stands behind the provider's name.
+priv struct Call {
+    path: str
+    family: ix.core.Family
+    format: str
+}
+
+/// Everything that is posted with the model in the body. A closed list: behind the same addresses some
+/// providers keep a control panel, others the files of other people. The commonest come first, because a
+/// refusal shows the first few.
+priv const CALLS: [Call; 15] = [
+    Call { path: "/v1/messages", family: .Messages, format: "messages" },
+    Call { path: "/v1/responses", family: .Responses, format: "responses" },
+    Call { path: "/v1/chat/completions", family: .Chat, format: "chat" },
+    Call { path: "/v1/embeddings", family: .Embeddings, format: "embeddings" },
+    Call { path: "/v1/images/generations", family: .ImagesGenerate, format: "images" },
+    Call { path: "/v1/images/edits", family: .ImagesEdit, format: "images" },
+    Call { path: "/v1/audio/transcriptions", family: .Transcribe, format: "transcriptions" },
+    Call { path: "/v1/audio/translations", family: .Transcribe, format: "transcriptions" },
+    Call { path: "/v1/audio/speech", family: .Speech, format: "speech" },
+    Call { path: "/v1/rerank", family: .Rerank, format: "rerank" },
+    Call { path: "/v1/messages/count_tokens", family: .CountTokens, format: "messages" },
+    Call { path: "/v1/responses/compact", family: .Compact, format: "responses" },
+    // The same calls for clients that were set up with Google's own address for them.
+    Call { path: "/v1beta/openai/chat/completions", family: .Chat, format: "chat" },
+    Call { path: "/v1beta/openai/embeddings", family: .Embeddings, format: "embeddings" },
+    Call { path: "/v1beta/openai/images/generations", family: .ImagesGenerate, format: "images" },
+]
+
+/// What may follow the model on Gemini's own paths. The others start long jobs, and their cost would never
+/// pass through here.
+priv const ACTIONS: [(str, ix.core.Family); 5] = [
+    ("generateContent", .Gemini), ("streamGenerateContent", .Gemini), ("countTokens", .GeminiOther),
+    ("embedContent", .GeminiOther), ("batchEmbedContents", .GeminiOther),
+]
+
+/// First segments of the common address.
+priv const COMMON: [str; 2] = ["v1", "v1beta"]
+
+/// First segments of the console, its API and the documentation.
+priv const OURS: [str; 8] = ["api", "assets", "auth", "connect", "docs", "healthz", "metrics", "scim"]
+
+/// Whether a path belongs to the console, its API or the documentation. Another thread answers those. So are files
+/// right below the root, `/theme.js` and whatever browsers ask for by themselves, `/favicon.ico` or
+/// `/.well-known/…`: no provider has a dot in its id.
+pub fn is_ours(path: [u8]) -> bool {
+    let end = segment_end(path)
+    if end == 0 { return false }
+    if end == 1 { return path.len() == 1 }
+    for name in OURS { if std.bytes.eq(path[1..end], name) { return true } }
+    path[1] == '.' || (end == path.len() && std.bytes.find_byte(path, 1, end, '.') < end)
+}
+
+/// Ids that no provider may have, because their address leads elsewhere.
+pub fn is_reserved(id: str) -> bool {
+    for name in COMMON { if id == name { return true } }
+    for name in OURS { if id == name { return true } }
+    false
+}
+
+/// What stands at a path.
+priv struct Place {
+    family: ix.core.Family
+    format: str
+    model: Option<str> = .None
+}
+
+/// The route of a client's request. `method` comes apart from it, because a WebSocket is opened with another one
+/// than its path is served with. Unknown paths and `..`, `//`, `%2e`, `%2f` tricks are `PathNotFound`.
+pub fn route_of(method: str, req: http.Request) -> Route fails { ix.refusal.Refusal } {
+    way_of(method, target_of(req), has_google_key(req))?
+}
+
+/// The same for a path of our own making. A list of models is the one of OpenAI and Anthropic, unless it is
+/// asked for at `/v1beta/`.
+pub fn route(method: str, target: [u8]) -> Route fails { ix.refusal.Refusal } { way_of(method, target, false)? }
+
+/// `google`: the key came as Google's clients give it.
+priv fn way_of(method: str, target: [u8], google: bool) -> Route fails { ix.refusal.Refusal } {
+    if find_route(method, target, google) is .Some(found) { return found }
+    let path = target[..path_end(target)]
+    fail ix.refusal.Refusal.PathNotFound { path: shown(path), served: near(method, path) }
+}
+
+/// The refusal for a provider that is not there. The same call on the common address finds whoever serves the
+/// model, so that is the hint.
+pub fn no_provider(r: Route) -> ix.refusal.Refusal {
+    .PathNotFound { path: r.path.clone(), served: [r.target[..path_end(r.target)].clone()] }
+}
+
+/// The refusal for a provider that is there and does not speak the format of a call.
+pub fn no_format(p: ix.core.Provider, family: ix.core.Family) -> ix.refusal.Refusal {
+    let gemini = "/${p.id}/v1beta/models/MODEL:generateContent"
+    let asked = gemini.clone()
+    let served: Vec<str> = []
+    for c in CALLS {
+        if !c.path.starts_with("/v1/") { continue }
+        let address = "/${p.id}${c.path}"
+        if p.formats.contains(c.format) { served.push(address.clone()) }
+        if c.family == family { asked = move address }
+    }
+    if p.formats.contains("gemini") { served.push(move gemini) }
+    .PathNotFound { path: asked, served }
+}
+
+priv fn find_route(method: str, target: [u8], google: bool) -> Option<Route> {
+    let path = target[..path_end(target)]
+    let end = segment_end(path)
+    if end == 0 || !is_plain(path) || !is_visible(target) { return .None }
+    let first = path[1..end]
+    let common = false
+    for name in COMMON { common = common || std.bytes.eq(first, name) }
+    let own = path[if common { 0 } else { end }..]
+    let Place { family, format, model } = place(method, own, common, google)?
+    let out = std.bytes.Bytes.with_capacity(target.len())
+    out.push_bytes(own)
+    push_query(mut out, target[path.len()..])
+    .Some(Route {
+        provider: if common { .None } else { .Some(std.text.from_utf8_lossy(first)) }, family, format,
+        target: out.into_str_lossy(), path: std.text.from_utf8_lossy(path), model,
+    })
+}
+
+/// Where the query begins, or the end.
+priv fn path_end(target: [u8]) -> u64 { std.bytes.find_byte(target, 0, target.len(), '?') }
+
+/// Behind `/openai` of `/openai/v1/responses`. 0 when the path does not begin with a slash.
+priv fn segment_end(path: [u8]) -> u64 {
+    if path.len() == 0 || path[0] != '/' { 0 } else { std.bytes.find_byte(path, 1, path.len(), '/') }
+}
+
+priv fn place(method: str, path: [u8], common: bool, google: bool) -> Option<Place> {
+    if method == "POST" {
+        for c in CALLS {
+            if std.bytes.eq(path, c.path) { return .Some(Place { family: c.family, format: c.format.clone() }) }
+        }
+        return gemini_place(path, common)
+    }
+    if method != "GET" { return .None }
+    let gemini = google || std.bytes.starts_with(path, "/v1beta/")
+    let format = if gemini { "gemini" } else { "" }
+    let at = models_end(path)?
+    if at == path.len() { return .Some(Place { family: .Models, format }) }
+    // OpenRouter's names have a slash inside, and clients send it both ways: as it is and as `%2F`.
+    .Some(Place { family: .Models, format, model: .Some(model_in(path[at + 1..], common || !gemini)?) })
+}
+
+/// Behind `/v1/models` or `/v1beta/models`, at the end or in front of a slash. `.None` for other paths.
+priv fn models_end(path: [u8]) -> Option<u64> {
+    for list in ["/v1/models", "/v1beta/models"] {
+        let end = list.len()
+        if std.bytes.starts_with(path, list) && (path.len() == end || path[end] == '/') { return .Some(end) }
+    }
+    .None
+}
+
+/// `/v1/models/MODEL:ACTION`, or the same at `/v1beta/`: Google's clients come with either version. A model's name
+/// may hold a colon itself, so the last one counts. On the common address it also holds the provider's name and a
+/// slash.
+priv fn gemini_place(path: [u8], common: bool) -> Option<Place> {
+    let at = models_end(path)?
+    if at == path.len() { return .None }
+    let name: [u8] = model_in(path[at + 1..], common)?
+    let colon = std.bytes.rfind_byte(name, ':')?
+    if colon == 0 { return .None }
+    for a in ACTIONS {
+        if std.bytes.eq(name[colon + 1..], a.0) {
+            return .Some(Place { family: a.1, format: "gemini", model: .Some(std.text.from_utf8_lossy(name[..colon])) })
+        }
+    }
+    .None
+}
+
+/// A model's name in a path, with its escapes read once. `.None` when it holds anything that could turn this
+/// path into another one for whoever reads it next.
+priv fn model_in(raw: [u8], slashes: bool) -> Option<str> {
+    if raw.len() > 3 * MAX_NAME { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '%' {
+            c = escaped_byte(raw, i)?
+            i += 2
+        }
+        if !(is_path_byte(c) || (slashes && c == '/')) { return .None }
+        out.push_byte(c)
+        i += 1
+    }
+    let name: [u8] = out
+    let odd = name.len() == 0 || name.len() > MAX_NAME || name[0] == '/' || name[name.len() - 1] == '/'
+        || std.bytes.find(name, 0, name.len(), "//") < name.len()
+    if odd { .None } else { .Some(out.into_str_lossy()) }
+}
+
+/// The byte that `%XX` at `at` stands for.
+priv fn escaped_byte(raw: [u8], at: u64) -> Option<u8> {
+    if raw.len() - at < 3 { return .None }
+    .Some(hex_digit(raw[at + 1])? * 16 + hex_digit(raw[at + 2])?)
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let low = c | 0x20
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+/// `pchar` of RFC 3986 without `%`: what may stand in one segment of a path as it is.
+@inline
+priv fn is_path_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || match c {
+        '-' | '.' | '_' | '~' | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | ':' | '@' => true,
+        _ => false,
+    }
+}
+
+/// No `..`, no `//` and no `%2e`: nothing that a server further on could fold into another path. `%2f`
+/// passes only where a model's name may hold it, and [[model_in]] sees to that.
+priv fn is_plain(path: [u8]) -> bool {
+    for i in 1..path.len() {
+        let (a, b) = (path[i - 1], path[i])
+        if (a == '.' && b == '.') || (a == '/' && b == '/') { return false }
+        if a == '%' && b == '2' && i + 1 < path.len() && (path[i + 1] | 0x20) == 'e' { return false }
+    }
+    true
+}
+
+/// The target becomes a part of a request line of ours.
+priv fn is_visible(target: [u8]) -> bool {
+    for c in target { if c <= ' ' || c > '~' { return false } }
+    true
+}
+
+/// `query` with its `?`, or empty. Whatever goes on goes on byte for byte.
+priv fn push_query(mut out: std.bytes.Bytes, query: [u8]) {
+    let mark: u8 = '?'
+    let at: u64 = 1
+    while at <= query.len() && query.len() > 0 {
+        let end = std.bytes.find_byte(query, at, query.len(), '&')
+        let piece = query[at..end]
+        if !stops_here(piece) {
+            out.push_byte(mark)
+            out.push_bytes(piece)
+            mark = '&'
+        }
+        at = end + 1
+    }
+}
+
+/// What a provider does not get. First the credentials of the caller and the project that would pay for him. Then what
+/// hides from us what an answer has cost: Google cuts it down to `fields`, wraps it in a function for `callback`, and
+/// writes it in binary for `alt=proto`. Last `$ct`, which gives the body another type than the one we have read. Google
+/// knows them with a `$` in front as well: https://docs.cloud.google.com/apis/docs/system-parameters
+priv fn stops_here(piece: [u8]) -> bool {
+    let from: u64 = if piece.len() > 0 && piece[0] == '$' { 1 } else if std.bytes.starts_with(piece, "%24") { 3 } else { 0 }
+    let bare = piece[from..]
+    for name in ["key", "auth_token", "access_token", "oauth_token", "userProject", "fields", "callback", "ct"] {
+        if is_named(bare, name) { return true }
+    }
+    is_named(bare, "alt") && !std.bytes.eq(bare, "alt=sse") && !std.bytes.eq(bare, "alt=json")
+}
+
+/// Whether a piece of a query is called `name`, also when that is written with escapes.
+priv fn is_named(piece: [u8], name: str) -> bool {
+    let want: [u8] = name
+    let i: u64 = 0
+    for w in want {
+        if i >= piece.len() { return false }
+        let c = piece[i]
+        if c == '%' {
+            c = escaped_byte(piece, i) ?? return false
+            i += 2
+        }
+        if c != w { return false }
+        i += 1
+    }
+    i == piece.len() || piece[i] == '='
+}
+
+/// What the caller may have meant. Nearly every mistake is one in a base address: a version too many, too few
+/// or the wrong one, a slash at its end. Failing that, what the common address serves.
+priv fn near(method: str, path: [u8]) -> Vec<str> {
+    let whole = shown(path).replace("//", "/")
+    if whole.len() > 1 && whole.ends_with("/") { whole = whole[..whole.len() - 1].clone() }
+    let tries: Vec<str> = [whole.clone()]
+    // Without a provider in front, then with one.
+    for end in [0u64, segment_end(whole)] {
+        let provider = whole[..end].clone()
+        let bare = whole[end + version_end(whole[end..])..].clone()
+        for t in ["$provider$bare", "$provider/v1$bare", "$provider/v1beta$bare"] { tries.push(t.clone()) }
+    }
+    for how in [method.clone(), "POST", "GET"] {
+        for t in tries { if find_route(how, t, false) is .Some(_) { return [if how == method { t.clone() } else { "$how $t" }] } }
+    }
+    let out: Vec<str> = []
+    for c in CALLS { if c.path.starts_with("/v1/") { out.push(c.path.clone()) } }
+    out
+}
+
+/// Behind `/v1` of `/v1/messages`. 0 when no version stands in front.
+priv fn version_end(path: [u8]) -> u64 {
+    let end = segment_end(path)
+    if end > 0 && is_version(path[1..end]) { end } else { 0 }
+}
+
+/// `v1`, `v4`, `v1beta`.
+priv fn is_version(segment: [u8]) -> bool {
+    if segment.len() < 2 || segment[0] != 'v' || !std.text.is_ascii_digit(segment[1]) { return false }
+    for c in segment { if !std.text.is_ascii_alnum(c) { return false } }
+    true
+}
+
+/// A path for people and for the journal: strangers choose how long it is.
+priv fn shown(path: [u8]) -> str { std.text.from_utf8_lossy(path[..std.num.min(path.len(), 200)]) }
+
+/// Which envelope the caller understands: by path, and two programs by their `user-agent`. A path that is not
+/// served counts too: a wrong base address is the commonest mistake, and its explanation has to be readable.
+pub fn dialect_of(req: http.Request) -> ix.core.Dialect {
+    let agent = req.header("user-agent") ?? ""
+    // `codex_cli_rs/…`, `codex-tui/…`, `Codex Desktop/…`.
+    if begins(agent, "codex") { return .Codex }
+    if begins(agent, "claude-cli/") { return .ClaudeCode }
+    let path = req.path()
+    // The list of models stands at one path for everybody. Only Anthropic's own clients name a version of its API.
+    if has_segment(path, "/messages") || has_segment(path, "/models") && req.header("anthropic-version") is .Some(_) { return .Anthropic }
+    if is_google(req) { .Gemini } else { .OpenAi }
+}
+
+/// Whether a client of Google is asking. Its older version tells, or the colon in front of a call. A list of models
+/// stands at the same path for everybody, so there only the way the key is given tells.
+priv fn is_google(req: http.Request) -> bool {
+    let path = req.path()
+    if has_segment(path, "/v1beta") { return true }
+    if !has_segment(path, "/models") { return false }
+    if req.head.method is .Post { std.bytes.rfind_byte(path, ':') is .Some(_) } else { has_google_key(req) }
+}
+
+/// `segment` with its slash in front.
+priv fn has_segment(path: [u8], segment: str) -> bool {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(path, at, path.len(), segment)
+        if at == path.len() { return false }
+        at += segment.len()
+        if at == path.len() || path[at] == '/' { return true }
+    }
+}

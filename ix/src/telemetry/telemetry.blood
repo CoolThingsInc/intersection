@@ -1,0 +1,120 @@
+/// Metrics, the log line of every request and what goes to an OpenTelemetry collector.
+namespace ix.telemetry
+
+/// Called by the scribe, never by the data plane. No call waits for a reader.
+pub shareable service Telemetry {
+    fn started(s: ix.core.Started)
+    fn finished(s: ix.core.Started, f: ix.core.Finished)
+    /// Answered here, for nothing: a refusal, or our own list of models.
+    fn answered(s: ix.core.Started, f: ix.core.Finished)
+    /// Such an answer that is not written down, because its key has had too many like it. Only the counters hear of it: a flood
+    /// would fill the disk through the log just as well.
+    fn turned_away(_s: ix.core.Started, _f: ix.core.Finished) {}
+    /// So many answers of ours that were not even told one by one, because the disk does not keep up.
+    fn left_out(_state: ix.core.State, _reason: Option<ix.core.Reason>, _n: u64) {}
+    /// Records waiting for the disk, and how long the last write took.
+    fn stored(waiting: u64, commit_us: u64)
+    /// An account, by its name, is left alone because it did not work, or used again.
+    fn resting(_provider: str, _account: str, _rests: bool) {}
+    /// The text of `GET /metrics`.
+    fn render() -> str
+}
+
+pub layer Telemetry.Off: Telemetry {
+    fn started(_s: ix.core.Started) {}
+    fn finished(_s: ix.core.Started, _f: ix.core.Finished) {}
+    fn answered(_s: ix.core.Started, _f: ix.core.Finished) {}
+    fn stored(_waiting: u64, _commit_us: u64) {}
+    fn render() -> str { "" }
+}
+
+/// What [[Telemetry.Live]] writes into and [[export]] reads from. `serve` makes one, and every layer gets a
+/// share of its own: the scribe's `Telemetry.Live(t.share())`, the management's for `GET /metrics`. Must be released,
+/// also the shares; a layer does it itself.
+pub struct Instruments {
+    inside: std.sync.Shared<Inside>
+}
+
+struct Inside {
+    meters: Meters
+    log: std.sync.Mutex<Log>
+    /// Ended requests for the exporter.
+    spans: std.sync.Channel<Span>
+    /// Somebody has named a collector.
+    wanted: std.sync.Atomic<bool>
+    /// The gateway is leaving.
+    leave: std.sync.WaitFlag
+}
+
+/// A request that has ended.
+@derive(Eq, Show)
+struct Span { started: ix.core.Started, finished: ix.core.Finished }
+
+/// How many requests wait while the collector does not answer.
+const MOST_SPANS: u64 = 10_000
+
+/// `fd` is where the log goes: 1, the standard output.
+pub fn Instruments.new(fd: i32) -> Instruments needs { std.sys.Net, std.sys.Stdio } fails { metrics.Error } {
+    let meters = Meters.new()?
+    Instruments {
+        inside: std.sync.Shared.new(Inside {
+            meters: move meters, log: std.sync.Mutex.new(Log.open(fd)), spans: std.sync.Channel.unbounded(), wanted: std.sync.Atomic.new(false),
+            leave: std.sync.WaitFlag.new(),
+        }),
+    }
+}
+
+pub fn Instruments.share(t: Instruments) -> Instruments { Instruments { inside: t.inside.share() } }
+
+pub fn Instruments.release(move t: Instruments) {
+    let Instruments { inside } = move t
+    std.sync.Shared.release_with(move inside) { move i => put_away(move i) }
+}
+
+priv fn put_away(move i: Inside) {
+    let Inside { meters, log, spans, leave, .. } = move i
+    leave.close()
+    meters.close()
+    Log.close(std.sync.Mutex.into_inner(move log))
+    std.sync.Channel.release(move spans)
+}
+
+pub layer Telemetry.Live(move t: Instruments): Telemetry needs { std.sys.Fs } {
+    defer let_go(move t)
+    fn started(_s: ix.core.Started) { t.inside.with { i => i.meters.streams.inc() } }
+    fn finished(s: ix.core.Started, f: ix.core.Finished) {
+        t.inside.with { i =>
+            i.meters.streams.dec()
+            i.take_in(s, f)
+        }
+    }
+    fn answered(s: ix.core.Started, f: ix.core.Finished) { t.inside.with { i => i.take_in(s, f) } }
+    fn turned_away(s: ix.core.Started, f: ix.core.Finished) { t.inside.with { i => i.meters.count(s, f) } }
+    fn left_out(state: ix.core.State, reason: Option<ix.core.Reason>, n: u64) {
+        t.inside.with { i => i.meters.requests.add(["", state.word(), if reason is .Some(r) { r.code() } else { "" }], n) ?? () }
+    }
+    fn stored(waiting: u64, commit_us: u64) {
+        t.inside.with { i =>
+            i.meters.queue.set(waiting.to_i64())
+            i.meters.commit.observe(commit_us.to_f64() / 1e6)
+        }
+    }
+    fn resting(provider: str, account: str, rests: bool) {
+        t.inside.with { i => i.meters.resting.set([provider.clone(), account.clone()], if rests { 1 } else { 0 }) ?? () }
+    }
+    fn render() -> str { t.text() }
+}
+
+priv fn let_go(move t: Instruments) { t.release() }
+
+priv fn Instruments.text(t: Instruments) -> str { t.inside.with { i => i.meters.registry.export_prometheus() } }
+
+fn Inside.take_in(i: Inside, s: ix.core.Started, f: ix.core.Finished) needs { std.sys.Fs } {
+    i.meters.count(s, f)
+    let line = line_of(s, f)
+    if !i.log.with({ mut l => l.write(line) }) { i.meters.log_lost.inc() }
+    if !i.wanted.load(.Acquire) { return }
+    // The oldest makes room.
+    if i.spans.len() >= MOST_SPANS && i.spans.try_recv().is_ok() { i.meters.exports_lost.inc() }
+    if !i.spans.try_send(Span { started: s.clone(), finished: f.clone() }).is_ok() { i.meters.exports_lost.inc() }
+}

@@ -1,0 +1,173 @@
+/// Numbers, amounts and moments as a person reads them. Refusals, notifications and the commands of `ix` all
+/// speak with these, so that one amount never looks different in two places.
+namespace ix.words
+
+/// At most `most` characters, with `…` for what was cut. A line break or a control sequence of a terminal
+/// becomes a space.
+pub fn clip(text: str, most: u64) -> str {
+    let whole = std.text.char_count(text) <= most
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if !whole && n + 1 == most {
+            out.push("…")
+            break
+        }
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { out.push(" ") } else { std.text.push_char(mut out, c) }
+        n += 1
+    }
+    out
+}
+
+/// `$200`, `$199.99`, `$0.0031`. Never rounds up: nobody has spent more than it says.
+pub fn dollars(pico: i64) -> str {
+    let cents = pico / (ix.core.PICO_PER_USD / 100)
+    if cents == 0 && pico > 0 {
+        // Less than a cent: as many digits as it takes to see the first two that count.
+        let step = ix.core.PICO_PER_USD / 1000
+        let digits: u64 = 3
+        while digits < 12 && pico / step < 10 {
+            step = step / 10
+            digits += 1
+        }
+        let out = "$$0."
+        std.text.push_pad_start(mut out, "${pico / step}", digits, std.text.Char('0'))
+        return out
+    }
+    let rest = cents % 100
+    let whole = grouped(cents / 100)
+    if rest == 0 { "$$$whole" } else { "$$$whole.${two(rest)}" }
+}
+
+/// An amount to its last digit: `$0.009108`, `$12.50`. For lines that have to add up.
+pub fn exact_dollars(pico: i64) -> str {
+    // The smallest number has no positive twin.
+    let size = if pico < 0 { 0 - std.num.max(pico, -std.i64.MAX) } else { pico }
+    let out = "${if pico < 0 { "-" } else { "" }}$$${grouped(size / ix.core.PICO_PER_USD)}"
+    let rest = size % ix.core.PICO_PER_USD
+    if rest == 0 { return out }
+    let digits = ""
+    std.text.push_pad_start(mut digits, "$rest", 12, std.text.Char('0'))
+    let last = digits.len()
+    while last > 2 && digits.byte(last - 1) == '0' { last -= 1 }
+    "$out.${digits[..last]}"
+}
+
+/// `143 bytes`, `1.2 KB`, `20 MB`, `3.4 TB`.
+pub fn size(bytes: u64) -> str {
+    if bytes < 1024 { return if bytes == 1 { "1 byte" } else { "$bytes bytes" } }
+    let unit: u64 = 1024
+    for name in ["KB", "MB", "GB"] {
+        if bytes / unit < 1024 { return in_units(bytes, unit, name) }
+        unit = unit * 1024
+    }
+    in_units(bytes, unit, "TB")
+}
+
+priv fn in_units(bytes: u64, unit: u64, name: str) -> str {
+    let whole = bytes / unit
+    if whole >= 10 { "$whole $name" } else { "$whole.${bytes % unit * 10 / unit} $name" }
+}
+
+/// `200`, `0.5`: the shortest writing of an amount in nanodollars.
+pub fn usd_number(nano: i64) -> str {
+    let whole = nano.unsigned_abs() / 1_000_000_000
+    let rest = nano.unsigned_abs() % 1_000_000_000
+    let out = if nano < 0 { "-$whole" } else { "$whole" }
+    if rest == 0 { return out }
+    let digits: str = ""
+    std.text.push_u64_pad_start(mut digits, rest, 9, std.text.Char('0'))
+    "$out.${std.text.trim_matches("x$digits", "0")[1..]}"
+}
+
+/// `$1,250.50`, `$0.075`: an amount in nanodollars to the last digit. For limits and prices, because two that differ
+/// must not read the same.
+pub fn usd_text(nano: i64) -> str {
+    let whole = grouped(nano / 1_000_000_000)
+    let parts = std.text.splitn(usd_number(nano), ".", 2)
+    if parts.len() == 1 { return "$$$whole" }
+    let cents = parts[1].clone()
+    if cents.len() == 1 { cents.push("0") }
+    "$$$whole.$cents"
+}
+
+/// `100,000`.
+pub fn grouped(n: i64) -> str {
+    let digits = "$n"
+    let out = ""
+    let raw: [u8] = digits
+    for i in 0..raw.len() {
+        if i > 0 && (raw.len() - i) % 3 == 0 && raw[i - 1] != '-' { out.push(",") }
+        out.push_byte(raw[i] & 127)
+    }
+    out
+}
+
+/// `15 minutes`, `1 hour`, `45 seconds`.
+pub fn span(seconds: u64) -> str {
+    if seconds >= 7200 { "${seconds / 3600} hours" }
+    else if seconds >= 3600 { "1 hour" }
+    else if seconds >= 120 { "${seconds / 60} minutes" }
+    else { "$seconds ${if seconds == 1 { "second" } else { "seconds" }}" }
+}
+
+/// `just now`, `40 seconds ago`, `3 hours ago`, `12 days ago`. What is still to come counts as now.
+pub fn ago(ms: i64) -> str {
+    if ms < 2000 { return "just now" }
+    let seconds = (ms / 1000).to_u64()
+    if seconds < 172_800 { "${span(seconds)} ago" } else { "${seconds / 86_400} days ago" }
+}
+
+/// How long something took: `0.4 ms`, `840 ms`, `12.4 s`, `3 min 20 s`, `1 h 5 min`.
+pub fn took(us: u64) -> str {
+    let ms = us / 1000
+    if ms < 10 { "$ms.${us % 1000 / 100} ms" }
+    else if ms < 1000 { "$ms ms" }
+    else if ms < 60_000 { "${ms / 1000}.${ms % 1000 / 100} s" }
+    else if ms < 3_600_000 { "${ms / 60_000} min ${ms % 60_000 / 1000} s" }
+    else { "${ms / 3_600_000} h ${ms % 3_600_000 / 60_000} min" }
+}
+
+/// The window of a limit: `this month`.
+pub fn window(p: ix.core.Period) -> str {
+    match p { .Minute => "this minute", .Hour => "this hour", .Day => "today", .Week => "this week", .Month => "this month" }
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `Jan 1, 00:00 (UTC+5)` on the clock of this installation.
+pub fn day_and_time(at_ms: i64, offset_ms: i64) -> str { "${day(at_ms, offset_ms)}, ${time_of_day(at_ms, offset_ms)}" }
+
+/// `Jan 1`.
+pub fn day(at_ms: i64, offset_ms: i64) -> str {
+    let d = std.time.civil_from_days((within_reason(at_ms) + offset_ms).div_floor(DAY_MS))
+    "${MONTHS[d.month.to_u64() - 1]} ${d.day.to_u64()}"
+}
+
+/// `15:00 (UTC+5)`.
+pub fn time_of_day(at_ms: i64, offset_ms: i64) -> str { "${clock(at_ms, offset_ms)} (${zone(offset_ms)})" }
+
+/// `15:00`.
+pub fn clock(at_ms: i64, offset_ms: i64) -> str {
+    let minutes = (within_reason(at_ms) + offset_ms).rem_floor(DAY_MS) / 60_000
+    "${two(minutes / 60)}:${two(minutes % 60)}"
+}
+
+/// `15:00:07`.
+pub fn clock_to_second(at_ms: i64, offset_ms: i64) -> str { "${clock(at_ms, offset_ms)}:${two(within_reason(at_ms) / 1000 % 60)}" }
+
+/// `UTC`, `UTC+5`, `UTC-3:30`.
+pub fn zone(offset_ms: i64) -> str {
+    let minutes = offset_ms / 60_000
+    if minutes == 0 { return "UTC" }
+    let sign = if minutes < 0 { "-" } else { "+" }
+    let size = if minutes < 0 { 0 - minutes } else { minutes }
+    if size % 60 == 0 { "UTC$sign${size / 60}" } else { "UTC$sign${size / 60}:${two(size % 60)}" }
+}
+
+priv const DAY_MS: i64 = 86_400_000
+
+/// A moment from the database that no calendar holds must not end the process.
+priv fn within_reason(at_ms: i64) -> i64 { std.num.clamp(at_ms, 0, 253_402_300_799_000) }
+
+pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

@@ -1,0 +1,229 @@
+namespace ix.wire
+
+/// Where a request wants to go, on one line: `openrouter chat chat /v1/chat/completions`, `-` for the common
+/// address, or `404`.
+priv fn way(method: str, target: str) -> str {
+    let r = (try route(method, target)).ok() ?? return "404"
+    let model = if r.model is .Some(m) { " $m" } else { "" }
+    "${r.provider ?? "-"} ${r.family.word()} ${r.format} ${r.target}$model"
+}
+
+test "every path is served behind a provider and on the common address" {
+    let rows = [
+        ("POST", "/v1/messages", "messages messages /v1/messages"),
+        ("POST", "/v1/messages/count_tokens", "count_tokens messages /v1/messages/count_tokens"),
+        ("POST", "/v1/responses", "responses responses /v1/responses"),
+        ("POST", "/v1/responses/compact", "compact responses /v1/responses/compact"),
+        ("POST", "/v1/chat/completions", "chat chat /v1/chat/completions"),
+        ("POST", "/v1/embeddings", "embeddings embeddings /v1/embeddings"),
+        ("POST", "/v1/images/generations", "images images /v1/images/generations"),
+        ("POST", "/v1/images/edits", "image_edits images /v1/images/edits"),
+        ("POST", "/v1beta/openai/chat/completions", "chat chat /v1beta/openai/chat/completions"),
+        ("POST", "/v1beta/openai/embeddings", "embeddings embeddings /v1beta/openai/embeddings"),
+        ("POST", "/v1beta/openai/images/generations", "images images /v1beta/openai/images/generations"),
+        ("POST", "/v1/models/gemini-3.8-flash:generateContent", "gemini gemini /v1/models/gemini-3.8-flash:generateContent gemini-3.8-flash"),
+        ("POST", "/v1/models/gemini-3.8-flash:countTokens", "gemini_other gemini /v1/models/gemini-3.8-flash:countTokens gemini-3.8-flash"),
+        ("POST", "/v1beta/models/gemini-3.8-flash:generateContent", "gemini gemini /v1beta/models/gemini-3.8-flash:generateContent gemini-3.8-flash"),
+        ("POST", "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse", "gemini gemini /v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse gemini-3.8-flash"),
+        ("POST", "/v1beta/models/gemini-3.8-flash:countTokens", "gemini_other gemini /v1beta/models/gemini-3.8-flash:countTokens gemini-3.8-flash"),
+        ("POST", "/v1beta/models/gemini-embedding-001:embedContent", "gemini_other gemini /v1beta/models/gemini-embedding-001:embedContent gemini-embedding-001"),
+        ("GET", "/v1/models", "models  /v1/models"),
+        ("GET", "/v1/models/gpt-6.3", "models  /v1/models/gpt-6.3 gpt-6.3"),
+        ("GET", "/v1beta/models", "models gemini /v1beta/models"),
+        ("GET", "/v1beta/models/gemini-3.8-flash", "models gemini /v1beta/models/gemini-3.8-flash gemini-3.8-flash"),
+    ]
+    for r in rows {
+        assert way(r.0, r.1) == "- ${r.2}"
+        assert way(r.0, "/my-relay_2${r.1}") == "my-relay_2 ${r.2}"
+    }
+}
+
+test "a model in a path keeps its own signs" {
+    // The last colon divides.
+    assert way("POST", "/relay/v1beta/models/gemini-3.8-pro:free:generateContent") == "relay gemini gemini /v1beta/models/gemini-3.8-pro:free:generateContent gemini-3.8-pro:free"
+    assert way("POST", "/relay/v1beta/models/gemini-3.8-pro(high)%3AgenerateContent") == "relay gemini gemini /v1beta/models/gemini-3.8-pro(high)%3AgenerateContent gemini-3.8-pro(high)"
+    // OpenRouter's names have a slash. It arrives both ways and leaves as it came.
+    assert way("GET", "/openrouter/v1/models/anthropic/claude-opus-5.6") == "openrouter models  /v1/models/anthropic/claude-opus-5.6 anthropic/claude-opus-5.6"
+    assert way("GET", "/openrouter/v1/models/anthropic%2Fclaude-opus-5.6") == "openrouter models  /v1/models/anthropic%2Fclaude-opus-5.6 anthropic/claude-opus-5.6"
+    assert way("GET", "/openrouter/v1/models/deepseek%2fdeepseek-r1%3Afree") == "openrouter models  /v1/models/deepseek%2fdeepseek-r1%3Afree deepseek/deepseek-r1:free"
+    // On the common address the provider stands in the name, also in Gemini's paths.
+    assert way("POST", "/v1beta/models/gemini/gemini-3.8-pro:generateContent") == "- gemini gemini /v1beta/models/gemini/gemini-3.8-pro:generateContent gemini/gemini-3.8-pro"
+    assert way("GET", "/v1beta/models/gemini/gemini-3.8-pro") == "- models gemini /v1beta/models/gemini/gemini-3.8-pro gemini/gemini-3.8-pro"
+    assert way("POST", "/gemini/v1beta/models/a/b:generateContent") == "404" && way("POST", "/gemini/v1beta/models/a%2Fb:generateContent") == "404"
+}
+
+test "everything else is not served" {
+    let refused = [
+        // A control panel, other people's files and stored answers.
+        ("GET", "/relay/management.html"), ("GET", "/relay/v8/management/config"), ("POST", "/relay/backend-api/codex/responses"),
+        ("GET", "/openai/v1/files"), ("GET", "/v1/files"), ("GET", "/openai/v1/responses/resp_1"), ("DELETE", "/openai/v1/responses/resp_1"),
+        ("GET", "/openrouter/v1/key"), ("POST", "/openai/v1/fine_tuning/jobs"),
+        // Another method, another case, a slash too many.
+        ("GET", "/relay/v1/messages"), ("PUT", "/v1/messages"), ("HEAD", "/relay/v1/models"), ("POST", "/v1/models"),
+        ("POST", "/relay/V1/messages"), ("POST", "/V1/messages"), ("POST", "/relay/v1/messages/"), ("POST", "/relay//v1/messages"), ("POST", "//v1/messages"),
+        // Half an address.
+        ("GET", "/"), ("GET", ""), ("GET", "/relay"), ("GET", "/relay/"), ("GET", "relay/v1/models"), ("GET", "v1/models"), ("GET", "/v1"), ("GET", "/v1/"),
+        // Long jobs whose cost never passes here, and half a path.
+        ("POST", "/gemini/v1beta/models/veo-4:predictLongRunning"), ("POST", "/v1beta/models/gemini-3.8-flash:batchGenerateContent"),
+        ("POST", "/gemini/v1beta/models/gemini-3.8-flash"), ("POST", "/v1beta/models/:generateContent"), ("GET", "/gemini/v1beta/models/"),
+        // Tricks to reach another path.
+        ("GET", "/relay/v1/models/../../management.html"), ("GET", "/relay/v1/models/%2e%2e/%2E%2E/management.html"), ("GET", "/relay/v1/models/..%2F..%2Fmanagement.html"),
+        ("GET", "/v1/models/a%2F%2Fb"), ("GET", "/relay/v1/models/%2Fmanagement.html"), ("GET", "/relay/v1/models/a%2F"), ("GET", "/relay/v1/models//x"),
+        ("GET", "/relay/v1/models/%252e%252e"), ("GET", "/relay/v1/models/a%5C..%5Cb"), ("GET", "/relay/v1/models/a%00b"), ("GET", "/v1/models/a%0d%0ab"),
+        ("GET", "/relay/v1/models/a%zz"), ("GET", "/relay/v1/models/a%4"), ("GET", "/relay/v1%2Fmodels"), ("GET", "/relay%2Fv1/models"), ("GET", "/v1%2Fmodels"),
+        ("POST", "/v1beta/models/../../x:generateContent"), ("POST", "/v1beta/models/gemini//x:generateContent"),
+        // What cannot stand in a request line.
+        ("GET", "/relay/v1/models/a b"), ("GET", "/relay/v1/models?x=\u{1}"), ("GET", "/rélay/v1/models"),
+    ]
+    for r in refused { assert way(r.0, r.1) == "404" }
+    assert way("GET", "/relay/v1/models/${"a".repeat(MAX_NAME)}") != "404"
+    assert way("GET", "/relay/v1/models/${"a".repeat(MAX_NAME + 1)}") == "404"
+}
+
+test "the console and the documentation keep their addresses" {
+    for path in ["/", "/api/keys", "/docs", "/docs/index.html", "/connect", "/healthz", "/metrics", "/assets/app.js", "/auth/callback", "/scim/v2/Users",
+                 "/theme.js", "/mark.svg", "/favicon.ico", "/.well-known/security.txt", "/.env"] {
+        assert is_ours(path)
+    }
+    for path in ["", "/v1/messages", "/v1beta/models", "/openai/v1/responses", "/apis", "/doc", "/Docs", "//docs", "docs", "/openai/docs", "/doc%73",
+                 "/v1/models/gpt-6.1", "/openai/v1/models/gpt-6.1", "theme.js"] {
+        assert !is_ours(path)
+    }
+    for id in ["v1", "v1beta", "api", "docs", "scim"] { assert is_reserved(id) }
+    for id in ["openai", "v2", "my-docs", ""] { assert !is_reserved(id) }
+}
+
+test "a query loses its keys, what would hide the usage, and nothing else" {
+    let rows = [
+        ("?beta=true", "?beta=true"), ("?alt=sse&key=sk-ix-1", "?alt=sse"), ("?key=sk-ix-1&alt=sse", "?alt=sse"), ("?key=sk-ix-1", ""),
+        ("?a=1&auth_token=x&b=%2F..//&&c", "?a=1&b=%2F..//&&c"), ("?", "?"), ("?&", "?&"), ("?key", ""), ("?key=1&key=2&x", "?x"),
+        // An escape does not hide a key. Names that only look alike stay.
+        ("?%6bey=1&k%65y=2&z", "?z"), ("?keys=1&KEY=2&monkey=3&key%20=4", "?keys=1&KEY=2&monkey=3&key%20=4"),
+        // Google's other credentials, and all its ways to answer without the usage. Each comes with a `$` as well.
+        ("?access_token=1&oauth_token=2&$$key=3&%24key=4&$$userProject=p&quotaUser=alice", "?quotaUser=alice"),
+        ("?fields=candidates&alt=sse", "?alt=sse"), ("?$$fields=a&%24fields=b&%24f%69elds=c&z=1", "?z=1"), ("?callback=f&$$callback=f&prettyPrint=false", "?prettyPrint=false"),
+        ("?alt=proto", ""), ("?alt=sse&alt=media", "?alt=sse"), ("?$$alt=proto&$$alt=json", "?$$alt=json"), ("?alt=json&alt&alt=&alt=sse%20", "?alt=json"), ("?$$ct=text/plain&a", "?a"),
+        ("?fieldset=1&xfields=2&alternative=3&callbacks=4&$$prettyPrint=true&$$.xgafv=2&$$&$$$$fields=1", "?fieldset=1&xfields=2&alternative=3&callbacks=4&$$prettyPrint=true&$$.xgafv=2&$$&$$$$fields=1"),
+    ]
+    for r in rows {
+        let got = route("POST", "/gemini/v1beta/models/m:streamGenerateContent${r.0}")?
+        assert got.target == "/v1beta/models/m:streamGenerateContent${r.1}"
+        assert got.path == "/gemini/v1beta/models/m:streamGenerateContent"
+    }
+}
+
+/// What a refusal shows, with commas between.
+priv fn told(why: ix.refusal.Refusal) -> str {
+    match why {
+        .PathNotFound { path, served } => "$path: ${std.text.join(served, ", ")}"
+        _ => "another refusal"
+    }
+}
+
+priv fn hint(method: str, target: str) -> str {
+    let _ = route(method, target) catch { why => return told(why) }
+    "served"
+}
+
+test "a refused path says what the caller may have meant" {
+    let rows = [
+        // A base address without its version, with one too many, with the wrong one, with a slash at its end.
+        ("POST", "/messages", "/v1/messages"), ("POST", "/chat/completions", "/v1/chat/completions"), ("POST", "/relay/responses", "/relay/v1/responses"),
+        ("POST", "/v1/v1/messages", "/v1/messages"), ("POST", "/relay/v1/v1/messages", "/relay/v1/messages"),
+        ("POST", "/v2/messages", "/v1/messages"), ("POST", "/gemini/v2/models/gemini-3.8-pro:generateContent", "/gemini/v1/models/gemini-3.8-pro:generateContent"),
+        ("POST", "//v1/messages", "/v1/messages"), ("POST", "/relay//v1/messages", "/relay/v1/messages"), ("POST", "/v1/messages/", "/v1/messages"),
+        ("GET", "/anthropic/models", "/anthropic/v1/models"), ("GET", "/relay/v1/messages", "POST /relay/v1/messages"), ("POST", "/v1/models", "GET /v1/models"),
+    ]
+    for r in rows { assert hint(r.0, r.1) == "${r.1}: ${r.2}" }
+    // Nothing close: what the common address serves, the commonest first. A key in the query is never repeated.
+    let all = "/v1/messages, /v1/responses, /v1/chat/completions, /v1/embeddings, /v1/images/generations, /v1/images/edits, /v1/audio/transcriptions, /v1/audio/translations, /v1/audio/speech, /v1/rerank, /v1/messages/count_tokens, /v1/responses/compact"
+    assert hint("GET", "/openai/v1/files?key=sk-ix-secret") == "/openai/v1/files: $all"
+    assert hint("GET", "/wp-login.php") == "/wp-login.php: $all" && hint("GET", "") == ": $all"
+    // Nor is a trick given back as advice.
+    assert hint("GET", "/relay/v1/models/../x") == "/relay/v1/models/../x: $all"
+}
+
+test "a provider that is not there, and one that does not speak the format" {
+    let lost = route("POST", "/opnai/v1/chat/completions?beta=true")?
+    assert told(no_provider(lost)) == "/opnai/v1/chat/completions: /v1/chat/completions"
+    let groq = ix.core.Provider { id: "groq", port: 1, billing: .Billed, prices: "", formats: ["chat", "embeddings"] }
+    assert told(no_format(groq, .Messages)) == "/groq/v1/messages: /groq/v1/chat/completions, /groq/v1/embeddings"
+    assert told(no_format(groq, .Gemini)) == "/groq/v1beta/models/MODEL:generateContent: /groq/v1/chat/completions, /groq/v1/embeddings"
+    let google = ix.core.Provider { id: "gemini", port: 1, billing: .Billed, prices: "", formats: ["gemini"] }
+    assert told(no_format(google, .Responses)) == "/gemini/v1/responses: /gemini/v1beta/models/MODEL:generateContent"
+}
+
+priv fn spoken(method: str, target: str, agent: str) -> ix.core.Dialect { dialect_of(asked_by(method, target, "user-agent: $agent\r\n")) }
+
+priv const SDK: str = "Anthropic/JS 1.25.0"
+
+test "each client gets the envelope it understands" {
+    let rows: Vec<(str, str, ix.core.Dialect)> = [
+        ("/relay/v1/messages?beta=true", SDK, .Anthropic), ("/relay/v1/messages/count_tokens", SDK, .Anthropic),
+        ("/openai/v1/responses", SDK, .OpenAi), ("/openai/v1/chat/completions", SDK, .OpenAi), ("/openai/v1/embeddings", SDK, .OpenAi),
+        ("/openai/v1/images/generations", SDK, .OpenAi), ("/openai/v1/images/edits", SDK, .OpenAi), ("/relay/v1/models", SDK, .OpenAi),
+        ("/nothing/here", SDK, .OpenAi), ("/", "", .OpenAi), ("", "", .OpenAi),
+        ("/gemini/v1beta/models/gemini-3.8-flash:generateContent", SDK, .Gemini), ("/gemini/v1beta/openai/embeddings", SDK, .Gemini),
+        ("/v1/models/gemini-3.8-flash:generateContent", SDK, .Gemini), ("/gemini/v1/models/veo-4:predictLongRunning", SDK, .Gemini),
+        // A wrong base address: the reader is still the same program.
+        ("/relay/messages", SDK, .Anthropic), ("/v1/messages", SDK, .Anthropic), ("/relay/v1/v1/messages", SDK, .Anthropic),
+        ("/relay/v1/messagesx", SDK, .OpenAi), ("/openai/v1/responses?x=/messages", SDK, .OpenAi), ("/models/gemini-3.8-flash:generateContent", SDK, .Gemini),
+        // Codex under all its names.
+        ("/relay/v1/responses", "codex_cli_rs/0.165.0 (Mac OS 27.3.0; arm64)", .Codex), ("/relay/v1/models", "codex-tui/0.165.0", .Codex),
+        ("/relay/v1/responses", "Codex Desktop/0.165.0 (Mac OS 27.3.0; arm64)", .Codex), ("/relay/v1/responses", "codecov/1.0", .OpenAi),
+        // Claude Code hides the text of a 404, so it is known by name as well.
+        ("/v1/messages?beta=true", "claude-cli/2.1.357 (external, cli)", .ClaudeCode), ("/relay/messages", "claude-cli/2.1.357 (external, sdk-ts)", .ClaudeCode),
+        ("/v1/messages", "claude-client/1.0", .Anthropic),
+    ]
+    for r in rows { assert spoken("POST", r.0, r.1) == r.2 }
+    // A model's name may hold a colon, and then it is still OpenAI's list.
+    assert spoken("GET", "/openrouter/v1/models/deepseek-r1:free", SDK) == .OpenAi
+}
+
+test "no target can break the router" {
+    let pieces = [
+        "/", "/", "relay", "gemini", "openrouter", "v1", "v1beta", "messages", "models", "openai", "responses", "?", "&", "key=", "key", "%", "%2",
+        "%2F", "%2e", "..", ":", "generateContent", "a", "\u{ff}", "\\", " ", "=", "%6bey", "chat/completions", "images/edits",
+    ]
+    let beginnings = ["/relay/v1/models/", "/v1/models/", "/v1beta/models/", "/gemini/v1beta/models/", "/relay/v1/messages?"]
+    let kinds = [ix.core.Kind.Gemini, ix.core.Kind.OpenAi]
+    let served = 0u64
+    for seed in 0..12_000u64 {
+        let t = std.tape.fresh(seed)
+        // Mostly something that begins well and goes wrong later.
+        let raw = std.bytes.Bytes.new()
+        let begins_well = t.pick(4) != 0
+        if begins_well { raw.push_str(beginnings[t.pick(beginnings.len())]) }
+        for _ in 0..t.pick(if begins_well { 5 } else { 9 }) {
+            if t.pick(12) == 0 { raw.push_byte(t.pick(256).to_u8()) } else { raw.push_str(pieces[t.pick(pieces.len())]) }
+        }
+        let method = ["GET", "POST", "PUT", ""][t.pick(4)]
+        let ours = is_ours(raw)
+        let whole = asked_by(if method == "GET" { "GET" } else { "POST" }, std.text.from_utf8_lossy(raw), ["", "x-goog-api-key: k\r\n"][t.pick(2)])
+        let _ = dialect_of(whole)
+        let _ = candidates(whole)
+        let _ = (try route_of(method, whole)).ok()
+        let r = (try route(method, raw)).ok() ?? continue
+        served += 1
+        assert !ours || r.provider is .Some(_)
+        let (kind, prefix, named) = (kinds[t.pick(2)], ["", "/api", "/openai/v1"][t.pick(3)].clone(), t.bool())
+        let to = ix.core.Target {
+            provider: "x", account: "acc_1", kind, prefix, model: if named { .Some(std.text.from_utf8_lossy(raw)) } else { .None },
+        }
+        // Whatever passes is one clean line below the provider's own prefix, without a way out of it.
+        for line in [r.target.clone(), upstream_target(to, r)] {
+            assert is_visible(line)
+            let path = line.split("?")[0]
+            assert to.model is .Some(_) || (is_plain(path) && !path.contains("%2e") && !path.contains("%2E") && !path.contains("\\"))
+        }
+        assert r.target.starts_with("/v1") && upstream_target(to, r).starts_with("${to.prefix}/v1") || to.prefix == "/openai/v1"
+        if r.model is .Some(m) { assert m != "" && !m.contains("..") && !m.contains("//") && !m.contains("%") }
+        // No parameter is called `key` once its escapes are read.
+        let query = r.target.split_once("?") ?? continue
+        for piece in query.after.split("&") {
+            let plain = std.text.from_utf8_lossy(unescape(piece))
+            assert plain != "key" && !plain.starts_with("key=")
+        }
+    }
+    assert served > 500
+}

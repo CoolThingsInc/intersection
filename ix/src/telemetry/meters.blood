@@ -1,0 +1,179 @@
+/// The metrics. Dashboards and alerts are built on these names, so a name that has been released stays.
+namespace ix.telemetry
+
+pub struct Metric {
+    pub name: str
+    /// `counter`, `gauge` or `histogram`.
+    pub kind: str
+    /// Separated by commas.
+    pub labels: str = ""
+    pub about: str
+}
+
+/// Every metric there is. `GET /metrics`, `ix metrics` and the documentation go by this list.
+pub const METRICS: [Metric; 14] = [
+    .{ name: "ix_requests_total", kind: "counter", labels: "provider,status,reason", about: "Requests by how they ended" },
+    .{ name: "ix_overhead_seconds", kind: "histogram", about: "Time the gateway itself took before a request left for its provider" },
+    .{ name: "ix_first_byte_seconds", kind: "histogram", labels: "provider", about: "Time from sending a request to the first byte of the answer" },
+    .{ name: "ix_streams", kind: "gauge", about: "Requests running now" },
+    .{ name: "ix_cost_usd_total", kind: "counter", labels: "provider,billing", about: "Cost at list price, in dollars" },
+    .{ name: "ix_tokens_total", kind: "counter", labels: "provider,kind", about: "Tokens by kind. No token is counted under two kinds" },
+    .{ name: "ix_retries_total", kind: "counter", labels: "provider,why", about: "Attempts that failed and were followed by another one: the status of the answer, or no_connection" },
+    .{ name: "ix_account_resting", kind: "gauge", labels: "provider,account", about: "1 while an account is left alone because it did not work" },
+    .{ name: "ix_store_queue", kind: "gauge", about: "Records waiting for the disk" },
+    .{ name: "ix_store_commit_seconds", kind: "histogram", about: "Time one write to the disk took" },
+    .{ name: "ix_usage_missing_total", kind: "counter", about: "Answers whose usage the provider did not tell, or told in part" },
+    .{ name: "ix_price_missing_total", kind: "counter", about: "Answers that cost nobody knows how much, because their model has no price" },
+    .{ name: "ix_log_lines_lost_total", kind: "counter", about: "Log lines that nobody read in time" },
+    .{ name: "ix_exports_lost_total", kind: "counter", about: "Requests and audit lines that did not reach the OpenTelemetry collector" },
+]
+
+/// The list as JSON, one metric to a line.
+pub fn catalogue() -> str {
+    let rows: Vec<str> = []
+    for m in METRICS { rows.push(std.json.encode(Row { name: m.name.clone(), type_: m.kind.clone(), labels: m.label_names(), about: m.about.clone() })) }
+    "[\n  ${std.text.join(rows, ",\n  ")}\n]"
+}
+
+@derive(std.Json)
+priv struct Row {
+    name: str
+    @std.Json(rename: "type")
+    type_: str
+    labels: Vec<str>
+    about: str
+}
+
+fn Metric.label_names(m: Metric) -> Vec<str> { if m.labels.is_empty() { [] } else { m.labels.split(",") } }
+
+/// The numbers themselves. Every handle can be used from any thread and must be closed. Not marked `linear`,
+/// because threads could not share it then.
+struct Meters {
+    registry: metrics.Registry
+    requests: metrics.CounterVec
+    overhead: metrics.Histogram
+    first_byte: metrics.HistogramVec
+    streams: metrics.Gauge
+    cost: metrics.FloatCounterVec
+    tokens: metrics.CounterVec
+    retries: metrics.CounterVec
+    resting: metrics.GaugeVec
+    queue: metrics.Gauge
+    commit: metrics.Histogram
+    usage_missing: metrics.Counter
+    price_missing: metrics.Counter
+    log_lost: metrics.Counter
+    exports_lost: metrics.Counter
+}
+
+priv fn row(name: str) -> Metric fails { metrics.Error } {
+    for m in METRICS { if m.name == name { return m.clone() } }
+    fail metrics.Error.MetricNotFound
+}
+
+priv fn counter(r: metrics.Registry, name: str) -> metrics.Counter fails { metrics.Error } { r.counter(name, row(name)?.about)? }
+priv fn counters(r: metrics.Registry, name: str) -> metrics.CounterVec fails { metrics.Error } {
+    let m = row(name)?
+    r.counter_vec(name, m.about, m.label_names())?
+}
+priv fn gauge(r: metrics.Registry, name: str) -> metrics.Gauge fails { metrics.Error } { r.gauge(name, row(name)?.about)? }
+priv fn histogram(r: metrics.Registry, name: str, buckets: [f64]) -> metrics.Histogram fails { metrics.Error } {
+    r.histogram(name, row(name)?.about, buckets)?
+}
+
+fn Meters.new() -> Meters fails { metrics.Error } {
+    let registry = metrics.Registry.new()
+    errdefer registry.close()
+    let requests = counters(registry, "ix_requests_total")?
+    errdefer requests.close()
+    let overhead = histogram(registry, "ix_overhead_seconds", [0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0])?
+    errdefer overhead.close()
+    let m = row("ix_first_byte_seconds")?
+    let first_byte = registry.histogram_vec(m.name, m.about, m.label_names(), [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 20.0, 30.0, 60.0, 120.0, 300.0, 900.0])?
+    errdefer first_byte.close()
+    let streams = gauge(registry, "ix_streams")?
+    errdefer streams.close()
+    let c = row("ix_cost_usd_total")?
+    let cost = registry.float_counter_vec(c.name, c.about, c.label_names())?
+    errdefer cost.close()
+    let tokens = counters(registry, "ix_tokens_total")?
+    errdefer tokens.close()
+    let retries = counters(registry, "ix_retries_total")?
+    errdefer retries.close()
+    let a = row("ix_account_resting")?
+    let resting = registry.gauge_vec(a.name, a.about, a.label_names())?
+    errdefer resting.close()
+    let queue = gauge(registry, "ix_store_queue")?
+    errdefer queue.close()
+    let commit = histogram(registry, "ix_store_commit_seconds", [0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 10.0])?
+    errdefer commit.close()
+    let usage_missing = counter(registry, "ix_usage_missing_total")?
+    errdefer usage_missing.close()
+    let price_missing = counter(registry, "ix_price_missing_total")?
+    errdefer price_missing.close()
+    let log_lost = counter(registry, "ix_log_lines_lost_total")?
+    errdefer log_lost.close()
+    let exports_lost = counter(registry, "ix_exports_lost_total")?
+    Meters {
+        registry: move registry, requests: move requests, overhead: move overhead, first_byte: move first_byte, streams: move streams,
+        cost: move cost, tokens: move tokens, retries: move retries, resting: move resting, queue: move queue, commit: move commit,
+        usage_missing: move usage_missing, price_missing: move price_missing, log_lost: move log_lost, exports_lost: move exports_lost,
+    }
+}
+
+fn Meters.close(move m: Meters) {
+    let Meters {
+        registry, requests, overhead, first_byte, streams, cost, tokens, retries, resting, queue, commit, usage_missing,
+        price_missing, log_lost, exports_lost,
+    } = move m
+    requests.close(); overhead.close(); first_byte.close(); streams.close(); cost.close(); tokens.close(); retries.close()
+    resting.close(); queue.close(); commit.close(); usage_missing.close(); price_missing.close(); log_lost.close(); exports_lost.close()
+    registry.close()
+}
+
+/// Counts a request that has ended, refused ones included.
+fn Meters.count(m: Meters, s: ix.core.Started, f: ix.core.Finished) {
+    let provider = answered_by(s, f)
+    let reason = if f.reason is .Some(r) { r.code() } else { "" }
+    m.requests.inc([provider.clone(), f.state.word(), reason]) ?? ()
+    if f.marks.sent > 0 {
+        m.overhead.observe(seconds(f.marks.sent))
+        if f.marks.head > 0 { m.first_byte.observe([provider.clone()], seconds(f.marks.head.saturating_sub(f.marks.sent))) ?? () }
+    }
+    // An alias can lead from one provider to another.
+    for a in attempts_of(f) {
+        let why = if a.status == 0 { "no_connection" } else { "${a.status}" }
+        m.retries.inc([a.provider.clone() ?? s.provider.clone(), why]) ?? ()
+    }
+    let Some(b) = f.bill else { return }
+    if b.usage is .Partial | .Absent { m.usage_missing.inc() }
+    // A free provider and a refusal have a cost: zero.
+    match b.cost {
+        .Some(cost) => m.cost.add([provider.clone(), billed_by(s, f).word()], dollars(cost)) ?? (),
+        .None => m.price_missing.inc(),
+    }
+    let t = b.tokens
+    let kinds: [(str, i64); 8] = [
+        ("input", t.input), ("cache_read", t.cache_read), ("cache_write", t.cache_write_short.saturating_add(t.cache_write_long)),
+        ("output", t.output), ("image_input", t.image_input), ("image_output", t.image_output),
+        ("audio_input", t.audio_input), ("audio_output", t.audio_output),
+    ]
+    for (kind, n) in kinds { if n > 0 { m.tokens.add([provider.clone(), kind.clone()], n.to_u64()) ?? () } }
+}
+
+fn attempts_of(f: ix.core.Finished) -> Vec<Attempt> {
+    if f.attempts.is_empty() { return [] }
+    std.json.decode<Vec<Attempt>>(f.attempts) catch { std.json.Bad { .. } => [] }
+}
+
+/// One attempt before the last.
+@derive(std.Json, Eq, Show)
+struct Attempt {
+    provider: Option<str> = .None
+    account: str
+    /// 0: no connection.
+    status: u16 = 0
+    us: u64 = 0
+}
+
+priv fn seconds(us: u64) -> f64 { us.to_f64() / 1e6 }

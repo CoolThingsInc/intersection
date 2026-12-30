@@ -1,0 +1,161 @@
+namespace ix.store
+
+priv const NOW: i64 = 1_798_102_931_204
+
+priv fn alice() -> Author { Author { actor: "per_alice", ip: "10.0.0.7", now_ms: NOW } }
+
+@derive(sql.Row, Eq, Show)
+priv struct AuditRow { actor: str, ip: str, action: str, target_kind: str, target: str, changes: str }
+
+/// What the audit log says since line `after`.
+priv fn lines(after: i64) -> Vec<AuditRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT actor, ip, action, target_kind, target, changes FROM audit WHERE id > $after ORDER BY id".query_as<AuditRow>()?
+}
+
+priv fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM ${sql.frag(table)}".scalar<i64>()? }
+
+priv fn revision_now() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT value FROM meta WHERE name = 'revision'".scalar<i64>()? }
+
+priv fn add_person(name: str, role: ix.core.Role) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| create_person(mut tx, alice(), name: name.clone(), email: "${std.text.ascii_lower_str(name)}@example.com", role: role)?)?
+}
+
+priv fn add_key(name: str, owner: NewOwner) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    sql.tx_write(|mut tx: sql.Tx| create_key(mut tx, alice(), name: name.clone(), owner: owner.clone())?)?
+}
+
+test "a change leaves one line that says what was and what is, and tells every process" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), options()) } {
+            let _ = sql.migrate(migrations())?
+            let ada = add_person("Ada", .Owner)?
+            let id = add_key("Laptop", .Person { id: ada.clone() })?
+            let (seen, revision) = (count("audit")?, revision_now()?)
+
+            let money: Vec<ix.core.Limit> = [ix.core.Limit { unit: .Money, amount: 5 * ix.core.PICO_PER_USD, period: .Month }]
+            sql.tx_write(|mut tx: sql.Tx| change_key(
+                mut tx, alice(), id, .All,
+                KeyChange { name: .Some("Travel"), enabled: .Some(false), limits: .Some(money.clone()), expires_ms: .Set { value: NOW + 1000 } },
+            )?)?
+            assert lines(seen)? == [AuditRow {
+                actor: "per_alice", ip: "10.0.0.7", action: "change", target_kind: "key", target: id.clone(),
+                changes: "{\"name\":[\"Laptop\",\"Travel\"],\"enabled\":[true,false],\"expires_at\":[null,\"2026-12-24T09:02:12.204Z\"],\"limits\":[[],[{\"unit\":\"nusd\",\"amount\":5000000000,\"period\":\"month\",\"raised_to\":null}]]}",
+            }]
+            assert revision_now()? == revision + 1
+
+            // The same once more changes nothing, so nobody has to read the rules again.
+            sql.tx_write(|mut tx: sql.Tx| change_key(mut tx, alice(), id, .All, KeyChange { name: .Some("Travel"), limits: .Some(money.clone()) })?)?
+            assert lines(seen)?.len() == 1 && revision_now()? == revision + 1
+        }
+    }
+}
+
+test "names are compared as people read them, one owner at a time" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), options()) } {
+            let _ = sql.migrate(migrations())?
+            let (ada, bob) = (add_person("Ada", .Owner)?, add_person("Bob", .Member)?)
+            let first = add_key("Ноутбук", .Person { id: ada.clone() })?
+            let _ = add_key("Ноутбук", .Person { id: bob.clone() })?
+            let again = try { add_key("НОУТБУК", .Person { id: ada.clone() })? } catch { Refused.NameTaken { why } => why.clone(), _ => ? }
+            assert again == "There is already a key named Ноутбук."
+            let second = add_key("Server", .Person { id: ada.clone() })?
+            let renamed = try { rename(second, "ноутбук")?; "done" } catch { Refused.NameTaken { why } => why.clone(), _ => ? }
+            assert renamed == "There is already a key named Ноутбук."
+            // Its own name in another spelling is free, and so is the name of a deleted key.
+            rename(first, "ноутбук")?
+            sql.tx_write(|mut tx: sql.Tx| delete_key(mut tx, alice(), first, .All)?)?
+            rename(second, "Ноутбук")?
+        }
+    }
+}
+
+priv fn rename(key: str, name: str) needs { sql.Db } fails { sql.Error, Refused } {
+    sql.tx_write(|mut tx: sql.Tx| change_key(mut tx, alice(), key, .All, KeyChange { name: .Some(name.clone()) })?)?
+}
+
+test "a project's ID is a word that is never given twice" {
+    assert slug("Support Bot") == "support-bot" && slug("  R&D / 2026  ") == "r-d-2026" && slug("Поиск GPT") == "gpt" && slug("Поиск") == ""
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), options()) } {
+            let _ = sql.migrate(migrations())?
+            assert new_project("Search", .None)? == "search"
+            sql.tx_write(|mut tx: sql.Tx| delete_project(mut tx, alice(), "search")?)?
+            // The history of the first one still says `search`.
+            assert new_project("Search", .None)? == "search-2"
+            let given = try { new_project("Other", .Some("search"))? } catch { Refused.NameTaken { why } => why.clone(), _ => ? }
+            assert given == "The ID search already belongs to a project, maybe to a deleted one."
+            let named = try { new_project("SEARCH", .Some("free"))? } catch { Refused.NameTaken { why } => why.clone(), _ => ? }
+            assert named == "There is already a project named Search."
+            let empty = try { new_project("Поиск", .None)? } catch { Refused.Invalid { why } => why.clone(), _ => ? }
+            assert empty == "\"Поиск\" has no Latin letters or digits to make an ID from. Give the project an ID."
+            // One that begins with a limit has it from its first moment, and what it cannot have leaves no project behind.
+            let limit = ix.core.Limit { unit: .Money, amount: 100, period: .Month }
+            assert limited("Pilot", limit)? == "pilot" && load_directory(2_000)?.projects.get_view("pilot") is .Some(p) && p.limits == [limit.clone()]
+            // Its people too: with them it can have equal parts, and one who is not here leaves no project behind.
+            let ann = add_person("Ann", .Member)?
+            let closed = NewProject { name: "Closed", limits: [limit.clone(), ix.core.Limit { each: .Equal, amount: 0, ..limit.clone() }], members: .Some([ann.clone()]) }
+            assert sql.tx_write(|mut tx: sql.Tx| create_project(mut tx, alice(), closed)?)? == "closed" && load_directory(2_000)?.projects.get_view("closed") is .Some(p) && p.members == .Some([ann])
+            let lost = try { sql.tx_write(|mut tx: sql.Tx| create_project(mut tx, alice(), NewProject { name: "Lost", members: .Some(["per_nobody"]) })?)? } catch { Refused.NotFound { why } => why.clone(), _ => ? }
+            assert lost == "There is no person \"per_nobody\"." && !load_directory(2_000)?.projects.contains("lost")
+            assert limited("Shared", ix.core.Limit { each: .Equal, amount: 0, ..limit })? != "shared" && !load_directory(2_000)?.projects.contains("shared")
+        }
+    }
+}
+
+/// The ID, or why there is no project.
+priv fn limited(name: str, limit: ix.core.Limit) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    try { sql.tx_write(|mut tx: sql.Tx| create_project(mut tx, alice(), NewProject { name: name.clone(), limits: [limit.clone()] })?)? } catch { Refused.Invalid { why } => why.clone(), _ => ? }
+}
+
+priv fn new_project(name: str, id: Option<str>) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    sql.tx_write(|mut tx: sql.Tx| create_project(mut tx, alice(), name: name.clone(), id: id.clone())?)?
+}
+
+test "somebody always stays an owner, and only an owner decides about owners" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), options()) } {
+            let _ = sql.migrate(migrations())?
+            let ada = add_person("Ada", .Owner)?
+            let bob = add_person("Bob", .Member)?
+            let _ = sql"INSERT INTO session(sha256, id, person, origin, ip, program, created_ms, seen_ms, expires_ms) VALUES(x'01', 's1', $ada, '', '', '', 1, 1, 9), (x'02', 's2', $bob, '', '', '', 1, 1, 9)".exec()?
+            assert decide(ada, PersonChange { role: .Some(.Member) }, true)? == "Ada is the last owner. Make somebody else an owner first."
+            assert decide(ada, PersonChange { active: .Some(false) }, true)? == "Ada is the last owner. Make somebody else an owner first."
+            let not_owner = "Only an owner can decide who is an owner, and suspend one."
+            assert decide(bob, PersonChange { role: .Some(.Owner) }, false)? == not_owner
+            assert decide(bob, PersonChange { role: .Some(.Owner) }, true)? == "done"
+            assert decide(ada, PersonChange { active: .Some(false) }, false)? == not_owner
+            // An admin does look after the keys of owners.
+            assert decide(ada, PersonChange { blocked: .Some(true) }, false)? == "done"
+            assert decide(ada, PersonChange { active: .Some(false) }, true)? == "done"
+            // Suspended means out of the console at once.
+            assert sql"SELECT id FROM session".scalar<str>()? == "s2" && count("session")? == 1
+            assert decide(bob, PersonChange { active: .Some(false) }, true)? == "Bob is the last owner. Make somebody else an owner first."
+        }
+    }
+}
+
+priv fn decide(id: str, c: PersonChange, as_owner: bool) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    try { sql.tx_write(|mut tx: sql.Tx| change_person(mut tx, alice(), id, c, as_owner)?)?; "done" } catch {
+        Refused.Invalid { why } | Refused.NotAllowed { why } => why.clone(),
+        _ => ?,
+    }
+}
+
+/// A name put into a set has to find what comparing one by one would.
+test "folded names are the same exactly when people read them as the same" {
+    let letters: Vec<str> = ["", "a", "A", "ß", "ẞ", "ς", "Σ", "σ", "İ", "i", "I", "ı", "K", "k", "Ж", "ж", "é", "É", "e\u{301}", " ", "7", "Ǆ", "ǅ", "ǆ"]
+    verify.property(.{ name: "folded", seed: 11, trials: 4000 }) { mut t =>
+        let drawn: Vec<str> = [letters[t.uint_span(0, letters.len() - 1)].clone() for _ in 0..4]
+        let (a, b) = ("${drawn[0]}${drawn[1]}", "${drawn[2]}${drawn[3]}")
+        (folded(a) == folded(b)) == std.text.eq_fold(a, b)
+    }
+}

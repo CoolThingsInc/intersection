@@ -1,0 +1,195 @@
+/// What an owner decides for the whole installation. An admin may point it at a collector for telemetry, no more.
+namespace ix.manage
+
+@derive(Copy)
+pub enum Settle { Show, Change, TryCollector }
+
+priv const SETTINGS: [Rule; 3] = [
+    Rule { method: .Get, path: "/api/settings", call: .Settle(.Show), needs: .Some(.ManageTelemetry) },
+    Rule { method: .Patch, path: "/api/settings", call: .Settle(.Change), needs: .Some(.ManageTelemetry) },
+    Rule { method: .Post, path: "/api/settings/otlp/test", call: .Settle(.TryCollector), needs: .Some(.ManageTelemetry), work: .Slow },
+]
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Settings {
+    /// What the installation calls itself.
+    name: str
+    /// Where programs and people reach the gateway.
+    public_url: str
+    /// Where its days begin: `Europe/Berlin`.
+    time_zone: str
+    /// People may sign in with a password.
+    passwords: bool
+    /// How many people have one.
+    passwords_left: i64
+    /// Passwords cannot be switched off until an owner has signed in without one.
+    passwords_locked: bool
+    /// Members may make keys of their own.
+    own_keys: bool
+    /// What each member may spend in a month with all keys together, unless the person has a limit on money of their own.
+    /// Owners and admins have none. 0: there is no such limit.
+    member_limit_nusd: i64
+    /// What each member may use, with all keys together, unless the person has a rule of their own. Owners and admins have none.
+    /// `null`: everything.
+    member_access: Option<AccessRule>
+    /// How long requests are kept.
+    request_days: i64
+    /// How long recorded texts are kept.
+    text_days: i64
+    /// Ask for a new price list every day.
+    fresh_prices: bool
+    /// Where traces go. Empty: nowhere.
+    otlp_url: str
+    /// Headers go in and never come out.
+    otlp_headers_set: bool
+    /// Recorded texts go there too.
+    otlp_texts: bool
+    /// What went wrong the last time. `null`: nothing.
+    otlp_error: Option<str>
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct SettingsPatch {
+    name: std.FieldPatch<str> = .Unchanged
+    public_url: std.FieldPatch<str> = .Unchanged
+    time_zone: std.FieldPatch<str> = .Unchanged
+    passwords: std.FieldPatch<bool> = .Unchanged
+    own_keys: std.FieldPatch<bool> = .Unchanged
+    /// 0: there is no such limit.
+    member_limit_nusd: std.FieldPatch<i64> = .Unchanged
+    /// The whole rule. `null`: members may use everything.
+    member_access: std.FieldPatch<ix.core.Access> = .Unchanged
+    request_days: std.FieldPatch<i64> = .Unchanged
+    text_days: std.FieldPatch<i64> = .Unchanged
+    fresh_prices: std.FieldPatch<bool> = .Unchanged
+    /// Empty: nowhere.
+    otlp_url: std.FieldPatch<str> = .Unchanged
+    /// `name=value`, with a comma between two, as in `OTEL_EXPORTER_OTLP_HEADERS`. Empty: none.
+    otlp_headers: std.FieldPatch<str> = .Unchanged
+    otlp_texts: std.FieldPatch<bool> = .Unchanged
+}
+
+/// How a trial went, in a sentence for a person when it did not go well.
+@derive(std.Json, ix.openapi.Described)
+pub struct Tried {
+    pub ok: bool
+    pub message: Option<str>
+}
+
+pub fn settle(a: About, h: Here, actor: ix.access.Actor, what: Settle, req: http.Request) -> http.Response
+    needs { ix.desk.Reload, ix.egress.Egress, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Fs }
+    fails { sql.Error, ix.store.Refused, ix.vault.Sealed, NotInForce }
+{
+    match what {
+        .Show => (),
+        .Change => {
+            let p = read<SettingsPatch>(req.body_bytes())?
+            let by = ix.store.Author { actor: actor.label(), ip: ix.access.address_of(req), now_ms: h.now_ms }
+            ix.store.durable()?
+            // They are read where they are written, or this call would put back what somebody else has just changed.
+            sql.tx_write { mut tx => ix.store.put_settings(mut tx, by, settings_with(a, ix.settings.load_in(tx)?, actor, p.clone())?)? }?
+            put_in_force()?
+        },
+        .TryCollector => {
+            ix.telemetry.try_out(a.config, h.now_ms) catch {
+                ix.telemetry.Unsent { why } => return http.Response.json(200, Tried { ok: false, message: .Some(why) }),
+                _ => ?,
+            }
+            return http.Response.json(200, Tried { ok: true, message: .None })
+        },
+    }
+    http.Response.json(200, settings_view(here(a, h.now_ms)?)?)
+}
+
+priv fn settings_view(h: Here) -> Settings needs { sql.Db } fails { sql.Error } {
+    let p = ix.access.passwords()?
+    Settings {
+        name: h.name.clone(), public_url: h.public_url.clone(), time_zone: h.settings.time_zone.clone(), passwords: h.settings.passwords,
+        passwords_left: p.left, passwords_locked: p.locked, own_keys: h.settings.own_keys, member_limit_nusd: h.settings.member_limit_nusd,
+        member_access: access_rule(h.settings.member_access),
+        request_days: h.settings.request_days, text_days: h.settings.text_days, fresh_prices: h.settings.fresh_prices,
+        otlp_url: h.settings.otlp_url.clone(), otlp_headers_set: h.settings.otlp_headers != "", otlp_texts: h.settings.otlp_texts,
+        otlp_error: filled(h.settings.otlp_error),
+    }
+}
+
+/// `s` as it will be. What the numbers and addresses may be, `ix.store.put_settings` decides.
+priv fn settings_with(a: About, move s: ix.settings.Settings, actor: ix.access.Actor, move p: SettingsPatch) -> ix.settings.Settings
+    needs { ix.vault.Vault, std.sys.Fs } fails { ix.store.Refused, ix.vault.Sealed }
+{
+    let (url, headers) = (replaced(p.otlp_url, "otlp_url")?, replaced(p.otlp_headers, "otlp_headers")?)
+    // Whoever points the exporter somewhere else could read there what they may not read here.
+    if (url is .Some(_) || headers is .Some(_)) && !actor.may(.ReadText) { s.otlp_texts = false }
+    if url is .Some(text) {
+        let was = s.otlp_url.clone()
+        s.otlp_url = text.trim()
+        // They were entered for the old place. Whoever names another one must not get them sent there.
+        if !ix.store.is_same_origin(was, s.otlp_url) { s.otlp_headers = "" }
+    }
+    if headers is .Some(typed) { s.otlp_headers = sealed_headers(typed)? }
+    if s.otlp_headers != "" && s.otlp_url == "" { fail ix.store.Refused.Invalid { why: "Header fields belong to an address. Enter the address first." } }
+
+    if replaced(p.name, "name")? is .Some(text) {
+        owners_only(actor, "name")?
+        s.name = if text.trim() == "" { "" } else { name(text)? }
+    }
+    if replaced(p.public_url, "public_url")? is .Some(text) {
+        owners_only(actor, "public_url")?
+        s.public_url = text.trim()
+        while s.public_url.ends_with("/") { s.public_url = s.public_url[..s.public_url.len() - 1].clone() }
+    }
+    if replaced(p.time_zone, "time_zone")? is .Some(zone) {
+        owners_only(actor, "time_zone")?
+        let _ = ix.desk.Calendar.load(a.config.assets, zone) catch {
+            ix.desk.UnknownZone { .. } => fail ix.store.Refused.Invalid { why: "\"$zone\" is not a time zone. Write it like Europe/Berlin." }
+        }
+        s.time_zone = zone
+    }
+    if replaced(p.passwords, "passwords")? is .Some(on) {
+        owners_only(actor, "passwords")?
+        s.passwords = on
+    }
+    if replaced(p.own_keys, "own_keys")? is .Some(on) {
+        owners_only(actor, "own_keys")?
+        s.own_keys = on
+    }
+    if replaced(p.member_limit_nusd, "member_limit_nusd")? is .Some(n) {
+        owners_only(actor, "member_limit_nusd")?
+        if n > MOST { fail ix.store.Refused.Invalid { why: "member_limit_nusd is too large." } }
+        s.member_limit_nusd = n
+    }
+    if !(p.member_access is .Unchanged) {
+        owners_only(actor, "member_access")?
+        s.member_access = p.member_access.into_option() ?? .None
+    }
+    if replaced(p.request_days, "request_days")? is .Some(n) {
+        owners_only(actor, "request_days")?
+        s.request_days = n
+    }
+    if replaced(p.text_days, "text_days")? is .Some(n) {
+        owners_only(actor, "text_days")?
+        s.text_days = n
+    }
+    if replaced(p.fresh_prices, "fresh_prices")? is .Some(on) {
+        owners_only(actor, "fresh_prices")?
+        s.fresh_prices = on
+    }
+    if replaced(p.otlp_texts, "otlp_texts")? is .Some(on) {
+        owners_only(actor, "otlp_texts")?
+        s.otlp_texts = on
+    }
+    s
+}
+
+priv fn owners_only(actor: ix.access.Actor, field: str) fails { ix.store.Refused } {
+    if actor.may(.ManageSettings) { return }
+    fail ix.store.Refused.NotAllowed { why: "Only an owner can change $field. The role ${actor.role.word()} may change otlp_url and otlp_headers." }
+}
+
+/// As the table keeps them. Empty: there are none.
+priv fn sealed_headers(typed: str) -> str needs { ix.vault.Vault } fails { ix.store.Refused, ix.vault.Sealed } {
+    if typed.trim() == "" { return "" }
+    let _ = ix.telemetry.headers(typed) catch { ix.telemetry.BadHeaders { why } => fail ix.store.Refused.Invalid { why } }
+    std.enc.base64_str(ix.vault.Vault.seal(ix.telemetry.HEADERS, typed)?, .Standard)
+}

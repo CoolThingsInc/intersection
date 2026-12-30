@@ -1,0 +1,232 @@
+/// The settings of sign-in providers, for owners.
+namespace ix.access
+
+/// What the members of a group get.
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct RuleView {
+    /// As the sign-in provider names it.
+    group: str
+    /// One of `owner`, `admin`, `member` or `viewer`. `null`: the group gives no role.
+    role: Option<str> = .None
+    /// ID of a project that opens to them.
+    project: Option<str> = .None
+}
+
+/// A sign-in provider.
+@derive(std.Json, ix.openapi.Described)
+priv struct ProviderView {
+    id: str
+    name: str
+    issuer: str
+    client_id: str
+    secret_set: bool
+    /// Separated by spaces, `openid` among them. Empty: `openid profile email`, and the scope named like `groups_claim` if the provider offers one.
+    scopes: str
+    /// Where the provider lists the groups of a person.
+    groups_claim: str
+    /// Addresses that may sign in. An empty list: all.
+    domains: Vec<str>
+    /// One of `owner`, `admin`, `member` or `viewer`. For people without a group that has a rule. `null`: they cannot sign in.
+    default_role: Option<str>
+    /// Take its word for addresses that it has not confirmed.
+    trust_email: bool
+    enabled: bool
+    /// How many come from it.
+    people: i64
+    last_sign_in_at: Option<str>
+    /// `null`: nobody has tried it.
+    @std.Json(raw: true)
+    last_test: str
+    /// To be entered at the provider.
+    callback_url: str
+    rules: Vec<RuleView>
+}
+
+@derive(sql.Row)
+priv struct Coming { people: i64, last_ms: Option<i64>, last_test: str }
+
+/// In the order of their buttons.
+priv fn provider_views(home: str) -> Vec<ProviderView> needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx =>
+        let out: Vec<ProviderView> = []
+        for s in ix.store.sign_ins(tx)? {
+            let who = tx.query_opt<Coming>(sql"""
+                SELECT count(p.id) AS people, max(i.seen_ms) AS last_ms, (SELECT last_test FROM sign_in WHERE id = ${s.id}) AS last_test
+                FROM identity i JOIN person p ON p.id = i.person AND p.active = 1 AND p.deleted_ms IS NULL
+                WHERE i.issuer = ${issuer_key(s.issuer)}
+                """)? ?? Coming { people: 0, last_ms: .None, last_test: "" }
+            out.push(ProviderView {
+                id: s.id.clone(), name: s.name.clone(), issuer: s.issuer.clone(), client_id: s.client_id.clone(), secret_set: s.kept || s.source != "",
+                scopes: s.scopes.clone(), groups_claim: s.groups_claim.clone(), domains: std.json.decode<Vec<str>>(s.domains) ?? [],
+                default_role: filled(s.default_role), trust_email: s.trust_email, enabled: s.enabled, people: who.people,
+                last_sign_in_at: moment_opt(who.last_ms), last_test: json_or_null(who.last_test), callback_url: ix.access.oidc.callback_url(home, s.id),
+                rules: [RuleView { group: r.group.clone(), role: filled(r.role), project: filled(r.project) } for r in ix.store.group_rules(tx, s.id)?],
+            })
+        }
+        out
+    }?
+}
+
+priv fn filled(text: str) -> Option<str> { if text == "" { .None } else { .Some(text.clone()) } }
+
+/// What we have written down ourselves. A damaged database must not turn into a damaged answer.
+priv fn json_or_null(text: str) -> str { if (try std.json.Value.parse(text)).is_ok() { text.clone() } else { "null" } }
+
+priv fn one_provider(home: str, id: str) -> ProviderView needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    for p in provider_views(home)? { if p.id == id { return p.clone() } }
+    fail ix.store.Refused.NotFound { why: "There is no sign-in provider \"$id\"." }
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct ProviderInput {
+    name: str
+    /// Its address: `https://acme.okta.example`.
+    issuer: str
+    client_id: str
+    client_secret: str = ""
+    /// Separated by spaces, `openid` among them. Empty: `openid profile email`, and the scope named like `groups_claim` if the provider offers one.
+    scopes: str = ""
+    groups_claim: str = "groups"
+    domains: Vec<str> = []
+    /// One of `owner`, `admin`, `member` or `viewer`. For people without a group that has a rule. Missing: they cannot sign in.
+    default_role: Option<str> = .None
+    /// Take its word for addresses that it has not confirmed.
+    trust_email: bool = false
+    rules: Vec<RuleView> = []
+}
+
+/// A new provider is switched off: one that nobody has tried could lock people out, or let the wrong ones in.
+priv fn new_provider(home: str, by: ix.store.Author, req: http.Request) -> http.Response
+    needs { ix.desk.Reload, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Env, std.sys.Fs }
+    fails { sql.Error, ix.store.Refused, ix.vault.Sealed, ix.manage.NotInForce }
+{
+    let given = ix.manage.read<ProviderInput>(req.body_bytes())?
+    let name = ix.manage.name(given.name)?
+    // The console shows the callback address while the name is being typed, so the ID follows from the name.
+    let id = ix.store.slug(name)
+    if id == "" { fail ix.store.Refused.Invalid { why: "The name needs at least one Latin letter or digit. The address for the provider is made of it." } }
+    let s = ix.store.NewSignIn {
+        id: id.clone(), name, issuer: issuer(given.issuer)?, client_id: given.client_id.trim(), credential: credential(id, given.client_secret)?,
+        scopes: given.scopes.clone(), groups_claim: given.groups_claim.clone(), domains: given.domains.clone(),
+        default_role: if given.default_role is .Some(word) { .Some(ix.manage.role_of(word)?) } else { .None },
+        trust_email: given.trust_email, enabled: false, rules: rules_from(given.rules),
+    }
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| ix.store.create_sign_in(mut tx, by, s)?)?
+    ix.manage.put_in_force()?
+    http.Response.json(201, one_provider(home, id)?)
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct ProviderPatch {
+    name: Option<str> = .None
+    issuer: Option<str> = .None
+    client_id: Option<str> = .None
+    client_secret: Option<str> = .None
+    /// Separated by spaces, `openid` among them. Empty: `openid profile email`, and the scope named like `groups_claim` if the provider offers one.
+    scopes: Option<str> = .None
+    groups_claim: Option<str> = .None
+    domains: Option<Vec<str>> = .None
+    /// One of `owner`, `admin`, `member` or `viewer`. For people without a group that has a rule. `null`: they cannot sign in.
+    default_role: std.FieldPatch<str> = .Unchanged
+    trust_email: Option<bool> = .None
+    enabled: Option<bool> = .None
+    /// The whole list.
+    rules: Option<Vec<RuleView>> = .None
+}
+
+/// Changed rules count at once, for everybody who has come before.
+priv fn change_provider(home: str, by: ix.store.Author, id: str, req: http.Request) -> http.Response
+    needs { ix.desk.Reload, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { sql.Error, ix.store.Refused, ix.vault.Sealed, ix.manage.NotInForce }
+{
+    let given = ix.manage.read<ProviderPatch>(req.body_bytes())?
+    let was = one_provider(home, id)?
+    if (given.enabled ?? false) && !was.enabled && !passed(was.last_test) {
+        fail ix.store.Refused.InUse { why: "Test ${was.name} first. It can be switched on after a test sign-in has worked." }
+    }
+    let role: std.FieldPatch<ix.core.Role> = match given.default_role {
+        .Unchanged => .Unchanged,
+        .Clear => .Clear,
+        .Set { value } => .Set { value: ix.manage.role_of(value)? },
+    }
+    let to: Option<str> = if given.issuer is .Some(text) { .Some(issuer(text)?) } else { .None }
+    // A stored secret is never shown again, and whoever changes the issuer says where it is sent.
+    let moved = to is .Some(at) && !ix.store.is_same_origin(at, was.issuer)
+    let c = ix.store.SignInChange {
+        name: if given.name is .Some(text) { .Some(ix.manage.name(text)?) } else { .None },
+        issuer: to,
+        client_id: if given.client_id is .Some(text) { .Some(text.trim()) } else { .None },
+        credential: if given.client_secret is .Some(text) { .Some(credential(id, text)?) } else if moved { .Some(.Nothing) } else { .None },
+        scopes: given.scopes.clone(), groups_claim: given.groups_claim.clone(), domains: given.domains.clone(), default_role: role,
+        trust_email: given.trust_email, enabled: given.enabled,
+        rules: if given.rules is .Some(list) { .Some(rules_from(list)) } else { .None },
+    }
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| ix.store.change_sign_in(mut tx, by, id, c)?)?
+    settle_everybody(by.now_ms)?
+    ix.manage.put_in_force()?
+    http.Response.json(200, one_provider(home, id)?)
+}
+
+@derive(std.Json, Copy)
+priv struct Passed { ok: bool }
+
+priv fn passed(last_test: str) -> bool { if (try std.json.decode<Passed>(last_test)).ok() is .Some(t) { t.ok } else { false } }
+
+priv fn rules_from(rows: Vec<RuleView>) -> Vec<ix.store.GroupRule> {
+    [ix.store.GroupRule { group: r.group.clone(), role: r.role.clone() ?? "", project: r.project.clone() ?? "" } for r in rows]
+}
+
+/// A secret as it was typed: itself, or the place where it is kept, `env:NAME` or `file:/PATH`.
+priv fn credential(id: str, typed: str) -> ix.store.Credential
+    needs { ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { ix.store.Refused, ix.vault.Sealed }
+{
+    let text = typed.trim()
+    if text == "" { return .Nothing }
+    if text.starts_with("env:") || text.starts_with("file:") {
+        let secret = ix.vault.read_source(text) catch { ix.vault.Sealed { why } => fail ix.store.Refused.Invalid { why } }
+        return .Outside { source: text, tail: ix.store.tail_of(secret) }
+    }
+    .Sealed { secret: ix.vault.Vault.seal(ix.access.oidc.purpose(id), text)?, tail: ix.store.tail_of(text) }
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Address {
+    /// Where to send the browser.
+    url: str
+}
+
+/// Sends an owner through the whole sign-in, to see what comes back.
+priv fn try_provider(c: ix.core.Config, s: Seat, id: str, req: http.Request, now_ms: i64) -> http.Response
+    needs { ix.vault.Vault, ix.egress.Egress, sql.Db, sql.sqlite.Sqlite, std.sys.Random }
+    fails { sql.Error, std.os.Errno, ix.store.Refused, ix.access.oidc.Barred }
+{
+    let p = ix.access.oidc.provider(id)? ?? fail ix.store.Refused.NotFound { why: "There is no sign-in provider \"$id\"." }
+    set_out(c, p, req, now_ms, tester: s.person.clone())?
+}
+
+/// Sends somebody to a provider to connect it to their own account.
+priv fn connect_provider(c: ix.core.Config, s: Seat, id: str, req: http.Request, now_ms: i64) -> http.Response
+    needs { ix.vault.Vault, ix.egress.Egress, sql.Db, sql.sqlite.Sqlite, std.sys.Random }
+    fails { sql.Error, std.os.Errno, ix.store.Refused, ix.access.oidc.Barred }
+{
+    let p = ix.access.oidc.provider(id)?
+    if p is .Some(open) && open.enabled { return set_out(c, open, req, now_ms, linker: s.person.clone())? }
+    fail ix.store.Refused.NotFound { why: "There is no sign-in provider \"$id\"." }
+}
+
+/// Begins a trip for somebody in the console. They come back to the installation's own address, so they have to be there.
+priv fn set_out(c: ix.core.Config, p: ix.access.oidc.Provider, req: http.Request, now_ms: i64, aim: ix.access.oidc.Aim) -> http.Response
+    needs { ix.vault.Vault, ix.egress.Egress, sql.Db, sql.sqlite.Sqlite, std.sys.Random }
+    fails { sql.Error, std.os.Errno, ix.store.Refused, ix.access.oidc.Barred }
+{
+    let at = home(c)?
+    let d = door(req, at)
+    if d.origin != origin_of(at) { fail ix.store.Refused.Invalid { why: "${p.name} sends people back to $at. Open the console there first." } }
+    let (url, cookie) = ix.access.oidc.begin(p, at, d.secure, now_ms, aim)?
+    http.Response.json(200, Address { url }).with_added_header("set-cookie", cookie)
+}

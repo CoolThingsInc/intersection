@@ -1,0 +1,108 @@
+namespace ix.manage
+
+priv const BODIES: [str; 7] = [
+    "{\"name\":\"X\",\"owner\":{\"kind\":\"project\",\"id\":\"support\"},\"limits\":[{\"unit\":\"nusd\",\"amount\":5,\"period\":\"day\",\"raised_to\":9}],\"expires_at\":\"2027-01-23T09:00:00Z\"}",
+    "{\"name\":\"Y\",\"enabled\":false,\"models\":[\"openai/*\"],\"expires_at\":null,\"recording_until\":\"2026-12-24T09:17:00Z\"}",
+    "{\"role\":\"member\",\"active\":true,\"blocked\":true,\"limits\":[]}",
+    "{\"name\":\"Z\",\"id\":\"z\"}",
+    "{\"name\":\"Z\",\"blocked\":false,\"members\":[\"per_bob\"]}",
+    "{\"name\":\"Machine\"}",
+    "{\"setup\":{\"name\":\"acme-2\",\"programs\":{\"codex\":{\"on\":false,\"how\":\"asked\",\"model\":null},\"omp\":{\"how\":\"own\",\"fast\":null}}}}",
+]
+
+/// Whom a rule is about and which body it takes, so that most trials begin with something that would succeed.
+priv fn fitting(path: str) -> (str, u64) {
+    if path.contains("/people") { return ("per_bob", 2) }
+    if path == "/api/projects" { return ("", 3) }
+    if path.contains("/projects") { return ("support", 4) }
+    if path == "/api/keys" { return ("", 0) }
+    if path.ends_with("/devices") { return ("key_bot", 5) }
+    if path.contains("/connect") { return ("key_bot", 6) }
+    if path.contains("/keys") { return ("key_bot", 1) }
+    ("ixr_1", 0)
+}
+
+priv const VALUES: [str; 16] = [
+    "2026-12-01", "2026-12-24", "key", "model", "30d", "failed", "ok", "support", "key_bot", "a", "5", "MTI", "9999-99-99", "%%%",
+    "99999999999999999999", "%00&==",
+]
+
+/// Real bodies and queries, damaged: bytes changed, cut out, doubled. Whatever arrives gets an answer, and the
+/// process lives: one trap would end every running stream.
+test "no body, path or query can break the server" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Door(), ix.desk.Reload.Nothing,
+            ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            insert(Entry { id: "ixr_1", details: .Some("{\"limit\":[1,"), cost: .None })?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let answered: Map<u16, u64> = Map.new()
+                let trial: u64 = 0
+                let slowest: u64 = 0
+                let which: str = ""
+                verify.property(.{ name: "garbage", seed: 7, trials: 200 }) { mut t =>
+                    trial += 1
+                    // What earlier trials deleted is there again, or soon nothing could succeed. Not every time: each
+                    // of these waits for the disk.
+                    if trial % 25 == 0 {
+                        let _ = (try sql"UPDATE key SET deleted_ms = NULL".exec()).ok()
+                        let _ = (try sql"INSERT OR REPLACE INTO connect(id, key, sha256, created_ms, expires_ms) VALUES('con_1', 'key_bot', x'01', 1, ${std.i64.MAX})".exec()).ok()
+                    }
+                    let rule = RULES[t.uint_span(0, RULES.len() - 1)]
+                    let names = ["key_bot", "support", "per_bob", "ixr_1", "%00", "..%2f", "%c3%28", "a%20b"]
+                    let (fits, usual) = fitting(rule.path)
+                    let strange = t.uint_span(0, 3) == 0
+                    let target = rule.path.replace("{id}", if strange { names[t.uint_span(0, names.len() - 1)] } else { fits }).replace("{device}", "dev_1").replace("{connect}", "con_1").replace("{side}", "answer")
+                    // Its own parameters, half of them with a value that is right, and now and then one that nobody knows.
+                    let query: str = if t.uint_span(0, 9) == 0 { "?&&==&strange=1" } else { "?" }
+                    for name in rule.query.split(" ") {
+                        if name == "" || t.uint_span(0, 2) > 0 { continue }
+                        let fit = match name { "from" => 0, "to" => 1, "group" => t.uint_span(2, 3), "period" => 4, "status" => 5, "state" => 6, "limit" => 10, _ => t.uint_span(7, 9) }
+                        query = "$query$name=${VALUES[if t.uint_span(0, 1) == 0 { fit } else { t.uint_span(0, VALUES.len() - 1) }]}&"
+                    }
+                    let raw = std.bytes.of_str(BODIES[if strange { t.uint_span(0, BODIES.len() - 1) } else { usual }])
+                    for _ in 0..t.uint_span(0, 3) {
+                        if raw.is_empty() { break }
+                        let at = t.uint_span(0, raw.len() - 1)
+                        match t.uint_span(0, 3) {
+                            0 => raw[at] = t.uint_span(0, 255).to_u8(),
+                            1 => raw.truncate(at),
+                            2 => { let _ = (try raw.remove(at)).ok() },
+                            _ => { let _ = (try raw.insert(at, raw[at])).ok() },
+                        }
+                    }
+                    let from = real_ms()
+                    let r = s.call(http.TestReq.new(rule.method, "$target$query").bearer("alice")
+                        .header("content-type", "application/json").body_bytes(raw))
+                    let took = real_ms() - from
+                    if took > slowest {
+                        slowest = took
+                        which = target.clone()
+                    }
+                    let _ = answered.update_or_insert(r.status, || 0u64, |mut n| n += 1)
+                    let known = match r.status { 200 | 201 | 204 | 400 | 403 | 404 | 409 | 410 => true, _ => false }
+                    let said = (try r.body_text()).ok() ?? ""
+                    // The HTTP library itself answers a path that is not one.
+                    known && (r.status < 400 || said.starts_with("{\"error\":{\"code\":\"") || said == "Bad Request\n")
+                }
+                // The generator has to reach both what is taken and what is refused.
+                std.sys.Stdio.eprintln("200: ${answered.get_cloned(200) ?? 0}, 201: ${answered.get_cloned(201) ?? 0}, 204: ${answered.get_cloned(204) ?? 0}, 400: ${answered.get_cloned(400) ?? 0}, 404: ${answered.get_cloned(404) ?? 0}")
+                std.sys.Stdio.eprintln("slowest: $slowest ms, $which")
+                assert (answered.get_cloned(200) ?? 0) > 20 && (answered.get_cloned(400) ?? 0) > 20 && (answered.get_cloned(204) ?? 0) + (answered.get_cloned(201) ?? 0) > 2
+                // Nothing here may wait for bytes that never come.
+                assert slowest < 5_000
+                assert sql"PRAGMA integrity_check".scalar<str>()? == "ok"
+            }
+        }
+    }
+}
+
+priv fn real_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }

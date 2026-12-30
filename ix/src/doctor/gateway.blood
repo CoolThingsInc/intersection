@@ -1,0 +1,148 @@
+namespace ix.doctor
+
+/// A probe stream as it arrived: `/healthz/stream` of `ix.gate`.
+@derive(Eq, Show)
+pub enum Heard {
+    /// `gateway`: the number of the process that sent it. `flows`: its events came as they were sent, and not all
+    /// together when the last one was there.
+    Events { gateway: str, events: u64, took_ms: u64, flows: bool }
+    /// Somebody else answered. `server`: what it calls itself.
+    Other { status: u16, server: str }
+    Silence { why: str }
+}
+
+/// What the gate sends, and how fast.
+priv const EVENTS: u64 = 5
+priv const GAP_MS: u64 = 200
+/// Who passes events on as they come is never silent for longer. Who collects them is, until the last one.
+priv const HURRY_MS: u64 = 600
+priv const PATIENCE_MS: u64 = 5_000
+
+/// Asks for a probe stream and finds out whether it flows.
+pub fn listen(address: str) -> Heard needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    provide { http.DnsLookup } {
+        // Twice, because a busy computer is silent now and then too.
+        for silence_ms in [HURRY_MS, HURRY_MS, PATIENCE_MS] {
+            match (try probe(address, silence_ms)) {
+                .Ok(heard) => return heard,
+                .Err(e) => {
+                    let slow = e is .Request { kind: .Timeout { phase: .Header | .Idle | .Total }, .. }
+                    if !slow || silence_ms == PATIENCE_MS { return .Silence { why: ix.egress.explain(e).1 } }
+                },
+            }
+        }
+        .Silence { why: "" }
+    }
+}
+
+priv fn probe(address: str, silence_ms: u64) -> Heard
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { http.ClientError }
+{
+    let begin = std.sys.Clock.now()
+    let r = http.exchange(http.ClientRequest.get("$address/healthz/stream").with_timeout(http.ClientTimeout {
+        connect_ms: PATIENCE_MS, headers_ms: silence_ms, idle_ms: silence_ms, total_ms: 3 * PATIENCE_MS,
+    }))?
+    let text = std.text.from_utf8_lossy(r.body)
+    let events = std.text.count(text, "event: probe\n")
+    if r.status != 200 || events == 0 { return .Other { status: r.status, server: r.headers.get("server") ?? "" } }
+    .Events { gateway: between(text, "\"gateway\":\"", "\""), events, took_ms: (std.sys.Clock.now() - begin) / 1_000_000, flows: silence_ms == HURRY_MS }
+}
+
+priv fn between(text: str, before: str, after: str) -> str {
+    let from = ((try std.text.find(text, before)).ok() ?? return "") + before.len()
+    let rest: str = text[from..].clone()
+    let to = (try std.text.find(rest, after)).ok() ?? rest.len()
+    rest[..to].clone()
+}
+
+/// The port on this computer, and the processes that have signed the database lately.
+pub fn judge_port(port: u16, here: Heard, instances: Vec<ix.store.InstanceRow>, now_ms: i64) -> Finding {
+    let alive = [i.clone() for i in instances if now_ms - i.seen_ms < ix.store.SILENT_MS]
+    match here {
+        .Events { .. } => {
+            if alive.is_empty() {
+                return broken("gateway", "A gateway answers on port $port, but it does not work with this database.",
+                    "IX_DATA here and IX_DATA of that gateway must name the same folder.")
+            }
+            let newest = alive.find({ i => !i.draining }) ?? alive[0].clone()
+            fine("gateway", "version ${newest.version} answers on port $port, running for ${ix.words.span((std.num.max(now_ms - newest.started_ms, 0) / 1000).to_u64())}")
+        },
+        .Other { status, server } => {
+            let who = if server == "" { "something" } else { server.clone() }
+            if alive.is_empty() {
+                broken("gateway", "Port $port belongs to another program: $who answers $status there.", "Stop that program, or give the gateway another port with IX_LISTEN.")
+            } else {
+                unknown("gateway", "it works on this database, and on port $port $who answers $status", "If it has just been upgraded, look again in a minute.")
+            }
+        },
+        .Silence { why } => {
+            if alive.get_view(0) is .Some(i) {
+                return broken("gateway", "Nobody answers on port $port ($why), and a gateway worked on this database ${ix.words.ago(now_ms - i.seen_ms)}. Either it has just stopped, or it has another port.",
+                    "Its log says which: docker logs intersection, or journalctl -u intersection. If it runs, IX_LISTEN here must be its port.")
+            }
+            let last = instances.get_view(0)
+            let since = if last is .Some(i) { " The last one was here ${ix.words.ago(now_ms - i.seen_ms)}." } else { "" }
+            broken("gateway", "No gateway is running: nobody answers on port $port ($why).$since", "Start it. Why it stopped is in its log: docker logs intersection, or journalctl -u intersection.")
+        },
+    }
+}
+
+/// How long an old version may go on with its last answers before somebody should know.
+priv const STUCK_MS: i64 = 2 * HOUR_MS
+
+/// Old versions that were asked to end and still have answers to finish.
+pub fn judge_leavers(instances: Vec<ix.store.InstanceRow>, running: Map<str, i64>, now_ms: i64) -> Option<Finding> {
+    for i in instances {
+        if !i.draining || now_ms - i.seen_ms >= ix.store.SILENT_MS { continue }
+        let left = running.get_cloned(i.id) ?? 0
+        let newer = instances.any({ x => !x.draining && x.started_ms > i.started_ms })
+        if !newer { continue }
+        let since = instances.fold(i.started_ms, { at, x => if !x.draining && x.started_ms > at { x.started_ms } else { at } })
+        if now_ms - since < STUCK_MS { continue }
+        return .Some(soon("old version", "Version ${i.version} was replaced ${ix.words.ago(now_ms - since)} and still has $left ${if left == 1 { "answer" } else { "answers" }} to finish.",
+            "ix tail shows them. If nobody waits for them, stop them in the console, and it ends by itself."))
+    }
+    .None
+}
+
+/// How long the doctor speaks of a disk that was too slow.
+priv const SLOW_DISK_MS: i64 = 24 * HOUR_MS
+
+/// Whether requests had to wait for the disk.
+pub fn judge_journal(instances: Vec<ix.store.InstanceRow>, now_ms: i64) -> Option<Finding> {
+    let last = instances.fold(0i64, { at, i => std.num.max(at, i.behind_ms) })
+    if last == 0 || now_ms - last >= SLOW_DISK_MS { return .None }
+    .Some(soon("journal", "The disk is slower than the journal: requests had to wait for it or were refused, last ${ix.words.ago(now_ms - last)}.",
+        "Give the data a faster disk, or send fewer requests at once. ix_store_queue in the metrics shows how many records wait."))
+}
+
+/// Whether the address that people use leads here, and whether answers come through it as they are made.
+pub fn judge_address(address: str, here: Heard, there: Heard) -> Vec<Finding> {
+    let correct = "The address is set in the console, under Settings, or with IX_PUBLIC_URL. It must lead to this gateway."
+    let mine = if here is .Events { gateway, .. } { gateway.clone() } else { "" }
+    match there {
+        .Silence { why } => [broken("address", "$address does not answer from here: $why.",
+            "$correct If it works from outside and only this computer cannot reach it, that is no harm to others.")],
+        // A proxy that lets in a VPN alone refuses this very computer, and nothing is wrong with that.
+        .Other { status: 401 | 403 | 407, .. } => [unknown("address", "$address does not let this computer in: something in front of the gateway asks where it comes from or who it is.",
+            "If the console opens there for people and programs, nothing has to be done.")],
+        .Other { status, server } => [broken("address", "$address leads to something else: ${if server == "" { "it" } else { server }} answers $status.", correct)],
+        .Events { gateway, events, took_ms, flows } => {
+            if mine != "" && gateway != mine { return [broken("address", "$address leads to another gateway than the one on this computer.", correct)] }
+            let out = [fine("address", "$address leads here")]
+            out.push(judge_stream(address, events, took_ms, flows))
+            out
+        },
+    }
+}
+
+pub fn judge_stream(address: str, events: u64, took_ms: u64, flows: bool) -> Finding {
+    if events < EVENTS {
+        return broken("streaming", "Only $events of $EVENTS events of a test stream came through $address.", "Something in front of the gateway cuts answers off. Look at the time limits of that proxy.")
+    }
+    if !flows {
+        return broken("streaming", "Answers do not flow through $address: $EVENTS events that were sent $GAP_MS ms apart came all at once, after $took_ms ms.",
+            "A proxy in front of the gateway collects answers. Turn that off there: in nginx it is proxy_buffering off; for others see $address/docs/proxy.")
+    }
+    fine("streaming", "$EVENTS events of a test stream came through one by one, in $took_ms ms")
+}

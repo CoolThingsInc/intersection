@@ -1,0 +1,92 @@
+/// How a browser reached us: through which address, with TLS or without. The gate tells it in header fields that no
+/// client can send itself.
+namespace ix.access
+
+/// The address in the browser's bar, without a path: `https://gw.example.com`.
+@derive(Eq, Show)
+pub struct Door {
+    pub origin: str
+    /// Our cookies carry the names here that the browser itself guards.
+    pub secure: bool
+}
+
+/// `public_url`: the installation's own address. Its scheme is believed before a proxy's word: a proxy that forgets to
+/// say `https`, or that nobody has told us to believe, must not cost the cookies their protection.
+pub fn door(req: http.Request, public_url: str) -> Door {
+    let tls = (req.header("x-forwarded-proto") ?? "").eq_ignore_ascii_case("https")
+    let secure = tls || public_url.starts_with("https://")
+    let host = without_usual_port(std.text.ascii_lower_str(req.header("x-forwarded-host") ?? ""), tls)
+    if host == "" || host == host_of(public_url) { return Door { origin: origin_of(public_url), secure } }
+    Door { origin: "${if tls { "https" } else { "http" }}://$host", secure }
+}
+
+/// What a cookie of ours holds, whichever of its two names it has. A neighbouring subdomain can plant the plain one, so
+/// that counts only where we would set it ourselves.
+pub fn own_cookie(req: http.Request, c: ix.core.Config, guarded: str, plain: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let header = req.header("cookie") ?? return .None
+    if http.Cookie.get(header, guarded) is .Some(value) { return .Some(value) }
+    let value = http.Cookie.get(header, plain) ?? return .None
+    if door(req, home(c)?).secure { .None } else { .Some(value) }
+}
+
+/// `gw.example.com:8443` of `https://gw.example.com:8443/path`, in lower case. Empty when there is none.
+pub fn host_of(url: str) -> str {
+    let from = (url.find("://") ?? return "") + 3
+    let end = url.find_from("/", from) ?? url.len()
+    let host: str = url[from..end].clone()
+    without_usual_port(std.text.ascii_lower_str(host), url.starts_with("https://"))
+}
+
+/// `https://gw.example.com` of any address there: what browsers send in `Origin`.
+pub fn origin_of(url: str) -> str { "${if url.starts_with("https://") { "https" } else { "http" }}://${host_of(url)}" }
+
+/// Browsers leave the usual port out, some proxies write it.
+priv fn without_usual_port(host: str, secure: bool) -> str {
+    let usual = if secure { ":443" } else { ":80" }
+    if host.ends_with(usual) { host[..host.len() - usual.len()].clone() } else { host.clone() }
+}
+
+/// Whether a changing call was made by a page of ours. Other sites can make a browser send such a call with the
+/// cookie, but `Origin` then names them, and JSON they cannot send at all without asking first.
+pub fn is_from_us(req: http.Request, public_url: str) -> bool {
+    let .Some(origin) = req.header("origin") else { return false }
+    if !origin.eq_ignore_ascii_case(door(req, public_url).origin) { return false }
+    req.body_bytes().is_empty() || is_json(req.header("content-type") ?? "")
+}
+
+/// `application/json`, whatever parameters follow.
+pub fn is_json(content_type: str) -> bool {
+    let end = content_type.find(";") ?? content_type.len()
+    std.text.trim(content_type[..end]).eq_ignore_ascii_case("application/json")
+}
+
+/// The client's address, for the audit log. Empty when the gate could not tell.
+pub fn address_of(req: http.Request) -> str {
+    let ip = req.header("x-ix-client-ip") ?? ""
+    if ip.len() <= 45 { ip } else { "" }
+}
+
+/// What kind of program is asking, short enough to keep.
+pub fn program_of(req: http.Request) -> str {
+    let given = req.header("user-agent") ?? ""
+    given[..given.floor_char_boundary(std.num.min(given.len(), 200))].clone()
+}
+
+/// The browser and the system behind a `User-Agent`, for a list where people look for their own computers. Browsers
+/// name each other in this field, so the order matters. Empty when nothing is recognised.
+pub fn browser_of(program: str) -> (str, str) {
+    let browser = ""
+    for (mark, name) in [
+        ("Edg", "Edge"), ("OPR/", "Opera"), ("Vivaldi/", "Vivaldi"), ("SamsungBrowser/", "Samsung Internet"), ("Firefox/", "Firefox"),
+        ("FxiOS/", "Firefox"), ("CriOS/", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari"),
+    ] { if browser == "" && program.contains(mark) { browser = name.clone() } }
+    let system = ""
+    for (mark, name) in [
+        ("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("CrOS", "ChromeOS"), ("Windows", "Windows"),
+        ("Macintosh", "macOS"), ("Linux", "Linux"),
+    ] { if system == "" && program.contains(mark) { system = name.clone() } }
+    (browser, system)
+}
+
+/// An address of ours to send somebody to: `https://gw.example.com/#setup/CODE`.
+pub fn link(public_url: str, hash: str) -> str { "$public_url/#$hash" }

@@ -1,0 +1,165 @@
+namespace ix.cli
+
+/// Runs the gateway until SIGTERM or SIGINT, then lets running answers finish for up to `drain_ms`.
+/// Status 0: ended as asked. 2: the settings are wrong, and starting again would not help. Everything else
+/// tells the supervisor to start it again.
+pub fn serve(drain_ms: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks, ossl.Native, ix.gate.Peers, ix.disk.DiskCalls, ix.start.Descriptors } {
+    // Whoever reads our log may go away, and that must not end us.
+    std.sys.Process.ignore_sigpipe()
+    let (config, proxies) = try {
+        let c = ix.config.from_env()?
+        let trusted = ix.config.networks(c.trusted_proxies)?
+        (c, trusted)
+    } catch {
+        ix.config.BadConfig { why } => {
+            std.sys.Stdio.eprintln("ix: $why")
+            return 2
+        },
+    }
+    if copy_missing(config) is .Some(why) {
+        std.sys.Stdio.eprintln("ix: $why")
+        return 2
+    }
+    try { supervise(config, move proxies, drain_ms)?; 0 } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("ix: cannot start: $path: $kind")
+            1
+        },
+    }
+}
+
+/// Opens every port first, then starts the parts, each on a thread of its own. A part that fails ends
+/// the process (see [[give_up]]), and so does a trap in any of them, so a gateway never runs on with
+/// half of itself missing.
+priv fn supervise(config: ix.core.Config, move proxies: Vec<ix.core.Network>, drain_ms: u64)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Dns, std.sys.TlsRoots, ossl.Native, ix.gate.Peers, ix.disk.DiskCalls, ix.start.Descriptors }
+    fails { std.sys.IoError }
+{
+    let size = room_here()
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let cuts: std.sync.Channel<ix.core.Cut> = std.sync.Channel.unbounded()
+    defer cuts.release()
+    let ports: std.sync.Channel<http.BoundServer> = std.sync.Channel.new(1)
+    defer ports.close_drain(|move left: http.BoundServer| { left.close() })
+    let desks: std.sync.Channel<http.BoundServer> = std.sync.Channel.new(1)
+    defer desks.close_drain(|move left: http.BoundServer| { left.close() })
+    let desk = open_port(ix.manage.listener(), desks)?
+    defer desk.release()
+    let setup = ix.gate.Setup { console: "127.0.0.1:${desk.port()}", proxies, size }
+    let ready: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer ready.release()
+    let balancer = ix.gate.Balancer.new()
+    let data = open_front(ix.gate.listener(config, size, drain_ms), ports)?
+    defer data.release()
+    scope {
+        let gate = fork { run_gate(ports, desks, desk, config, setup, cuts, ready, balancer) }
+        // A part that cannot start ends the process, so this does not wait for ever.
+        let _ = ready.recv() ?? false
+        report_ready(data.port())
+        if asked_to_end(signals) == .Some(.Term) && balancer.is_there(wall_ms()) { announce(signals, data, balancer) }
+        data.shutdown()
+        wait_for_drain(signals, data)
+        gate.join_ok()
+        std.sys.Stdio.eprintln("ix: ended")
+    }
+}
+
+/// How much may run at once here. Fewer open files than usual are easy to overlook, so that is said.
+priv fn room_here() -> ix.gate.Size needs { ix.start.Descriptors, std.sys.Fs, std.sys.Stdio } {
+    let (memory, files) = (memory_limit(), ix.start.open_more())
+    let size = ix.gate.Size.of(memory, files)
+    if files is .Some(n) && size.running < ix.gate.Size.of(memory, .None).running {
+        std.sys.Stdio.eprintln("ix: the system allows $n open files, so ${size.running} requests can run at once. More need a higher limit (nofile)")
+    }
+    size
+}
+
+/// The port everybody reaches us on. A supervisor keeps it open while gateways come and go and hands it
+/// over as descriptor 3. Without a supervisor we open it ourselves.
+priv fn open_front(move config: http.ServerConfig, ports: std.sync.Channel<http.BoundServer>) -> http.ServerHandle
+    needs { std.sys.Net, std.sys.Env }
+    fails { std.sys.IoError }
+{
+    if std.sys.Env.var("LISTEN_FDS") != .Some("1") { return open_port(move config, ports)? }
+    let at: http.BoundAddr = .Tcp { addr: config.addr, port: config.port }
+    let (server, handle) = http.BoundServer.from_listener(std.os.from_raw(3), at, move config)
+    hand_over(move server, ports)
+    handle
+}
+
+/// A `fork` can only borrow, so an open port travels to its thread through a queue.
+fn open_port(move config: http.ServerConfig, ports: std.sync.Channel<http.BoundServer>) -> http.ServerHandle
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let port = config.port
+    let (server, handle) = http.BoundServer.bind(move config) catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { path: "port $port", kind },
+    }
+    hand_over(move server, ports)
+    handle
+}
+
+priv fn hand_over(move server: http.BoundServer, ports: std.sync.Channel<http.BoundServer>) needs { std.sys.Net } {
+    match ports.try_send(move server) {
+        .Ok(()) => (),
+        // The queue is ours, empty and open.
+        .Err(.Full { item }) => item.close(),
+        .Err(.Closed { item }) => item.close(),
+    }
+}
+
+/// The next connection will be served. During an upgrade the supervisor asks the old gateway to finish only
+/// now, so that somebody takes connections at every moment.
+priv fn report_ready(port: u16) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ix: ready on port $port")
+    let told = std.sys.Env.var("SUPERVISOR_PID") ?? return
+    // Not a number: then it is not from our supervisor.
+    let pid = std.text.parse_u64(told) ?? return
+    std.sys.Process.kill(pid, std.sys.Signal.Usr1.number()) ?? ()
+}
+
+/// Waits until somebody asks us to end, and writes down who: a gateway that is gone without a word looks like a
+/// crash. `.None`: we cannot be asked any more.
+priv fn asked_to_end(signals: std.sys.SignalWatcher) -> Option<std.sys.Signal> needs { std.sys.Signals, std.sys.Stdio } {
+    let asked = std.sys.Signals.wait(signals, .None) ?? .None
+    let what = match asked { .Some(.Term) => "SIGTERM came", .Some(_) => "SIGINT came", .None => "it can no longer hear signals" }
+    std.sys.Stdio.eprintln("ix: ending, because $what")
+    asked
+}
+
+/// How long a balancer gets to notice that we are leaving. Traefik asks every second in our examples,
+/// Kubernetes every two.
+priv const GRACE_NS: u64 = 5_000_000_000
+
+/// Says at `/healthz` that we are leaving and goes on serving for a moment. SIGINT skips this: that is a
+/// person at a keyboard, or the supervisor, which has another gateway on this port already.
+priv fn announce(signals: std.sys.SignalWatcher, data: http.ServerHandle, balancer: ix.gate.Balancer) needs { std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    balancer.warn()
+    data.set_ready(false)
+    data.wake()
+    if (std.sys.Signals.wait(signals, .Some(GRACE_NS)) ?? .None) is .Some(_) { leave_at_once() }
+}
+
+priv fn leave_at_once() needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("ix: asked twice, leaving running answers behind")
+    std.sys.Process.exit(0)
+}
+
+/// Running answers may take an hour. Whoever asks a second time does not want to wait for them.
+priv fn wait_for_drain(signals: std.sys.SignalWatcher, data: http.ServerHandle)
+    needs { std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process }
+{
+    while !data.is_done() {
+        let again = std.sys.Signals.wait(signals, .Some(200_000_000)) ?? .None
+        if again is .Some(_) { leave_at_once() }
+    }
+}
+
+/// Ends the whole process because one part of it cannot go on. The supervisor starts it again; a gateway
+/// that answers but keeps no journal would look healthy.
+fn give_up(part: str, why: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("ix: $part failed: $why")
+    std.sys.Process.exit(1)
+}

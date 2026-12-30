@@ -1,0 +1,30 @@
+namespace ix.cli
+
+pub fn fake(port: u16) -> u8 needs { std.sys.Host } {
+    try {
+        let server = ix.fake.Server.open(port)?
+        defer ix.fake.Server.close(move server)
+        std.sys.Stdio.eprintln("""
+            The fake provider listens on http://127.0.0.1:${server.port}. Ctrl+C stops it.
+
+              curl -N http://127.0.0.1:${server.port}/v1/messages -d '{"model":"fake-ok","stream":true}'
+
+            """)
+        std.sys.Stdio.eprintln(ix.fake.table())
+        let never = std.sync.Atomic.new<bool>(false)
+        provide { ix.fake.Answers.Fake } { server.run(never)? }
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let why = if kind is .Other { code } && code == std.os.EADDRINUSE { "another program uses it" } else { kind.message() }
+            std.sys.Stdio.eprintln("ix fake: cannot listen on port $port: $why. Choose another one with --port.")
+            1
+        },
+    }
+}
+
+/// Prints help, or what is wrong with the command line. The fake's models are in its help, out of their own table.
+pub fn usage(move u: cli.Usage) -> u8 needs { std.sys.Stdio } {
+    if u.kind is .Help { .. } && u.usage.contains("ix fake") { u.message.push("\n${ix.fake.table()}") }
+    cli.report(move u)
+}

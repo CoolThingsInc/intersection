@@ -1,0 +1,71 @@
+/// Google's own clients, `@google/genai` and `google-genai` for Python, both 3.12.0. Requests and header lines are as they
+/// left them, only the key is another one. Since that version they call `/v1/`, before it was `/v1beta/`.
+namespace ix.wire
+
+priv const FROM_JS: str = "content-type: application/json\r\nuser-agent: google-genai-sdk/3.12.0 gl-node/v26.12.1\r\nx-goog-api-client: google-genai-sdk/3.12.0 gl-node/v26.12.1\r\nx-goog-api-key: sk-ix-0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\n"
+priv const FROM_PYTHON: str = "host: gw.test\r\naccept: */*\r\naccept-encoding: gzip, deflate, zstd\r\nconnection: keep-alive\r\ncontent-type: application/json\r\nx-goog-api-key: sk-ix-0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\nuser-agent: google-genai-sdk/3.12.0 gl-python/3.15.2\r\nx-goog-api-client: google-genai-sdk/3.12.0 gl-python/3.15.2\r\ncontent-length: 59\r\n"
+
+/// Where a request ends up at a provider of this kind and address, with `gemini-3.8-pro` for its model.
+priv fn ends_at(req: http.Request, kind: ix.core.Kind, prefix: str) -> str {
+    let way = (try route_of(http.method_name(req.head.method), req)).ok() ?? return "404"
+    if way.format != "gemini" { return "not Gemini's: ${way.format}" }
+    let model: Option<str> = if way.provider is .None && way.model is .Some(_) { .Some("gemini-3.8-pro") } else { .None }
+    upstream_target(ix.core.Target { provider: "gemini", account: "acc_1", kind, prefix: prefix.clone(), model }, way)
+}
+
+test "Google's clients work on both addresses, with the version they chose" {
+    let calls = [
+        ("POST", ":generateContent"), ("POST", ":streamGenerateContent?alt=sse"), ("POST", ":countTokens"), ("POST", ":batchEmbedContents"),
+        ("POST", ":embedContent"), ("GET", ""),
+    ]
+    for lines in [FROM_JS, FROM_PYTHON] {
+        for version in ["v1", "v1beta"] {
+            for c in calls {
+                let want = "/$version/models/gemini-3.8-pro${c.1}"
+                for target in ["/$version/models/gemini/gemini-3.8-pro${c.1}", "/gemini/$version/models/gemini-3.8-pro${c.1}"] {
+                    let req = asked_by(c.0, target, lines)
+                    assert ends_at(req, .Gemini, "") == want
+                    // Also when the owner has pasted the address with a version.
+                    assert ends_at(req, .Gemini, "/v1beta") == want
+                    // Everybody else has them where they were first.
+                    assert ends_at(req, .Compatible, "/v1") == "/v1beta/models/gemini-3.8-pro${c.1}"
+                    assert dialect_of(req) is .Gemini && candidates(req).len() == 1 && candidates(req)[0].ours
+                }
+            }
+            for target in ["/$version/models", "/gemini/$version/models"] {
+                assert ends_at(asked_by("GET", target, lines), .Gemini, "") == "/$version/models"
+                assert dialect_of(asked_by("GET", target, lines)) is .Gemini
+            }
+        }
+    }
+}
+
+test "a list of models belongs to Google's clients only when the key came their way" {
+    let key = "sk-ix-0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+    for path in ["/v1/models", "/v1/models/gemini-3.8-pro", "/gemini/v1/models"] {
+        for (query, lines) in [("", "x-goog-api-key: $key\r\n"), ("?key=$key", ""), ("?pageSize=50&key=$key", "")] {
+            let req = asked_by("GET", "$path$query", lines)
+            assert route_of("GET", req)?.format == "gemini" && dialect_of(req) is .Gemini && candidates(req).len() == 1
+            // The key stays here.
+            assert !route_of("GET", req)?.target.contains("sk-ix-")
+        }
+        for (lines, whose) in [
+            ("authorization: Bearer $key\r\n", ix.core.Dialect.OpenAi), ("", .OpenAi), ("x-api-key: $key\r\n", .OpenAi),
+            // Anthropic's address asks for its version, so all of its clients send one, and nobody else does.
+            ("x-api-key: $key\r\nanthropic-version: 2023-06-01\r\n", .Anthropic),
+        ] {
+            let req = asked_by("GET", "$path?limit=1000", lines)
+            assert route_of("GET", req)?.format == "" && dialect_of(req) == whose
+        }
+    }
+    // The key says nothing about the paths of the others.
+    assert route_of("POST", asked("/v1/chat/completions", "x-goog-api-key: $key\r\n"))?.format == "chat"
+    assert dialect_of(asked("/v1/chat/completions", "x-goog-api-key: $key\r\n")) is .OpenAi
+}
+
+test "what Google's clients may not call is refused in their words" {
+    for target in ["/v1/models/veo-4:predictLongRunning", "/gemini/v1/models/gemini-3.8-pro:batchGenerateContent", "/v1/models/gemini-3.8-pro:", "/v1/models/:generateContent"] {
+        let req = asked(target, FROM_JS)
+        assert ends_at(req, .Gemini, "") == "404" && dialect_of(req) is .Gemini
+    }
+}

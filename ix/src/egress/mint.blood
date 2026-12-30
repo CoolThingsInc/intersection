@@ -1,0 +1,251 @@
+/// How a grant becomes a key. The clouds hand out the keys of a machine at addresses that no provider may have
+/// ([[is_forbidden]]): only what stands here goes there, and only to the few that are written down.
+namespace ix.egress
+
+/// The calls that getting a key takes.
+shareable service Errand {
+    /// To an address on the internet, on the same way out as the provider.
+    fn go(url: str, method: str, headers: Vec<(str, str)>, body: str) -> Reply fails { EgressError }
+    /// To where a cloud hands this machine its keys, and never through a proxy.
+    fn here(origin: str, method: str, target: str, headers: Vec<(str, str)>) -> Reply fails { EgressError }
+    /// `ossl.sign_rs256`.
+    fn sign(pem: str, text: str) -> Option<Vec<u8>>
+}
+
+/// What the cloud tells the programs of this machine: variables with the names that its own programs know. They are read once,
+/// at the start.
+@derive(Eq)
+pub struct Machine {
+    /// `AWS_ENDPOINT_URL_STS`
+    priv sts: str = ""
+    /// `AWS_ACCESS_KEY_ID`
+    priv id: str = ""
+    /// `AWS_SECRET_ACCESS_KEY`
+    priv secret: str = ""
+    /// `AWS_SESSION_TOKEN`
+    priv session: str = ""
+    /// `AWS_ROLE_ARN`
+    priv role: str = ""
+    /// `AWS_WEB_IDENTITY_TOKEN_FILE`
+    priv pod_file: str = ""
+    /// `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`
+    priv near: str = ""
+    /// `AWS_CONTAINER_CREDENTIALS_FULL_URI`
+    priv whole: str = ""
+    /// `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`
+    priv pass_file: str = ""
+    /// `AWS_CONTAINER_AUTHORIZATION_TOKEN`
+    priv pass: str = ""
+    /// `AWS_EC2_METADATA_DISABLED`
+    priv no_machine: str = ""
+    /// `AWS_EC2_METADATA_SERVICE_ENDPOINT`
+    priv machine: str = ""
+    /// `GCE_METADATA_HOST`: a host and its port
+    priv google: str = ""
+}
+
+pub fn Machine.of_env() -> Machine needs { std.sys.Env } {
+    Machine {
+        sts: std.sys.Env.var("AWS_ENDPOINT_URL_STS") ?? "",
+        id: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "",
+        secret: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "",
+        session: std.sys.Env.var("AWS_SESSION_TOKEN") ?? "",
+        role: std.sys.Env.var("AWS_ROLE_ARN") ?? "",
+        pod_file: std.sys.Env.var("AWS_WEB_IDENTITY_TOKEN_FILE") ?? "",
+        near: std.sys.Env.var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") ?? "",
+        whole: std.sys.Env.var("AWS_CONTAINER_CREDENTIALS_FULL_URI") ?? "",
+        pass_file: std.sys.Env.var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") ?? "",
+        pass: std.sys.Env.var("AWS_CONTAINER_AUTHORIZATION_TOKEN") ?? "",
+        no_machine: std.sys.Env.var("AWS_EC2_METADATA_DISABLED") ?? "",
+        machine: std.sys.Env.var("AWS_EC2_METADATA_SERVICE_ENDPOINT") ?? "",
+        google: std.sys.Env.var("GCE_METADATA_HOST") ?? "",
+    }
+}
+
+struct NoToken { why: str, refused: bool }
+
+priv const AWS_MACHINE: str = "http://169.254.169.254"
+priv const AWS_TASK: str = "http://169.254.170.2"
+/// Those two, Amazon's agent in a pod, and what somebody runs beside the gateway.
+/// Google answers there too, and in a pod of its Kubernetes for the account of the pod.
+priv const GOOGLE_MACHINE: str = "http://169.254.169.254"
+priv const HANDS: [str; 7] = ["169.254.169.254", "169.254.170.2", "169.254.170.23", "[fd00:ec2::23]", "127.0.0.1", "[::1]", "localhost"]
+
+fn is_hand(host: str) -> bool { HANDS.any({ h => host == h }) }
+
+/// `host`: where the provider is.
+fn mint(g: Grant, host: str, m: Machine) -> Token needs { Errand, std.sys.Fs, std.sys.Clock } fails { NoToken } {
+    match g {
+        .Client { client } => client.token()?,
+        .Aws { aws } => aws.token(host, m)?,
+        .Google { account } => account.token()?,
+        .GoogleMachine => google_machine(m)?,
+    }
+}
+
+priv fn Client.token(c: Client) -> Token needs { Errand, std.sys.Clock } fails { NoToken } {
+    let (origin, _) = ix.core.split_address(c.token_url)
+    let (headers, body) = c.question(false)
+    let reply = asked(origin, (try Errand.go(c.token_url, "POST", headers, body)))?
+    if wants_header(reply) {
+        let (headers, body) = c.question(true)
+        reply = asked(origin, (try Errand.go(c.token_url, "POST", headers, body)))?
+    }
+    match token_in(reply, std.sys.Clock.now()) {
+        .Ok(t) => t.clone(),
+        .Err(x) => fail NoToken { why: "$origin gives no token: ${x.0}. Check the token address, the client ID and its secret", refused: x.1 },
+    }
+}
+
+priv fn asked(who: str, r: Result<Reply, EgressError>) -> Reply fails { NoToken } {
+    match r {
+        .Ok(x) => x.clone(),
+        .Err(e) => fail NoToken { why: "$who gives no token: ${e.why()}", refused: false },
+    }
+}
+
+// Google
+
+priv fn ServiceAccount.token(a: ServiceAccount) -> Token needs { Errand, std.sys.Clock } fails { NoToken } {
+    let claims = a.claims(std.sys.Clock.wall().ns / 1_000_000)
+    let signature = Errand.sign(a.private_key, claims) ?? fail NoToken { why: "The private_key in the file of the service account is no RSA key. Copy the file whole", refused: true }
+    let reply = asked("Google", (try Errand.go(a.token_uri, "POST", [("content-type", "application/x-www-form-urlencoded")], ServiceAccount.form(claims, signature))))?
+    google_token(reply, "Check that the service account is still there and that its key has not been withdrawn")?
+}
+
+priv fn google_token(r: Reply, hint: str) -> Token needs { std.sys.Clock } fails { NoToken } {
+    match token_in(r, std.sys.Clock.now()) {
+        .Ok(t) => t.clone(),
+        .Err(x) => fail NoToken { why: "Google gives no token: ${x.0}. $hint", refused: x.1 },
+    }
+}
+
+priv fn google_machine(m: Machine) -> Token needs { Errand, std.sys.Clock } fails { NoToken } {
+    let at = if m.google.is_empty() { GOOGLE_MACHINE.clone() } else { "http://${m.google}" }
+    let reply = (try Errand.here(at, "GET", "/computeMetadata/v1/instance/service-accounts/default/token", [("metadata-flavor", "Google")])).ok()
+        ?? fail NoToken { why: "This machine has no account of Google Cloud. Give it one, or enter the file of a service account", refused: true }
+    google_token(reply, "Give this machine a service account with access to Vertex AI")?
+}
+
+// Amazon
+
+priv fn Aws.token(a: Aws, host: str, m: Machine) -> Token needs { Errand, std.sys.Fs, std.sys.Clock } fails { NoToken } {
+    let area = if a.r#region != "" { a.r#region.clone() } else {
+        region_in(host) ?? fail NoToken { why: "$host does not name a region of Amazon. Add \"region\" to the credentials", refused: true }
+    }
+    let k = if a.access_key_id.is_empty() { machine_keys(area, m)? } else { AwsKeys { id: a.access_key_id.clone(), secret: a.secret_access_key.clone(), session: a.session_token.clone() } }
+    if a.role_arn != "" { k = a.take_on(k, area, m)? }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let lasts_s = if k.until_ms is .Some(end) { std.num.min((end - now_ms) / 1000, HALF_DAY_S) } else { HALF_DAY_S }
+    if lasts_s < 1 { fail NoToken { why: "Amazon has given keys that have ended already. Check the clock of this machine", refused: false } }
+    Token.lasting(bedrock_key(k, area, lasts_s, now_ms), lasts_s, std.sys.Clock.now())
+}
+
+priv fn sts_at(area: str, m: Machine) -> str {
+    // The name that Amazon's own programs know, for an endpoint inside a private network.
+    let own = m.sts.clone()
+    if own != "" { own } else { "https://sts.$area.amazonaws.com${if area.starts_with("cn-") { ".cn" } else { "" }}" }
+}
+
+priv fn Aws.take_on(a: Aws, k: AwsKeys, area: str, m: Machine) -> AwsKeys needs { Errand, std.sys.Clock } fails { NoToken } {
+    let sts = sts_at(area, m)
+    let body = "Action=AssumeRole&Version=2011-06-15&RoleArn=${encoded(a.role_arn)}&RoleSessionName=intersection&DurationSeconds=3600${if a.external_id.is_empty() { "" } else { "&ExternalId=${encoded(a.external_id)}" }}"
+    let headers = signed_form(k, host_of(sts), body, area, "sts", std.sys.Clock.wall().ns / 1_000_000)
+    keys_of_sts(asked("STS of Amazon", (try Errand.go("$sts/", "POST", headers, body)))?)?
+}
+
+priv fn host_of(origin: str) -> str { origin[(std.text.find(origin, "://") ?? return origin.clone()) + 3..].clone() }
+
+priv fn keys_of_sts(r: Reply) -> AwsKeys fails { NoToken } {
+    let text = std.text.from_utf8_lossy(r.body)
+    if r.status != 200 {
+        let own = in_xml(text, "Message")
+        fail NoToken { why: "Amazon does not give the role: ${ix.words.clip(if own.is_empty() { "status ${r.status}" } else { own }, 300)}", refused: r.status >= 400 && r.status < 500 && r.status != 429 }
+    }
+    let k = AwsKeys { id: in_xml(text, "AccessKeyId"), secret: in_xml(text, "SecretAccessKey"), session: in_xml(text, "SessionToken"), until_ms: moment_in(in_xml(text, "Expiration")) }
+    if k.id.is_empty() || k.secret.is_empty() { fail NoToken { why: "The answer of Amazon's STS has no keys", refused: false } }
+    k
+}
+
+priv fn moment_in(text: str) -> Option<i64> { if (try std.time.parse_rfc3339(text)) is .Ok(t) { .Some(t.ns / 1_000_000) } else { .None } }
+
+/// What this machine has, in the order of Amazon's own programs: variables, the token of a pod, a task or a pod with an
+/// agent, the machine itself.
+priv fn machine_keys(area: str, m: Machine) -> AwsKeys needs { Errand, std.sys.Fs } fails { NoToken } {
+    let id = m.id.clone()
+    let secret = m.secret.clone()
+    if id != "" && secret != "" { return AwsKeys { id, secret, session: m.session.clone() } }
+
+    let role = m.role.clone()
+    let file = m.pod_file.clone()
+    if role != "" && file != "" {
+        let body = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=${encoded(role)}&RoleSessionName=intersection&WebIdentityToken=${encoded(pod_token(file)?)}"
+        let headers: Vec<(str, str)> = [("content-type", "application/x-www-form-urlencoded")]
+        return keys_of_sts(asked("STS of Amazon", (try Errand.go("${sts_at(area, m)}/", "POST", headers, body)))?)?
+    }
+
+    let near = m.near.clone()
+    let whole = if near != "" { "$AWS_TASK$near" } else { m.whole.clone() }
+    if whole != "" {
+        let from = m.pass_file.clone()
+        let pass = if from != "" { pod_token(from)? } else { m.pass.clone() }
+        let headers: Vec<(str, str)> = if pass.is_empty() { [] } else { [("authorization", pass)] }
+        let (origin, _) = ix.core.split_address(whole)
+        return keys_of_machine((try Errand.here(origin, "GET", way_of(whole), headers)))?
+    }
+
+    if m.no_machine.eq_ignore_ascii_case("true") { fail no_role() }
+    let own = m.machine.clone()
+    let (at, _) = ix.core.split_address(if own.is_empty() { AWS_MACHINE.clone() } else { own })
+    let pass = std.text.from_utf8_lossy(machine_says((try Errand.here(at, "PUT", "/latest/api/token", [("x-aws-ec2-metadata-token-ttl-seconds", "300")])))?.body)
+    let seen: Vec<(str, str)> = [("x-aws-ec2-metadata-token", pass.trim())]
+    let list = "/latest/meta-data/iam/security-credentials/"
+    let names = std.text.from_utf8_lossy(machine_says((try Errand.here(at, "GET", list, seen)))?.body)
+    let name = names.split("\n")[0].trim()
+    if name.is_empty() || !std.bytes.of_str(name).all({ b => b > 32 && b < 127 && b != '/' && b != '?' && b != '#' }) { fail no_role() }
+    keys_of_machine((try Errand.here(at, "GET", "$list$name", seen)))?
+}
+
+priv fn no_role() -> NoToken { NoToken { why: "This machine has no role of Amazon. Give it one, or enter an access key", refused: true } }
+
+/// Nobody at that address: this is no machine of Amazon.
+priv fn machine_says(r: Result<Reply, EgressError>) -> Reply fails { NoToken } {
+    match r {
+        .Ok(x) if x.status == 200 => x.clone(),
+        .Ok(x) if x.status >= 500 || x.status == 429 => fail NoToken { why: "Amazon does not give this machine its keys: status ${x.status}", refused: false },
+        _ => fail no_role(),
+    }
+}
+
+@derive(std.Json)
+priv struct Handed {
+    @std.Json(rename: "AccessKeyId")
+    id: str
+    @std.Json(rename: "SecretAccessKey")
+    secret: str
+    @std.Json(rename: "Token")
+    session: str = ""
+    @std.Json(rename: "Expiration")
+    ends: str = ""
+}
+
+priv fn keys_of_machine(r: Result<Reply, EgressError>) -> AwsKeys fails { NoToken } {
+    let said = machine_says(r)?
+    let h = std.json.decode_bytes<Handed>(said.body) catch { _ => fail NoToken { why: "What Amazon handed this machine are no keys", refused: false } }
+    AwsKeys { id: h.id, secret: h.secret, session: h.session, until_ms: moment_in(h.ends) }
+}
+
+/// Kubernetes puts a new one there every hour, so it is read each time. The place comes from the variables of this
+/// process, and never from the console.
+priv fn pod_token(file: str) -> str needs { std.sys.Fs } fails { NoToken } {
+    let real = std.sys.Fs.resolve(file) ?? file.clone()
+    let raw = std.sys.Fs.read_regular_bounded(real, 65_536) catch { std.sys.IoError { kind, .. } => fail NoToken { why: "The token of this pod in $file cannot be read: $kind", refused: true } }
+    std.text.from_utf8_lossy(raw.view_of()).trim()
+}
+
+/// The path and the question of an address.
+fn way_of(url: str) -> str {
+    let from = (std.text.find(url, "://") ?? return "/") + 3
+    let slash = std.text.find(url[from..], "/") ?? return "/"
+    url[from + slash..].clone()
+}

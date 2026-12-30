@@ -1,0 +1,69 @@
+namespace ix.providers
+
+/// A vendor that we know. A preset only fills in the fields of a new provider: nothing behind it treats the
+/// vendor in a way of its own. They stand in `config/presets.json`, with a source for every fact.
+@derive(std.Json)
+pub struct Preset {
+    /// Also the usual id of the provider made from it.
+    pub id: str
+    pub name: str
+    pub kind: str
+    /// Empty where everybody has an address of their own.
+    pub address: str
+    /// What such an address looks like.
+    pub address_hint: Option<str>
+    pub formats: Vec<str>
+    /// Formats that stand apart: `ix.core.Provider.paths`.
+    pub paths: Map<str, str>
+    pub billing: str
+    /// `.None`: free, or nobody knows the prices.
+    pub prices: Option<str>
+    /// `required` or `optional`.
+    pub secret: str
+    pub secret_hint: Option<str>
+    /// Where a person gets a key.
+    pub keys_url: Option<str>
+    /// Cheap models to try an account with, the best first. Those that the account may use are asked before all others.
+    pub ask: Vec<str>
+    /// The vendor's own pages for what stands above.
+    pub docs: Map<str, str>
+    /// `ix.core.Provider.keeps_encoding`.
+    pub keeps_encoding: bool = false
+}
+
+/// `Preset.ask` of the vendor behind a provider. Its owner may have called it anything, so the address decides, and then the
+/// ID, or a kind that only one vendor has.
+pub fn models_to_ask(all: Vec<Preset>, id: str, kind: str, address: str) -> Vec<str> {
+    for p in all { if p.address != "" && ix.store.is_same_origin(p.address, address) { return p.ask.clone() } }
+    for p in all { if p.id == id { return p.ask.clone() } }
+    if kind == ix.core.Kind.Compatible.word() { return [] }
+    for p in all { if p.kind == kind { return p.ask.clone() } }
+    []
+}
+
+@derive(Eq, Show)
+pub struct BadPresets { pub why: str }
+
+/// The presets that came with the program, in the order the console shows them.
+pub fn presets(assets: str) -> Vec<Preset> needs { std.sys.Fs } fails { BadPresets } {
+    let path = std.path.join(assets, "config/presets.json")
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail BadPresets { why: "cannot read $path: ${kind.message()}" } }
+    read_presets(raw)?
+}
+
+/// Fails on anything that a provider made from it would stumble over.
+pub fn read_presets(json: [u8]) -> Vec<Preset> fails { BadPresets } {
+    let all = std.json.decode_bytes<Vec<Preset>>(json) catch { std.json.Bad { at, .. } => fail BadPresets { why: "presets.json is broken at byte $at" } }
+    for p in all { if p.flaw() is .Some(why) { fail BadPresets { why: "presets.json, ${p.id}: $why" } } }
+    all
+}
+
+priv fn Preset.flaw(p: Preset) -> Option<str> {
+    if ix.core.Kind.from_word(p.kind) is .None { return .Some("nobody speaks ${p.kind}") }
+    if ix.wire.is_reserved(p.id) { return .Some("this id is an address of our own") }
+    if p.address.is_empty() == (p.address_hint is .None) { return .Some("either an address or a hint what it looks like") }
+    if ix.core.Billing.from_word(p.billing) is .None { return .Some("nobody pays by ${p.billing}") }
+    if p.secret != "required" && p.secret != "optional" { return .Some("a secret is required or optional, not ${p.secret}") }
+    for (format, path) in p.paths.clone().into_entries() { if !ix.wire.is_place(format, path) { return .Some("$format cannot stand at $path") } }
+    .None
+}

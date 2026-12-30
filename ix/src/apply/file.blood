@@ -1,0 +1,316 @@
+/// The setup of an installation as a JSON file: what `ix apply` reads and `ix export` writes. The
+/// schema `config/apply.schema.json` describes the same for editors.
+///
+/// A field that is absent, or null, is not mentioned and stays as it is. Keys are not here: a file could not show
+/// anybody their secrets.
+namespace ix.apply
+
+@derive(Eq, Show)
+pub struct BadFile { pub why: str }
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct File {
+    /// Editors look here for the schema.
+    @std.Json(rename: "$$schema", omit_empty: true)
+    pub schema: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub settings: Option<SettingsPart> = .None
+    @std.Json(omit_empty: true)
+    pub providers: Option<Section<ProviderPart>> = .None
+    @std.Json(omit_empty: true)
+    pub aliases: Option<Section<AliasPart>> = .None
+    @std.Json(omit_empty: true)
+    pub people: Option<Section<PersonPart>> = .None
+    @std.Json(omit_empty: true)
+    pub projects: Option<Section<ProjectPart>> = .None
+    @std.Json(omit_empty: true)
+    pub sign_in: Option<Section<SignInPart>> = .None
+    @std.Json(omit_empty: true)
+    pub channels: Option<Section<ChannelPart>> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Section<T> {
+    /// What the list does not name is removed.
+    @std.Json(omit_empty: true)
+    pub only: Option<bool> = .None
+    pub items: Vec<T>
+}
+
+/// A rule of access in a file: [[ix.core.Access]], but with the accounts by their names, because a file does not know their
+/// IDs. Or the word `none`: no rule. What is missing in a rule is not restricted, as in the API.
+///
+/// `.None`: it says `none`.
+pub fn rule_in(written: std.json.Value) -> Option<ix.core.Access> fails { BadFile } {
+    if written.as_str() == .Some("none") { return .None }
+    let text = std.json.encode(written)
+    let rule = std.json.decode<ix.core.Access>(text) catch { b => fail BadFile { why: no_rule(b) } }
+    .Some(rule)
+}
+
+priv fn no_rule(b: std.json.Bad) -> str {
+    let what = if b.field is .Some(f) {
+        if b.expected == "a known field" { "There is no field \"$f\" in it. " } else { "\"$f\" is wrong or missing. " }
+    } else { "" }
+    "The access is not a rule. ${what}Write { \"providers\": [ { \"id\": \"openai\" } ], \"models\": [\"*mini*\"] }, or \"none\" to take the rule away."
+}
+
+/// The names of `ix.settings.Settings`, except for money, which people write in dollars.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct SettingsPart {
+    /// Every setting that is not named goes back to its default.
+    @std.Json(omit_empty: true)
+    pub only: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub public_url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub time_zone: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub passwords: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub own_keys: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub member_limit_usd: Option<std.json.Value> = .None
+    /// [[rule_in]]
+    @std.Json(omit_empty: true)
+    pub member_access: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true)
+    pub request_days: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub text_days: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub fresh_prices: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub otlp_url: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub otlp_texts: Option<bool> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ProviderPart {
+    pub id: str
+    /// A vendor from `config/presets.json`. Fields that stand here are taken instead of the preset's.
+    @std.Json(omit_empty: true)
+    pub preset: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub address: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub formats: Option<Vec<str>> = .None
+    /// Formats that do not stand below the address, with their own paths.
+    @std.Json(omit_empty: true)
+    pub paths: Option<Map<str, str>> = .None
+    @std.Json(omit_empty: true)
+    pub billing: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub prices: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub zone: Option<str> = .None
+    /// In which format single models are asked for, whatever is known of them. The first that fits decides.
+    @std.Json(omit_empty: true)
+    pub native: Option<Vec<ix.core.FormatRule>> = .None
+    /// Pass on the client's own `accept-encoding`. Some gateways know programs by the exact words of their header fields.
+    @std.Json(omit_empty: true)
+    pub keeps_encoding: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub headers: Option<Vec<ix.core.Header>> = .None
+    /// 0: no end.
+    @std.Json(omit_empty: true)
+    pub most_at_once: Option<i64> = .None
+    /// `general`, `none`, a proxy without a password, or where one with a password stands: `env:NAME`.
+    @std.Json(omit_empty: true)
+    pub proxy: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub enabled: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub accounts: Option<Vec<AccountPart>> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct AccountPart {
+    pub name: str
+    /// `env:NAME`, `file:/PATH`, or `none` for a server that asks for no key.
+    @std.Json(omit_empty: true)
+    pub secret: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub weight: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub enabled: Option<bool> = .None
+    /// The only models that it may be asked for, by the provider's own names: `*:free`, `google/*`. `["*"]`: every one.
+    @std.Json(omit_empty: true)
+    pub models: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct AliasPart {
+    pub name: str
+    /// `provider/model`, the main one first.
+    pub targets: Vec<str>
+    /// One number for each target: its part of the conversations. 0: it only stands in.
+    @std.Json(omit_empty: true)
+    pub shares: Option<Vec<i64>> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct PersonPart {
+    pub email: str
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub role: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub active: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub blocked: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub limits: Option<Vec<LimitPart>> = .None
+    /// [[rule_in]]. `none`: a member has the one from the settings.
+    @std.Json(omit_empty: true)
+    pub access: Option<std.json.Value> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ProjectPart {
+    pub id: str
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    /// Everybody's personal keys may name it. Otherwise only those of `members`.
+    @std.Json(omit_empty: true)
+    pub open: Option<bool> = .None
+    /// Addresses of people.
+    @std.Json(omit_empty: true)
+    pub members: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    pub blocked: Option<bool> = .None
+    /// `never`, or a time like `2027-01-23T09:00:00Z`.
+    @std.Json(omit_empty: true)
+    pub expires_at: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub pays_alone: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub limits: Option<Vec<LimitPart>> = .None
+    /// [[rule_in]]
+    @std.Json(omit_empty: true)
+    pub access: Option<std.json.Value> = .None
+}
+
+/// `{ "usd": 200, "per": "month" }`, `{ "tokens": 5000000, "per": "day" }` or `{ "requests": 60, "per": "minute" }`.
+/// `{ "each": "equal", "per": "month" }` has no amount.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct LimitPart {
+    /// Kept as written: money does not pass through floating point.
+    @std.Json(omit_empty: true)
+    pub usd: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true)
+    pub tokens: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub requests: Option<i64> = .None
+    pub per: str
+    /// `openai/*`, `*/claude-opus*`: only these models count.
+    @std.Json(omit_empty: true)
+    pub only: Option<str> = .None
+    /// Of a project: `amount` or `equal`.
+    @std.Json(omit_empty: true)
+    pub each: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct SignInPart {
+    pub id: str
+    @std.Json(omit_empty: true)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub issuer: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub client_id: Option<str> = .None
+    /// `env:NAME`, `file:/PATH`, or `none` for a public client.
+    @std.Json(omit_empty: true)
+    pub client_secret: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub scopes: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub groups_claim: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub domains: Option<Vec<str>> = .None
+    /// A role, or `none`: nobody comes in without a matching group.
+    @std.Json(omit_empty: true)
+    pub default_role: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub trust_email: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub enabled: Option<bool> = .None
+    /// The whole list: a rule that is not here goes.
+    @std.Json(omit_empty: true)
+    pub rules: Option<Vec<RulePart>> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct RulePart {
+    pub group: str
+    @std.Json(omit_empty: true)
+    pub role: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub project: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ChannelPart {
+    pub name: str
+    @std.Json(omit_empty: true)
+    pub kind: Option<str> = .None
+    /// `env:NAME` or `file:/PATH`: whoever knows the address can write there.
+    @std.Json(omit_empty: true)
+    pub address: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub events: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true)
+    pub enabled: Option<bool> = .None
+}
+
+/// Reads a file. Whatever is wrong is told with its line, and nothing is passed over: a misspelt field would
+/// otherwise look applied.
+pub fn read(text: [u8]) -> File fails { BadFile } {
+    std.json.decode_bytes<File>(text) catch { b => fail BadFile { why: complaint(b, text) } }
+}
+
+priv fn complaint(b: std.json.Bad, text: [u8]) -> str {
+    let at = b.location(text)
+    let place = "line ${at.line}, column ${at.column}"
+    let .Some(field) = b.field else { return "$place: this is not the JSON of a setup file. ${wanted(b.expected)}" }
+    if b.expected == "a known field" {
+        if field == "keys" { return "$place: keys cannot come from a file, because nobody could be shown their secrets. Make them in the console." }
+        return "$place: there is no field \"$field\" here."
+    }
+    if b.expected == "a unique field" { return "$place: the field \"$field\" is given twice." }
+    if b.found is .Missing { return "$place: the field \"$field\" is missing." }
+    "$place: \"$field\" is wrong. ${wanted(b.expected)}"
+}
+
+priv fn wanted(expected: str) -> str {
+    match expected {
+        "str" => "Text is expected.",
+        "bool" => "true or false is expected.",
+        "i64" => "A whole number is expected.",
+        _ => "It breaks off or has the wrong shape here.",
+    }
+}
+
+/// The same file for the same setup, byte for byte, so that a repository shows only real changes.
+pub fn write(f: File) -> str { "${std.json.encode_pretty(f)}\n" }

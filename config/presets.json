@@ -1,0 +1,182 @@
+[
+  {
+    "id": "anthropic", "name": "Anthropic", "kind": "anthropic", "billing": "billed", "prices": "anthropic",
+    "address": "https://api.anthropic.com", "address_hint": null,
+    "formats": ["messages"],
+    "paths": {},
+    "secret": "required", "secret_hint": "sk-ant-…", "keys_url": "https://platform.claude.com/settings/keys",
+    "ask": ["claude-haiku-5-5"],
+    "docs": {"address": "https://platform.claude.com/docs/en/api/overview", "models": "https://platform.claude.com/docs/en/api/models-list", "key": "https://platform.claude.com/docs/en/get-api-key"}
+  },
+  {
+    "id": "openai", "name": "OpenAI", "kind": "openai", "billing": "billed", "prices": "openai",
+    "address": "https://api.openai.com", "address_hint": null,
+    "formats": ["responses", "chat", "embeddings", "images", "speech", "transcriptions"],
+    "paths": {},
+    "secret": "required", "secret_hint": "sk-…", "keys_url": "https://platform.openai.com/api-keys",
+    "ask": ["gpt-6-luna"],
+    "docs": {"address": "https://developers.openai.com/api/reference/overview", "models": "https://developers.openai.com/api/reference/resources/models/methods/list", "key": "https://developers.openai.com/api/docs/guides/error-codes"}
+  },
+  {
+    "id": "gemini", "name": "Google Gemini", "kind": "gemini", "billing": "billed", "prices": "google",
+    "address": "https://generativelanguage.googleapis.com", "address_hint": null,
+    "formats": ["gemini", "chat", "embeddings", "images"],
+    "paths": {},
+    "secret": "required", "secret_hint": null, "keys_url": "https://aistudio.google.com/apikey",
+    "ask": ["gemini-flash-lite-latest"],
+    "docs": {"address": "https://ai.google.dev/gemini-api/docs/openai", "models": "https://ai.google.dev/api/models#method:-models.list", "key": "https://ai.google.dev/gemini-api/docs/api-key"}
+  },
+  {
+    "id": "azure", "name": "Azure OpenAI", "kind": "azure", "billing": "billed", "prices": "azure",
+    "address": "", "address_hint": "https://NAME.openai.azure.com",
+    "formats": ["responses", "chat", "embeddings", "images"],
+    "paths": {},
+    "secret": "required", "secret_hint": null, "keys_url": "https://ai.azure.com",
+    "ask": [],
+    "docs": {"address": "https://learn.microsoft.com/en-us/azure/foundry/openai/api-version-lifecycle", "key": "https://learn.microsoft.com/en-us/azure/foundry/openai/reference-preview-latest"}
+  },
+  {
+    "id": "bedrock", "name": "Amazon Bedrock", "kind": "compatible", "billing": "billed", "prices": "amazon-bedrock",
+    "address": "", "address_hint": "https://bedrock-runtime.REGION.amazonaws.com/openai/v1",
+    "formats": ["messages", "responses", "chat"],
+    "paths": {"messages": "/anthropic/v1/messages"},
+    "secret": "required", "secret_hint": null, "keys_url": "https://console.aws.amazon.com/bedrock/home#/api-keys",
+    "ask": ["openai.gpt-oss-20b-1:0"],
+    "docs": {"address": "https://docs.aws.amazon.com/bedrock/latest/userguide/endpoints.html", "models": "https://docs.aws.amazon.com/bedrock/latest/userguide/models-get-info.html", "key": "https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html"}
+  },
+  {
+    "id": "vertex", "name": "Vertex AI", "kind": "vertex", "billing": "billed", "prices": "google-vertex",
+    "address": "", "address_hint": "https://aiplatform.googleapis.com/v1/projects/PROJECT/locations/global",
+    "formats": ["messages", "gemini", "chat"],
+    "paths": {},
+    "secret": "required", "secret_hint": null, "keys_url": "https://console.cloud.google.com/iam-admin/serviceaccounts",
+    "ask": ["gemini-3.5-flash-lite", "claude-haiku-5-5"],
+    "docs": {"address": "https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed", "models": "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/migrate/openai/auth-and-credentials", "key": "https://developers.google.com/identity/protocols/oauth2/service-account"}
+  },
+  {
+    "id": "openrouter", "name": "OpenRouter", "kind": "openrouter", "billing": "billed", "prices": "openrouter",
+    "address": "https://openrouter.ai/api", "address_hint": null,
+    "formats": ["messages", "responses", "chat", "embeddings", "images", "speech", "transcriptions", "rerank"],
+    "paths": {},
+    "secret": "required", "secret_hint": "sk-or-…", "keys_url": "https://openrouter.ai/settings/keys",
+    "ask": ["openai/gpt-oss-20b"],
+    "docs": {"address": "https://openrouter.ai/docs/api_reference/overview", "models": "https://openrouter.ai/docs/api/api-reference/models/get-models", "key": "https://openrouter.ai/docs/api_reference/authentication"}
+  },
+  {
+    "id": "mistral", "name": "Mistral", "kind": "compatible", "billing": "billed", "prices": "mistral",
+    "address": "https://api.mistral.ai", "address_hint": null,
+    "formats": ["responses", "chat", "embeddings", "speech", "transcriptions"],
+    "paths": {},
+    "secret": "required", "secret_hint": null, "keys_url": "https://console.mistral.ai/api-keys",
+    "ask": ["ministral-3b-latest"],
+    "docs": {"address": "https://docs.mistral.ai/api", "formats": "https://docs.mistral.ai/api/endpoint/responses", "models": "https://docs.mistral.ai/api/endpoint/models"}
+  },
+  {
+    "id": "deepseek", "name": "DeepSeek", "kind": "compatible", "billing": "billed", "prices": "deepseek",
+    "address": "https://api.deepseek.com", "address_hint": null,
+    "formats": ["messages", "responses", "chat"],
+    "paths": {"messages": "/anthropic/v1/messages", "responses": "/responses", "chat": "/chat/completions", "models": "/models"},
+    "secret": "required", "secret_hint": null, "keys_url": "https://platform.deepseek.com/api_keys",
+    "ask": ["deepseek-flash"],
+    "docs": {"address": "https://api-docs.deepseek.com", "paths": "https://api-docs.deepseek.com/api/create-response", "messages": "https://api-docs.deepseek.com/guides/anthropic_api", "models": "https://api-docs.deepseek.com/api/list-models"}
+  },
+  {
+    "id": "xai", "name": "xAI", "kind": "compatible", "billing": "billed", "prices": "xai",
+    "address": "https://api.x.ai", "address_hint": null,
+    "formats": ["responses", "chat", "images"],
+    "paths": {},
+    "secret": "required", "secret_hint": "xai-…", "keys_url": "https://console.x.ai",
+    "ask": ["grok-4.3"],
+    "docs": {"address": "https://docs.grok.com/developers/models", "formats": "https://docs.grok.com/developers/model-capabilities/images/generation"}
+  },
+  {
+    "id": "groq", "name": "Groq", "kind": "compatible", "billing": "billed", "prices": "groq",
+    "address": "https://api.groq.com/openai", "address_hint": null,
+    "formats": ["responses", "chat", "speech", "transcriptions"],
+    "paths": {},
+    "secret": "required", "secret_hint": "gsk_…", "keys_url": "https://console.groq.com/keys",
+    "ask": ["openai/gpt-oss-20b"],
+    "docs": {"address": "https://console.groq.com/docs/openai", "formats": "https://console.groq.com/docs/responses-api", "models": "https://console.groq.com/docs/models"}
+  },
+  {
+    "id": "together", "name": "Together", "kind": "compatible", "billing": "billed", "prices": "togetherai",
+    "address": "https://api.together.ai", "address_hint": null,
+    "formats": ["messages", "responses", "chat", "embeddings", "images"],
+    "paths": {},
+    "secret": "required", "secret_hint": null, "keys_url": "https://api.together.ai/settings/api-keys",
+    "ask": ["Qwen/Qwen3.5-9B"],
+    "docs": {"address": "https://docs.together.ai/docs/inference/openai-compatibility", "formats": "https://docs.together.ai/docs/inference/messages-api", "models": "https://docs.together.ai/docs/serverless/models"}
+  },
+  {
+    "id": "fireworks", "name": "Fireworks", "kind": "compatible", "billing": "billed", "prices": "fireworks-ai",
+    "address": "https://api.fireworks.ai/inference", "address_hint": null,
+    "formats": ["messages", "responses", "chat", "embeddings", "rerank"],
+    "paths": {},
+    "secret": "required", "secret_hint": null, "keys_url": "https://app.fireworks.ai/settings/users/api-keys",
+    "ask": ["accounts/fireworks/models/glm-5p3-flash"],
+    "docs": {"address": "https://docs.fireworks.ai/tools-sdks/openai-compatibility", "formats": "https://docs.fireworks.ai/tools-sdks/anthropic-compatibility", "key": "https://docs.fireworks.ai/getting-started/quickstart"}
+  },
+  {
+    "id": "cerebras", "name": "Cerebras", "kind": "compatible", "billing": "billed", "prices": "cerebras",
+    "address": "https://api.cerebras.ai", "address_hint": null,
+    "formats": ["chat"],
+    "paths": {},
+    "secret": "required", "secret_hint": null, "keys_url": "https://cloud.cerebras.ai",
+    "ask": ["gpt-oss-120b"],
+    "docs": {"address": "https://inference-docs.cerebras.ai/quickstart", "models": "https://inference-docs.cerebras.ai/api-reference/models/list-models"}
+  },
+  {
+    "id": "nvidia", "name": "NVIDIA NIM", "kind": "compatible", "billing": "free", "prices": null,
+    "address": "https://integrate.api.nvidia.com", "address_hint": null,
+    "formats": ["chat", "embeddings"],
+    "paths": {},
+    "secret": "required", "secret_hint": "nvapi-…", "keys_url": "https://build.nvidia.com/settings/api-keys",
+    "ask": ["nvidia/nemotron-3.5-lightning-30b-a3b", "google/gemma-3-4b-it"],
+    "docs": {"address": "https://docs.api.nvidia.com/nim/reference/llm-apis", "key": "https://docs.api.nvidia.com/nim/docs/api-quickstart"}
+  },
+  {
+    "id": "opencode", "name": "OpenCode Go", "kind": "opencode-go", "billing": "subscription", "prices": "opencode-go",
+    "address": "https://opencode.ai/inference/go", "address_hint": null,
+    "formats": ["messages", "responses", "chat", "embeddings"],
+    "paths": {"messages": "/inference/go/anthropic/v1/messages", "responses": "/inference/go/openai/v1/responses", "chat": "/inference/go/openai/v1/chat/completions", "embeddings": "/inference/go/openai/v1/embeddings"},
+    "secret": "required", "secret_hint": "oc_sk_…", "keys_url": "https://opencode.ai/console",
+    "ask": ["mimo-v2.6-flash"],
+    "docs": {"address": "https://opencode.ai/docs/console/go", "paths": "https://opencode.ai/docs/console/harnesses#base-urls", "key": "https://opencode.ai/docs/console/harnesses"}
+  },
+  {
+    "id": "cliproxy", "name": "CLIProxyAPI", "kind": "compatible", "billing": "subscription", "prices": "maker", "keeps_encoding": true,
+    "address": "", "address_hint": "http://cliproxy:8317",
+    "formats": ["messages", "responses", "chat", "images", "gemini"],
+    "paths": {},
+    "secret": "required", "secret_hint": null, "keys_url": null,
+    "ask": ["claude-haiku-5-5", "gpt-6-luna", "gemini-flash-lite-latest"],
+    "docs": {"address": "https://github.com/router-for-me/CLIProxyAPI/blob/main/config.example.yaml"}
+  },
+  {
+    "id": "ollama", "name": "Ollama", "kind": "compatible", "billing": "free", "prices": null,
+    "address": "", "address_hint": "http://ollama:11434",
+    "formats": ["messages", "responses", "chat", "embeddings"],
+    "paths": {},
+    "secret": "optional", "secret_hint": null, "keys_url": null,
+    "ask": [],
+    "docs": {"address": "https://docs.ollama.com/api/openai-compatibility", "formats": "https://docs.ollama.com/api/anthropic-compatibility"}
+  },
+  {
+    "id": "vllm", "name": "vLLM", "kind": "compatible", "billing": "free", "prices": null,
+    "address": "", "address_hint": "http://vllm:8000",
+    "formats": ["messages", "responses", "chat", "embeddings"],
+    "paths": {},
+    "secret": "optional", "secret_hint": null, "keys_url": null,
+    "ask": [],
+    "docs": {"address": "https://docs.vllm.ai/en/latest/serving/online_serving/", "formats": "https://docs.vllm.ai/en/latest/serving/integrations/claude_code.html"}
+  },
+  {
+    "id": "lmstudio", "name": "LM Studio", "kind": "compatible", "billing": "free", "prices": null,
+    "address": "", "address_hint": "http://localhost:1234",
+    "formats": ["messages", "responses", "chat", "embeddings"],
+    "paths": {},
+    "secret": "optional", "secret_hint": null, "keys_url": null,
+    "ask": [],
+    "docs": {"address": "https://lmstudio.ai/docs/developer/openai-compat", "formats": "https://lmstudio.ai/docs/developer/anthropic-compat"}
+  }
+]

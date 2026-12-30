@@ -1,0 +1,523 @@
+/// What the gateway works with: providers and their accounts, other names of models, channels, copies of the
+/// database. What a value has to satisfy is checked in `ix/src/store/setup.blood`, for the console and for `ix apply`
+/// alike; here it is only read and put together.
+namespace ix.manage
+
+@derive(Copy)
+pub enum Setup {
+    Presets
+    Providers
+    NewProvider
+    Provider
+    GoneProvider
+    NewAccount
+    Account
+    GoneAccount
+    Aliases
+    Alias
+    GoneAlias
+    Channels
+    NewChannel
+    Channel
+    GoneChannel
+    TryChannel
+    Backups
+    NewBackup
+}
+
+priv const SETUP: [Rule; 18] = [
+    Rule { method: .Get, path: "/api/presets", call: .Setup(.Presets), needs: .Some(.ManageProviders) },
+    Rule { method: .Get, path: "/api/providers", call: .Setup(.Providers), needs: .Some(.SeeAll) },
+    Rule { method: .Post, path: "/api/providers", call: .Setup(.NewProvider), needs: .Some(.ManageProviders) },
+    Rule { method: .Patch, path: "/api/providers/{id}", call: .Setup(.Provider), needs: .Some(.ManageProviders) },
+    Rule { method: .Delete, path: "/api/providers/{id}", call: .Setup(.GoneProvider), needs: .Some(.ManageProviders) },
+    Rule { method: .Post, path: "/api/providers/{id}/accounts", call: .Setup(.NewAccount), needs: .Some(.ManageProviders) },
+    Rule { method: .Patch, path: "/api/providers/{id}/accounts/{account}", call: .Setup(.Account), needs: .Some(.ManageProviders) },
+    Rule { method: .Delete, path: "/api/providers/{id}/accounts/{account}", call: .Setup(.GoneAccount), needs: .Some(.ManageProviders) },
+    Rule { method: .Get, path: "/api/aliases", call: .Setup(.Aliases) },
+    Rule { method: .Put, path: "/api/aliases/{name}", call: .Setup(.Alias), needs: .Some(.ManageProviders) },
+    Rule { method: .Delete, path: "/api/aliases/{name}", call: .Setup(.GoneAlias), needs: .Some(.ManageProviders) },
+    Rule { method: .Get, path: "/api/channels", call: .Setup(.Channels), needs: .Some(.ManageTelemetry) },
+    Rule { method: .Post, path: "/api/channels", call: .Setup(.NewChannel), needs: .Some(.ManageTelemetry) },
+    Rule { method: .Patch, path: "/api/channels/{id}", call: .Setup(.Channel), needs: .Some(.ManageTelemetry) },
+    Rule { method: .Delete, path: "/api/channels/{id}", call: .Setup(.GoneChannel), needs: .Some(.ManageTelemetry) },
+    Rule { method: .Post, path: "/api/channels/{id}/test", call: .Setup(.TryChannel), needs: .Some(.ManageTelemetry), work: .Slow },
+    Rule { method: .Get, path: "/api/backups", call: .Setup(.Backups), needs: .Some(.ManageSettings) },
+    Rule { method: .Post, path: "/api/backups", call: .Setup(.NewBackup), needs: .Some(.ManageSettings), work: .Slow },
+]
+
+pub fn setup(a: About, h: Here, actor: ix.access.Actor, what: Setup, req: http.Request) -> http.Response
+    needs {
+        ix.desk.Reload, ix.desk.Rest, ix.vault.Vault, ix.egress.Egress, sql.Db, sql.sqlite.Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process,
+        std.sys.Random,
+    }
+    fails { sql.Error, std.os.Errno, ix.store.Refused, ix.vault.Sealed, NotInForce }
+{
+    let by = author(actor, req, h)
+    let body = req.body_bytes()
+    let id = segment(req, 0)
+    if req.method() != http.Method.Get { ix.store.durable()? }
+    match what {
+        .Presets => http.Response.json(200, [preset_view(p) for p in known_presets(a.config.assets)?]),
+        .Providers => http.Response.json(200, providers_shown(h, .None)?),
+        .NewProvider => {
+            let made = new_provider(a, by, actor.role is .Owner, read<ProviderInput>(body)?)?
+            put_in_force()?
+            provider_answer(h, 201, made)?
+        },
+        .Provider => {
+            change_provider(a, by, actor.role is .Owner, id, read<ProviderPatch>(body)?)?
+            put_in_force()?
+            provider_answer(h, 200, id)?
+        },
+        .GoneProvider => {
+            sql.tx_write(|mut tx: sql.Tx| ix.store.delete_provider(mut tx, by, id)?)?
+            put_in_force()?
+            http.Response.no_content()
+        },
+        .NewAccount => {
+            let account = new_account(by, actor.role is .Owner, id, read<AccountInput>(body)?)?
+            sql.tx_write(|mut tx: sql.Tx| ix.store.add_account(mut tx, by, account)?)?
+            put_in_force()?
+            provider_answer(h, 201, id)?
+        },
+        .Account => {
+            let account = segment(req, 1)
+            let c = account_change(account, actor.role is .Owner, read<AccountPatch>(body)?)?
+            sql.tx_write { mut tx =>
+                belongs(tx, id, account)?
+                ix.store.change_account(mut tx, by, account, c)?
+            }?
+            put_in_force()?
+            provider_answer(h, 200, id)?
+        },
+        .GoneAccount => {
+            let account = segment(req, 1)
+            sql.tx_write { mut tx =>
+                belongs(tx, id, account)?
+                ix.store.delete_account(mut tx, by, account)?
+            }?
+            put_in_force()?
+            provider_answer(h, 200, id)?
+        },
+        .Aliases => http.Response.json(200, sql.tx { mut tx => [Alias { name: x.name.clone(), targets: ix.store.alias_targets(x.targets) } for x in ix.store.aliases(tx)?] }?),
+        .Alias => {
+            let targets = read<AliasInput>(body)?.targets
+            sql.tx_write(|mut tx: sql.Tx| ix.store.put_alias(mut tx, by, id, targets)?)?
+            put_in_force()?
+            http.Response.json(200, Alias { name: id, targets })
+        },
+        .GoneAlias => {
+            sql.tx_write(|mut tx: sql.Tx| ix.store.delete_alias(mut tx, by, id)?)?
+            put_in_force()?
+            http.Response.no_content()
+        },
+        .Channels => http.Response.json(200, [channel_view(c) for c in sql.tx { mut tx => ix.store.channels(tx)? }?]),
+        .NewChannel => {
+            let c = new_channel(by, actor.role is .Owner, read<ChannelInput>(body)?)?
+            sql.tx_write(|mut tx: sql.Tx| ix.store.create_channel(mut tx, by, c)?)?
+            put_in_force()?
+            http.Response.json(201, one_channel(c.id)?)
+        },
+        .Channel => {
+            let c = channel_change(id, actor.role is .Owner, read<ChannelPatch>(body)?)?
+            sql.tx_write(|mut tx: sql.Tx| ix.store.change_channel(mut tx, by, id, c)?)?
+            put_in_force()?
+            http.Response.json(200, one_channel(id)?)
+        },
+        .GoneChannel => {
+            sql.tx_write(|mut tx: sql.Tx| ix.store.delete_channel(mut tx, by, id)?)?
+            put_in_force()?
+            http.Response.no_content()
+        },
+        .TryChannel => {
+            let _ = one_channel(id)?
+            let trouble: Option<str> = try { ix.notify.try_out(id, a.config, h.now_ms)?; .None } catch {
+                ix.notify.Undelivered { why } => .Some(why),
+                _ => ?,
+            }
+            http.Response.json(200, Tried { ok: trouble is .None, message: trouble })
+        },
+        .Backups => http.Response.json(200, [backup_view(c) for c in ix.backup.copies(a.config.data) catch { ix.backup.Trouble { why } => return no_copy(why) }]),
+        .NewBackup => {
+            let path = ix.backup.by_hand(place_of(a), h.now_ms) catch { ix.backup.Trouble { why } => return no_copy(why) }
+            let name = std.path.file_name(path) ?? path
+            sql.tx_write(|mut tx: sql.Tx| ix.store.audit(mut tx, by, ix.store.Deed { action: "create", kind: "backup", target: name.clone() })?)?
+            let made = ix.backup.look_at(a.config.data, name) ?? return no_copy("it is gone again")
+            http.Response.json(201, backup_view(made))
+        },
+    }
+}
+
+priv fn provider_answer(h: Here, status: u16, id: str) -> http.Response needs { ix.desk.Rest, sql.Db } fails { sql.Error, ix.store.Refused } {
+    for p in providers_shown(h, .Some(id.clone()))? { return http.Response.json(status, p) }
+    fail ix.store.Refused.NotFound { why: "There is no provider \"$id\"." }
+}
+
+priv fn one_channel(id: str) -> Channel needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let all = sql.tx(|mut tx| ix.store.channels(tx)?)?
+    for c in all { if c.id == id { return channel_view(c) } }
+    fail ix.store.Refused.NotFound { why: "There is no channel \"$id\"." }
+}
+
+/// The system or the disk has failed, not the caller.
+priv fn no_copy(why: str) -> http.Response { problem(503, "storage_unavailable", "The copies of the database cannot be reached: $why.") }
+
+/// The `sqlite3` that came with us lies beside us. Otherwise the system has it.
+priv fn place_of(a: About) -> ix.backup.Place needs { std.sys.Fs, std.sys.Process } {
+    let ours = "${std.path.parent(std.sys.Process.self_path() ?? "") ?? "."}/sqlite3"
+    ix.backup.Place { data: a.config.data.clone(), sqlite: if std.sys.Fs.exists(ours) ?? false { ours } else { "sqlite3" } }
+}
+
+priv fn known_presets(assets: str) -> Vec<ix.providers.Preset> needs { std.sys.Fs } fails { ix.store.Refused } {
+    ix.providers.presets(assets) catch { ix.providers.BadPresets { why } => fail ix.store.Refused.NotFound { why: "The list of presets cannot be used: $why." } }
+}
+
+// Providers
+
+/// What is missing comes from the preset. Without a preset it needs an address.
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct ProviderInput {
+    name: str
+    /// `id` of one of `GET /api/presets`.
+    preset: Option<str> = .None
+    address: Option<str> = .None
+    /// Any of `messages`, `responses`, `chat`, `embeddings`, `images`, `speech`, `transcriptions`, `rerank` or `gemini`.
+    formats: Option<Vec<str>> = .None
+    /// Formats that do not stand below the address, each with its own path: `{"messages":"/anthropic/v1/messages"}`.
+    paths: Option<Map<str, str>> = .None
+    /// One of `billed`, `subscription` or `free`.
+    billing: Option<str> = .None
+    /// Whose price list applies: the name of one, or `maker` for that of whoever made each model. `null`: none, only prices
+    /// that were set here. Missing without a preset: `maker`, once its list shows models of several makers.
+    prices: std.FieldPatch<str> = .Unchanged
+    /// Where it serves from, when that changes the price: `us`, `eu`.
+    zone: Option<str> = .None
+    /// In which format single models are asked for, whatever is known of them. The first that fits decides.
+    native: Vec<ix.core.FormatRule> = []
+    /// Pass on the client's own `accept-encoding`. Some gateways know programs by the exact words of their header fields.
+    keeps_encoding: Option<bool> = .None
+    /// Sent with every request to it, in the place of the program's of the same name: `OpenAI-Organization`. Everybody who sees the
+    /// provider sees them, so a key does not belong here.
+    headers: Vec<ix.core.Header> = []
+    /// So many requests are there at the same time at most. One more goes to the next provider with the model, or is refused.
+    /// 0: as many as come.
+    most_at_once: i64 = 0
+    /// The proxy on the way to it, `http://proxy.example.com:3128` or `socks5://name:password@10.0.0.5:1080`, or `none` for a way
+    /// without the one that the whole gateway has. An owner can also name its place, `env:NAME` or `file:/PATH`. Missing: as the gateway.
+    proxy: Option<str> = .None
+    /// Its first account.
+    account: Option<AccountInput> = .None
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct AccountInput {
+    name: str
+    /// The secret itself. An owner can also name its place, `env:NAME` or `file:/PATH`. Empty for a server that asks for none. For keys that
+    /// do not last: `{"token_url":"…","client_id":"…","client_secret":"…","scope":"…"}` as text.
+    secret: str = ""
+    /// Share of conversations among the accounts of one provider. 0: only when the others do not work.
+    weight: i64 = 1
+    enabled: bool = true
+    /// The only models that it may be asked for, by the provider's own names: `*:free`, `google/*`. Missing or `null`: all.
+    models: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct ProviderPatch {
+    name: std.FieldPatch<str> = .Unchanged
+    /// With another scheme, host or port the accounts lose their secrets and need them again. `accounts` can bring them along.
+    address: std.FieldPatch<str> = .Unchanged
+    /// New secrets for accounts of this provider, put in force together with the new address.
+    accounts: Vec<AccountKey> = []
+    /// Any of `messages`, `responses`, `chat`, `embeddings`, `images`, `speech`, `transcriptions`, `rerank` or `gemini`.
+    formats: std.FieldPatch<Vec<str>> = .Unchanged
+    /// Formats that do not stand below the address, each with its own path: `{"messages":"/anthropic/v1/messages"}`.
+    paths: std.FieldPatch<Map<str, str>> = .Unchanged
+    /// One of `billed`, `subscription` or `free`.
+    billing: std.FieldPatch<str> = .Unchanged
+    /// Whose price list applies: the name of one, or `maker` for that of whoever made each model. `null`: none, only prices
+    /// that were set here.
+    prices: std.FieldPatch<str> = .Unchanged
+    /// Where it serves from, when that changes the price: `us`, `eu`. `null`: it does not matter.
+    zone: std.FieldPatch<str> = .Unchanged
+    /// In which format single models are asked for, whatever is known of them. The first that fits decides.
+    native: std.FieldPatch<Vec<ix.core.FormatRule>> = .Unchanged
+    /// Pass on the client's own `accept-encoding`. Some gateways know programs by the exact words of their header fields.
+    keeps_encoding: std.FieldPatch<bool> = .Unchanged
+    /// Sent with every request to it, in the place of the program's of the same name: `OpenAI-Organization`. Everybody who sees the
+    /// provider sees them, so a key does not belong here.
+    headers: std.FieldPatch<Vec<ix.core.Header>> = .Unchanged
+    /// So many requests are there at the same time at most. One more goes to the next provider with the model, or is refused.
+    /// 0: as many as come.
+    most_at_once: std.FieldPatch<i64> = .Unchanged
+    /// The proxy on the way to it, `http://proxy.example.com:3128` or `socks5://name:password@10.0.0.5:1080`, or `none` for a way
+    /// without the one that the whole gateway has. An owner can also name its place, `env:NAME` or `file:/PATH`.
+    /// `null`: as the gateway.
+    proxy: std.FieldPatch<str> = .Unchanged
+    enabled: std.FieldPatch<bool> = .Unchanged
+    /// From 1. The first provider that has a model answers for it when nobody names a provider.
+    position: std.FieldPatch<i64> = .Unchanged
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct AccountKey {
+    id: str
+    /// The secret itself. An owner can also name its place, `env:NAME` or `file:/PATH`. Empty for a server that asks for none. For keys that
+    /// do not last: `{"token_url":"…","client_id":"…","client_secret":"…","scope":"…"}` as text.
+    secret: str
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct AccountPatch {
+    name: std.FieldPatch<str> = .Unchanged
+    /// The secret itself. An owner can also name its place, `env:NAME` or `file:/PATH`. Empty for a server that asks for none. For keys that
+    /// do not last: `{"token_url":"…","client_id":"…","client_secret":"…","scope":"…"}` as text.
+    secret: std.FieldPatch<str> = .Unchanged
+    /// Share of conversations among the accounts of one provider. 0: only when the others do not work.
+    weight: std.FieldPatch<i64> = .Unchanged
+    enabled: std.FieldPatch<bool> = .Unchanged
+    /// The only models that it may be asked for, by the provider's own names: `*:free`, `google/*`. `null`: all.
+    models: std.FieldPatch<Vec<str>> = .Unchanged
+}
+
+/// The provider and its first account appear together or not at all. Answers its ID.
+priv fn new_provider(a: About, by: ix.store.Author, owner: bool, move p: ProviderInput) -> str
+    needs { ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    if p.prices is .Set { value } { check_list(a, value)? }
+    let n = newcomer(a.config.assets, by, owner, move p)?
+    sql.tx_write { mut tx => n.enter(mut tx, by)? }?
+    n.provider.id
+}
+
+/// A list that nobody has would leave everything without a price, and say nothing of it.
+fn check_list(a: About, prices: str) fails { ix.store.Refused } {
+    if prices != "" && !a.prices.has_list(prices) { fail wrong("There is no price list \"$prices\". Take the name of one, or \"${ix.price.MAKER}\" for the list of whoever made each model.") }
+}
+
+/// A provider with its first account, ready to be written: whatever can be wrong is found, and the secret is sealed.
+struct Newcomer { provider: ix.store.NewProvider, account: Option<ix.store.NewAccount> }
+
+fn Newcomer.enter(n: Newcomer, mut tx: sql.Tx, by: ix.store.Author) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    ix.store.create_provider(mut tx, by, n.provider)?
+    if n.account is .Some(x) { ix.store.add_account(mut tx, by, x)? }
+}
+
+priv fn newcomer(assets: str, by: ix.store.Author, owner: bool, move p: ProviderInput) -> Newcomer
+    needs { ix.vault.Vault, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    let preset = if p.preset is .Some(id) {
+        known_presets(assets)?.find({ x => x.id == id }) ?? fail ix.store.Refused.NotFound { why: "There is no preset \"$id\"." }
+    } else { stranger() }
+    let called = name(p.name)?
+    let address = p.address ?? preset.address.clone()
+    if address == "" { fail wrong(if preset.address_hint is .Some(hint) { "${preset.name} needs its address, like $hint." } else { "A provider needs an address." }) }
+    let id = id_for(called, preset)?
+    let untested = p.preset is .None && p.formats is .None
+    let billing = billing_of(p.billing ?? preset.billing.clone())?
+    let provider = ix.store.NewProvider {
+        id: id.clone(), name: called, kind: ix.core.Kind.from_word(preset.kind) ?? .Compatible, address,
+        formats: p.formats ?? preset.formats.clone(), paths: p.paths ?? preset.paths.clone(), billing,
+        prices: match p.prices { .Unchanged => preset.prices ?? "", .Clear => "", .Set { value } => value.clone() }, zone: p.zone ?? "",
+        untested, native: p.native, keeps_encoding: p.keeps_encoding ?? preset.keeps_encoding, headers: p.headers, most_at_once: p.most_at_once, proxy: own_proxy(id, owner, p.proxy ?? "")?,
+        open_prices: p.preset is .None && p.prices is .Unchanged && !(billing is .Free),
+    }
+    Newcomer { provider, account: if p.account is .Some(x) { .Some(new_account(by, owner, id, x)?) } else { .None } }
+}
+
+/// What is so for an address that no preset describes.
+priv fn stranger() -> ix.providers.Preset {
+    ix.providers.Preset {
+        id: "", name: "", kind: "compatible", address: "", address_hint: .None, formats: ix.providers.ASSUMED.to_vec(), paths: Map.new(), billing: "billed",
+        prices: .None, secret: "optional", secret_hint: .None, keys_url: .None, ask: [], docs: Map.new(), keeps_encoding: false,
+    }
+}
+
+/// The ID becomes a part of addresses. A name without a single Latin letter leaves that to the preset.
+priv fn id_for(called: str, preset: ix.providers.Preset) -> str fails { ix.store.Refused } {
+    let id = ix.store.slug(called)
+    if id != "" { return id }
+    if preset.id == "" { fail wrong("The name needs a Latin letter or a digit: the address of the provider here is made from it.") }
+    preset.id.clone()
+}
+
+priv fn change_provider(a: About, by: ix.store.Author, owner: bool, id: str, move p: ProviderPatch)
+    needs { ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Env, std.sys.Fs } fails { sql.Error, ix.store.Refused, ix.vault.Sealed }
+{
+    let ProviderPatch { name: called, address, accounts, formats, paths, billing, prices, zone, enabled, position, native, keeps_encoding, headers, most_at_once, proxy } = move p
+    if prices is .Set { value } { check_list(a, value)? }
+    let paid = replaced(move billing, "billing")?
+    // Its password is not shown, so what comes back as it was shown says nothing new.
+    let shown: str = if proxy is .Set { .. } { ix.store.proxy_now(id)? } else { "" }
+    let c = ix.store.ProviderChange {
+        name: new_name(move called)?, address: replaced(move address, "address")?, formats: replaced(move formats, "formats")?,
+        paths: replaced(move paths, "paths")?, billing: if paid is .Some(word) { .Some(billing_of(word)?) } else { .None },
+        prices: emptied(move prices), zone: emptied(move zone), enabled: replaced(move enabled, "enabled")?,
+        native: replaced(move native, "native")?, keeps_encoding: replaced(move keeps_encoding, "keeps_encoding")?,
+        headers: replaced(move headers, "headers")?, most_at_once: replaced(move most_at_once, "most_at_once")?,
+        proxy: match move proxy { .Unchanged => .None, .Clear => .Some(ix.store.OwnProxy {}), .Set { value } => if value == shown { .None } else { .Some(own_proxy(id, owner, value)?) } },
+    }
+    let place = replaced(move position, "position")?
+    let keys: Vec<(str, ix.store.Credential)> = []
+    for x in accounts { keys.push((x.id.clone(), account_secret(x.id, owner, x.secret)?)) }
+    sql.tx_write { mut tx =>
+        ix.store.change_provider(mut tx, by, id, c)?
+        // After the address: the old keys are gone by now, the new ones stay.
+        for (account, key) in keys {
+            belongs(tx, id, account)?
+            ix.store.change_account(mut tx, by, account, ix.store.AccountChange { credential: .Some(key.clone()) })?
+        }
+        if place is .Some(n) {
+            let ids = [x.id.clone() for x in ix.store.providers(tx)? if x.id != id]
+            let count = ids.len().to_i64() + 1
+            if n < 1 || n > count { fail wrong("The position is between 1 and $count.") }
+            // It fits, as just checked.
+            ids.insert((n - 1).to_u64(), id.clone()) ?? ()
+            ix.store.order_providers(mut tx, by, ids)?
+        }
+    }?
+}
+
+/// `null` is no text.
+priv fn emptied(move p: std.FieldPatch<str>) -> Option<str> {
+    match move p { .Unchanged => .None, .Clear => .Some(""), .Set { value } => .Some(value) }
+}
+
+priv fn billing_of(word: str) -> ix.core.Billing fails { ix.store.Refused } {
+    ix.core.Billing.from_word(word) ?? fail wrong("Billing is billed, subscription or free.")
+}
+
+priv fn new_account(by: ix.store.Author, owner: bool, provider: str, x: AccountInput) -> ix.store.NewAccount
+    needs { ix.vault.Vault, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    let id = ix.store.new_id("acc_", by.now_ms)?
+    ix.store.NewAccount {
+        credential: account_secret(id, owner, x.secret)?, id, provider: provider.clone(), name: name(x.name)?, weight: x.weight, enabled: x.enabled,
+        models: if x.models is .Some(list) { ix.store.account_models(list)? } else { .None },
+    }
+}
+
+priv fn account_change(id: str, owner: bool, move p: AccountPatch) -> ix.store.AccountChange
+    needs { ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { ix.store.Refused, ix.vault.Sealed }
+{
+    let AccountPatch { name: called, secret, weight, enabled, models } = move p
+    let typed = replaced(move secret, "secret")?
+    ix.store.AccountChange {
+        name: new_name(move called)?, credential: if typed is .Some(text) { .Some(account_secret(id, owner, text)?) } else { .None },
+        weight: replaced(move weight, "weight")?, enabled: replaced(move enabled, "enabled")?,
+        models: match move models { .Unchanged => .None, .Clear => .Some(.None), .Set { value } => .Some(ix.store.account_models(value)?) },
+    }
+}
+
+priv fn belongs(tx: sql.Tx, provider: str, account: str) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    if !(ix.store.accounts(tx)?).any({ x => x.id == account && x.provider == provider }) {
+        fail ix.store.Refused.NotFound { why: "There is no account \"$account\" of \"$provider\"." }
+    }
+}
+
+// Secrets. They are sealed before the transaction begins, and no answer and no message repeats one.
+
+priv fn account_secret(id: str, owner: bool, typed: str) -> ix.store.Credential needs { ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { ix.store.Refused, ix.vault.Sealed } {
+    let text = typed.trim()
+    if text == "" { return .Nothing }
+    let secret = found(text, owner)?
+    if ix.providers.flaw_of(secret) is .Some(why) { fail wrong(why) }
+    if ix.vault.is_place(text) { return .Outside { source: text, tail: ix.store.tail_of(secret) } }
+    .Sealed { secret: ix.vault.Vault.seal("account:$id", secret)?, tail: ix.store.tail_of(secret) }
+}
+
+/// What is typed as the way out of one provider, checked and ready to be kept.
+fn own_proxy(provider: str, owner: bool, typed: str) -> ix.store.OwnProxy needs { ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { ix.store.Refused, ix.vault.Sealed } {
+    let text = typed.trim()
+    if text == "" || text == ix.egress.DIRECT { return ix.store.OwnProxy { shown: text } }
+    let address = found(text, owner)?
+    let via = ix.egress.proxy_in(address) catch { ix.egress.BadProxy { why } => fail wrong(why) }
+    if ix.vault.is_place(text) { return ix.store.OwnProxy { shown: text } }
+    ix.store.OwnProxy {
+        shown: ix.egress.proxy_shown(via), secret: if via.password == "" { .None } else { .Some(ix.vault.Vault.seal(ix.egress.proxy_purpose(provider), address)?) },
+    }
+}
+
+/// Whoever knows the address of a channel can write there, so it counts as a secret, down to its last characters.
+priv fn channel_secret(id: str, owner: bool, typed: str) -> ix.store.Credential needs { ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { ix.store.Refused, ix.vault.Sealed } {
+    let text = typed.trim()
+    let url = found(text, owner)?
+    let _ = ix.notify.place(url) catch { ix.notify.BadAddress { why } => fail wrong(why) }
+    if ix.vault.is_place(text) { return .Outside { source: text, tail: "" } }
+    .Sealed { secret: ix.vault.Vault.seal(ix.notify.purpose(id), url)?, tail: "" }
+}
+
+/// What the server keeps in its variables and files is more than an admin was told, and a trial or a provider's address
+/// would send it anywhere.
+fn check_place(text: str, owner: bool) fails { ix.store.Refused } {
+    if ix.vault.is_place(text) && !owner { fail ix.store.Refused.NotAllowed { why: "Only an owner can name a variable or a file of the server. Enter the secret itself." } }
+    if ix.egress.uses_machine(text) && !owner { fail ix.store.Refused.NotAllowed { why: "Only an owner can lend a provider the role of this machine. Enter an access key instead." } }
+}
+
+/// The secret itself, wherever it is. A variable that is not set comes out now and not with the first request.
+fn found(text: str, owner: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { ix.store.Refused } {
+    check_place(text, owner)?
+    if !ix.vault.is_place(text) { return text.clone() }
+    ix.vault.read_source(text) catch { ix.vault.Sealed { why } => fail wrong(why) }
+}
+
+// Aliases and channels
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct AliasInput {
+    /// The first that works answers. With shares: whoever the conversation has drawn, and after that the others.
+    targets: Vec<ix.desk.AliasTarget>
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct ChannelInput {
+    name: str
+    /// One of `slack` or `webhook`.
+    kind: str
+    /// Where to send. An owner can also name the place of the address, `env:NAME` or `file:/PATH`.
+    url: str
+    /// Any of `limit_near`, `limit_reached`, `provider_in_trouble`, `account_refused`, `key_expires`, `project_expires`, `backup_late` or `disk_low`. Missing: all of
+    /// them.
+    events: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct ChannelPatch {
+    name: std.FieldPatch<str> = .Unchanged
+    /// One of `slack` or `webhook`.
+    kind: std.FieldPatch<str> = .Unchanged
+    /// Where to send. An owner can also name the place of the address, `env:NAME` or `file:/PATH`.
+    url: std.FieldPatch<str> = .Unchanged
+    /// Any of `limit_near`, `limit_reached`, `provider_in_trouble`, `account_refused`, `key_expires`, `project_expires`, `backup_late` or `disk_low`.
+    events: std.FieldPatch<Vec<str>> = .Unchanged
+    enabled: std.FieldPatch<bool> = .Unchanged
+}
+
+priv fn new_channel(by: ix.store.Author, owner: bool, c: ChannelInput) -> ix.store.NewChannel
+    needs { ix.vault.Vault, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    let id = ix.store.new_id("chn_", by.now_ms)?
+    let events = if c.events is .Some(some) { some.clone() } else { [k.0.clone() for k in ix.notify.KINDS] }
+    ix.store.NewChannel { address: channel_secret(id, owner, c.url)?, id, name: name(c.name)?, kind: c.kind.clone(), events }
+}
+
+priv fn channel_change(id: str, owner: bool, move p: ChannelPatch) -> ix.store.ChannelChange
+    needs { ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { ix.store.Refused, ix.vault.Sealed }
+{
+    let ChannelPatch { name: called, kind, url, events, enabled } = move p
+    let typed = replaced(move url, "url")?
+    ix.store.ChannelChange {
+        name: new_name(move called)?, kind: replaced(move kind, "kind")?, address: if typed is .Some(text) { .Some(channel_secret(id, owner, text)?) } else { .None },
+        events: replaced(move events, "events")?, enabled: replaced(move enabled, "enabled")?,
+    }
+}

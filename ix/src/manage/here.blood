@@ -1,0 +1,32 @@
+/// What this process was started with, and what the owner has set since.
+namespace ix.manage
+
+@derive(Copy)
+pub struct About {
+    pub config: view ix.core.Config
+    pub prices: view ix.price.Book
+    pub site: view ix.site.Files
+}
+
+/// This installation as it is now. Read for every call: an owner's change counts from the next one.
+pub struct Here {
+    pub name: str
+    pub public_url: str
+    pub calendar: ix.desk.Calendar
+    pub settings: ix.settings.Settings
+    pub now_ms: i64
+}
+
+pub fn here(a: About, now_ms: i64) -> Here needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let s = ix.settings.load()?
+    Here {
+        name: if s.name == "" { a.config.name.clone() } else { s.name.clone() },
+        public_url: if s.public_url == "" { a.config.public_url.clone() } else { s.public_url.clone() },
+        // A zone that this version does not know must not lock the owner out of the settings.
+        calendar: (try ix.desk.Calendar.load(a.config.assets, s.time_zone)).ok() ?? ix.desk.Calendar.utc(),
+        settings: s, now_ms,
+    }
+}
+
+/// First day of the current month.
+pub fn Here.month(h: Here) -> i64 { h.calendar.day_number(h.calendar.window(.Month, h.now_ms).start_ms) }

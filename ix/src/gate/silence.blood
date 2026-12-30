@@ -1,0 +1,45 @@
+namespace ix.gate
+
+/// The word that the journal has for a request of which not a byte was written.
+fn barrier_of(err: http.ClientError) -> str {
+    match err {
+        .Request { kind: .Dns { .. }, .. } => "dns_failed",
+        .Request { kind: .Proxy { .. }, .. } => "proxy_failed",
+        .Request { kind: .Tls { .. }, .. } => "tls_failed",
+        // It took the connection and then did not speak TLS in time.
+        .Request { kind: .Timeout { phase: .Greeting }, .. } => "tls_failed",
+        .Request { kind: .Timeout { .. }, .. } => "connect_timeout",
+        _ => "connect_failed",
+    }
+}
+
+/// What that word says to a person who looks into the journal.
+pub fn told_by(barrier: str) -> str {
+    match barrier {
+        "no_credential" => "this account has no key",
+        "provider_busy" => "not asked: all its places were taken",
+        "format_unsupported" => "not asked: its format has nothing like a part of this request",
+        "dns_failed" => "no answer: its name does not resolve",
+        "proxy_failed" => "no answer: the proxy on the way does not let us through",
+        "tls_failed" => "no answer: a secure connection to it failed",
+        "connect_timeout" => "no answer: it did not accept a connection in 10 seconds",
+        "connect_failed" => "no answer: it refuses connections",
+        _ => "no answer",
+    }
+}
+
+/// What to tell the caller when a provider gave no answer. The exact ones, `ix.egress.explain`, may name
+/// an address inside the network and are for the journal only.
+fn no_answer(err: http.ClientError, provider: str) -> ix.refusal.Refusal {
+    let why = match err {
+        .Request { kind: .Timeout { phase: .Connect }, .. } => "it did not accept a connection in 10 seconds",
+        .Request { kind: .Tls { .. } | .Timeout { phase: .Greeting }, .. } => "a secure connection to it failed",
+        .Request { kind: .Timeout { .. }, .. } => return .ProviderTimeout { provider: provider.clone(), seconds: PROMISED_S },
+        .Request { kind: .Dns { .. }, .. } => "its name does not resolve",
+        .Request { kind: .Connect { .. }, .. } => "it refuses connections",
+        .Request { kind: .Proxy { .. }, .. } => "the proxy on the way does not let us through",
+        .Response { .. } => "its answer was not HTTP",
+        _ => "it closed the connection without an answer",
+    }
+    .ProviderUnreachable { provider: provider.clone(), why }
+}

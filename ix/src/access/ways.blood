@@ -1,0 +1,40 @@
+/// The ways into an account, and taking one away. Nobody loses the last one.
+namespace ix.access
+
+/// The sign-in providers, of those switched on, that open somebody's account.
+fn connections(mut tx: sql.Tx, person: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    words(tx.query_as<Word>(sql"""
+        SELECT s.id AS text FROM sign_in s JOIN identity i ON i.issuer = rtrim(s.issuer, '/')
+        WHERE i.person = $person AND s.enabled = 1 ORDER BY s.position, s.id
+        """)?)
+}
+
+/// Whether somebody can sign in by themselves: with a password that counts here, or through a provider.
+fn has_a_way(mut tx: sql.Tx, person: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let password = tx.scalar<i64>(sql"SELECT count(*) FROM person WHERE id = $person AND password IS NOT NULL AND NOT ${sql.frag(ELSEWHERE)}")? > 0
+    (password && ix.settings.load_in(tx)?.passwords) || !connections(mut tx, person)?.is_empty()
+}
+
+@derive(sql.Row)
+priv struct There { issuer: str, subject: str }
+
+/// Takes a sign-in provider off somebody's account. Whoever has come through it may be sitting in another browser, so
+/// all sessions end except `keep`.
+fn disconnect(mut tx: sql.Tx, by: ix.store.Author, person: str, provider: str, keep: str) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let name = tx.scalar_opt<str>(sql"SELECT name FROM person WHERE id = $person AND deleted_ms IS NULL")?
+        ?? fail ix.store.Refused.NotFound { why: "There is no person \"$person\"." }
+    let was = connections(mut tx, person)?
+    if !was.contains(provider) { fail ix.store.Refused.NotFound { why: "\"$provider\" is not connected to this account." } }
+    let there = tx.query_as<There>(sql"""
+        SELECT i.issuer, i.subject FROM identity i JOIN sign_in s ON i.issuer = rtrim(s.issuer, '/') WHERE i.person = $person AND s.id = $provider
+        """)?
+    for a in there { let _ = tx.exec(sql"DELETE FROM identity WHERE issuer = ${a.issuer} AND subject = ${a.subject}")? }
+    if !has_a_way(mut tx, person)? {
+        let whom = if by.actor == person { "you" } else { name }
+        fail ix.store.Refused.InUse { why: "Without it $whom could not sign in any more. Another way in has to come first." }
+    }
+    end_sessions(mut tx, by, person, keep)?
+    let d = ix.store.Diff.new()
+    d.json("connected", std.json.encode(was), std.json.encode(connections(mut tx, person)?))
+    ix.store.audit(mut tx, by, action: "change", kind: "person", target: person.clone(), changes: d.done())?
+}

@@ -1,0 +1,16 @@
+{
+  "name": "litellm-1.116.0",
+  "note": "settings of its page for production, 4 workers, PostgreSQL beside it and counted with it, 20 keys with a budget, a token and a request limit each, no texts in the log",
+  "cmd": ["${BENCH_WORK}/targets/litellm.sh"],
+  "env": {  },
+  "dir": "${BENCH_WORK}/run/litellm-1.116.0",
+  "prepare": ["${BENCH_WORK}/targets/litellm.sh", "prepare"],
+  "setup": ["bun", "setup.ts", "litellm"],
+  "health": "/health/readiness",
+  "keys": "${BENCH_WORK}/run/litellm-1.116.0/keys",
+  "url": "http://127.0.0.1:18162",
+  "headers": { "Authorization": "Bearer {key}" },
+  "image_mb": 534.3,
+  "drain": "70s",
+  "journal": ["${BENCH_WORK}/targets/litellm.sh", "journal"]
+}

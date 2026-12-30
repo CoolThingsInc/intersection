@@ -1,0 +1,466 @@
+/// The one task that writes. The data plane puts records into the line of the office and goes on. The
+/// scribe takes whatever has piled up, writes it in one transaction and moves the charges in the ledger
+/// from «ours» to «stored». Only then it tells the metrics, the log and the recordings.
+///
+/// It is also the only one who reads the rules and the sums behind them, so a sum can never be read
+/// between a commit and the ledger that has to know about it.
+namespace ix.scribe
+
+/// Records in one transaction. A second process waits for the file no longer than this many take, some 50 ms. Fewer cost
+/// more: every transaction waits for the disk, and only what begins and ends in the same one is written once.
+priv const PIECE: u64 = 2_000
+priv const TICK_NS: u64 = 1_000_000_000
+/// A pause after writing. Records gather meanwhile, and whoever else wants to write gets the file.
+priv const BREATH_MS: i64 = 10
+/// Upkeep, and a look at the sums even when nothing seems to have changed.
+priv const ROUND_MS: i64 = 60_000
+/// People hear of a key this long before it stops working.
+priv const EXPIRES_SOON_MS: i64 = 3 * 86_400_000
+/// Answers of ours that the journal keeps in a minute for each key and reason, or without a key for each address and
+/// reason. They cost nothing, so somebody can ask for them without end and fill the disk. The metrics count all.
+priv const KEPT: u64 = 60
+/// And for everybody without a key together: whoever has one address often has thousands.
+priv const STRANGERS: u64 = 300
+
+/// Answers of one kind in the current minute.
+priv struct Turned {
+    kept: u64 = 0
+    /// The last one that was kept, and how many came after it.
+    last: str = ""
+    more: i64 = 0
+}
+
+priv struct Scribe {
+    sign: ix.store.Sign
+    totals: ix.store.Totals
+    config: ix.core.Config
+    settings: ix.settings.Settings = ix.settings.Settings {}
+    calendar: ix.desk.Calendar
+    revision: i64 = 0
+    /// Every limit. The sums in it are read again before each use.
+    gauges: Vec<ix.desk.Gauge> = []
+    /// The ledger may not know what is stored: a write ended in doubt.
+    in_doubt: bool = false
+    looked_ms: i64 = 0
+    rounded_ms: i64 = 0
+    /// One piece of [[Scribe.tidy]] was not enough.
+    has_more: bool = false
+    minute: i64 = 0
+    /// By [[kind_of]].
+    turned: Map<str, Turned> = Map.new()
+    strangers: u64 = 0
+    is_low: bool = false
+    /// Accounts that rested a second ago.
+    resting: Vec<ix.desk.Resting> = []
+    /// Since when every attempt has failed.
+    trouble_ns: Option<u64> = .None
+}
+
+/// Runs until [[ix.desk.Office.retire]] and until everything is written. When the database is of no use to
+/// us, or takes nothing for as long as `ix.store.patience_s`, says so in one line and ends the process: an answer that nobody
+/// can account for must not go on.
+pub fn run(office: ix.desk.Office, move config: ix.core.Config)
+    needs {
+        ix.gate.Streams, ix.telemetry.Telemetry, ix.notify.Notify, ix.vault.Vault, ix.egress.Egress, ix.disk.Disk,
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process,
+    }
+{
+    let path = std.path.join(config.data, "ix.db")
+    let started_ms = wall_ms()
+    let instance = "${ix.build.VERSION}-${std.sys.Process.pid()}-$started_ms"
+    let s = Scribe {
+        sign: ix.store.Sign { instance: instance.clone(), started_ms }, totals: ix.store.Totals.new(instance),
+        config: move config, calendar: ix.desk.Calendar.utc(),
+    }
+    let opening = ix.store.Opening.new()
+    loop {
+        let trouble: Option<sql.Error> = try {
+            provide { sql.sqlite.Open(path, ix.store.options()) } {
+                ix.store.migrate()?
+                opening.succeeded()
+                s.keep(office)?
+            }
+            .None
+        } catch { e => .Some(e) }
+        let .Some(e) = trouble else { break }
+        let .Err(last) = (try opening.wait(e)) else { continue }
+        let why = if last is .MigrationMismatch { version } {
+            "has a schema $version that is not ours"
+        } else {
+            "has not worked for ${ix.store.patience_s(last)} seconds, the last answer was $last"
+        }
+        let disk = ix.disk.Disk.volume_of(s.config.data)
+        let room = if disk is .Some(v) && v.is_low() { ". Its disk is full: ${ix.words.size(v.free)} of ${ix.words.size(v.size)} are free" } else { "" }
+        std.sys.Stdio.eprintln("ix stops: the database $path $why; ${office.waiting()} records unwritten$room")
+        std.sys.Process.exit(1)
+        break
+    }
+    office.abandon()
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// The life of the scribe on an open database.
+priv fn Scribe.keep(mut s: Scribe, office: ix.desk.Office)
+    needs {
+        sql.Db, sql.sqlite.Sqlite, ix.gate.Streams, ix.telemetry.Telemetry, ix.notify.Notify, ix.vault.Vault, ix.egress.Egress, ix.disk.Disk,
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+    }
+    fails { sql.Error }
+{
+    begin(mut s, office, wall_ms())?
+    let next_ns = std.sys.Clock.now() + TICK_NS
+    let batch: Vec<Op> = []
+    while office.take(mut batch, PIECE, next_ns.saturating_sub(std.sys.Clock.now())) {
+        if !batch.is_empty() {
+            work(mut s, office, mut batch)?
+            // Whoever is behind does not rest.
+            if office.waiting() < PIECE { std.sys.Clock.sleep(std.time.millis(BREATH_MS)) }
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns < next_ns { continue }
+        next_ns = now_ns + TICK_NS
+        s.sign.leaving = office.is_leaving()
+        s.sign.behind_ms = office.behind().last_ms
+        match (try tick(mut s, office, wall_ms())) {
+            .Ok(_) => s.trouble_ns = .None,
+            .Err(e) => s.bear(e, now_ns)?,
+        }
+    }
+    settle(mut s, wall_ms())?
+    ix.store.sign_off(s.sign.instance)?
+}
+
+/// Writes everything in `batch` and leaves it empty.
+priv fn work(mut s: Scribe, office: ix.desk.Office, mut batch: Vec<Op>)
+    needs {
+        sql.Db, sql.sqlite.Sqlite, ix.gate.Streams, ix.telemetry.Telemetry, ix.vault.Vault, ix.egress.Egress,
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+    }
+    fails { sql.Error }
+{
+    let now_ms = wall_ms()
+    s.turn_away(office, mut batch, now_ms)
+    if !batch.is_empty() { s.record(office, batch.view_of(), now_ms)? }
+    // Asked for after the records before it, answered after they count.
+    let asked = batch.find_index({ op => op is .Reread }) is .Some(_)
+    office.put_back(mut batch)
+    if asked { office.answer((try s.look_again(office, now_ms)).err()) }
+}
+
+/// Anybody can be refused, or ask which models there are, as often as they like. The journal keeps the first of them in
+/// every minute, the last of those carries how many more there were, and on a disk that is nearly full it keeps none.
+priv fn Scribe.turn_away(mut s: Scribe, office: ix.desk.Office, mut batch: Vec<Op>, now_ms: i64) needs { ix.telemetry.Telemetry } {
+    if batch.find_index({ op => op is .Answer { .. } }) is .None { return }
+    if now_ms / 60_000 != s.minute {
+        s.minute = now_ms / 60_000
+        s.turned.clear()
+        s.strangers = 0
+    }
+    let grown: Set<str> = Set.new()
+    let (all, gone): (Vec<Op>, Vec<Op>) = (std.mem.replace(mut batch, []), [])
+    for op in move all {
+        if op is .Answer { started, finished } {
+            let kind = kind_of(started, finished)
+            if !s.keeps(started, kind) {
+                if !s.is_low { let _ = grown.insert(kind) }
+                ix.telemetry.Telemetry.turned_away(started, finished)
+                gone.push(move op)
+                continue
+            }
+        }
+        batch.push(move op)
+    }
+    office.put_back(mut gone)
+    for kind in grown.items_view() {
+        if s.turned.get_view(kind) is .Some(t) { batch.push(.More { id: t.last.clone(), more: t.more }) }
+    }
+}
+
+/// Who gets which answer over and over. One reason must not hide another, nor one stranger the next.
+priv fn kind_of(s: ix.core.Started, f: ix.core.Finished) -> str {
+    "${if s.key.is_empty() { s.ip } else { s.key }} ${if f.reason is .Some(r) { r.code() } else { "" }}"
+}
+
+/// Whether the journal keeps this answer.
+priv fn Scribe.keeps(mut s: Scribe, started: ix.core.Started, kind: str) -> bool {
+    if s.is_low { return false }
+    let is_stranger = started.key.is_empty()
+    let t = s.turned.remove(kind) ?? Turned {}
+    let keeps = t.kept < KEPT && !(is_stranger && s.strangers >= STRANGERS)
+    if keeps {
+        t.kept += 1
+        t.last = started.id.clone()
+        if is_stranger { s.strangers += 1 }
+    } else {
+        // Too many strangers before this one: there is no line to tell of it, and nothing to remember for a minute.
+        if t.kept == 0 { return false }
+        t.more += 1
+    }
+    s.turned.insert(kind.clone(), t)
+    keeps
+}
+
+/// One transaction and what follows from it.
+priv fn Scribe.record(mut s: Scribe, office: ix.desk.Office, ops: [Op], now_ms: i64)
+    needs { sql.Db, sql.sqlite.Sqlite, ix.telemetry.Telemetry, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    let from_ns = std.sys.Clock.now()
+    let queued = ix.desk.Sums.new()
+    let is_plain = true
+    for op in ops {
+        if op is .Finish { started, finished } {
+            for c in ix.desk.charges(started, finished, s.calendar) { queued.add(c) }
+        }
+        is_plain = is_plain && op is .Tape { .. } | .Reread
+    }
+    if !is_plain {
+        if s.totals.has_slept(now_ms) { settle(mut s, now_ms)? }
+        let counted = s.commit(ops)?
+        if s.in_doubt || s.has_ended_window(now_ms) {
+            s.read_sums(now_ms)?
+            office.renew(queued, s.gauges)
+        } else {
+            office.settle(queued, counted)
+        }
+        ix.telemetry.Telemetry.stored(office.waiting(), (std.sys.Clock.now() - from_ns) / 1000)
+    }
+    for op in ops {
+        if op is .Tape { op: piece } { ix.tape.write(s.config.data, piece, now_ms) } else { tell(op) }
+    }
+}
+
+priv fn tell(op: Op) needs { ix.telemetry.Telemetry } {
+    match op {
+        .Start { started } => ix.telemetry.Telemetry.started(started),
+        .Finish { started, finished } => ix.telemetry.Telemetry.finished(started, finished),
+        .Answer { started, finished } => ix.telemetry.Telemetry.answered(started, finished),
+        .More { .. } | .Tape { .. } | .Reread => {},
+    }
+}
+
+/// Tries until the database takes the records or our patience ends.
+priv fn Scribe.commit(mut s: Scribe, ops: [Op]) -> ix.desk.Sums
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error }
+{
+    loop {
+        let from_ns = std.sys.Clock.now()
+        match (try ix.store.record(mut s.totals, ops, s.calendar)) {
+            .Ok(counted) => {
+                s.trouble_ns = .None
+                return counted
+            },
+            .Err(e) => {
+                // It may have reached the disk all the same. Then the next attempt adds nothing, and only
+                // the sums in the database tell what is stored.
+                s.in_doubt = true
+                s.bear(e, from_ns)?
+            },
+        }
+    }
+}
+
+/// One more failure, of an attempt that began at `from_ns`. Waits a little, or gives up.
+priv fn Scribe.bear(mut s: Scribe, e: sql.Error, from_ns: u64) needs { std.sys.Clock } fails { sql.Error } {
+    let since = s.trouble_ns ?? from_ns
+    s.trouble_ns = .Some(since)
+    if std.sys.Clock.now() - since >= ix.store.patience_s(e) * 1_000_000_000 { fail e }
+    std.sys.Clock.sleep(std.time.millis(100))
+}
+
+/// Every second: this process lives, what others changed, whom to stop, which windows have ended.
+priv fn tick(mut s: Scribe, office: ix.desk.Office, now_ms: i64)
+    needs {
+        sql.Db, sql.sqlite.Sqlite, ix.gate.Streams, ix.telemetry.Telemetry, ix.notify.Notify, ix.vault.Vault, ix.egress.Egress, ix.disk.Disk,
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+    }
+    fails { sql.Error }
+{
+    settle(mut s, now_ms)?
+    for x in office.left_out() { ix.telemetry.Telemetry.left_out(x.state, x.reason, x.n) }
+    s.watch_accounts(office, now_ms)
+    if ix.store.revision()? != s.revision {
+        s.look_again(office, now_ms)?
+    } else {
+        s.stop_streams()?
+        // Alone, the ledger knows every charge itself. The look once in a while is for what cannot happen.
+        let must = s.in_doubt || s.has_ended_window(now_ms) || now_ms - s.looked_ms >= ROUND_MS || now_ms < s.looked_ms
+        if must || !ix.store.is_alone(s.sign.instance, now_ms)? {
+            s.read_sums(now_ms)?
+            office.renew(ix.desk.Sums.new(), s.gauges)
+        }
+    }
+    if now_ms - s.rounded_ms < ROUND_MS && now_ms >= s.rounded_ms {
+        // A piece a second is more than anybody can add.
+        if s.has_more { s.has_more = s.tidy(now_ms)? }
+        return
+    }
+    s.rounded_ms = now_ms
+    s.round(office, now_ms)?
+}
+
+/// Every minute: requests nobody will finish, what has outlived its time, and what people should know.
+priv fn Scribe.round(mut s: Scribe, office: ix.desk.Office, now_ms: i64)
+    needs { sql.Db, sql.sqlite.Sqlite, ix.notify.Notify, ix.vault.Vault, ix.egress.Egress, ix.disk.Disk, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error }
+{
+    // Once more, in case the last change did not get through.
+    open_ways_out()?
+    let _ = ix.store.bury(now_ms)?
+    s.take_over(office, now_ms)?
+    s.has_more = s.tidy(now_ms)?
+    // The change of the rules is noticed in the next second, here as in every other process.
+    ix.store.drop_prices(office.settled_prices(now_ms))?
+    ix.tape.sweep(s.config.data, s.settings.text_days, now_ms)
+    let volume = ix.disk.Disk.volume_of(s.config.data)
+    s.is_low = volume is .Some(v) && v.is_low()
+    office.note_disk(if s.is_low { volume } else { .None })
+    // A process on its way out leaves this to the one that takes over.
+    if !s.sign.leaving { s.tell_people(office, now_ms)? }
+}
+
+/// Long work, one short piece at a call. `true`: there is more to do.
+priv fn Scribe.tidy(s: Scribe, now_ms: i64) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    // New roles that a process did not live to give out.
+    let is_settling = ix.access.settle_waiting(now_ms)?
+    ix.store.sweep(s.settings.request_days, now_ms)? || is_settling
+}
+
+/// Says what people should know, again and again while it is true. `ix.notify` remembers what it has told.
+priv fn Scribe.tell_people(s: Scribe, office: ix.desk.Office, now_ms: i64) needs { sql.Db, ix.notify.Notify } fails { sql.Error } {
+    if office.low_disk() is .Some(v) { ix.notify.Notify.happened(.DiskLow { free: v.free, size: v.size }, now_ms) }
+    for e in office.strained(now_ms) { ix.notify.Notify.happened(e, now_ms) }
+    for a in s.resting {
+        let (provider, account, name) = (a.provider.clone(), a.account.clone(), a.name.clone())
+        match a.trouble {
+            .Refused => ix.notify.Notify.happened(.AccountRefused { provider, account, name }, now_ms),
+            .Unpaid => ix.notify.Notify.happened(.AccountUnpaid { provider, account, name }, now_ms),
+            // They end by themselves.
+            .Limited { .. } | .Overloaded { .. } | .Away | .Missing => (),
+        }
+    }
+    for k in ix.store.expiring_keys(now_ms, now_ms + EXPIRES_SOON_MS)? {
+        ix.notify.Notify.happened(.KeyExpires { key: k.id.clone(), name: k.name.clone(), at_ms: k.expires_ms }, now_ms)
+    }
+    for p in ix.store.expiring_projects(now_ms, now_ms + EXPIRES_SOON_MS)? {
+        ix.notify.Notify.happened(.ProjectExpires { project: p.id.clone(), name: p.name.clone(), at_ms: p.expires_ms }, now_ms)
+    }
+    for h in ix.store.provider_health(now_ms)? {
+        if h.is_trouble() && h.reason is .Some(reason) {
+            ix.notify.Notify.happened(.ProviderInTrouble { provider: h.provider.clone(), failed: h.failed, requests: h.requests, reason }, now_ms)
+        } else if h.requests > h.failed {
+            ix.notify.Notify.happened(.ProviderRecovered { provider: h.provider.clone() }, now_ms)
+        }
+    }
+}
+
+/// Tells the metrics which accounts have begun or ceased to rest.
+priv fn Scribe.watch_accounts(mut s: Scribe, office: ix.desk.Office, now_ms: i64) needs { ix.telemetry.Telemetry } {
+    // A model that is busy does not count: the account goes on with the others.
+    let now = [a.clone() for a in office.resting(now_ms) if a.model is .None]
+    for a in s.resting { if !has(now, a.account) { ix.telemetry.Telemetry.resting(a.provider, a.name, false) } }
+    for a in now { if !has(s.resting, a.account) { ix.telemetry.Telemetry.resting(a.provider, a.name, true) } }
+    s.resting = now
+}
+
+priv fn has(list: Vec<ix.desk.Resting>, account: str) -> bool { list.any({ a => a.account == account }) }
+
+/// New places have to be reachable before a request is sent there. When that fails, the rules come into
+/// force all the same: the gate moves on from an account that the way out does not know.
+priv fn open_ways_out() needs { sql.Db, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    try { ix.egress.refresh()? } catch {
+        ix.egress.EgressError.Refused { why } => std.sys.Stdio.eprintln("ix: providers have changed, and the way out does not take it: $why"),
+        ix.egress.EgressError.NoAnswer { why, .. } => std.sys.Stdio.eprintln("ix: providers have changed, and the way out does not answer: $why"),
+        _ => ?,
+    }
+}
+
+/// The rules have changed, or somebody says so. New requests see it when this returns, and running ones
+/// are marked to end.
+priv fn Scribe.look_again(mut s: Scribe, office: ix.desk.Office, now_ms: i64)
+    needs { sql.Db, sql.sqlite.Sqlite, ix.gate.Streams, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error }
+{
+    reread(mut s, office, now_ms)?
+    ix.gate.Streams.cut(.Recheck)
+    s.stop_streams()?
+}
+
+priv fn reread(mut s: Scribe, office: ix.desk.Office, now_ms: i64)
+    needs { sql.Db, sql.sqlite.Sqlite, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error }
+{
+    let d = ix.store.load_directory(now_ms)?
+    // After the rules: what changes in between has a higher revision, and then all of it is read again.
+    s.settings = ix.settings.load()?
+    s.follow(s.settings.time_zone.clone())
+    d.calendar = s.calendar.clone()
+    d.public_url = (if s.settings.public_url.is_empty() { s.config.public_url } else { s.settings.public_url }).clone()
+    s.gauges = d.gauges()
+    open_ways_out()?
+    // The last thing that can fail. Sums that are read and not installed would leave a doubt unsettled.
+    s.read_sums(now_ms)?
+    let revision = d.revision
+    office.install(move d, s.gauges)
+    // Not before: whoever notes rules that are not in force never looks at them again.
+    s.revision = revision
+}
+
+/// The console saves no zone that is unknown. A file that has gone since must not stop the gateway.
+priv fn Scribe.follow(mut s: Scribe, zone: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if zone == s.calendar.zone { return }
+    match (try ix.desk.Calendar.load(s.config.assets, zone)) {
+        .Ok(c) => s.calendar = c.clone(),
+        .Err(_) => std.sys.Stdio.eprintln("ix: there are no rules for the time zone $zone, days still begin by ${s.calendar.zone}"),
+    }
+}
+
+priv fn Scribe.read_sums(mut s: Scribe, now_ms: i64) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
+    // With everything in them that this process has written.
+    settle(mut s, now_ms)?
+    ix.store.read_gauges(mut s.gauges, now_ms, s.calendar, s.sign.instance)?
+    s.looked_ms = now_ms
+    s.in_doubt = false
+}
+
+/// Signs, and brings the sums up to the last record. Tries as long as [[Scribe.commit]].
+priv fn settle(mut s: Scribe, now_ms: i64) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
+    // That this works again says nothing about the rest of the second, which may have failed for a while.
+    let trouble_ns = s.trouble_ns
+    loop {
+        let from_ns = std.sys.Clock.now()
+        match (try ix.store.settle(mut s.totals, s.sign, now_ms, s.calendar)) {
+            .Ok(_) => {
+                s.trouble_ns = trouble_ns
+                return
+            },
+            .Err(e) => s.bear(e, from_ns)?,
+        }
+    }
+}
+
+/// Signs before the first record, so that no other process ever takes a running request for a dead one, and lets requests in.
+priv fn begin(mut s: Scribe, office: ix.desk.Office, now_ms: i64)
+    needs { sql.Db, sql.sqlite.Sqlite, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error }
+{
+    settle(mut s, now_ms)?
+    reread(mut s, office, now_ms)?
+    s.take_over(office, now_ms)?
+}
+
+/// Adds what a process that was killed had no time to add. Not before the settings are known: they say where days begin.
+priv fn Scribe.take_over(mut s: Scribe, office: ix.desk.Office, now_ms: i64) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
+    if !ix.store.settle_others(s.sign.instance, now_ms, s.calendar)? { return }
+    s.read_sums(now_ms)?
+    office.renew(ix.desk.Sums.new(), s.gauges)
+}
+
+/// A minute that is over is nothing to read again for: the ledger counts the next one by itself.
+priv fn Scribe.has_ended_window(s: Scribe, now_ms: i64) -> bool {
+    s.gauges.find_index({ g => !(g.limit.period is .Minute) && !g.window.holds(now_ms) }) is .Some(_)
+}
+
+/// Ends what somebody stopped in the console. The data plane ignores numbers that have ended by themselves.
+priv fn Scribe.stop_streams(s: Scribe) needs { sql.Db, sql.sqlite.Sqlite, ix.gate.Streams } fails { sql.Error } {
+    for x in ix.store.stops(s.sign.instance)? {
+        ix.gate.Streams.cut(.Request { id: x.request.clone(), by: x.actor.clone() })
+        ix.store.forget_stop(x.request)?
+    }
+}

@@ -1,0 +1,754 @@
+/// `ix apply` and `ix export` on a real database file, with secrets from made-up variables.
+namespace ix.apply
+
+priv const NOW: i64 = 1_798_102_931_204
+
+priv fn by() -> ix.store.Author { ix.store.Author { actor: "ix apply", now_ms: NOW } }
+
+priv const COMPANY: str = """
+    {
+      "settings": { "name": "Acme", "time_zone": "Europe/Berlin", "member_limit_usd": 20.5, "text_days": 2 },
+      "providers": { "items": [
+        { "id": "anthropic", "name": "Anthropic", "kind": "anthropic", "address": "https://api.anthropic.com",
+          "formats": ["messages"], "prices": "anthropic",
+          "accounts": [ { "name": "Main", "secret": "env:ANTHROPIC_API_KEY", "weight": 3 },
+                        { "name": "Spare", "secret": "env:ANTHROPIC_SPARE", "enabled": false, "models": ["*haiku*", "claude-opus-5-6"] } ] },
+        { "id": "ollama", "name": "Ollama", "kind": "compatible", "address": "http://ollama:11434", "formats": ["chat"],
+          "paths": { "models": "/api/models" }, "billing": "free", "accounts": [ { "name": "Main", "secret": "none" } ] }
+      ] },
+      "aliases": { "items": [ { "name": "fast", "targets": ["ollama/library/llama-4:8b", "anthropic/claude-haiku-5-5"] } ] },
+      "people": { "items": [
+        { "email": "Alice@example.com", "name": "Alice", "role": "owner" },
+        { "email": "bob@example.com", "name": "Bob", "limits": [ { "usd": 50, "per": "month" } ] }
+      ] },
+      "projects": { "items": [
+        { "id": "support", "name": "Support", "members": ["bob@example.com"],
+          "limits": [ { "tokens": 5000000, "per": "day" }, { "usd": 200, "per": "month" } ] },
+        { "id": "search", "name": "Search" }
+      ] },
+      "sign_in": { "items": [
+        { "id": "okta", "name": "Okta", "issuer": "https://acme.okta.com", "client_id": "0oa1", "client_secret": "env:OKTA_SECRET",
+          "domains": ["example.com"], "default_role": "member",
+          "rules": [ { "group": "support", "project": "support" }, { "group": "llm-admins", "role": "admin" } ] }
+      ] },
+      "channels": { "items": [
+        { "name": "#llm-alerts", "kind": "slack", "address": "env:SLACK_URL", "events": ["limit_reached"] }
+      ] }
+    }
+    """
+
+priv fn variables() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("ANTHROPIC_API_KEY", "sk-ant-made-up-for-tests-x7Qp"), ("ANTHROPIC_SPARE", "sk-ant-made-up-for-tests-b1Zz"),
+        ("OKTA_SECRET", "made-up-client-secret"), ("SLACK_URL", "https://hooks.example.com/services/T0/B0/made-up"),
+    ])?
+}
+
+/// Different bytes for every call, the same ones in every run.
+priv layer Dice(move calls: std.sync.Atomic<u64>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> {
+        let call = rolled(calls)
+        Vec.from_fn(n) { i => ((call * 37 + i * 11) % 251).to_u8() }
+    }
+}
+
+priv fn rolled(calls: std.sync.Atomic<u64>) -> u64 { calls.fetch_add(1, .Relaxed) }
+
+/// Previews and applies, the way the command does after a yes.
+priv fn applied(text: str) -> str
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { sql.Error, NotApplied, BadFile, std.os.Errno }
+{
+    let f = read(text)?
+    // A test that fails here should say why.
+    let lines = preview(by(), f, "/nowhere") catch {
+        NotApplied { why } => {
+            std.sys.Stdio.eprintln(why)
+            fail NotApplied { why }
+        },
+        _ => ?,
+    }
+    let _ = apply(by(), f, "/nowhere", .Some(lines.clone()))?
+    told(lines)
+}
+
+/// The complaint about a file, or that there was none.
+priv fn refused(text: str) -> str
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno }
+{
+    try { let _ = applied(text)?; "applied" } catch { BadFile { why } => why, NotApplied { why } => why, _ => ? }
+}
+
+priv fn exported() -> str needs { sql.Db } fails { sql.Error } { write(export(sql.tx { mut tx => look(tx)? }?).file) }
+
+/// Every row of every table a file can touch, and the audit log.
+priv fn everything() -> str needs { sql.Db } fails { sql.Error } {
+    let audit = sql"SELECT count(*) FROM audit".scalar<i64>()?
+    let revision = sql"SELECT value FROM meta WHERE name = 'revision'".scalar<i64>()?
+    "$audit $revision ${exported()?}"
+}
+
+test "an empty installation becomes what the file says" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let said = applied(COMPANY)?
+            let _ = dbg(said.clone())
+            assert said.contains("9 to add, 1 to change, 0 to remove")
+            assert said.contains("account Spare, secret from env:ANTHROPIC_SPARE, only *haiku*, claude-opus-5-6")
+            assert sql"SELECT name || models FROM account WHERE models IS NOT NULL".scalar<str>()? == "Spare[\"*haiku*\",\"claude-opus-5-6\"]"
+            assert sql"SELECT count(*) FROM account WHERE secret IS NOT NULL".scalar<i64>()? == 0
+            assert sql"SELECT tail FROM account WHERE name = 'Main' AND provider = 'anthropic'".scalar<str>()? == "x7Qp"
+            assert sql"SELECT amount FROM limits WHERE subject = 'support' AND unit = 0".scalar<i64>()? == 200 * ix.core.PICO_PER_USD
+            assert sql"SELECT value FROM setting WHERE name = 'member_limit_nusd'".scalar<str>()? == "20500000000"
+            // The model's own name keeps its slash.
+            assert sql"SELECT targets FROM alias".scalar<str>()?.contains("\"model\":\"library/llama-4:8b\"")
+            // Nobody's secret is in the difference or in the audit log.
+            assert !said.contains("made-up")
+            assert sql"SELECT count(*) FROM audit WHERE changes LIKE '%made-up%'".scalar<i64>()? == 0
+            assert sql"SELECT count(*) FROM audit WHERE actor <> 'ix apply'".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "the second time nothing changes, and neither does an export" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            let before = everything()?
+            assert preview(by(), read(COMPANY)?, "/nowhere")? == []
+            let _ = applied(COMPANY)?
+            assert everything()? == before
+            let _ = applied(exported()?)?
+            assert everything()? == before
+        }
+    }
+}
+
+test "an export makes another installation the same" {
+    provide { std.sys.Host } {
+        let first: str = ""
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            first = exported()?
+        }
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(90u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(first)?
+            assert exported()? == first
+        }
+    }
+}
+
+test "a provider that nobody has seen answer goes out without formats, and comes back as unknown as it was" {
+    provide { std.sys.Host } {
+        let file = r#"{"providers":{"items":[{"id":"gpu","name":"Our GPU","kind":"compatible","address":"http://gpu:8000"}]}}"#
+        let first: str = ""
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(file)?
+            first = exported()?
+            assert !first.contains("formats")
+            // It has answered meanwhile. The file says nothing about that, so nothing changes, and the next export knows it.
+            let _ = sql"UPDATE provider SET formats = '[\"messages\"]', found_ms = 5".exec()?
+            assert preview(by(), read(first)?, "/nowhere")? == [] && exported()?.contains("\"messages\"")
+        }
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(90u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(first)?
+            assert exported()? == first && sql"SELECT found_ms FROM provider WHERE formats = '[\"chat\",\"embeddings\"]'".scalar<i64>()? == 0
+        }
+    }
+}
+
+priv const EDITS: str = """
+    {
+      "providers": { "items": [
+        { "id": "ollama", "address": "http://ollama.lan:11434" },
+        { "id": "groq", "name": "Groq", "kind": "compatible", "address": "https://api.groq.com/openai", "formats": ["chat"], "accounts": [] },
+        { "id": "anthropic", "accounts": [ { "name": "main", "weight": 1 } ] }
+      ] },
+      "aliases": { "only": true, "items": [ { "name": "smart", "targets": ["anthropic/claude-opus-5-6"] } ] },
+      "people": { "items": [ { "email": "bob@example.com", "role": "admin", "limits": [] } ] },
+      "projects": { "items": [ { "id": "support", "open": true, "limits": [ { "usd": 250.5, "per": "month" }, { "tokens": 5000000, "per": "day" } ] } ] }
+    }
+    """
+
+test "only what the file names changes" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            let _ = sql"UPDATE limits SET raised_to = 9000000, raised_until_ms = 1798200000000 WHERE subject = 'support' AND unit = 1".exec()?
+            let _ = sql"UPDATE limits SET raised_to = 300000000000000, raised_until_ms = 1798200000000 WHERE subject = 'support' AND unit = 0".exec()?
+            let said = applied(EDITS)?
+            let _ = dbg(said.clone())
+            assert said.contains("address http://ollama.lan:11434 (was http://ollama:11434)")
+            assert said.contains("$$250.50 a month and 5,000,000 tokens a day (was $$200 a month and 5,000,000 tokens a day)")
+            assert said.contains("open to everybody (was bob@example.com)")
+            assert said.contains("ollama, groq, anthropic")
+            assert said.contains("- fast")
+            assert said.contains("no limit (was $$50 a month)")
+            assert preview(by(), read(EDITS)?, "/nowhere")? == []
+            let moved = applied("""
+                {"providers":{"items":[{"id":"ollama","paths":{"models":"/api/models","messages":"/anthropic/v1/messages"}}]}}
+                """)?
+            assert moved.contains("paths messages at /anthropic/v1/messages, models at /api/models (was models at /api/models)")
+            assert refused(r#"{"providers":{"items":[{"id":"ollama","paths":{"chat":"no"}}]}}"#)?.contains("\"no\" cannot be the path of \"chat\"")
+            // An account that the file does not name, and a secret it does not speak of, are still there.
+            assert sql"SELECT count(*) FROM account WHERE provider = 'anthropic' AND deleted_ms IS NULL AND source <> ''".scalar<i64>()? == 2
+            // The limit that stayed keeps its raise, the new one starts without.
+            assert sql"SELECT raised_to FROM limits WHERE subject = 'support' AND unit = 1".scalar<i64>()? == 9_000_000
+            assert sql"SELECT count(*) FROM limits WHERE subject = 'support' AND unit = 0 AND raised_to IS NULL".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "what somebody has stopped stays stopped until a file says otherwise" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            let old = exported()?
+            let _ = sql"UPDATE project SET blocked = 1 WHERE id = 'support'".exec()?
+            let _ = sql"UPDATE account SET enabled = 0, models = coalesce(models, '[\"*haiku*\"]') WHERE provider = 'anthropic'".exec()?
+            assert preview(by(), read(old)?, "/nowhere")? == []
+            assert exported()?.contains("\"blocked\": true")
+            assert applied("{\"projects\":{\"items\":[{\"id\":\"support\",\"blocked\":false}]}}")?.contains("no longer blocked")
+        }
+    }
+}
+
+/// A file that gives the account Spare this list.
+priv fn spare(models: str) -> str { "{\"providers\":{\"items\":[{\"id\":\"anthropic\",\"accounts\":[{\"name\":\"Spare\",\"models\":$models}]}]}}" }
+
+test "a file says what an account may be asked for" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            assert applied(spare("[\"claude-haiku-5-5\"]"))?.contains("account Spare: models claude-haiku-5-5 (was *haiku*, claude-opus-5-6)")
+            assert applied(spare("[\"*\"]"))?.contains("account Spare: models all (was claude-haiku-5-5)") && !exported()?.contains("haiku*")
+            // Not mentioned, or as it is.
+            for same in ["null", "[\"*\"]"] { assert preview(by(), read(spare(same))?, "/nowhere")? == [] }
+            assert refused(spare("[]"))?.contains("With an empty list the account could serve nothing.")
+            assert refused(spare("[\"claude 5\"]"))?.contains("providers, anthropic: \"claude 5\" is not a model.")
+        }
+    }
+}
+
+test "a file says what members, a person and a project may use, with accounts by their names" {
+    provide { std.sys.Host } {
+        let first: str = ""
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            // The settings stand before the providers that they name, and everything comes with one file.
+            let restricted = COMPANY.replace("\"text_days\": 2", "\"text_days\": 2, \"member_access\": {\"providers\":[{\"id\":\"ollama\"},{\"id\":\"anthropic\",\"accounts\":[\"spare\"]}]}")
+                .replace("\"name\": \"Bob\"", "\"name\": \"Bob\", \"access\": {\"models\":[\"*haiku*\",\"fast\"]}").replace("\"name\": \"Search\"", "\"name\": \"Search\", \"access\": {\"providers\":[]}")
+            let said = applied(restricted)?
+            assert said.contains("access of each member to ollama, anthropic (only Spare) (was to everything)")
+            assert said.contains("access to every provider with the models *haiku*, fast (was as in the settings)") && said.contains("access to nothing (was to everything)")
+            let spare = sql"SELECT id FROM account WHERE name = 'Spare'".scalar<str>()?
+            assert sql"SELECT value FROM setting WHERE name = 'member_access'".scalar<str>()?.contains("\"accounts\":[\"$spare\"]")
+            first = exported()?
+            assert first.contains("\"Spare\"") && !first.contains(spare) && preview(by(), read(first)?, "/nowhere")? == [] && preview(by(), read(restricted)?, "/nowhere")? == []
+
+            // Not mentioned, it stays, whatever else changes. Settings too.
+            let _ = applied("{\"settings\":{\"text_days\":3},\"people\":{\"items\":[{\"email\":\"bob@example.com\",\"blocked\":true}]},\"projects\":{\"items\":[{\"id\":\"search\",\"name\":\"Find\"}]}}")?
+            assert sql"SELECT count(*) FROM setting WHERE name = 'member_access'".scalar<i64>()? == 1 && sql"SELECT count(*) FROM person WHERE access IS NOT NULL".scalar<i64>()? == 1
+            assert sql"SELECT count(*) FROM project WHERE access IS NOT NULL".scalar<i64>()? == 1
+            assert preview(by(), read("{\"people\":{\"items\":[{\"email\":\"bob@example.com\",\"access\":null}]}}")?, "/nowhere")? == []
+            // An empty rule is one of his own and opens everything. `none` leaves him with that of the settings.
+            assert applied("{\"people\":{\"items\":[{\"email\":\"bob@example.com\",\"access\":{}}]}}")?.contains("access to everything (was to every provider with the models *haiku*, fast)")
+            assert applied("{\"people\":{\"items\":[{\"email\":\"bob@example.com\",\"access\":\"none\"}]}}")?.contains("access as in the settings (was to everything)")
+            // What is gone makes no difference and does not go out.
+            let _ = sql"UPDATE account SET deleted_ms = 5 WHERE name = 'Spare'".exec()?
+            let left = exported()?
+            assert !left.contains("\"Spare\"") && preview(by(), read(left)?, "/nowhere")? == []
+            assert applied("{\"settings\":{\"member_access\":\"none\"},\"projects\":{\"items\":[{\"id\":\"search\",\"access\":\"none\"}]}}")?.contains("access of each member to everything (was to ollama)")
+            assert sql"SELECT count(*) FROM setting WHERE name = 'member_access'".scalar<i64>()? == 0 && sql"SELECT count(*) FROM project WHERE access IS NOT NULL".scalar<i64>()? == 0
+
+            for (rule, why) in [
+                ("{\"providers\":[{\"id\":\"olama\"}]}", "people, bob@example.com: The access names the provider \"olama\", and there is none of that name."),
+                ("{\"providers\":[{\"id\":\"ollama\",\"accounts\":[\"Reserve\"]}]}", "The access names the account \"Reserve\", and there is none of that name at the provider \"ollama\"."),
+                ("{\"providers\":[{\"id\":\"ollama\"},{\"id\":\"ollama\"}]}", "names \"ollama\" twice."), ("{\"model\":[\"x\"]}", "The access is not a rule. There is no field \"model\" in it."),
+                ("{\"providers\":[{\"id\":\"ollama\",\"accounts\":[]}]}", "is empty for ollama."), ("\"all\"", "The access is not a rule."), ("{\"models\":[\"gpt 5\"]}", "\"gpt 5\" is not a model."),
+            ] {
+                let said = refused("{\"people\":{\"items\":[{\"email\":\"bob@example.com\",\"access\":$rule}]}}")?
+                if !said.contains(why) { let _ = dbg(said.clone()) }
+                assert said.contains(why)
+            }
+        }
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(90u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(first)?
+            assert exported()? == first
+        }
+    }
+}
+
+priv fn of(id: str, rest: str) -> str { "{\"projects\":{\"items\":[{\"id\":\"$id\",$rest}]}}" }
+
+test "a file says when a project ends and that it pays alone" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            let said = applied(of("support", "\"expires_at\":\"2027-01-23T09:00:00Z\",\"pays_alone\":true"))?
+            assert said.contains("ends 2027-01-23T09:00:00Z") && said.contains("pays alone")
+            assert exported()?.contains("\"expires_at\": \"2027-01-23T09:00:00Z\"") && preview(by(), read(exported()?)?, "/nowhere")? == []
+            // Not mentioned, both stay.
+            let _ = applied(of("support", "\"name\":\"Help\""))?
+            assert sql"SELECT count(*) FROM project WHERE expires_ms IS NOT NULL AND pays_alone = 1".scalar<i64>()? == 1
+            assert refused(of("support", "\"limits\":[]"))?.contains("cannot be without a money limit")
+            assert refused(of("search", "\"pays_alone\":true"))?.contains("a money limit first")
+            assert refused(of("search", "\"expires_at\":\"tomorrow\""))?.contains("must be a time like")
+            let back = applied(of("support", "\"expires_at\":\"never\",\"pays_alone\":false"))?
+            assert back.contains("no longer ends") && back.contains("its people pay too")
+        }
+    }
+}
+
+test "an error at the end leaves nothing of the beginning" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let empty = everything()?
+            let said = refused(COMPANY.replace("limit_reached", "limit_reeched"))?
+            assert said.starts_with("channels, #llm-alerts: There is no event \"limit_reeched\".")
+            assert everything()? == empty
+            let _ = applied(COMPANY)?
+            let full = everything()?
+            // Each is wrong in one place, after changes that would have worked.
+            for (from, to, why) in [
+                ("bob@example.com\"],", "eve@example.com\"],", "projects, support: There is nobody with the address eve@example.com"),
+                ("ollama/library", "olama/library", "aliases, fast: The alias fast leads to the provider \"olama\""),
+                ("\"project\": \"support\"", "\"project\": \"sales\"", "sign_in, okta: The rule for the group support opens the project \"sales\""),
+                ("env:SLACK_URL", "env:SLACK_ADDRESS", "channels, #llm-alerts: The variable SLACK_ADDRESS is not set."),
+                ("Europe/Berlin", "Europe/Bern-ish", "settings: There is no time zone \"Europe/Bern-ish\""),
+                ("env:OKTA_SECRET", "s3cr3t", "sign_in, okta: A secret cannot stand in the file itself."),
+                ("https://api.anthropic.com", "https://api.anthropic.com/\\n  bind :80", "providers, anthropic: "),
+                ("\"id\": \"search\"", "\"id\": \"support\"", "projects: support is listed twice."),
+                ("\"role\": \"owner\"", "\"role\": \"boss\"", "people, Alice@example.com: There is no role \"boss\"."),
+            ] {
+                let said = refused(COMPANY.replace("\"name\": \"Acme\"", "\"name\": \"Other\"").replace(from, to))?
+                if !said.contains(why) { let _ = dbg(said.clone()) }
+                assert said.contains(why)
+                assert !said.contains("s3cr3t")
+                assert everything()? == full
+            }
+        }
+    }
+}
+
+test "the last owner and a project with keys are safe from a file" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            assert refused("{\"people\":{\"only\":true,\"items\":[]}}")?.contains("is the last owner")
+            let _ = sql"INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES('key_1', 'Bot', 2, 'support', 1, 1)".exec()?
+            assert refused("{\"projects\":{\"only\":true,\"items\":[]}}")?.contains("Support still has a key")
+            let said = applied("{\"people\":{\"only\":true,\"items\":[{\"email\":\"alice@example.com\"}]}}")?
+            assert said.contains("- bob@example.com") && said.contains("Bob, suspended")
+        }
+    }
+}
+
+test "a misspelt field is named with its line" {
+    let misspelt = "{\n  \"providers\": { \"items\": [\n    { \"id\": \"openai\",\n      \"adress\": \"https://api.openai.com\" }\n  ] }\n}"
+    for (text, why) in [
+        (misspelt, "line 4, column 7: there is no field \"adress\" here."),
+        ("{ \"keys\": [] }", "line 1, column 3: keys cannot come from a file"),
+        ("{ \"settings\": { \"name\": 7 } }", "line 1, column 25: \"name\" is wrong. Text is expected."),
+        ("{ \"providers\": {} }", "the field \"items\" is missing."),
+        ("{ \"aliases\": { \"items\": [ { \"name\": \"a\", \"name\": \"b\" } ] } }", "the field \"name\" is given twice."),
+        ("[]", "this is not the JSON of a setup file."),
+        ("", "this is not the JSON of a setup file."),
+    ] {
+        let said = try { let _ = read(text)?; "read" } catch { BadFile { why: w } => w }
+        if !said.contains(why) { let _ = dbg(said.clone()) }
+        assert said.contains(why)
+    }
+}
+
+test "a yes counts only for the difference that was shown" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            let lines = preview(by(), read(EDITS)?, "/nowhere")?
+            let _ = sql"UPDATE provider SET address = 'http://elsewhere:11434' WHERE id = 'ollama'".exec()?
+            let before = everything()?
+            let said = try { let _ = apply(by(), read(EDITS)?, "/nowhere", .Some(lines))?; "applied" } catch { NotApplied { why } => why, _ => ? }
+            assert said.contains("has changed in the meantime")
+            assert everything()? == before
+        }
+    }
+}
+
+test "money is read and written to the last digit" {
+    let amounts: [(str, i64); 5] = [("200", 200_000_000_000), ("0.5", 500_000_000), ("20.50", 20_500_000_000), ("0.000000001", 1), ("0", 0)]
+    for (text, nano) in amounts {
+        assert nano_usd(std.json.Value.parse(text)?) == .Some(nano)
+        assert nano_usd(std.json.Value.parse(ix.words.usd_number(nano))?) == .Some(nano)
+    }
+    for text in ["-5", "1e3", "0.0000000001", "99999999999999999999", "\"5\"", "null", "9223372036.854775808"] { assert nano_usd(std.json.Value.parse(text)?) is .None }
+}
+
+test "order: the file's for what it names, everything else keeps its place" {
+    assert in_order(["a", "b", "c", "d"], ["d", "b"]) == ["a", "d", "c", "b"]
+    // A new one is last at first, so naming it first moves it once and for all.
+    assert in_order(["a", "b", "n"], ["n", "a"]) == ["n", "b", "a"]
+    assert in_order(["n", "b", "a"], ["n", "a"]) == ["n", "b", "a"]
+}
+
+/// A file damaged in a few places: whatever comes out, the process lives and the database is whole.
+test "a damaged file is applied or refused, never half applied" (seed: u64) {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            let dice = std.rand.seeded(seed)
+            for _ in 0..40 {
+                let before = everything()?
+                let said = refused(damaged(mut dice))?
+                if said != "applied" { assert everything()? == before }
+            }
+        }
+    }
+}
+
+priv fn damaged(mut dice: std.rand.Rng) -> str {
+    let bytes = std.bytes.of_str(COMPANY.replace("bob@", "carol@"))
+    for _ in 0..1 + dice.below(3) {
+        let at = dice.below(bytes.len())
+        match dice.below(4) {
+            0 => { let _ = try bytes.remove(at) },
+            1 => bytes[at] = dice.below(256).to_u8(),
+            2 => {
+                let odd: [u8] = b"0-9e.\"{}[],:tn"
+                bytes[at] = odd[dice.below(odd.len())]
+            },
+            _ => bytes.truncate(at + 1),
+        }
+        if bytes.is_empty() { break }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Applies with the presets that come with the gateway.
+priv fn with_presets(text: str) -> str
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    try {
+        let f = read(text)?
+        let lines = preview(by(), f, ".")?
+        // Without asking it comes to the same.
+        let done = apply(by(), f, ".", .None)?
+        if done != lines { "the preview has told something else: ${told(lines)}" } else if lines.is_empty() { "nothing" } else { told(lines) }
+    } catch { BadFile { why } => why, NotApplied { why } => why, _ => ? }
+}
+
+test "a preset fills in a provider, and the file stands above it" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let file = """
+                {"providers":{"items":[
+                  {"id":"openai","preset":"openai","accounts":[{"name":"Main","secret":"env:ANTHROPIC_API_KEY"}]},
+                  {"id":"deep","preset":"deepseek","name":"Deep","billing":"free"},
+                  {"id":"ollama","preset":"ollama","address":"http://ollama:11434"}
+                ]}}
+                """
+            assert with_presets(file)?.contains("https://api.openai.com, billed, prices of openai")
+            assert sql"SELECT formats FROM provider WHERE id = 'openai'".scalar<str>()? == "[\"responses\",\"chat\",\"embeddings\",\"images\",\"speech\",\"transcriptions\"]"
+            assert sql"SELECT name FROM provider WHERE id = 'deep'".scalar<str>()? == "Deep"
+            assert sql"SELECT billing FROM provider WHERE id = 'deep'".scalar<i64>()? == ix.core.Billing.Free.number()
+            // Formats that stand apart come along, or its requests would go astray.
+            assert sql"SELECT paths FROM provider WHERE id = 'deep'".scalar<str>()?.contains("/anthropic/v1/messages")
+            assert with_presets(file)? == "nothing"
+            assert with_presets(exported()?)? == "nothing"
+            let _ = sql"UPDATE provider SET address = 'https://elsewhere.example.com' WHERE id = 'openai'".exec()?
+            assert with_presets(file)?.contains("address https://api.openai.com (was https://elsewhere.example.com)")
+            // An address that only the owner knows stays, and has to be there at first.
+            assert with_presets("{\"providers\":{\"items\":[{\"id\":\"ollama\",\"preset\":\"ollama\"}]}}")? == "nothing"
+            assert with_presets("{\"providers\":{\"items\":[{\"id\":\"mine\",\"preset\":\"vllm\"}]}}")? == "providers, mine: A new vLLM needs its address, like http://vllm:8000."
+            assert with_presets("{\"providers\":{\"items\":[{\"id\":\"x\",\"preset\":\"opnai\"}]}}")?.starts_with("providers, x: There is no preset \"opnai\". There are anthropic, openai,")
+        }
+    }
+}
+
+/// A file with one gateway to models of others, and what else it says of it.
+priv fn gateway(more: str) -> str {
+    "{\"providers\":{\"items\":[{\"id\":\"gw\",\"kind\":\"compatible\",\"address\":\"http://gw:8000\",\"formats\":[\"messages\",\"responses\",\"chat\"]${more.replace("'", "\"")}}]}}"
+}
+
+test "a file says how single models are asked, and whose prices a gateway to others has" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            // Whose prices apply shows its first list of models. Until then they are nobody's word, in no file either.
+            assert with_presets(gateway(""))?.contains("no price list")
+            assert sql"SELECT open_prices FROM provider".scalar<bool>()? && !exported()?.contains("\"prices\":")
+            let rules = ",'native':[{'models':'prod-chat','format':'responses'},{'models':'local-*','format':'messages'}],'keeps_encoding':true,'prices':'maker'"
+            let told = with_presets(gateway(rules))?
+            for line in ["formats of models prod-chat in responses, local-* in messages", "passes on accept-encoding", "prices maker"] { std.test.assert_eq("$line in $told", told.contains(line), true) }
+            assert !(sql"SELECT open_prices FROM provider".scalar<bool>()?)
+            assert with_presets(gateway(rules))? == "nothing" && with_presets(gateway(""))? == "nothing" && with_presets(exported()?)? == "nothing"
+            let whole = std.json.Value.parse(exported()?)?.get("providers")?.get("items")?.at(0)?
+            assert std.json.encode(whole.get("native")?) == r#"[{"models":"prod-chat","format":"responses"},{"models":"local-*","format":"messages"}]"#
+            assert with_presets(gateway(",'native':[]"))?.contains("prod-chat") && !exported()?.contains("native")
+            // Nothing of it goes in half.
+            assert with_presets(gateway(",'native':[{'models':'x','format':'gemini'}]"))?.contains("does not speak \"gemini\"")
+            assert with_presets(gateway(",'prices':'nobodys'"))?.contains("There is no price list \"nobodys\".")
+            assert with_presets(gateway(",'native':[{'model':'x','format':'chat'}]"))?.contains("model")
+            // A preset knows both.
+            let _ = with_presets("{\"providers\":{\"items\":[{\"id\":\"plans\",\"preset\":\"cliproxy\",\"address\":\"http://cliproxy:8317\"}]}}")?
+            assert sql"SELECT kind || ' ' || prices || ' ' || keeps_encoding FROM provider WHERE id = 'plans'".scalar<str>()? == "compatible maker 1"
+        }
+    }
+}
+
+/// On the server itself nobody is kept from a key, but the difference has to say where it goes.
+test "a file that leads a provider elsewhere tells whose keys go there" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let file = """
+                {"providers":{"items":[{"id":"openai","preset":"openai","accounts":[
+                  {"name":"Main","secret":"env:ANTHROPIC_API_KEY"},{"name":"Open","secret":"none"}]}]}}
+                """
+            assert !with_presets(file)?.contains("goes to")
+            let _ = sql"UPDATE account SET secret = x'01', source = '' WHERE name = 'Main'".exec()?
+            let moved = with_presets("""
+                {"providers":{"items":[{"id":"openai","address":"https://proxy.example.com"}]}}
+                """)?
+            assert moved.contains("address https://proxy.example.com (was https://api.openai.com)") && moved.contains("the key of Main goes to a new address")
+            assert !moved.contains("the key of Open")
+            assert sql"SELECT count(*) FROM account WHERE secret = x'01'".scalar<i64>()? == 1
+            // The same computer.
+            assert !with_presets("""
+                {"providers":{"items":[{"id":"openai","address":"https://proxy.example.com/v1"}]}}
+                """)?.contains("goes to")
+            // A key that the console has erased is no place, so it does not get into a file.
+            let _ = sql"UPDATE account SET secret = NULL, source = 'lost' WHERE name = 'Main'".exec()?
+            assert !exported()?.contains("lost") && with_presets(exported()?)? == "nothing"
+        }
+    }
+}
+
+priv fn many(n: u64, one: |u64| -> str) -> str { std.text.join([one(i) for i in 0..n], ",") }
+
+/// While a file is applied nobody else can write.
+priv fn collector(url: str) -> str { "{\"settings\":{\"otlp_url\":\"$url\"}}" }
+
+priv fn okta(fields: str) -> str { "{\"sign_in\":{\"items\":[{\"id\":\"okta\",$fields}]}}" }
+
+test "a file that leads the collector or a sign-in provider elsewhere tells what goes there" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            assert !applied(collector("https://otel.example.com"))?.contains("the headers")
+            let kept = sql.tx({ mut tx => ix.settings.load_in(tx)? })?
+            kept.otlp_headers = "c2VhbGVk"
+            sql.tx_write { mut tx => ix.store.put_settings(mut tx, by(), kept)? }?
+            // The same computer, and nobody at all.
+            assert !applied(collector("https://otel.example.com/v2"))?.contains("the headers")
+            assert !applied(collector(""))?.contains("the headers")
+            assert applied(collector("https://other.example.com"))?.contains("the headers go to a new address")
+
+            assert !applied(okta("\"issuer\":\"https://acme.okta.com/oauth2/default\""))?.contains("the client secret goes")
+            assert applied(okta("\"issuer\":\"https://evil.example.com\""))?.contains("the client secret goes to a new address")
+            // Typed in the console, it has no place that a file could name.
+            let _ = sql"UPDATE sign_in SET client_secret = x'01', source = ''".exec()?
+            assert applied(okta("\"issuer\":\"https://acme.okta.com\""))?.contains("the client secret goes to a new address")
+            assert !applied(okta("\"issuer\":\"https://evil.example.com\",\"client_secret\":\"none\""))?.contains("the client secret goes")
+        }
+    }
+}
+
+test "scopes of a sign-in provider go out once somebody has entered them, and can be taken back" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            assert sql"SELECT scopes FROM sign_in".scalar<str>()? == "" && !exported()?.contains("scopes")
+            let _ = applied(okta("\"scopes\":\"openid email\""))?
+            assert exported()?.contains("\"scopes\": \"openid email\"")
+            let _ = applied(okta("\"scopes\":\"\""))?
+            assert sql"SELECT scopes FROM sign_in".scalar<str>()? == ""
+        }
+    }
+}
+
+test "a file that would take long is refused before the database is asked" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let people = many(20_001, { i => "{\"email\":\"p$i@a.b\"}" })
+            assert refused("{\"people\":{\"items\":[$people]}}")?.starts_with("people: The file lists 20,001 people. One run takes at most 20,000: split the file")
+            let members = many(1_001, { i => "\"p$i@a.b\"" })
+            let projects = many(50, { i => "{\"id\":\"p$i\",\"members\":[$members]}" })
+            assert refused("{\"projects\":{\"items\":[$projects]}}")?.starts_with("projects: The file lists 50,050 members of projects.")
+            assert refused("{\"channels\":{\"items\":[${many(201, { i => "{\"name\":\"c$i\"}" })}]}}")?.starts_with("channels: The file lists 201 channels. One run takes at most 200")
+        }
+    }
+}
+
+/// Goes on by `ms` whenever somebody looks at it.
+priv layer Ticking(move looks: std.sync.Atomic<u64>, ms: u64): std.sys.Clock {
+    fn now() -> u64 { rolled(looks) * ms * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn gateway_seen(at_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO instance(id, version, started_ms, seen_ms, draining) VALUES('ins_1', '1', 1, $at_ms, 0) ON CONFLICT(id) DO UPDATE SET seen_ms = excluded.seen_ms".exec()?
+}
+
+test "a file that keeps a running gateway waiting is taken back, and without a gateway it takes its time" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)), Ticking(std.sync.Atomic.new(1u64), 250) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let people = "{\"people\":{\"items\":[${many(45, { i => "{\"email\":\"p$i@a.b\"}" })}]}}"
+            gateway_seen(by().now_ms)?
+            assert refused(people)? == "This is too much at once for a running gateway, which cannot write meanwhile: 10 seconds were enough for 39 entries. Split the file and leave out \"only\", which would remove what the other parts name, or stop the gateway first."
+            assert sql"SELECT count(*) FROM person".scalar<i64>()? == 0
+            // Somebody who has said yes gets no more time either, and what goes away counts like what comes.
+            let _ = applied("{\"people\":{\"items\":[${many(30, { i => "{\"email\":\"p$i@a.b\"}" })}]}}")?
+            assert refused("{\"people\":{\"only\":true,\"items\":[${many(15, { i => "{\"email\":\"q$i@a.b\"}" })}]}}")?.contains("10 seconds were enough for 39 entries")
+            // The gateway of the row died a minute ago.
+            gateway_seen(by().now_ms - ix.store.SILENT_MS)?
+            let _ = applied(people)?
+            assert sql"SELECT count(*) FROM person".scalar<i64>()? == 45
+        }
+    }
+}
+
+test "names that differ only in their capitals are the same, also when a project takes another's" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            assert refused("{\"people\":{\"items\":[{\"email\":\"a@b.c\"},{\"email\":\"A@B.c\"}]}}")?.contains("A@B.c is listed twice.")
+            let _ = applied("{\"projects\":{\"items\":[{\"id\":\"one\",\"name\":\"Поддержка\"},{\"id\":\"two\",\"name\":\"Two\"}]}}")?
+            assert refused("{\"projects\":{\"items\":[{\"id\":\"two\",\"name\":\"ПОДДЕРЖКА\"}]}}")?.contains("There is already a project named Поддержка.")
+            assert refused("{\"projects\":{\"items\":[{\"id\":\"new\",\"name\":\"поддержка\"}]}}")?.contains("There is already a project named Поддержка.")
+            // Once the first has another name, this one is free, and its own name in other letters always was.
+            let _ = applied("{\"projects\":{\"items\":[{\"id\":\"one\",\"name\":\"One\"},{\"id\":\"two\",\"name\":\"поддержка\"}]}}")?
+            let _ = applied("{\"projects\":{\"items\":[{\"id\":\"two\",\"name\":\"Поддержка\"}]}}")?
+            assert sql"SELECT group_concat(name, ',') FROM (SELECT name FROM project ORDER BY id)".scalar<str>()? == "One,Поддержка"
+        }
+    }
+}
+
+/// Its secret stands in a variable that nobody else may name.
+test "the provider that the gateway's own variables describe goes out and comes back" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let started = ix.core.Config { oidc_issuer: "https://acme.example.com", oidc_client_id: "gw", oidc_client_secret: "hush" }
+            let _ = ix.access.prepare(started, NOW)?
+            let file = exported()?
+            assert file.contains("env:IX_OIDC_CLIENT_SECRET") && with_presets(file)? == "nothing"
+            let other = with_presets(file.replace("\"sso\"", "\"mine\""))?
+            assert other.starts_with("sign_in, mine: The variable IX_OIDC_CLIENT_SECRET belongs to the gateway itself.")
+        }
+    }
+}
+
+test "the schema offers every preset there is" {
+    provide { std.sys.Host } {
+        let schema = std.json.Value.parse_bytes(std.sys.Fs.read("config/apply.schema.json")?)?
+        let offered = [x.as_str() ?? "" for x in list_in(schema.get("$$defs")?.get("provider")?.get("properties")?.get("preset")?, "enum")]
+        assert offered == [p.id.clone() for p in ix.providers.presets(".")?]
+    }
+}
+
+/// A list in a JSON object, empty when there is none.
+priv fn list_in(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.to_owned()) } } }
+    out
+}
+
+/// Names of the fields an object of the schema may have.
+priv fn described(schema: std.json.Value, name: str) -> Vec<str> fails { std.NotFound } {
+    let props = if name == "" { schema.get("properties")? } else { schema.get("$$defs")?.get(name)?.get("properties")? }
+    let out: Vec<str> = []
+    if props is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+/// Whether the reader knows the field at all, whatever it thinks of its value.
+priv fn is_read<T: std.Json>(field: str) -> bool {
+    try {
+        let _ = std.json.decode<T>("{${std.json.encode(field)}:null}")?
+        true
+    } catch { b => b.expected != "a known field" }
+}
+
+/// Fields of everything in `v` that stands under `name` in the file.
+priv fn assert_described(schema: std.json.Value, name: str, v: std.json.Value) needs { std.test.Asserts } fails { std.NotFound } {
+    let known = described(schema, name)?
+    if v is .Object { keys, .. } { for i in 0..keys.len() { assert known.contains(keys[i].clone()) } }
+}
+
+test "the schema for editors describes what is read, field by field" {
+    provide { std.sys.Host } {
+        let schema = std.json.Value.parse_bytes(std.sys.Fs.read("config/apply.schema.json")?)?
+        for f in described(schema, "")? { assert is_read<File>(f) }
+        for f in described(schema, "settings")? { assert is_read<SettingsPart>(f) }
+        for f in described(schema, "provider")? { assert is_read<ProviderPart>(f) }
+        for f in described(schema, "account")? { assert is_read<AccountPart>(f) }
+        for f in described(schema, "alias")? { assert is_read<AliasPart>(f) }
+        for f in described(schema, "person")? { assert is_read<PersonPart>(f) }
+        for f in described(schema, "project")? { assert is_read<ProjectPart>(f) }
+        for f in described(schema, "access")? { assert is_read<ix.core.Access>(f) }
+        for f in described(schema, "limit")? { assert is_read<LimitPart>(f) }
+        for f in described(schema, "sign_in")? { assert is_read<SignInPart>(f) }
+        for f in described(schema, "rule")? { assert is_read<RulePart>(f) }
+        for f in described(schema, "channel")? { assert is_read<ChannelPart>(f) }
+        // And the other way round, by an export with everything in it that can be off.
+        provide { sql.sqlite.Memory, std.sys.Env.Fixed(variables()?), Dice(std.sync.Atomic.new(1u64)) } {
+            let _ = sql.migrate(ix.store.migrations())?
+            let _ = applied(COMPANY)?
+            let _ = sql"UPDATE provider SET zone = 'eu', enabled = 0".exec()?
+            let _ = sql"UPDATE person SET active = 0, blocked = 1".exec()?
+            let _ = sql"UPDATE project SET blocked = 1".exec()?
+            let _ = sql"UPDATE sign_in SET enabled = 0".exec()?
+            let _ = sql"UPDATE channel SET enabled = 0".exec()?
+            let rule = "{\"providers\":[{\"id\":\"ollama\",\"accounts\":null}],\"models\":[\"fast\"]}"
+            let _ = sql"UPDATE person SET access = $rule".exec()?
+            let _ = sql"UPDATE project SET access = $rule".exec()?
+            let _ = sql"INSERT INTO setting(name, value) VALUES('member_access', $rule)".exec()?
+            let file = std.json.Value.parse(exported()?)?
+            assert_described(schema, "", file)?
+            assert_described(schema, "settings", file.get("settings")?)?
+            for (section, name) in [("providers", "provider"), ("aliases", "alias"), ("people", "person"), ("projects", "project"), ("sign_in", "sign_in"), ("channels", "channel")] {
+                for item in list_in(file.get(section)?, "items") {
+                    assert_described(schema, name, item)?
+                    for (list, inner) in [("accounts", "account"), ("limits", "limit"), ("rules", "rule")] {
+                        for x in list_in(item, list) { assert_described(schema, inner, x)? }
+                    }
+                    if name == "person" || name == "project" { assert_described(schema, "access", item.get("access")?)? }
+                }
+            }
+        }
+    }
+}
+
+test "a limit of requests is per minute, one of dollars never is" {
+    let made = limits_of([LimitPart { requests: .Some(60), per: "minute" }, LimitPart { tokens: .Some(90_000), per: "minute" }], [])?
+    assert limits_text(made) == "90,000 tokens a minute and 60 requests a minute"
+    assert limit_parts(made) == [LimitPart { tokens: .Some(90_000), per: "minute" }, LimitPart { requests: .Some(60), per: "minute" }]
+    let wrong: [LimitPart; 4] = [
+        LimitPart { requests: .Some(60), per: "hour" }, LimitPart { usd: .Some(std.json.Value.parse_bytes("5")?), per: "minute" },
+        LimitPart { requests: .Some(0), per: "minute" }, LimitPart { requests: .Some(1), tokens: .Some(1), per: "minute" },
+    ]
+    for part in wrong { assert (try limits_of([part.clone()], [])).is_err() }
+}

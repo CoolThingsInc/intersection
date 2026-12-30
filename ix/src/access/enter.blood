@@ -1,0 +1,352 @@
+/// Coming in and going out: with a password, with a link, as the first owner, by an invitation; and what people change
+/// about themselves.
+namespace ix.access
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Me {
+    id: str
+    name: str
+    email: str
+    /// One of `owner`, `admin`, `member` or `viewer`.
+    role: str
+    has_password: bool
+    /// People who come from a sign-in provider or a directory may not.
+    may_set_password: bool
+    /// IDs of the sign-in providers that open this account.
+    connected: Vec<str>
+}
+
+@derive(sql.Row, std.Json, ix.openapi.Described)
+priv struct Way { id: str, name: str }
+
+/// How one can sign in here.
+@derive(std.Json, ix.openapi.Described)
+priv struct Ways {
+    password: bool
+    sign_in: Vec<Way>
+    /// Nobody has set the gateway up yet: `POST /api/setup`.
+    setup: bool
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct SessionView {
+    /// `null`: nobody is signed in.
+    me: Option<Me>
+    ways: Ways
+    /// What the installation calls itself.
+    name: str
+}
+
+/// Who is here, and how one can come in. `person`: empty when nobody is signed in.
+priv fn session_view(c: ix.core.Config, person: str) -> SessionView needs { sql.Db } fails { sql.Error } {
+    let s = ix.settings.load()?
+    let ways = sql"SELECT id, name FROM sign_in WHERE enabled = 1 ORDER BY position, id".query_as<Way>()?
+    let owned = sql.tx { mut tx => has_owner(mut tx)? }?
+    // An installation without hands names its first owner from outside, and they come through the provider.
+    let setup = !owned && (c.owner_email == "" || ways.is_empty())
+    let me: Option<Me> = if account_by_id(person)? is .Some(a) {
+        .Some(Me {
+            id: a.id.clone(), name: a.name.clone(), email: a.email.clone(), role: a.role.clone(), has_password: a.password is .Some(_),
+            may_set_password: s.passwords && !a.elsewhere, connected: sql.tx { mut tx => connections(mut tx, person)? }?,
+        })
+    } else { .None }
+    SessionView {
+        me, ways: Ways { password: s.passwords, sign_in: ways, setup }, name: if s.name == "" { c.name.clone() } else { s.name.clone() },
+    }
+}
+
+@derive(sql.Row)
+priv struct Account {
+    id: str
+    name: str
+    email: str
+    role: str
+    active: bool
+    password: Option<str>
+    /// See [[ELSEWHERE]].
+    elsewhere: bool
+}
+
+priv fn account_of(email: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, name, email, role, active, password, ${sql.frag(ELSEWHERE)} AS elsewhere FROM person WHERE email = $email AND deleted_ms IS NULL
+        """.query_opt<Account>()?
+}
+
+priv fn account_by_id(id: str) -> Option<Account> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, name, email, role, active, password, ${sql.frag(ELSEWHERE)} AS elsewhere FROM person WHERE id = $id AND deleted_ms IS NULL
+        """.query_opt<Account>()?
+}
+
+/// Refuses to let anybody in over a plain connection when the installation itself lives behind HTTPS: the browser would
+/// drop the cookie, and signing in would seem to work and do nothing.
+priv fn at_home(c: ix.core.Config, req: http.Request) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let at = home(c)?
+    if at.starts_with("https://") && door(req, at).origin.starts_with("http://") {
+        fail ix.store.Refused.NotAllowed { why: "This connection is not encrypted, so nobody can sign in here. Open $at." }
+    }
+}
+
+/// The answer to somebody who has just come in: who they are, and the cookie.
+priv fn entered(c: ix.core.Config, req: http.Request, status: u16, person: str, secret: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    http.Response.json(status, session_view(c, person)?).with_added_header("set-cookie", session_cookie(secret, door(req, home(c)?).secure))
+}
+
+/// An address and a password, or the code of a link.
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct EnterInput {
+    email: str = ""
+    password: str = ""
+    /// From `ix login`.
+    code: str = ""
+}
+
+priv const NO_PASSWORDS: str = "Passwords are switched off here. Come in through one of the sign-in providers."
+
+priv fn enter(c: ix.core.Config, by: ix.store.Author, req: http.Request, cost: Cost) -> http.Response
+    needs { ix.desk.Reload, sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, std.os.Errno, ix.store.Refused, Wait }
+{
+    let given = ix.manage.read<EnterInput>(req.body_bytes())?
+    let (program, before) = (program_of(req), seat_of(req, c, by.now_ms)?)
+    ix.store.durable()?
+    if given.code != "" {
+        let (person, secret) = sql.tx_write(|mut tx: sql.Tx| -> (str, str) {
+            let person = spend_link(mut tx, given.code, by.now_ms)?
+            let p = tx.query_opt<Found>(sql"SELECT id, name, role, active FROM person WHERE id = $person AND deleted_ms IS NULL")?
+            if !(p is .Some(f) && f.active) { fail ix.store.Refused.NotAllowed { why: SUSPENDED } }
+            let secret = sign_in(mut tx, by, person, BY_LINK, program, before)?
+            (person, secret)
+        })?
+        return entered(c, req, 200, person, secret)?
+    }
+    if !ix.settings.load()?.passwords { fail ix.store.Refused.NotAllowed { why: NO_PASSWORDS } }
+    let email = email_of(given.email)?
+    let found = account_of(email)?
+    let (id, kept): (Option<str>, Option<str>) =
+        if found is .Some(a) { (.Some(a.id.clone()), if a.elsewhere { .None } else { a.password.clone() }) } else { (.None, .None) }
+    let counter = counter_for(id, email)
+    if sql.tx_write(|mut tx: sql.Tx| count_try(mut tx, counter, by.now_ms)?)? is .Some(ms) { fail Wait { ms } }
+    let fits = password_fits(given.password, kept, cost)
+    let who = ix.store.Author { actor: id ?? "", ip: by.ip.clone(), now_ms: by.now_ms }
+    let .Some(a) = found else {
+        sql.tx_write(|mut tx: sql.Tx| note_failure(mut tx, who, "", email, "No such address")?)?
+        return wrong_password()
+    }
+    if !fits {
+        sql.tx_write(|mut tx: sql.Tx| note_failure(mut tx, who, a.id, email, "Wrong password")?)?
+        return wrong_password()
+    }
+    if !a.active {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            forgive(mut tx, counter)?
+            note_failure(mut tx, who, a.id, email, "Suspended")?
+        })?
+        fail ix.store.Refused.NotAllowed { why: SUSPENDED }
+    }
+    let renewed: Option<str> = if is_outdated(kept ?? "", cost) { .Some(hash_password(given.password, cost)?) } else { .None }
+    let secret = sql.tx_write(|mut tx: sql.Tx| -> str {
+        forgive(mut tx, counter)?
+        if renewed is .Some(hash) { let _ = tx.exec(sql"UPDATE person SET password = $hash WHERE id = ${a.id}")? }
+        sign_in(mut tx, who, a.id, BY_PASSWORD, program, before)?
+    })?
+    entered(c, req, 200, a.id, secret)?
+}
+
+priv const SUSPENDED: str = "Your account is suspended here. Ask an owner or an admin."
+
+/// One answer for an address that nobody has and for a wrong password: neither may tell who is here.
+priv fn wrong_password() -> http.Response { ix.manage.problem(401, "unauthorized", "The address or the password is wrong.") }
+
+priv fn leave(c: ix.core.Config, by: ix.store.Author, req: http.Request) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    if seat_of(req, c, by.now_ms)? is .Some(s) {
+        ix.store.durable()?
+        let who = ix.store.Author { actor: s.person.clone(), ip: by.ip.clone(), now_ms: by.now_ms }
+        let _ = sql.tx_write(|mut tx: sql.Tx| end_session(mut tx, who, s.person, s.session)?)?
+    }
+    forget_cookies(http.Response.json(200, session_view(c, "")?))
+}
+
+priv fn leave_all(by: ix.store.Author, s: Seat) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| end_sessions(mut tx, by, s.person, "")?)?
+    forget_cookies(http.Response.no_content())
+}
+
+priv fn leave_one(by: ix.store.Author, s: Seat, id: str) -> http.Response needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, ix.store.Refused } {
+    ix.store.durable()?
+    if !sql.tx_write(|mut tx: sql.Tx| end_session(mut tx, by, s.person, id)?)? { fail ix.store.Refused.NotFound { why: "You have no session \"$id\"." } }
+    if id == s.session { forget_cookies(http.Response.no_content()) } else { http.Response.no_content() }
+}
+
+// The first owner
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct SetupInput {
+    /// From `ix setup`.
+    code: str
+    name: str
+    email: str
+    password: str
+    /// Where the days of the installation begin: `Europe/Berlin`.
+    time_zone: str = ""
+    /// Where programs and people will reach the gateway.
+    public_url: str = ""
+}
+
+priv fn set_up(c: ix.core.Config, by: ix.store.Author, req: http.Request, cost: Cost) -> http.Response
+    needs { ix.desk.Reload, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, std.os.Errno, ix.store.Refused, ix.manage.NotInForce }
+{
+    let given = ix.manage.read<SetupInput>(req.body_bytes())?
+    // The code first: without it nobody gets us to work on a password.
+    sql.tx { mut tx => check_setup(mut tx, given.code, by.now_ms)? }?
+    let (name, email) = (ix.manage.name(given.name)?, email_of(given.email)?)
+    good_password(given.password, email)?
+    // The browser proposes both. What we cannot use stays as it is, and the owner finds it in the settings.
+    let has_zone = (try ix.desk.Calendar.load(c.assets, given.time_zone)).is_ok()
+    let has_address = c.public_url == c.near_url() && ix.store.is_address(given.public_url)
+    let owner = FirstOwner { name, email, password: hash_password(given.password, cost)? }
+    let program = program_of(req)
+    let server = ix.store.Author { actor: "server", ip: by.ip.clone(), now_ms: by.now_ms }
+    ix.store.durable()?
+    let (person, secret) = sql.tx_write(|mut tx: sql.Tx| -> (str, str) {
+        let person = create_owner(mut tx, server, given.code, owner)?
+        let s = ix.settings.load_in(tx)?
+        if has_zone { s.time_zone = given.time_zone.clone() }
+        if has_address { s.public_url = given.public_url.clone() }
+        ix.store.put_settings(mut tx, server, s)?
+        let secret = sign_in(mut tx, by, person, BY_PASSWORD, program, .None)?
+        (person, secret)
+    })?
+    ix.manage.put_in_force()?
+    entered(c, req, 201, person, secret)?
+}
+
+// By an invitation
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct JoinInput {
+    /// The last part of the link.
+    code: str
+    name: str
+    password: str
+}
+
+priv fn join(c: ix.core.Config, by: ix.store.Author, req: http.Request, cost: Cost) -> http.Response
+    needs { ix.desk.Reload, sql.Db, sql.sqlite.Sqlite, std.sys.Random }
+    fails { sql.Error, std.os.Errno, ix.store.Refused, ix.manage.NotInForce }
+{
+    let given = ix.manage.read<JoinInput>(req.body_bytes())?
+    let i = sql.tx { mut tx => invite_of(mut tx, given.code, by.now_ms)? }?
+    if !ix.settings.load()?.passwords { fail ix.store.Refused.NotAllowed { why: NO_PASSWORDS } }
+    let name = ix.manage.name(given.name)?
+    good_password(given.password, i.email)?
+    let hash = hash_password(given.password, cost)?
+    let (program, before) = (program_of(req), seat_of(req, c, by.now_ms)?)
+    let server = ix.store.Author { actor: "server", ip: by.ip.clone(), now_ms: by.now_ms }
+    ix.store.durable()?
+    let (person, secret) = sql.tx_write(|mut tx: sql.Tx| -> (str, str) {
+        // Once more: somebody else may have used it while we worked on the password.
+        let still = invite_of(mut tx, given.code, by.now_ms)?
+        let role = ix.core.Role.from_word(still.role) ?? ix.core.Role.Viewer
+        let person = ix.store.create_person(mut tx, server, name: name.clone(), email: still.email.clone(), role: role)?
+        let _ = tx.exec(sql"UPDATE person SET password = $hash WHERE id = $person")?
+        spend_invite(mut tx, still.id, person, by.now_ms)?
+        let secret = sign_in(mut tx, by, person, BY_PASSWORD, program, before)?
+        (person, secret)
+    })?
+    ix.manage.put_in_force()?
+    entered(c, req, 201, person, secret)?
+}
+
+// Oneself
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct MeInput {
+    name: Option<str> = .None
+    /// `null` removes it, once a sign-in provider is connected.
+    password: std.FieldPatch<str> = .Unchanged
+    /// Needed to change or remove a password that is there.
+    old_password: str = ""
+}
+
+/// After signing in, for so long nobody is asked again who they are.
+priv const FRESH_SESSION_MS: i64 = 3_600_000
+
+priv fn change_me(c: ix.core.Config, by: ix.store.Author, s: Seat, req: http.Request, cost: Cost) -> http.Response
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, std.os.Errno, ix.store.Refused, Wait }
+{
+    let given = ix.manage.read<MeInput>(req.body_bytes())?
+    let a = account_by_id(s.person)? ?? fail ix.store.Refused.NotFound { why: "You are not here any more." }
+    let name = if given.name is .Some(text) { ix.manage.name(text)? } else { a.name.clone() }
+    if name != a.name && a.elsewhere { fail ix.store.Refused.InUse { why: "Your name comes from where you sign in. Change it there." } }
+    let hash: Option<str> = if given.password is .Set { value: new } {
+        if a.elsewhere { fail ix.store.Refused.InUse { why: "You come in through your company's sign-in, so you cannot have a password here." } }
+        if !ix.settings.load()?.passwords { fail ix.store.Refused.NotAllowed { why: NO_PASSWORDS } }
+        prove(a, s, given.old_password, by, cost)?
+        good_password(new, a.email)?
+        .Some(hash_password(new, cost)?)
+    } else { .None }
+    let removed = given.password is .Clear && a.password is .Some(_)
+    if removed { prove(a, s, given.old_password, by, cost)? }
+    let d = ix.store.Diff.new()
+    d.text("name", a.name, name)
+    if hash is .Some(_) { d.json("password", "${a.password is .Some(_)}", "\"replaced\"") }
+    if removed { d.flag("password", true, false) }
+    ix.store.durable()?
+    if !d.is_empty() {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql"UPDATE person SET name = $name WHERE id = ${a.id}")?
+            if removed || hash is .Some(_) {
+                let _ = tx.exec(sql"UPDATE person SET password = $hash WHERE id = ${a.id}")?
+                if removed && !has_a_way(mut tx, a.id)? {
+                    fail ix.store.Refused.InUse { why: "Without your password you could not sign in any more. Connect a sign-in provider first." }
+                }
+                // Whoever knew the old one may be sitting in another browser.
+                end_sessions(mut tx, by, a.id, s.session)?
+            }
+            ix.store.audit(mut tx, by, action: "change", kind: "person", target: a.id.clone(), changes: d.done())?
+        })?
+    }
+    http.Response.json(200, session_view(c, a.id)?)
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct ProofInput {
+    /// Needed from whoever has a password.
+    old_password: str = ""
+}
+
+/// Takes a sign-in provider off one's own account.
+priv fn leave_provider(c: ix.core.Config, by: ix.store.Author, s: Seat, id: str, req: http.Request, cost: Cost) -> http.Response
+    needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, ix.store.Refused, Wait }
+{
+    let given = ix.manage.read<ProofInput>(req.body_bytes())?
+    let a = account_by_id(s.person)? ?? fail ix.store.Refused.NotFound { why: "You are not here any more." }
+    prove(a, s, given.old_password, by, cost)?
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| disconnect(mut tx, by, a.id, id, s.session)?)?
+    http.Response.json(200, session_view(c, a.id)?)
+}
+
+/// What opens an account is not changed from an open browser alone, or a stolen session would become a stolen account.
+/// It takes the password, or having signed in just now where there is none.
+priv fn prove(a: Account, s: Seat, password: str, by: ix.store.Author, cost: Cost)
+    needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, ix.store.Refused, Wait }
+{
+    // One that opens nothing here proves nothing either.
+    let counts = a.password is .Some(_) && !a.elsewhere && ix.settings.load()?.passwords
+    // Whoever came with a link from the server has forgotten it.
+    if by.now_ms - s.created_ms <= FRESH_SESSION_MS && (!counts || s.origin == BY_LINK) { return }
+    if !counts { fail ix.store.Refused.NotAllowed { why: "Sign out and in again first. This can be done within an hour of signing in." } }
+    ix.store.durable()?
+    if sql.tx_write(|mut tx: sql.Tx| count_try(mut tx, a.id, by.now_ms)?)? is .Some(ms) { fail Wait { ms } }
+    if !password_fits(password, a.password, cost) { fail ix.store.Refused.NotAllowed { why: "The password is wrong." } }
+    sql.tx_write(|mut tx: sql.Tx| forgive(mut tx, a.id)?)?
+}

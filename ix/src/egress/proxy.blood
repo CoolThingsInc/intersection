@@ -1,0 +1,110 @@
+namespace ix.egress
+
+/// The way out that a company allows: `IX_PROXY` for everybody, and what a provider says about itself.
+@derive(Eq)
+pub struct Proxies {
+    priv general: Option<http.Via> = .None
+    /// Who is called without the general one, `IX_NO_PROXY`: `example.com` with everything below it, or an address.
+    priv except: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct BadProxy { pub why: str }
+
+/// `address`: [[proxy_in]], or nothing. `except`: names and addresses with commas between them.
+pub fn Proxies.of(address: str, except: str) -> Proxies fails { BadProxy } {
+    let names: Vec<str> = []
+    for word in except.split(",") {
+        let name = std.text.ascii_lower_str(std.text.trim(word).clone())
+        if name.starts_with("*") { name = name[1..].clone() }
+        if name.starts_with(".") { name = name[1..].clone() }
+        if name != "" { names.push(name) }
+    }
+    Proxies { general: if address == "" { .None } else { .Some(proxy_in(address)?) }, except: names }
+}
+
+/// For a command. What is wrong with the variables, `ix.config` says to it.
+pub fn Proxies.of_command() -> Proxies needs { std.sys.Env } {
+    Proxies.of(std.sys.Env.var("IX_PROXY") ?? "", std.sys.Env.var("IX_NO_PROXY") ?? "") ?? Proxies {}
+}
+
+/// A provider that is to be called without any proxy.
+pub const DIRECT: str = "none"
+
+/// `http://proxy.example.com:3128` or `socks5://name:password@10.0.0.5:1080`.
+pub fn proxy_in(address: str) -> http.Via fails { BadProxy } {
+    let at = std.text.find(address, "://") ?? fail BadProxy { why: "A proxy is written like http://proxy.example.com:3128 or socks5://proxy.example.com:1080." }
+    let (kind, usual): (http.ViaKind, u16) = match std.text.ascii_lower_str(address[..at].clone()) {
+        "http" => (.Http, 3128),
+        "socks5" | "socks5h" => (.Socks5, 1080),
+        other => fail BadProxy { why: "A proxy is spoken to over http:// or socks5://, not $other://." },
+    }
+    let rest: str = address[at + 3..].clone()
+    if rest.ends_with("/") { rest = rest[..rest.len() - 1].clone() }
+    // A password may hold an @ that nobody has escaped.
+    let sign: Option<u64> = (try std.text.rfind(rest, "@")).ok()
+    let who: str = if sign is .Some(n) { rest[..n].clone() } else { "" }
+    let there: str = if sign is .Some(n) { rest[n + 1..].clone() } else { rest.clone() }
+    let colon: Option<u64> = (try std.text.find(who, ":")).ok()
+    let user = plain(if colon is .Some(n) { who[..n].clone() } else { who.clone() })?
+    let password = plain(if colon is .Some(n) { who[n + 1..].clone() } else { "" })?
+    if user.len() > 255 || password.len() > 255 { fail BadProxy { why: "The name or the password of the proxy is too long." } }
+    if user == "" && password != "" { fail BadProxy { why: "The proxy has a password and no name in front of it." } }
+    let url = http.parse_url("http://$there") catch { _ => fail BadProxy { why: "\"$there\" is not the address of a proxy." } }
+    if url.host == "" || there.contains("/") || there.contains("?") { fail BadProxy { why: "\"$there\" is not the address of a proxy." } }
+    if literal(url.host) is .Some(a) && is_forbidden(a) { fail BadProxy { why: "${forbidden_words(a)}." } }
+    http.Via { kind, host: url.host.clone(), port: if (try std.text.rfind(there, ":")).ok() is .Some(_) && !there.ends_with("]") { url.port } else { usual }, user, password }
+}
+
+/// The address as people may see it: everything but the password.
+pub fn proxy_shown(v: http.Via) -> str {
+    let host = if v.host.contains(":") && !v.host.starts_with("[") { "[${v.host}]" } else { v.host.clone() }
+    let user = v.user.replace("%", "%25").replace("@", "%40").replace(":", "%3A").replace("/", "%2F")
+    "${if v.kind is .Http { "http" } else { "socks5" }}://${if user == "" { "" } else { "$user@" }}$host:${v.port}"
+}
+
+/// What a provider says about its way out, with the password: empty, [[DIRECT]] or a proxy. `shown`: as it stands in the
+/// database, where `env:NAME` and `file:/PATH` may stand too. `sealed`: the whole address, if it has a password.
+pub fn own_proxy(provider: str, shown: str, sealed: Option<Vec<u8>>) -> str needs { ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { ix.vault.Sealed } {
+    if ix.vault.is_place(shown) { return ix.vault.read_source(shown)? }
+    if sealed is .Some(_) { ix.vault.open_secret(proxy_purpose(provider), sealed, "")? } else { shown.clone() }
+}
+
+pub fn proxy_purpose(provider: str) -> str { "proxy:$provider" }
+
+/// `%40` is an @.
+priv fn plain(word: str) -> str fails { BadProxy } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < word.len() {
+        if word.byte(i) == '%' && i + 2 < word.len() {
+            let (high, low) = (std.num.digit_value(word.byte(i + 1)), std.num.digit_value(word.byte(i + 2)))
+            if high < 16 && low < 16 {
+                out.push(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push(word.byte(i))
+        i += 1
+    }
+    let text = std.bytes.to_str(out) catch { _ => fail BadProxy { why: "The name or the password of the proxy is not text." } }
+    if text.contains("\r") || text.contains("\n") { fail BadProxy { why: "The name or the password of the proxy holds a line break." } }
+    text
+}
+
+/// The proxy to `host`. `own`: what its provider says, a proxy or [[DIRECT]].
+fn Proxies.way_to(p: Proxies, host: str, own: str) -> Option<http.Via> fails { BadProxy } {
+    if own == DIRECT { return .None }
+    if own != "" { return .Some(proxy_in(own)?) }
+    if p.general is .None || is_near(host) { return .None }
+    let name = std.text.ascii_lower_str(host.clone())
+    for e in p.except { if name == e || name.ends_with(".$e") { return .None } }
+    p.general.clone()
+}
+
+/// `ollama`, `localhost` and addresses of a private network: no proxy in front of the internet knows them.
+priv fn is_near(host: str) -> bool {
+    if literal(host) is .Some(a) { return http.is_private(a) }
+    !host.contains(".") || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal")
+}

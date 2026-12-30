@@ -1,0 +1,33 @@
+/// Questions to a service on this computer.
+namespace ix.local
+
+/// A service that is well answers at once. Docker gives a check five seconds.
+priv const PATIENCE_NS: u64 = 3_000_000_000
+
+/// One `GET` over a plain socket: a check that needs a whole client stack has too much to fail by itself.
+pub fn get(at: std.sys.SocketAddr, path: str, fields: str = "") -> http.Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now() + PATIENCE_NS
+    let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nhost: ix\r\nconnection: close\r\n$fields\r\n")?
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let rx = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        if left == 0 { fail std.sys.io(.TimedOut, path) }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(left))?
+        let over = match (try std.sys.Net.recv_upto(fd, mut rx, 65_536)) {
+            .Ok(n) => n == 0,
+            .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { false } else { fail e },
+        }
+        let reply: Option<http.Reply> = try http.parse_reply(rx, over)
+        if move reply is .Some(r) { return r }
+        if over || rx.len() > 1 << 20 { fail std.sys.io(.Invalid, path) }
+    }
+}

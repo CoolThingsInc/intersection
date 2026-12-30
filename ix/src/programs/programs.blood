@@ -1,0 +1,77 @@
+/// Programs that one line in a terminal sets up: what can be chosen for each, and what a key has for them. The script that
+/// does it: `connect/`.
+namespace ix.programs
+
+/// One of them.
+struct Program {
+    id: str
+    title: str
+    /// The only format it speaks. Empty: all of ours, and each model in its own.
+    format: str = ""
+    /// Who makes the models that a program with one format takes by itself.
+    maker: str = ""
+    /// What its settings have behind our address for Messages. Some programs add `/v1` themselves.
+    messages: str = "/v1"
+    /// How it can be set up, the usual way first. Empty: there is only one.
+    ways: str = ""
+    /// Its settings that name a model. After a colon stands the family of the model that it takes by itself.
+    models: str
+    /// How many releases that model can be behind the newest of its family. Claude Code goes over to a new one on its first
+    /// day. Codex still took `gpt-6.1-sol` a month after `gpt-6.2-sol` had come out.
+    behind: u64 = 0
+    /// Nobody but its script knows it, so its ways are words of its own.
+    foreign: bool = false
+}
+
+priv const KNOWN: [Program; 4] = [
+    Program {
+        id: "claude-code", title: "Claude Code", format: "messages", maker: "anthropic", messages: "",
+        models: "model opus:claude-opus sonnet:claude-sonnet haiku:claude-haiku",
+    },
+    Program { id: "codex", title: "Codex", format: "responses", maker: "openai", ways: "default asked", models: "model:gpt-sol", behind: 2 },
+    Program { id: "omp", title: "omp", messages: "", ways: "own instead", models: "model fast" },
+    Program { id: "opencode", title: "OpenCode", ways: "own instead", models: "model" },
+]
+
+/// Those above, and the rest of `scripts`: see [[Place]]. Whoever adds a file for one more program need not change the
+/// gateway: it is treated like OpenCode.
+fn programs_of(scripts: Vec<str>) -> Vec<Program> {
+    let out = KNOWN.to_vec()
+    for id in scripts { if !out.any({ p => p.id == id }) { out.push(Program { id: id.clone(), title: id.clone(), ways: "own instead", models: "model", foreign: true }) } }
+    out
+}
+
+/// The settings that name a model, each with its family, which may be empty.
+fn Program.settings(p: Program) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for word in p.models.split(" ") {
+        let parts = word.split(":")
+        out.push((parts[0].clone(), if parts.len() > 1 { parts[1].clone() } else { "" }))
+    }
+    out
+}
+
+/// Whether it can be answered by whoever speaks these formats of conversation: in its own, or in one that we translate into.
+fn Program.speaks(p: Program, formats: Vec<str>) -> bool {
+    if p.format == "" { return !formats.is_empty() }
+    if formats.contains(p.format) { return true }
+    ix.translate.ways_from(if p.format == "messages" { .Messages } else { .Responses }).any({ f => formats.contains(f.word()) })
+}
+
+/// The usual way. Empty: there is only one.
+fn Program.usual_way(p: Program) -> str { p.ways.split(" ")[0].clone() }
+
+/// Whether it can be set up like this.
+fn Program.has_way(p: Program, how: str) -> bool { p.ways.split(" ").contains(how) && how != "" || p.foreign && is_word(how) }
+
+/// Letters of a way that only the program's script knows.
+const LONGEST_WAY: u64 = 20
+
+/// Whether `id` is a program that can be connected. `scripts`: see [[Place]].
+pub fn is_known(id: str, scripts: Vec<str>) -> bool { programs_of(scripts).any({ p => p.id == id }) }
+
+priv fn is_word(how: str) -> bool {
+    if how.is_empty() || how.len() > LONGEST_WAY { return false }
+    for b in std.bytes.of_str(how) { if !(b >= 'a' && b <= 'z' || b == '-') { return false } }
+    true
+}

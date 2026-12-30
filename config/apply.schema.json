@@ -1,0 +1,946 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Setup of an Intersection installation",
+  "description": "Read by `ix apply`, written by `ix export`. What is not mentioned stays as it is. Keys are not here: a file could not show anybody their secrets.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Where this schema is, for editors"
+    },
+    "settings": {
+      "$ref": "#/$defs/settings"
+    },
+    "providers": {
+      "type": "object",
+      "description": "Providers of models. Their order here is their order on the shared address",
+      "properties": {
+        "only": {
+          "type": "boolean",
+          "description": "Also remove what this list does not name"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/provider"
+          }
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "aliases": {
+      "type": "object",
+      "description": "Names of your own for models",
+      "properties": {
+        "only": {
+          "type": "boolean",
+          "description": "Also remove what this list does not name"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/alias"
+          }
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "people": {
+      "type": "object",
+      "description": "People by email address. With \"only\", everybody else is suspended",
+      "properties": {
+        "only": {
+          "type": "boolean",
+          "description": "Also remove what this list does not name"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/person"
+          }
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "projects": {
+      "type": "object",
+      "description": "What money is spent on",
+      "properties": {
+        "only": {
+          "type": "boolean",
+          "description": "Also remove what this list does not name"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project"
+          }
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "sign_in": {
+      "type": "object",
+      "description": "Ways to sign in through OpenID Connect, in the order of their buttons",
+      "properties": {
+        "only": {
+          "type": "boolean",
+          "description": "Also remove what this list does not name"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/sign_in"
+          }
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "channels": {
+      "type": "object",
+      "description": "Where notifications go",
+      "properties": {
+        "only": {
+          "type": "boolean",
+          "description": "Also remove what this list does not name"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/channel"
+          }
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "settings": {
+      "type": "object",
+      "properties": {
+        "only": {
+          "type": "boolean",
+          "description": "Return every setting that is not named to its default"
+        },
+        "name": {
+          "type": "string",
+          "description": "What the installation calls itself",
+          "maxLength": 60
+        },
+        "public_url": {
+          "type": "string",
+          "description": "The address people use, without a slash at the end"
+        },
+        "time_zone": {
+          "type": "string",
+          "description": "Whose clocks say when a day, a week and a month begin",
+          "examples": [
+            "Europe/Berlin",
+            "UTC"
+          ]
+        },
+        "passwords": {
+          "type": "boolean",
+          "description": "Allow signing in with a password. It can be switched off after an owner has signed in another way"
+        },
+        "own_keys": {
+          "type": "boolean",
+          "description": "Members may make keys for themselves"
+        },
+        "member_limit_usd": {
+          "type": "number",
+          "minimum": 0,
+          "description": "What each member may spend in a month with all keys together, unless the person has a limit of their own. Owners and admins have none. 0: no limit"
+        },
+        "member_access": {
+          "description": "What each member may use with all keys together, unless the person has a rule of their own. Owners and admins have none. \"none\": everything",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/access"
+            },
+            {
+              "const": "none"
+            }
+          ]
+        },
+        "request_days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 400,
+          "description": "How many days single requests are kept"
+        },
+        "text_days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30,
+          "description": "How many days recorded text is kept"
+        },
+        "fresh_prices": {
+          "type": "boolean",
+          "description": "Fetch the price list every day"
+        },
+        "otlp_url": {
+          "type": "string",
+          "description": "OpenTelemetry collector. Empty: none"
+        },
+        "otlp_texts": {
+          "type": "boolean",
+          "description": "Send recorded text to the collector too"
+        }
+      },
+      "additionalProperties": false
+    },
+    "provider": {
+      "type": "object",
+      "description": "A new one needs a preset, or kind, address and formats",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "First segment of its path and prefix of its models. Never changes",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "preset": {
+          "type": "string",
+          "description": "A vendor that we know: fills in name, kind, address, formats, paths, billing and prices. Fields written here are taken instead",
+          "enum": [
+            "anthropic",
+            "openai",
+            "gemini",
+            "azure",
+            "bedrock",
+            "vertex",
+            "openrouter",
+            "mistral",
+            "deepseek",
+            "xai",
+            "groq",
+            "together",
+            "fireworks",
+            "cerebras",
+            "nvidia",
+            "opencode",
+            "cliproxy",
+            "ollama",
+            "vllm",
+            "lmstudio"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "description": "What people see",
+          "maxLength": 60
+        },
+        "kind": {
+          "type": "string",
+          "description": "How it is spoken to",
+          "enum": [
+            "anthropic",
+            "openai",
+            "azure",
+            "gemini",
+            "openrouter",
+            "opencode-go",
+            "vertex",
+            "compatible"
+          ]
+        },
+        "address": {
+          "type": "string",
+          "description": "Without a slash at the end",
+          "pattern": "^https?://.*[^/]$"
+        },
+        "formats": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "messages",
+              "responses",
+              "chat",
+              "embeddings",
+              "images",
+              "speech",
+              "transcriptions",
+              "rerank",
+              "gemini"
+            ]
+          },
+          "description": "Which APIs it speaks. Without this and without a preset, Intersection finds out as soon as the provider answers"
+        },
+        "paths": {
+          "type": "object",
+          "description": "APIs that do not stand below the address, each with its own path on the same host",
+          "propertyNames": {
+            "enum": [
+              "messages",
+              "responses",
+              "chat",
+              "embeddings",
+              "images",
+              "speech",
+              "transcriptions",
+              "rerank",
+              "models"
+            ]
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^/.*[^/]$"
+          }
+        },
+        "billing": {
+          "type": "string",
+          "description": "billed: real money. subscription: counted at list price, already paid. free: costs nothing",
+          "enum": [
+            "billed",
+            "subscription",
+            "free"
+          ]
+        },
+        "prices": {
+          "type": "string",
+          "description": "Whose price list applies: the name of one, or maker for that of whoever made each model. Empty: only prices of your own. Without this and without a preset it becomes maker, once the provider lists models of several makers"
+        },
+        "zone": {
+          "type": "string",
+          "description": "Region it serves from, where that changes the price"
+        },
+        "native": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "type": "object",
+            "properties": {
+              "models": {
+                "type": "string",
+                "description": "A model by the provider's own name, or a pattern: prod-chat, local-*",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "format": {
+                "description": "One of the provider's formats",
+                "enum": [
+                  "messages",
+                  "responses",
+                  "chat",
+                  "embeddings",
+                  "images",
+                  "speech",
+                  "transcriptions",
+                  "rerank",
+                  "gemini"
+                ]
+              }
+            },
+            "required": [
+              "models",
+              "format"
+            ],
+            "additionalProperties": false
+          },
+          "description": "In which format single models are asked for, whatever is known of them. The first that fits decides"
+        },
+        "keeps_encoding": {
+          "type": "boolean",
+          "description": "true passes on the client's own accept-encoding. Some gateways know programs by the exact words of their header fields"
+        },
+        "headers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "value": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          "description": "Sent with every request to it, in the place of the same one from a program. Not for keys"
+        },
+        "most_at_once": {
+          "type": "integer",
+          "description": "How many requests it gets at the same time at most. 0: as many as come"
+        },
+        "proxy": {
+          "type": "string",
+          "description": "A proxy without a password, or env:NAME for one with a password. \"none\": straight, \"general\": as the whole gateway"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "false switches it off. `ix export` writes only false"
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/account"
+          },
+          "description": "Keys of the provider. An account that is not named stays, unless the section says \"only\""
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "account": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Tells the accounts of one provider apart",
+          "maxLength": 60
+        },
+        "secret": {
+          "type": "string",
+          "description": "Where the key is: env:NAME, file:/run/secrets/NAME, or none for a server that asks for no key",
+          "pattern": "^(env:.+|file:/.+|none)$"
+        },
+        "models": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 500,
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\s\"\\\\]+$",
+            "maxLength": 200
+          },
+          "description": "The only models it may be asked for, by the provider's own names or as patterns: *:free, google/*. [\"*\"] is every one"
+        },
+        "weight": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000,
+          "description": "Its share of conversations among the accounts of this provider. 0: only when the others do not work"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "false switches it off"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "alias": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "What programs ask for",
+          "pattern": "^[^\\s/*]+$",
+          "maxLength": 200
+        },
+        "targets": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "pattern": "^[^/]+/.+$"
+          },
+          "description": "provider/model. The first is the main one, the others stand in for it in this order"
+        },
+        "shares": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "description": "One number for each target: its part of the conversations, such as 80 and 20. 0: it only stands in for the others"
+        }
+      },
+      "required": [
+        "name",
+        "targets"
+      ],
+      "additionalProperties": false
+    },
+    "person": {
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Who it is",
+          "format": "email"
+        },
+        "name": {
+          "type": "string",
+          "description": "Used when the person is not here yet; later it is theirs",
+          "maxLength": 60
+        },
+        "role": {
+          "type": "string",
+          "description": "A new person is a member unless this says otherwise",
+          "enum": [
+            "owner",
+            "admin",
+            "member",
+            "viewer"
+          ]
+        },
+        "active": {
+          "type": "boolean",
+          "description": "false suspends: no console, and their keys do not work"
+        },
+        "blocked": {
+          "type": "boolean",
+          "description": "true stops their keys, the console still works"
+        },
+        "limits": {
+          "type": "array",
+          "description": "For all keys of this person together. All of them hold. The list replaces the old one; [] takes the limits away",
+          "items": {
+            "$ref": "#/$defs/limit"
+          },
+          "maxItems": 2
+        },
+        "access": {
+          "description": "What all keys of this person together may use. The rule replaces the old one. \"none\": no rule of their own, so a member has the one from the settings",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/access"
+            },
+            {
+              "const": "none"
+            }
+          ]
+        }
+      },
+      "required": [
+        "email"
+      ],
+      "additionalProperties": false
+    },
+    "project": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "What programs send as x-ix-project. Never changes",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "name": {
+          "type": "string",
+          "description": "What people see. A new project needs one",
+          "maxLength": 60
+        },
+        "open": {
+          "type": "boolean",
+          "description": "true lets everybody name it with a personal key. Leave out members then"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "email"
+          },
+          "description": "Only these people may name it with a personal key. The list replaces the old one"
+        },
+        "blocked": {
+          "type": "boolean",
+          "description": "true stops everything that counts towards it"
+        },
+        "expires_at": {
+          "type": "string",
+          "description": "When it ends with all its keys, like 2027-01-23T09:00:00Z. \"never\" takes the end away"
+        },
+        "pays_alone": {
+          "type": "boolean",
+          "description": "true counts work with a personal key only for the project, not for the person and the key. The project needs a limit in dollars"
+        },
+        "limits": {
+          "type": "array",
+          "description": "For everything that counts towards the project. All of them hold. The list replaces the old one; [] takes the limits away",
+          "items": {
+            "$ref": "#/$defs/limit"
+          },
+          "maxItems": 2
+        },
+        "access": {
+          "description": "What the project's keys, and every request that counts towards it, may use. The rule replaces the old one. \"none\": no rule",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/access"
+            },
+            {
+              "const": "none"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "limit": {
+      "type": "object",
+      "properties": {
+        "usd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Dollars, up to nine digits after the point"
+        },
+        "tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Tokens of every kind together, those from the cache too"
+        },
+        "requests": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Requests that go to a provider. Only per minute"
+        },
+        "per": {
+          "type": "string",
+          "description": "By the calendar, in the time zone of the installation. Dollars not per minute",
+          "enum": [
+            "minute",
+            "hour",
+            "day",
+            "week",
+            "month"
+          ]
+        },
+        "only": {
+          "type": "string",
+          "description": "Only these models count: openai/*, *opus*. Not per minute",
+          "minLength": 1
+        },
+        "each": {
+          "type": "string",
+          "description": "Only for projects, in dollars. amount: for each person apart. equal: an equal part of the project's own limit for the same time, without an amount here",
+          "enum": [
+            "amount",
+            "equal"
+          ]
+        }
+      },
+      "required": [
+        "per"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "each"
+          ],
+          "properties": {
+            "each": {
+              "const": "equal"
+            },
+            "usd": false,
+            "tokens": false,
+            "requests": false
+          }
+        },
+        {
+          "required": [
+            "usd"
+          ]
+        },
+        {
+          "required": [
+            "tokens"
+          ]
+        },
+        {
+          "required": [
+            "requests"
+          ],
+          "properties": {
+            "per": {
+              "const": "minute"
+            }
+          }
+        }
+      ],
+      "examples": [
+        {
+          "usd": 200,
+          "per": "month"
+        },
+        {
+          "tokens": 5000000,
+          "per": "day"
+        },
+        {
+          "requests": 60,
+          "per": "minute"
+        },
+        {
+          "usd": 20,
+          "per": "day",
+          "only": "*opus*"
+        },
+        {
+          "each": "equal",
+          "per": "month"
+        }
+      ]
+    },
+    "access": {
+      "type": "object",
+      "description": "Only what it names is open. Several rules hold together",
+      "properties": {
+        "providers": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "description": "Only these providers, not one that is added later. Left out: all of them. []: none",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "ID of the provider"
+              },
+              "accounts": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                },
+                "description": "Only these accounts of it, by name. Left out: all of them"
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "models": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "maxItems": 500,
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\s\"\\\\]+$",
+            "maxLength": 200
+          },
+          "description": "Only these models: names, aliases or patterns like openai/* and *:free. Left out: all of them. []: none"
+        }
+      },
+      "additionalProperties": false,
+      "examples": [
+        {
+          "providers": [
+            {
+              "id": "openai"
+            },
+            {
+              "id": "openrouter",
+              "accounts": [
+                "Main"
+              ]
+            }
+          ],
+          "models": [
+            "*mini*"
+          ]
+        }
+      ]
+    },
+    "sign_in": {
+      "type": "object",
+      "description": "A new one needs issuer, client_id and client_secret",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Part of the address people come back to. Never changes",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+          "maxLength": 64
+        },
+        "name": {
+          "type": "string",
+          "description": "On the button",
+          "maxLength": 60
+        },
+        "issuer": {
+          "type": "string",
+          "description": "https, exactly as the provider writes it",
+          "pattern": "^https?://"
+        },
+        "client_id": {
+          "type": "string",
+          "description": "What the provider calls this installation"
+        },
+        "client_secret": {
+          "type": "string",
+          "description": "Where the secret is: env:NAME, file:/run/secrets/NAME, or none for a public client",
+          "pattern": "^(env:.+|file:/.+|none)$"
+        },
+        "scopes": {
+          "type": "string",
+          "description": "Separated by spaces, openid among them. Empty: openid profile email, and the scope named like groups_claim if the provider offers one"
+        },
+        "groups_claim": {
+          "type": "string",
+          "description": "Field of the token with the groups"
+        },
+        "domains": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only addresses in these domains. Empty: any"
+        },
+        "default_role": {
+          "type": "string",
+          "description": "What somebody becomes whom no rule fits. none: they do not come in",
+          "enum": [
+            "owner",
+            "admin",
+            "member",
+            "viewer",
+            "none"
+          ]
+        },
+        "trust_email": {
+          "type": "boolean",
+          "description": "Believe addresses that the provider does not call verified. Microsoft Entra needs it"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "false hides the button and closes the way"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rule"
+          },
+          "description": "What groups give. The list replaces the old one"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "rule": {
+      "type": "object",
+      "properties": {
+        "group": {
+          "type": "string",
+          "description": "As the provider sends it"
+        },
+        "role": {
+          "type": "string",
+          "description": "The highest of several roles counts",
+          "enum": [
+            "owner",
+            "admin",
+            "member",
+            "viewer"
+          ]
+        },
+        "project": {
+          "type": "string",
+          "description": "ID of a project that this group may name"
+        }
+      },
+      "required": [
+        "group"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "role"
+          ]
+        },
+        {
+          "required": [
+            "project"
+          ]
+        }
+      ]
+    },
+    "channel": {
+      "type": "object",
+      "description": "A new one needs kind, address and events",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "What people see",
+          "maxLength": 60
+        },
+        "kind": {
+          "type": "string",
+          "description": "How messages look",
+          "enum": [
+            "slack",
+            "webhook"
+          ]
+        },
+        "address": {
+          "type": "string",
+          "description": "Where the address is: env:NAME or file:/run/secrets/NAME. Whoever knows it can write there",
+          "pattern": "^(env:.+|file:/.+)$"
+        },
+        "events": {
+          "type": "array",
+          "description": "What it is told about. A new channel needs this list",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "limit_near",
+              "limit_reached",
+              "provider_in_trouble",
+              "account_refused",
+              "key_expires",
+              "backup_late",
+              "disk_low"
+            ]
+          }
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "false switches it off"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,62 @@
+/// What can go wrong, in words for the owner of the gateway. They finish the sentence "The provider cannot
+/// be reached: …". Clients never see them: a certificate says who somebody is.
+namespace ossl
+
+@derive(Copy, Eq, Show)
+pub enum CertFault { Expired, UnknownAuthority, WrongName, Bad }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// We refused the certificate.
+    Cert { fault: CertFault, why: str }
+    /// What answered does not speak TLS.
+    NotTls
+    /// The other side refused us, or it broke the rules of TLS.
+    Protocol { why: str }
+    /// The connection ended without the goodbye that TLS asks for: what came before may be cut short.
+    Cut
+    Io { fault: std.sys.IoError }
+}
+
+pub fn Error.why(e: Error) -> str {
+    match e {
+        .Cert { why, .. } | .Protocol { why } => why.clone(),
+        .NotTls => "this port does not speak TLS",
+        .Cut => "the connection was cut",
+        .Io { fault } => "${fault.kind}",
+    }
+}
+
+/// `code` is an `X509_V_ERR_…` of `openssl/x509_vfy.h`, `when` a moment in seconds, `who` whom the
+/// certificate is for or who signed it, `words` what OpenSSL says.
+fn cert_error(code: i64, when: i64, who: str, words: str) -> Error {
+    match code {
+        10 => .Cert { fault: .Expired, why: "its certificate expired on ${day(when)}" }
+        9 => .Cert { fault: .Expired, why: "its certificate is valid only from ${day(when)}" }
+        62 | 64 => .Cert { fault: .WrongName, why: if who == "" { "the name is not in its certificate" } else { "the name is not in its certificate, which is for $who" } }
+        18 => .Cert { fault: .UnknownAuthority, why: "its certificate is signed by itself and not by an authority we trust" }
+        2 | 19 | 20 | 21 | 27 => .Cert {
+            fault: .UnknownAuthority,
+            why: if who == "" { "its certificate is not signed by an authority we trust" } else { "its certificate is signed by \"$who\", which we do not trust" },
+        }
+        _ => .Cert { fault: .Bad, why: "its certificate is not valid: $words" }
+    }
+}
+
+priv const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+]
+
+/// `12 December 2026`, in UTC. By Howard Hinnant's `civil_from_days`.
+fn day(at_s: i64) -> str {
+    // Whatever a stranger wrote into a certificate: the years 1970 to 9999.
+    let days = std.num.min<i64>(std.num.max<i64>(at_s, 0) / 86_400, 2_932_896) + 719_468
+    let era = days / 146_097
+    let doe = days - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "${doy - (153 * mp + 2) / 5 + 1} ${MONTHS[(month - 1).to_u64()]} $year"
+}

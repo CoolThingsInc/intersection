@@ -1,0 +1,312 @@
+namespace ix.gate
+
+/// How far a running request has come.
+enum Stage {
+    /// At the provider, nothing came back yet.
+    Waiting
+    /// A model list for a key that may see only a part of it. Nothing goes out before its last byte is
+    /// here, so that a list we cannot read ends in a refusal and not in a full list.
+    Listing { status: u16, headers: http.ClientHeaders, body: std.bytes.Bytes }
+    /// The provider answered with an error, and its words decide who gets it. `head` is the order that would
+    /// begin the answer to the client.
+    Weighing { head: http.PipeAction, words: std.bytes.Bytes }
+    /// The provider's answer is on its way to the client.
+    Passing
+    /// We answered instead of the provider.
+    Refused { reason: ix.core.Reason, details: str }
+}
+
+/// One request between `Desk.start` and `Desk.finish`. It is linear: code that lets one go without
+/// finishing it does not compile, so no request is lost from the journal.
+linear struct Flight {
+    conn: http.ConnId
+    /// Its number at the HTTP server. [[Room]] knows it by that.
+    request: u64
+    started: ix.core.Started
+    caller: ix.desk.Caller
+    dialect: ix.core.Dialect
+    route: ix.wire.Route
+    /// Where it may go, best first, and which of them has it now. Never empty.
+    targets: Vec<ix.core.Target>
+    at: u64 = 0
+    /// The provider of which it holds a place, if places are counted there.
+    seat: str = ""
+    /// A provider that had none left, and how many it has.
+    crowded: Option<(str, u64)> = .None
+    /// What another try needs. The body is not here: the HTTP client has it and hands it back.
+    method: http.Method
+    /// The client's header lines. Empty when there is only one place to go.
+    lines: Vec<u8>
+    name: Name
+    /// The body names other models too, and an error may be about one of those.
+    names_others: bool
+    /// The client's `anthropic-version`. Only Vertex AI wants it in the body.
+    version: str = ""
+    /// One JSON object for each account that did not work, but for the last one: of that, `passed_over` tells.
+    tried: Vec<str> = []
+    passed_over: bool = false
+    /// Model lists and token counting: nothing to bill.
+    costs_nothing: bool
+    /// What the client may see of the model list that it has asked for. `.None`: all of it, or it is no list.
+    sieve: Option<ix.wire.Sieve>
+    /// Bytes of text in the request, for an estimate.
+    input_bytes: u64
+    /// `ix.wire.Body.characters`, `sound_bytes` and `sound_ms`.
+    characters: u64 = 0
+    sound_bytes: u64 = 0
+    sound_ms: Option<u64> = .None
+    /// When it was accepted, by the clock that never steps back.
+    t0_ns: u64
+    /// Protocol details of the client's request that an answer of our own needs.
+    head_only: bool = false
+    minor: u8 = 1
+    stage: Stage = .Waiting
+    marks: ix.core.Marks = ix.core.Marks {}
+    /// What the client was told, 0 if nothing.
+    status: u16 = 0
+    provider_request_id: str = ""
+    /// In a box, because it is large, moves with every piece, and there are rows for thousands of requests.
+    observer: Option<std.Box<ix.usage.Observer>> = .None
+    /// Not compressed, so the observer can look inside.
+    readable: bool = true
+    /// Bytes of the answer that went to the client.
+    bytes: u64 = 0
+    /// The answer says nothing about its length: it is over when the provider hangs up.
+    by_close: bool = false
+    /// The last byte has passed.
+    whole: bool = false
+    /// The provider broke off.
+    broken: bool = false
+    /// Stopped by this person, or by a key that lost its rights (then the name is empty).
+    cut_by: Option<str> = .None
+    /// Only of a request that is translated: its answer so far, the client's own body if somebody may still need it, and
+    /// what the provider was not told.
+    turning: Option<std.Box<ix.translate.Answer>> = .None
+    original: Option<Vec<u8>> = .None
+    dropped: Vec<str> = []
+    /// How the client calls the tools that the provider was told of.
+    tools: Vec<ix.translate.Named> = []
+}
+
+/// The model's name inside a body, which is written anew for each provider.
+struct Name {
+    /// As the client wrote it.
+    asked: str
+    /// What stands in the body now, and where.
+    now: str
+    places: ix.wire.Places
+}
+
+/// The body for a provider that calls the model `want`. Not one byte changes when it already says so.
+fn Name.put(mut n: Name, move body: Vec<u8>, want: str) -> Vec<u8> {
+    if n.now == want { return body }
+    n.now = want.clone()
+    ix.wire.rename(mut n.places, move body, want)
+}
+
+/// Microseconds since the request was accepted. Never 0, which stands for «did not happen».
+fn Flight.at_us(f: Flight, now_ns: u64) -> u64 { std.num.max(1, now_ns.saturating_sub(f.t0_ns) / 1000) }
+
+fn Flight.is_over(f: Flight) -> bool { f.whole || f.broken || f.cut_by is .Some(_) || f.stage is .Refused { .. } }
+
+/// What every order about this request has to carry. Without the number its room would stay taken.
+fn Flight.meta(f: Flight) -> http.RequestMeta { http.RequestMeta { conn_id: f.conn, request_id: f.request } }
+
+fn Flight.provider(f: Flight) -> str { f.targets[f.at].provider.clone() }
+
+/// The account that has the request did not work. Answers whether another one may try.
+fn Flight.pass_over(mut f: Flight, status: u16, why: str, now_ns: u64) -> bool {
+    if f.at + 1 >= f.targets.len() {
+        f.passed_over = true
+        return false
+    }
+    let to: view ix.core.Target = f.targets[f.at]
+    let row = std.bytes.Bytes.new()
+    for field in [("{\"provider\":", to.provider.clone()), (",\"account\":", to.account.clone()), (",\"model\":", f.model())] {
+        row.push_str(field.0)
+        std.json.push_str(mut row, field.1)
+    }
+    row.push_str(",\"status\":$status")
+    if status == 0 {
+        row.push_str(",\"why\":")
+        std.json.push_str(mut row, why)
+    }
+    row.push_str(",\"us\":${f.at_us(now_ns)}}")
+    f.tried.push(row.into_str_lossy())
+    f.at += 1
+    true
+}
+
+/// The provider's answer has begun. `type_` and `encoding` are its content headers.
+fn Flight.begin(mut f: Flight, status: u16, type_: str, encoding: str, now_ns: u64) {
+    f.stage = .Passing
+    f.status = status
+    f.marks.head = f.at_us(now_ns)
+    f.readable = encoding.is_empty() || encoding.eq_ignore_ascii_case("identity")
+    f.observer = .Some(std.Box.new(ix.usage.Observer.new(f.spoken(), status, type_, encoding)))
+}
+
+/// A piece of the answer has been handed to the client. The observer only looks at it. Answers whether
+/// the stream may go on or end as it is.
+fn Flight.pass(mut f: Flight, chunk: [u8], done: bool, now_ns: u64) -> bool {
+    f.bytes += chunk.len()
+    if done { f.marks.done = f.at_us(now_ns) }
+    let watched = std.mem.replace<Option<std.Box<ix.usage.Observer>>>(mut f.observer, .None)
+    if move watched is .Some(o) {
+        o.slot[0].feed(chunk)
+        if f.marks.first_token == 0 && o.view().has_output() { f.marks.first_token = f.at_us(now_ns) }
+        // Such an answer looks the same whether the provider was done or dropped the line. A clean end
+        // would make the client believe the first.
+        f.broken = done && f.by_close && f.readable && !o.view().finish().complete
+        f.observer = .Some(move o)
+    }
+    f.whole = done && !f.broken
+    !f.broken
+}
+
+/// The name of the model as the account that has the flight got it: its own, or the client's when nothing had
+/// to be rewritten.
+fn Flight.model(f: Flight) -> str { f.targets[f.at].model.clone() ?? f.name.asked.clone() }
+
+/// Takes a place at the provider whose turn it is, and gives back the one that it had. `false`: there is none.
+fn Flight.sit(mut f: Flight) -> bool needs { ix.desk.Desk } {
+    f.stand()
+    let (provider, most) = (f.targets[f.at].provider.clone(), f.targets[f.at].most_at_once)
+    if most == 0 { return true }
+    if !ix.desk.Desk.enter(provider, most) {
+        f.crowded = .Some((provider, most))
+        return false
+    }
+    f.seat = provider
+    true
+}
+
+fn Flight.stand(mut f: Flight) needs { ix.desk.Desk } {
+    if f.seat != "" { ix.desk.Desk.leave(f.seat) }
+    f.seat = ""
+}
+
+/// Why nobody is left who could be asked.
+fn Flight.nobody(f: Flight) -> ix.refusal.Refusal {
+    if f.crowded is .Some((provider, most)) { .ProviderBusy { provider: provider.clone(), most } } else { .ProviderNotConfigured { provider: f.provider() } }
+}
+
+/// Everything the desk and the journal want to know once the connection to the client has closed.
+fn Flight.settle(move f: Flight, close: http.StreamCloseReason, now_ns: u64, now_ms: i64) -> (ix.core.Started, ix.core.Finished)
+    needs { ix.desk.Desk }
+{
+    f.stand()
+    let ended_us = f.at_us(now_ns)
+    let model = f.model()
+    let turned: str = if f.targets[f.at].through is .Some(family) { note_turn(family, f.dropped) } else { "" }
+    let Flight {
+        started, targets, at, tried, passed_over, costs_nothing, input_bytes, characters, sound_bytes, sound_ms, stage, marks, status, provider_request_id, observer,
+        readable, bytes, whole, broken, cut_by, ..
+    } = move f
+    let answered = observer is .Some(_)
+    let reading = match move observer {
+        .Some(o) => o.view().finish(),
+        .None => ix.usage.Reading { state: .Absent },
+    }
+    let (refused, details): (Option<ix.core.Reason>, str) = match move stage {
+        .Refused { reason, details } => (.Some(reason), details),
+        _ => (.None, turned),
+    }
+    let ending = Ending {
+        close, cut: cut_by is .Some(_), refused, broken, whole, status, readable,
+        complete: reading.complete, failed: reading.failed,
+    }
+    let (state, reason) = ending.outcome()
+    let to: view ix.core.Target = targets[at]
+    // Without an answer there is nothing to bill, unless we ended the wait ourselves: the provider was
+    // already reading the request then, and the limits have to see that.
+    let bill: Option<ix.core.Bill> = if costs_nothing || refused is .Some(_) || !(answered || ending.cut_short()) {
+        .None
+    } else {
+        .Some(ix.desk.Desk.bill(to, reading, ix.price.Facts {
+            asked_model: model.clone(), input_bytes, characters, sound_bytes, sound_ms, started_ms: started.at_ms, cut_short: ending.cut_short(),
+        }))
+    }
+    if marks.done == 0 { marks.done = ended_us }
+    let finished = ix.core.Finished {
+        id: started.id.clone(), at_ms: now_ms, state, reason, details: move details, http_status: status, marks,
+        response_bytes: bytes, served_model: reading.model.clone(), provider_request_id: move provider_request_id,
+        stop_reason: reading.stop_reason.clone(), provider_error: reading.error.clone(),
+        stopped_by: move cut_by ?? "", bill, passed_over,
+    }
+    if at > 0 {
+        finished.provider = to.provider.clone()
+        finished.account = to.account.clone()
+        finished.model = short(model)
+        finished.billing = .Some(to.billing)
+        finished.attempts = "[${std.text.join(tried, ",")}]"
+    }
+    (move started, move finished)
+}
+
+/// Every running request. A client's connection carries one at a time, so the connection names it.
+linear struct Flights {
+    /// Without gaps.
+    rows: Vec<Flight>
+    /// Connection slot to row, plus one. 0: that connection carries no request.
+    seats: Vec<u32>
+    /// How many of `rows` are model lists, so that other answers need no look at the table.
+    listing: u64
+    /// How many are errors whose words are still coming.
+    weighing: u64
+    /// Everybody who is here, also those whose body is still coming and those who visit the console.
+    room: Room
+    held: Held
+    /// Requests to models whose body is still coming, as the journal would tell of them.
+    arriving: Map<u64, ix.core.Started>
+    /// Why the last body had to stop.
+    full: Full
+    numbers: Numbers
+}
+
+fn Flights.new(seed: u64, size: Size) -> Flights {
+    Flights { rows: Vec.new_linear<Flight>(), seats: [], listing: 0, weighing: 0, room: Room.new(size), held: Held.new(), arriving: Map.new(), full: .Everybody, numbers: Numbers.new(seed) }
+}
+
+/// The number of the next request, whether it will run or be refused.
+fn Flights.number(mut t: Flights, now_ms: i64) -> str { t.numbers.next(now_ms) }
+
+/// The row of `conn`'s request. A connection that took over the slot of a closed one is not it.
+fn Flights.row(t: Flights, conn: http.ConnId) -> Option<u64> {
+    let seat = t.seats.get_cloned(conn.slot.to_u64()) ?? 0
+    if seat == 0 { return .None }
+    let row = seat.to_u64() - 1
+    if row < t.rows.len() && t.rows[row].conn == conn { .Some(row) } else { .None }
+}
+
+/// Seats a request. Answers the one that sat there before, which the server has forgotten to close.
+fn Flights.board(mut t: Flights, move f: Flight) -> Option<Flight> {
+    let slot = f.conn.slot.to_u64()
+    while t.seats.len() <= slot { t.seats.push(0) }
+    let stale = if t.seats[slot] == 0 { Option<Flight>.None } else { t.leave(t.seats[slot].to_u64() - 1) }
+    if f.sieve is .Some(_) { t.listing += 1 }
+    t.rows.push(move f)
+    t.seats[slot] = t.rows.len().to_u32()
+    stale
+}
+
+fn Flights.land(mut t: Flights, conn: http.ConnId) -> Option<Flight> {
+    match t.row(conn) { .Some(row) => t.leave(row), .None => .None }
+}
+
+/// Takes a row out. The last one moves into its place.
+priv fn Flights.leave(mut t: Flights, row: u64) -> Option<Flight> {
+    if row >= t.rows.len() { return .None }
+    t.seats[t.rows[row].conn.slot] = 0
+    if t.rows[row].sieve is .Some(_) { t.listing = t.listing.saturating_sub(1) }
+    if t.rows[row].stage is .Weighing { .. } { t.weighing = t.weighing.saturating_sub(1) }
+    let gone: Option<Flight> = (try t.rows.swap_remove(row)).ok()
+    if row < t.rows.len() { t.seats[t.rows[row].conn.slot] = (row + 1).to_u32() }
+    gone
+}
+
+/// Ends the table and hands over what still sits in it.
+fn Flights.into_rows(move t: Flights) -> Vec<Flight> {
+    let Flights { rows, .. } = move t
+    rows
+}

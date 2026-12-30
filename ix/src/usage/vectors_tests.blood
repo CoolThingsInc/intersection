@@ -1,0 +1,144 @@
+/// `tests/vectors/usage.json` as the tests of `ix.usage` and `ix.price` read it.
+namespace ix.usage
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct Vectors {
+    pub about: str
+    pub providers: Vec<VectorProvider>
+    @std.Json(raw: true) pub prices: str
+    @std.Json(raw: true) pub overrides: str
+    pub answers: Vec<VectorAnswer>
+    pub errors: Vec<VectorError>
+    pub lookups: Vec<VectorLookup>
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct VectorProvider { pub id: str, pub prices: str, pub billing: str }
+
+/// One answer of a provider, what we read in it and what it costs.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct VectorAnswer {
+    pub name: str
+    pub source: str = ""
+    pub says: str = ""
+    pub provider: str
+    pub family: str
+    pub asked: str
+    pub status: u16 = 200
+    pub at: str = "2026-12-24"
+    pub encoding: str = ""
+    pub input_bytes: u64 = 0
+    pub cut_short: bool = false
+    pub same_as: Option<str>
+    @std.Json(raw: true) pub own_prices: str = ""
+    pub cuts: Vec<u64> = []
+    pub body: str
+    /// The answer begins with the last letter of this text.
+    pub begins: Option<str>
+    pub reading: VectorReading
+    pub bill: VectorBill
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct VectorReading {
+    pub state: str
+    pub parts: Vec<VectorPart> = []
+    pub model: str = ""
+    pub stop_reason: str = ""
+    pub tier: str = "standard"
+    pub zone: str = ""
+    pub provider_cost: Option<i64>
+    pub approx: bool = false
+    pub cache_writes: str = "told"
+    pub unpriced_tools: bool = false
+    pub complete: bool = false
+    pub failed: bool = false
+    pub error: str = ""
+    pub output_bytes: u64 = 0
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct VectorPart { pub model: str, pub tokens: VectorTokens, pub free: bool = false }
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct VectorTokens {
+    pub input: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write_short: i64 = 0
+    pub cache_write_long: i64 = 0
+    pub output: i64 = 0
+    pub reasoning: i64 = 0
+    pub image_input: i64 = 0
+    pub image_output: i64 = 0
+    pub searches: i64 = 0
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct VectorBill {
+    pub usage: str
+    pub tokens: VectorTokens = VectorTokens {}
+    @std.Json(raw: true) pub segments: str = ""
+    pub cost: Option<i64>
+    pub saved: i64 = 0
+    pub charge_cost: i64
+    pub charge_tokens: i64
+    pub estimated: bool = false
+    pub approx: bool = false
+    pub unpriced_tools: bool = false
+    pub price_match: str
+    pub tier: str = "standard"
+    pub zone: str = ""
+}
+
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct VectorError { pub name: str, pub body: str, pub words: str }
+
+/// `match` left out: no price may be found.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+pub struct VectorLookup {
+    pub provider: str
+    pub model: str
+    pub prompt: i64
+    pub tier: str = "standard"
+    pub zone: str = ""
+    pub at: str = "2026-12-24"
+    pub approx: bool = false
+    @std.Json(rename: "match") pub how: Option<str>
+    @std.Json(rename: "in") pub input: Option<i64>
+    pub out: Option<i64>
+    pub says: str = ""
+}
+
+pub fn vectors() -> Vectors needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.decode<Vectors>(std.sys.Fs.read_text("tests/vectors/usage.json")?)?
+}
+
+pub fn VectorTokens.tokens(t: VectorTokens) -> ix.core.Tokens {
+    ix.core.Tokens {
+        input: t.input, cache_read: t.cache_read, cache_write_short: t.cache_write_short, cache_write_long: t.cache_write_long,
+        output: t.output, reasoning: t.reasoning, image_input: t.image_input, image_output: t.image_output, searches: t.searches,
+    }
+}
+
+pub fn vector_state(word: str) -> ix.core.UsageState {
+    match word { "final" => .Final, "partial" => .Partial, "absent" => .Absent, _ => .Nothing }
+}
+
+pub fn VectorReading.reading(v: VectorReading) -> Reading {
+    Reading {
+        state: vector_state(v.state),
+        parts: [Part { model: p.model.clone(), tokens: p.tokens.tokens(), free: p.free } for p in v.parts],
+        model: v.model.clone(), stop_reason: v.stop_reason.clone(), tier: v.tier.clone(), zone: v.zone.clone(),
+        provider_cost: v.provider_cost, approx: v.approx, cache_writes: match v.cache_writes { "no_lifetime" => .NoLifetime, "unsaid" => .Unsaid, _ => .Told },
+        unpriced_tools: v.unpriced_tools, complete: v.complete,
+        failed: v.failed, error: v.error.clone(), output_bytes: v.output_bytes,
+    }
+}
+
+pub fn vector_family(word: str) -> ix.core.Family {
+    let all: [ix.core.Family; 11] = [
+        .Messages, .CountTokens, .Responses, .Compact, .Chat, .Embeddings, .ImagesGenerate, .ImagesEdit, .Gemini, .GeminiOther, .Models,
+    ]
+    for f in all { if f.word() == word { return f } }
+    .Models
+}

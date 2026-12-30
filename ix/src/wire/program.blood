@@ -1,0 +1,24 @@
+namespace ix.wire
+
+/// What we call programs whose own names do not say much. The beginning of `client_of`'s answer, in lower case.
+priv const KNOWN: [(str, str); 7] = [
+    ("claude-cli/", "claude-code"), ("codex", "codex"), ("openai/python", "openai-python"), ("asyncopenai/python", "openai-python"),
+    ("openai/js", "openai-js"), ("anthropic/python", "anthropic-python"), ("asyncanthropic/python", "anthropic-python"),
+]
+
+priv const LONGEST_PROGRAM: u64 = 32
+
+/// The program behind `claude-cli/2.1.357`, without its version: `claude-code`. Daily totals are kept by it for
+/// ever, so whatever a client calls itself becomes one short word. Empty: it did not say.
+pub fn program_of(client: str) -> str {
+    let raw: [u8] = client
+    let name = std.bytes.Bytes.new()
+    for c in raw { if name.len() < 64 { name.push_byte(std.text.ascii_lower(c)) } }
+    let lower = name.view_of()
+    for k in KNOWN { if std.bytes.starts_with(lower, k.0) { return k.1.clone() } }
+    let n: u64 = 0
+    while n < std.num.min(lower.len(), LONGEST_PROGRAM) && is_word_byte(lower[n]) { n += 1 }
+    std.text.from_utf8_lossy(lower[..n])
+}
+
+priv fn is_word_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' }

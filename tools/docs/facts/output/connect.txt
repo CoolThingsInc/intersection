@@ -1,0 +1,13 @@
+Intersection: key "Alice laptop"
+
+Which programs should use it?
+
+  [x] Claude Code 2.1.357   Goes through Intersection, not your Claude sign-in
+  [x] Codex 0.165.0         Always goes through Intersection
+      Not installed: omp and OpenCode
+
+  Claude Code   works, 0.6 s
+  Codex         works, 0.5 s
+
+Connected. Restart the programs that are open.
+Undo:  curl -fsS https://ix.example.com/connect/undo | sh

@@ -1,0 +1,298 @@
+namespace ix.tape
+
+/// What the gateway under test does wrong.
+@derive(Copy, Eq, Show)
+priv enum Fault { Nothing, AltersRequest, AsksForModels, AsksTwice, Refuses, IsMute, HangsUp, ChangesStatus, LosesField, AddsField, AltersAnswer, KeepsLastByte, KeepsEnd, Mends }
+
+/// A gateway as thin as it gets: hands the request on, hands the answer back.
+priv struct Thin {
+    listener: std.os.Fd
+    caller: Option<std.os.Fd> = .None
+    /// Connections to the provider. Only the first is listened to.
+    provider: Vec<std.os.Fd> = []
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    begun: bool = false
+}
+
+priv shareable service Gate { fn turn() }
+
+priv layer Gate.Thin(fault: Fault): Gate needs { std.sys.Net } fails { std.sys.IoError } {
+    let thin: std.sync.Mutex<Thin> = open_thin()?
+    defer close_thin(move thin)
+    fn turn() { thin.with { mut t => t.turn(fault) } }
+}
+
+/// Lets the gateway act whenever somebody waits.
+priv layer Poll.WithGate: std.sys.Poll needs { std.sys.Poll, Gate } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        Gate.turn()
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+priv const DOOR: u16 = 8000
+priv const PROVIDER: u16 = 9000
+
+priv fn open_thin() -> std.sync.Mutex<Thin> needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(DOOR), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sync.Mutex.new(Thin { listener: move listener })
+}
+
+priv fn close_thin(move m: std.sync.Mutex<Thin>) needs { std.sys.Net } {
+    let Thin { listener, caller, provider, .. } = std.sync.Mutex.into_inner(move m)
+    std.sys.Net.close_quiet(move listener)
+    if move caller is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    for fd in move provider { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn Thin.turn(mut t: Thin, fault: Fault) needs { std.sys.Net } {
+    if t.caller is .None {
+        if (try std.sys.Net.accept_nonblocking(t.listener)) is .Ok(fd) { t.hold(.Some(move fd)) }
+        return
+    }
+    if t.provider.is_empty() { t.ask(fault) } else { t.answer(fault) }
+}
+
+priv fn Thin.hold(mut t: Thin, move next: Option<std.os.Fd>) needs { std.sys.Net } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut t.caller, move next)
+    if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn Thin.say(t: Thin, bytes: [u8]) needs { std.sys.Net } { if t.caller is .Some(fd) { std.sys.Net.send(fd, bytes) ?? () } }
+
+priv fn Thin.ask(mut t: Thin, fault: Fault) needs { std.sys.Net } {
+    if t.caller is .Some(fd) { let _ = std.sys.Net.recv_upto(fd, mut t.rx, 1 << 20) ?? 0 }
+    let scan: u64 = 0
+    let http.Parsed.Whole { req: wire } = http.next_request(t.rx, mut scan, 1 << 24) else { return }
+    let req = http.Request.from_wire(wire, std.mem.replace(mut t.rx, std.bytes.Bytes.new()))
+    match fault {
+        .IsMute => return,
+        .HangsUp => { t.hold(.None); return },
+        .Refuses => {
+            t.say(b"HTTP/1.1 403 Forbidden\r\nx-ix-reason: model_not_allowed\r\ncontent-length: 11\r\n\r\nNot for you")
+            return
+        },
+        _ => (),
+    }
+    let body = req.body_bytes().to_vec()
+    if fault is .AltersRequest { body[1] = '!' }
+    let head = "POST ${std.text.from_utf8_lossy(req.path())[4..]}?${std.text.from_utf8_lossy(req.query())} HTTP/1.1\r\nhost: provider\r\ncontent-length: ${body.len()}\r\n\r\n"
+    let times: u64 = if fault is .AsksTwice { 2 } else { 1 }
+    for _ in 0..times {
+        let Some(fd) = (try std.sys.Net.connect(std.sys.SocketAddr.localhost(PROVIDER), .None)).ok() else { return }
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        std.sys.Net.send(fd, head) ?? ()
+        std.sys.Net.send(fd, body) ?? ()
+        t.provider.push(move fd)
+    }
+    if fault is .AsksForModels {
+        let Some(fd) = (try std.sys.Net.connect(std.sys.SocketAddr.localhost(PROVIDER), .None)).ok() else { return }
+        std.sys.Net.set_nonblocking(fd, true) ?? ()
+        std.sys.Net.send(fd, "GET /v1/models HTTP/1.1\r\nhost: provider\r\n\r\n") ?? ()
+        t.provider.push(move fd)
+    }
+}
+
+priv fn Thin.answer(mut t: Thin, fault: Fault) needs { std.sys.Net } {
+    // The second provider's turn comes first, so that it has been asked by the time the answer ends.
+    let news = std.bytes.Bytes.new()
+    let over = (try std.sys.Net.recv_upto(t.provider[0], mut news, 1 << 20)) == .Ok(0)
+    let text = news.view_of()
+    if !t.begun && text.len() > 0 {
+        t.begun = true
+        let head = std.text.from_utf8_lossy(text).replace("request-id: req_1\r\n", "request-id: req_1\r\nx-ix-request-id: ixr_NEW\r\n")
+        match fault {
+            .ChangesStatus => head = head.replace("HTTP/1.1 200 OK", "HTTP/1.1 502 Bad Gateway"),
+            .LosesField => head = head.replace("request-id: req_1\r\n", ""),
+            .AddsField => head = head.replace("request-id: req_1\r\n", "request-id: req_1\r\nserver: thin\r\n"),
+            _ => (),
+        }
+        t.say(head)
+        return
+    }
+    let out = text.to_vec()
+    if fault is .AltersAnswer && std.bytes.find(out, 0, out.len(), b"message_stop") < out.len() {
+        let at = std.bytes.find(out, 0, out.len(), b"message_stop")
+        out[at] = 'M'
+    }
+    if fault is .KeepsLastByte && std.bytes.starts_with(out, b"1\r\n}\r\n") { return }
+    if fault is .KeepsEnd && std.bytes.starts_with(out, b"1\r\n}\r\n") { out.truncate(6) }
+    t.say(out)
+    if over {
+        if fault is .Mends { t.say(b"0\r\n\r\n") }
+        t.hold(.None)
+    }
+}
+
+/// A stream the way it was recorded: events cut in the middle, two in one piece, bytes that are no text.
+priv fn stream(ending: Ending) -> Recording {
+    let parts: [[u8]; 6] = [
+        b"event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: ping\nda", b"ta: {}\n\n", b": \x00\xff\xfe\r\n0\r\n\r\n",
+        b"event: message_stop\n", b"data: {\"type\":\"message_stop\"", b"}",
+    ]
+    let body = std.bytes.Bytes.new()
+    let pieces: Vec<Piece> = []
+    for p in parts {
+        body.push_bytes(p)
+        pieces.push(Piece { at_us: 100, len: p.len() })
+        // Such a line can stand in the file.
+        pieces.push(Piece { at_us: 100, len: 0 })
+    }
+    Recording {
+        request: Side {
+            first: "POST /own/v1/messages?beta=true HTTP/1.1",
+            fields: [("Host", "gateway"), ("Content-Length", "2"), ("x-ix-project", "acme"), ("Accept", "text/event-stream")], body: b"{\"model\":\"m\"}".to_vec(),
+        },
+        answer: Side {
+            first: "HTTP/1.1 200",
+            fields: [("Content-Type", "text/event-stream"), ("request-id", "req_1"), ("x-ix-request-id", "ixr_OLD"), ("transfer-encoding", "chunked")],
+            body: body.into_vec(),
+        },
+        pieces, ending,
+    }
+}
+
+/// One JSON body with its length told beforehand.
+priv fn plain(ending: Ending) -> Recording {
+    let r = stream(ending)
+    r.answer.fields = [("content-type", "application/json"), ("request-id", "req_1"), ("content-length", if ending is .Whole { "10" } else { "11" })]
+    r.answer.body = b"{\"a\":\"bc\"}".to_vec()
+    r.pieces = [Piece { at_us: 5, len: 4 }, Piece { at_us: 6, len: 6 }]
+    r
+}
+
+priv fn play_through(r: Recording, fault: Fault, split: Option<u64>, used: Option<Used> = .None) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Unreadable }
+{
+    provide { Gate.Thin(fault) } {
+        provide { Poll.WithGate } {
+            let provider = ix.fake.Server.open(PROVIDER)?
+            defer ix.fake.Server.close(move provider)
+            play(mut provider, Gateway { at: std.sys.SocketAddr.localhost(DOOR), key: "sk-ix-TEST" }, r, used, split)?
+        }
+    }
+}
+
+test "through a gateway that changes nothing everything is as it was" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for ending in [Ending.Whole, Ending.Broken] {
+            for r in [stream(ending), plain(ending)] {
+                assert play_through(r, .Nothing, .None)? == .None
+                assert play_through(r, .AsksForModels, .None)? == .None
+                for seed in 0..25u64 { assert play_through(r, .Nothing, .Some(seed))? == .None }
+            }
+        }
+        let empty = plain(.Whole)
+        empty.answer = Side { first: "HTTP/1.1 204 No Content", fields: [], body: [] }
+        empty.pieces = []
+        assert play_through(empty, .Nothing, .None)? == .None
+    }
+}
+
+test "the first difference is told in words" {
+    let wants: Vec<(Fault, str)> = [
+        (.AltersRequest, "The request at the provider differs after byte 1: it was \"\\\"model\\\":\\\"m\\\"}\", now it is \"!model\\\":\\\"m\\\"}\"."),
+        (.AsksTwice, "The gateway asked the provider 2 times."),
+        (.Refuses, "The request did not reach the provider: the gateway answered 403, model_not_allowed. \"Not for you\""),
+        (.IsMute, "The gateway says nothing."),
+        (.HangsUp, "The gateway hung up without an answer."),
+        (.LosesField, "The field request-id was \"req_1\", now it is gone."),
+        (.AddsField, "There is a new field, server: \"thin\"."),
+        (.AltersAnswer, "The answer differs after byte 94: it was \"message_stop\\ndata: {\\\"type\\\":\\\"message_stop\\\"}\", now it is \"Message_stop\\ndata: {\\\"type\\\":\\\"Message_stop\\\"}\"."),
+        (.KeepsLastByte, "The answer differs after byte 135: it was \"}\", now it is the end."),
+        (.KeepsEnd, "The whole answer has arrived, but the gateway does not end it."),
+    ]
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for (fault, words) in wants { assert (play_through(stream(.Whole), fault, .None)? ?? "") == words }
+        assert (play_through(stream(.Whole), .ChangesStatus, .None)? ?? "").starts_with("The status was 200, now it is 502: ")
+        assert play_through(stream(.Broken), .Mends, .None)? == .Some("The answer used to break off, now it ends as if it were whole.")
+        let r = stream(.Whole)
+        r.answer.body.truncate(0)
+        r.pieces = []
+        r.ending = .Unknown
+        let refused = play_through(r, .Nothing, .None) catch { Unreadable { why } => .Some(why), _ => ? }
+        assert refused == .Some("it stopped before the exchange was over, so there is nothing to compare with")
+    }
+}
+
+test "tokens are compared at both versions of Google's calls" {
+    let answer = std.bytes.of_str(r#"{"candidates":[{"content":{"parts":[{"text":"Hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":5}}"#)
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for version in ["v1", "v1beta"] {
+            let r = plain(.Whole)
+            r.request.first = "POST /own/$version/models/m:generateContent HTTP/1.1"
+            r.answer.fields = [("content-type", "application/json"), ("content-length", "${answer.len()}")]
+            r.answer.body = answer.clone()
+            r.pieces = [Piece { at_us: 5, len: answer.len() }]
+            for (output, words) in [(5i64, ""), (4, "Counted output was 4, now it is 5.")] {
+                assert (play_through(r, .Nothing, .None, .Some(Used { usage: "final", input: 3, output }))? ?? "") == words
+            }
+        }
+    }
+}
+
+test "random cuts cover the answer and depend on nothing but the seed" (total: u64, seed: u64) {
+    let n = total % 50_000
+    let sizes = random_sizes(n, seed)
+    let sum: u64 = 0
+    for s in sizes { assert s > 0; sum += s }
+    assert sum == n && sizes == random_sizes(n, seed)
+}
+
+test "another count is told by its name" {
+    let then = Used { usage: "final", input: 10, output: 5 }
+    assert then.difference(Used { usage: "final", input: 10, output: 5 }) == .None
+    assert then.difference(Used { usage: "partial", input: 10, output: 5 }) == .Some("The usage was final, now it is partial.")
+    assert then.difference(Used { usage: "final", input: 10, output: 5, cache_read: 7 }) == .Some("Counted cache_read was 0, now it is 7.")
+    let parts: Vec<ix.usage.Part> = [
+        ix.usage.Part { model: "a", tokens: ix.core.Tokens { input: 3, output: std.i64.MAX } },
+        ix.usage.Part { model: "b", tokens: ix.core.Tokens { input: 4, output: 9, searches: 1 } },
+    ]
+    assert Used.of(ix.usage.Reading { state: .Final, parts }) == Used { usage: "final", input: 7, output: std.i64.MAX, searches: 1 }
+}
+
+test "a saved recording has its texts replaced and nothing moved" {
+    let r = plain(.Whole)
+    r.request.fields = [("content-type", "application/json; charset=utf-8"), ("x-session", "Alice's laptop"), ("User-Agent", "codex/1")]
+    r.request.body = std.bytes.of_str("""
+        { "model" : "gpt-6.3", "input": [ {"role":"user","content":"Dear \\"Bob\\", ünï\\n"} , "tail"], "n": -1.5e3, "metadata": {"model": "a b"}, "stop": ["type", "x"], "type": ["object", "null"], "ok": true }
+        """)
+    let filled = without_texts(r)?
+    assert std.text.from_utf8_lossy(filled.request.body) == """
+        { "model" : "gpt-6.3", "input": [ {"role":"user","content":"xxxxxxxxxxxxxxxxxxxxx"} , "xxxx"], "n": -1.5e3, "metadata": {"model": "xxx"}, "stop": ["xxxx", "x"], "type": ["object", "null"], "ok": true }
+        """
+    assert filled.request.fields == [("content-type", "application/json; charset=utf-8"), ("x-session", "xxxxxxxxxxxxxx"), ("User-Agent", "codex/1")]
+    let events = "event: response.created\r\ndata: {\"type\":\"response.created\",\"delta\":\"Hi\"}\r\n\r\n: secret\n\nid: 7\ndata: half {\ndata:{\"t\":\"é\"}\nno field\nevent: my secret\ndata: [DONE]\n\ndata: {\"type\":\"cut o"
+    assert std.text.from_utf8_lossy(fill_events(events)) == "event: response.created\r\ndata: {\"type\":\"response.created\",\"delta\":\"xx\"}\r\n\r\n:xxxxxxx\n\nxxxxx\ndata: xxxxxx\ndata:{\"t\":\"xx\"}\nxxxxxxxx\nxxxxxxxxxxxxxxxx\ndata: [DONE]\n\ndata: xxxxxxxxxxxxxx"
+    r.request.fields = [("content-type", "multipart/form-data; boundary=x")]
+    assert (try without_texts(r)) is .Err(_)
+    r.request.fields = [("content-encoding", "zstd")]
+    assert (try without_texts(r)) is .Err(_)
+}
+
+test "what is saved plays like the original" {
+    provide { std.sys.MemFs } {
+        let r = stream(.Whole)
+        save("/tests/one", without_texts(r)?, Used { usage: "final", input: 3 })?
+        let back = read("/tests/one")?
+        assert back.ending == .Whole && back.answer.body.len() == r.answer.body.len() && back.request.first == r.request.first
+        assert std.json.decode<Used>(std.sys.Fs.read_text("/tests/one/expect.json")?)? == Used { usage: "final", input: 3 }
+    }
+}
+
+priv fn has_zed(bytes: [u8]) -> bool { std.bytes.find(bytes, 0, bytes.len(), b"Zed") < bytes.len() }
+
+test "filler keeps the length of anything and lets no letter through" {
+    let words = ["\"", "\\", "\\\"", "{", "}", "[", "]", ":", ",", "\"type\"", "\"Zed\"", "Zed", "é", " ", "\n", "\r\n", "data: ", "event: ", "[DONE]", "true", "1"]
+    verify.property(.{ name: "filler", seed: 9, trials: 4_000 }) { mut t =>
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..t.pick(12) { bytes.push_str(words[t.pick(words.len())]) }
+        let (json, events) = (fill_json(bytes), fill_events(bytes))
+        // A name of a field may stay, so a text with a colon in it proves nothing.
+        let named = std.text.from_utf8_lossy(bytes).contains(":")
+        json.len() == bytes.len() && events.len() == bytes.len() && (named || !has_zed(json) && !has_zed(events))
+    }
+}

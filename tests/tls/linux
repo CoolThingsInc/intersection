@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# The TLS suite for a Linux, as one folder that needs nothing there:
+#
+#   tests/tls/linux amd64            builds out/tls-amd64 (or arm64)
+#   docker run --rm -i --network none --cap-drop ALL --cap-add NET_BIND_SERVICE --read-only --tmpfs /tmp \
+#     --dns 127.0.0.1 -v "$PWD/out/tls-amd64:/t:ro" -w /t alpine ./run
+#
+# `run` answers DNS itself on 127.0.0.1:53, so inside nothing else may, and /etc/resolv.conf has to name it.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+arch=${1:?amd64 or arm64}
+case $arch in
+  amd64) target=x86_64-unknown-linux-musl; export BLOOD_CPU=generic ;;
+  arm64) target=aarch64-unknown-linux-musl ;;
+  *) echo "amd64 or arm64" >&2; exit 2 ;;
+esac
+out=out/tls-$arch
+rm -rf "$out" && mkdir -p "$out"
+tools/openssl "$target"
+BLOOD_MUSL_SYSROOT=$(bun -e 'import { sysroot } from "./ops/parts"; console.log(await sysroot(process.argv[1]))' "$arch" | tail -1)
+export BLOOD_MUSL_SYSROOT
+blood build --release --target "$target" -o "$out/way" way.main
+(cd tests/tls && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go test -c -trimpath -o "../../$out/suite" .)
+cat > "$out/run" <<'RUN'
+#!/bin/sh
+exec ./suite -test.count=1 -test.v -way ./way -names "$@"
+RUN
+chmod +x "$out/run"

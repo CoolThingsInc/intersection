@@ -1,0 +1,24 @@
+/// What the data plane tells the scribe, the one task that writes to disk.
+namespace ix.scribe
+
+/// Pieces of a recorded exchange.
+pub enum TapeOp {
+    /// `head`: request line and header fields, credentials already removed.
+    Open { id: str, head: Vec<u8>, body: Vec<u8> }
+    /// `head`: status line and header fields as the client got them.
+    Head { id: str, at_us: u64, head: Vec<u8> }
+    Chunk { id: str, at_us: u64, bytes: Vec<u8> }
+    Close { id: str, at_us: u64, whole: bool }
+}
+
+pub enum Op {
+    Start { started: ix.core.Started }
+    Finish { started: ix.core.Started, finished: ix.core.Finished }
+    /// Answered here, for nothing: a refusal, or our own list of models. Of too many, some are only counted.
+    Answer { started: ix.core.Started, finished: ix.core.Finished }
+    /// From the scribe itself: since `id`, so many more answers like it were not written, `more` in all.
+    More { id: str, more: i64 }
+    Tape { op: TapeOp }
+    /// From the management: read the rules again and answer through the office.
+    Reread
+}

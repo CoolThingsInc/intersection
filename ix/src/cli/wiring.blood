@@ -1,0 +1,265 @@
+/// Where the modules of the gateway meet. Each function here runs on a thread of its own, brings the
+/// layers its part needs and ends the process if that part fails.
+namespace ix.cli
+
+/// The data plane, the desk it asks, the scribe that writes down what they did, the console's server, and those who
+/// deal with the world outside. `desk` belongs to the server in `desks`, the console's. `ready` hears when the database
+/// is open and the next request can be served.
+fn run_gate(
+    ports: std.sync.Channel<http.BoundServer>, desks: std.sync.Channel<http.BoundServer>, desk: http.ServerHandle, config: ix.core.Config,
+    setup: ix.gate.Setup, cuts: std.sync.Channel<ix.core.Cut>, ready: std.sync.Channel<bool>, balancer: ix.gate.Balancer,
+)
+    needs {
+        std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process,
+        std.sys.Dns, std.sys.TlsRoots, ossl.Native, ix.gate.Peers, ix.disk.DiskCalls,
+    }
+{
+    let .Ok(server) = ports.try_recv() else { return give_up("the gateway", "its port is not open") }
+    let book = ix.providers.price_book(config, wall_ms()) catch {
+        ix.price.BadPrices { why } => {
+            server.close()
+            return give_up("the price list", why)
+        },
+    }
+    let key = ix.vault.key(config.secret_key_file) catch {
+        ix.vault.Sealed { why } => {
+            server.close()
+            return give_up("the vault", why)
+        },
+    }
+    ix.egress.trust(config) catch {
+        ix.config.BadConfig { why } => {
+            server.close()
+            return give_up("the way out", why)
+        },
+    }
+    let instruments = ix.telemetry.Instruments.new(1) catch {
+        e => {
+            server.close()
+            return give_up("telemetry", "$e")
+        },
+    }
+    defer instruments.release()
+    let notes = ix.notify.line()
+    defer notes.release()
+    let stop: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer stop.release()
+    let office = ix.desk.Office.new(move book)
+    defer office.release()
+    let proxies = ix.egress.Proxies.of(config.proxy, config.no_proxy) catch {
+        ix.egress.BadProxy { why } => {
+            server.close()
+            return give_up("the way out", why)
+        },
+    }
+    let outside = ix.egress.Outside.new(proxies, ix.egress.Machine.of_env())
+    defer outside.release()
+    let data = server.handle()
+    defer data.release()
+    scope {
+        // The scribe waits for the addresses of new places.
+        let names = fork { outside.keep_names() }
+        let scribe = fork { write_down(office, config, cuts, data, instruments, notes, key, outside) }
+        if office.wait_open() {
+            begin_with(config, office, key)
+            let teller = fork { tell_people(notes, config, key, outside) }
+            let exporter = fork { export_traces(instruments, config, key, outside) }
+            let keeper = fork { keep_providers(stop, office, config, key, outside) }
+            let console = fork { run_console(desks, config, office, instruments, key, outside) }
+            let _ = ready.try_send(true)
+            serve_models(move server, setup, office, cuts, balancer, outside)
+            if !data.is_stopping() { give_up("the gateway", "it stopped serving, and nobody asked for that") }
+            stop.close()
+            // Nobody is left who would ask it, and it needs the scribe to the end.
+            desk.shutdown()
+            console.join_ok()
+            office.retire()
+            scribe.join_ok()
+            // The scribe was the last one with news.
+            notes.close()
+            instruments.retire()
+            teller.join_ok()
+            exporter.join_ok()
+            keeper.join_ok()
+        } else {
+            // The scribe has said why.
+            server.close()
+            office.retire()
+            scribe.join_ok()
+        }
+        outside.close()
+        names.join_ok()
+    }
+}
+
+/// The providers that variables name, on the first start and before anybody is served. A variable that leads to none
+/// ends the process for good: 2 tells the supervisor that starting again would not help.
+priv fn begin_with(config: ix.core.Config, office: ix.desk.Office, key: ix.vault.Key)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    try {
+        let lines = provide { sql.sqlite.Open(database(config), ix.store.options()), ix.vault.Vault.Live(key) } { ix.manage.begin(config, now_ms())? }
+        if lines.is_empty() { return }
+        for line in lines { std.sys.Stdio.eprintln("ix: $line") }
+        provide { ix.desk.Reload.Live(office.share()) } { ix.desk.Reload.now()? }
+    } catch {
+        ix.config.BadConfig { why } => {
+            std.sys.Stdio.eprintln("ix: $why")
+            std.sys.Process.exit(2)
+        },
+        e => give_up("the first provider", "the database did not take it: $e"),
+    }
+}
+
+/// Which routes of ours are in each other's way. Only a mistake in the program makes that.
+priv fn clash(e: http.RouteConflict) -> str {
+    match e {
+        .Duplicate { path, .. } => "two routes for $path",
+        .AmbiguousParam { first_path, second_path, .. } | .AmbiguousAffix { first_path, second_path, .. } => "the routes $first_path and $second_path conflict",
+        .DuplicateRouteId { id } => "two routes with the number $id",
+        .InvalidPattern { path, reason, .. } => "the route $path: $reason",
+        .BacktrackLimitExceeded { .. } => "the routes take too long to tell apart",
+    }
+}
+
+priv fn serve_models(
+    move server: http.BoundServer, setup: ix.gate.Setup, office: ix.desk.Office, cuts: std.sync.Channel<ix.core.Cut>, balancer: ix.gate.Balancer,
+    outside: ix.egress.Outside,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, ossl.Native, ix.gate.Peers }
+{
+    provide {
+        http.Ticker.None, ix.desk.Desk.Live(office.share()), ix.egress.Ways.Live(outside.share()), ix.egress.Lookup(outside.share()),
+    } {
+        try { ix.gate.run(move server, setup, cuts, balancer)? } catch {
+            std.sys.IoError { path, kind } => give_up("the gateway", "$kind $path"),
+            e => give_up("the gateway", clash(e)),
+        }
+    }
+}
+
+priv fn write_down(
+    office: ix.desk.Office, config: ix.core.Config, cuts: std.sync.Channel<ix.core.Cut>, data: http.ServerHandle,
+    instruments: ix.telemetry.Instruments, notes: std.sync.Channel<ix.notify.Note>, key: ix.vault.Key,
+    outside: ix.egress.Outside,
+)
+    needs { ossl.Native, ix.disk.DiskCalls, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+{
+    provide {
+        ix.gate.Streams.Live(cuts.sink(), data.share()), ix.telemetry.Telemetry.Live(instruments.share()), ix.notify.Notify.Live(notes.sink()),
+        ix.vault.Vault.Live(key), ix.egress.Egress.Live(outside.share()), ix.disk.Disk.Live,
+    } { ix.scribe.run(office, config.clone()) }
+}
+
+/// The server that the gate sends everybody to who does not want a model. One thread for bytes, and clerks who answer.
+priv fn run_console(
+    desks: std.sync.Channel<http.BoundServer>, config: ix.core.Config, office: ix.desk.Office, instruments: ix.telemetry.Instruments, key: ix.vault.Key,
+    outside: ix.egress.Outside,
+)
+    needs {
+        std.tasks.Tasks, ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env,
+        std.sys.Process,
+    }
+{
+    let .Ok(server) = desks.try_recv() else { return give_up("the console", "its port is not open") }
+    let files = ix.site.Files.read(config.assets) catch {
+        std.sys.IoError { path, kind } => {
+            server.close()
+            return give_up("the console", "cannot read $path: $kind")
+        },
+    }
+    let counter = ix.manage.Counter.new()
+    defer counter.release()
+    scope {
+        let clerks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..ix.manage.CLERKS { clerks.push_linear(fork { answer_calls(counter, i, config, files, office, instruments, key, outside) }) }
+        try { ix.manage.run(move server, files, counter)? } catch {
+            std.sys.IoError { path, kind } => give_up("the console", "$kind $path"),
+            e => give_up("the console", clash(e)),
+        }
+        counter.close()
+        for t in move clerks { t.join_ok() }
+    }
+}
+
+/// One clerk. The first one also says how to come in for the first time.
+priv fn answer_calls(
+    counter: ix.manage.Counter, clerk: u64, config: ix.core.Config, files: ix.site.Files, office: ix.desk.Office, instruments: ix.telemetry.Instruments,
+    key: ix.vault.Key, outside: ix.egress.Outside,
+)
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    if clerk == 0 { greet_at_start(config, key) }
+    while counter.next(clerk) is .Some(call) { answer_from(move call, counter, clerk, config, files, office, instruments, key, outside) }
+}
+
+/// Answers `call` and whatever else comes, with a connection of its own, until nobody has called for a while.
+priv fn answer_from(
+    move call: ix.manage.Errand, counter: ix.manage.Counter, clerk: u64, config: ix.core.Config, files: ix.site.Files, office: ix.desk.Office,
+    instruments: ix.telemetry.Instruments, key: ix.vault.Key, outside: ix.egress.Outside,
+)
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    let first: Option<ix.manage.Errand> = .Some(move call)
+    defer { if move first is .Some(left) { ix.manage.send_away(move left) } }
+    let opening = ix.store.Opening.new()
+    loop {
+        let trouble: Option<sql.Error> = try {
+            provide { sql.sqlite.Open(database(config), ix.store.options()) } {
+                opening.succeeded()
+                provide {
+                    ix.access.Access.Live(config), ix.desk.Reload.Live(office.share()), ix.desk.Rest.Live(office.share()),
+                    ix.vault.Vault.Live(key), ix.egress.Egress.Live(outside.share()), ix.telemetry.Telemetry.Live(instruments.share()),
+                } { ix.manage.attend(counter, clerk, mut first, config, files, office) }
+            }
+            .None
+        } catch { e => .Some(e) }
+        let .Some(e) = trouble else { return }
+        if (try opening.wait(e)) is .Err(last) { return give_up("the console", "${database(config)}: $last") }
+    }
+}
+
+priv fn greet_at_start(config: ix.core.Config, key: ix.vault.Key) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let opening = ix.store.Opening.new()
+    loop {
+        let trouble: Option<sql.Error> = try {
+            provide { sql.sqlite.Open(database(config), ix.store.options()) } { greet(config, key)? }
+            .None
+        } catch { e => .Some(e) }
+        let .Some(e) = trouble else { return }
+        if (try opening.wait(e)) is .Err(last) { return give_up("the console", "${database(config)}: $last") }
+    }
+}
+
+/// What the log says at a start about keys and about the first owner.
+priv fn greet(config: ix.core.Config, key: ix.vault.Key)
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error }
+{
+    if ix.vault.misfit(key, config.secret_key_file)? is .Some(line) { std.sys.Stdio.eprintln("ix: $line") }
+    let lines = ix.access.prepare(config, now_ms()) catch {
+        std.os.Errno { .. } => return std.sys.Stdio.eprintln("ix: the system gives no random numbers, so there is no link for a first owner"),
+        _ => ?,
+    }
+    for line in lines { std.sys.Stdio.eprintln("ix: $line") }
+}
+
+// The next three deal with the world outside, each on its own thread because the world may take its time. They say
+// what is wrong and go on: a gateway without them still serves.
+
+priv fn tell_people(notes: std.sync.Channel<ix.notify.Note>, config: ix.core.Config, key: ix.vault.Key, outside: ix.egress.Outside)
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env }
+{
+    provide { ix.vault.Vault.Live(key), ix.egress.Egress.Live(outside.share()) } { ix.notify.run(notes, config) }
+}
+
+priv fn export_traces(instruments: ix.telemetry.Instruments, config: ix.core.Config, key: ix.vault.Key, outside: ix.egress.Outside)
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs }
+{
+    provide { ix.vault.Vault.Live(key), ix.egress.Egress.Live(outside.share()) } { ix.telemetry.export(instruments, config) }
+}
+
+priv fn keep_providers(stop: std.sync.Channel<bool>, office: ix.desk.Office, config: ix.core.Config, key: ix.vault.Key, outside: ix.egress.Outside)
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Env }
+{
+    provide { ix.vault.Vault.Live(key), ix.egress.Egress.Live(outside.share()) } { ix.providers.run(stop, office, config) }
+}

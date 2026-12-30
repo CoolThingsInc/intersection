@@ -1,0 +1,308 @@
+namespace ix.manage
+
+priv const MONTH: str = "{\"cost_nusd\":0,\"subscription_nusd\":0,\"requests\":0,\"unpriced\":0}"
+
+test "a key from its birth to its end, in whole answers" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let made = ask(s, "ann", .Post, "/api/keys", "{\"name\":\"Partner API\",\"owner\":{\"kind\":\"project\",\"new\":\"Partner\"},\"limits\":[{\"unit\":\"nusd\",\"amount\":5000000000,\"period\":\"month\"}],\"expires_at\":\"2027-01-23T09:00:00Z\"}")
+                let id = std.json.decode<Named>(made.body_text()?)?.id
+                let head = "{\"id\":\"$id\",\"name\":\"Partner API\",\"devices\":"
+                let owner = "\"owner\":{\"kind\":\"project\",\"id\":\"partner\",\"name\":\"Partner\"}"
+                let limit = "{\"unit\":\"nusd\",\"amount\":5000000000,\"period\":\"month\",\"used\":0,\"resets_at\":\"2027-01-01T00:00:00Z\",\"raised_to\":null,\"from_settings\":false,\"only\":null,\"each\":null}"
+                assert told(made)? == "201 $head[],$owner,\"enabled\":true,\"state\":\"ok\",\"created_at\":\"2026-12-24T09:02:11.204Z\",\"expires_at\":\"2027-01-23T09:00:00Z\",\"last_used_at\":null,\"running\":0,\"providers\":null,\"models\":null,\"owner_access\":null,\"recording_until\":null,\"limits\":[$limit],\"nearest\":{\"owner\":{\"kind\":\"key\",\"id\":\"$id\",\"name\":\"Partner API\"},\"limit\":$limit},\"month\":$MONTH}"
+
+                // Absent keeps, `null` clears.
+                let changed = ask(s, "ann", .Patch, "/api/keys/$id", "{\"enabled\":false,\"models\":[\"openai/*\",\"*:free\",\"fast\"],\"expires_at\":null}")
+                assert told(changed)? == "200 $head[],$owner,\"enabled\":false,\"state\":\"off\",\"created_at\":\"2026-12-24T09:02:11.204Z\",\"expires_at\":null,\"last_used_at\":null,\"running\":0,\"providers\":null,\"models\":[\"openai/*\",\"*:free\",\"fast\"],\"owner_access\":null,\"recording_until\":null,\"limits\":[$limit],\"nearest\":{\"owner\":{\"kind\":\"key\",\"id\":\"$id\",\"name\":\"Partner API\"},\"limit\":$limit},\"month\":$MONTH}"
+
+                let with_secret = ask(s, "ann", .Post, "/api/keys/$id/devices", "{\"name\":\"Server\"}").body_text()?
+                let secret = std.json.decode<Shown2>(with_secret)?.secret
+                assert secret.len() == 49 && sql"SELECT count(*) FROM device WHERE sha256 = ${ix.core.Digest.of(secret).to_bytes()}".scalar<i64>()? == 1
+                // It is in this one answer and nowhere else.
+                assert !ask(s, "ann", .Get, "/api/keys/$id", "").body_text()?.contains(secret)
+
+                let line = ask(s, "ann", .Post, "/api/keys/$id/connect", "").body_text()?
+                assert line.contains("\"command\":\"curl -fsS https://llm.example.com/connect/") && line.contains("\"expires_at\":\"2026-12-24T09:12:11.204Z\"")
+
+                assert told(ask(s, "ann", .Delete, "/api/projects/partner", ""))? == "409 {\"error\":{\"code\":\"in_use\",\"message\":\"Partner still has a key. Delete it first.\"}}"
+                assert told(ask(s, "ann", .Delete, "/api/keys/$id", ""))? == "204 "
+                assert told(ask(s, "ann", .Get, "/api/keys/$id", ""))? == "404 {\"error\":{\"code\":\"not_found\",\"message\":\"There is no key \\\"$id\\\".\"}}"
+                assert told(ask(s, "ann", .Delete, "/api/projects/partner", ""))? == "204 "
+                assert sql"SELECT count(*) FROM device WHERE sha256 IS NOT NULL".scalar<i64>()? == 0
+                let deeds = ask(s, "vic", .Get, "/api/audit?limit=1", "").body_text()?
+                assert deeds.starts_with("{\"items\":[{\"id\":\"") && deeds.contains("\"actor\":{\"kind\":\"person\",\"id\":\"per_ann\",\"name\":\"Ann\"},\"address\":\"10.0.0.7\",\"action\":\"delete\",\"target\":{\"kind\":\"project\",\"id\":\"partner\",\"name\":\"Partner\"},\"changes\":{\"name\":[\"Partner\",null]}}")
+            }
+        }
+    }
+}
+
+test "the secret of a server can be copied again by those who may change its key, and the log says by whom" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let made = ask(s, "ann", .Post, "/api/keys/key_bot/devices", "{\"name\":\"Server\"}").body_text()?
+                assert made.contains("\"kept\":true")
+                let secret: str = made[(made.find("sk-ix-") ?? 0)..(made.find("sk-ix-") ?? 0) + 49].clone()
+                let device: str = sql"SELECT id FROM device WHERE key = 'key_bot' AND secret IS NOT NULL".scalar<str>()?
+                let place = "/api/keys/key_bot/devices/$device/secret"
+                assert told(ask(s, "ann", .Post, place, ""))? == "200 {\"secret\":\"$secret\"}"
+                assert sql"SELECT actor || ' ' || action || ' ' || target_kind || ' ' || target FROM audit ORDER BY rowid DESC LIMIT 1".scalar<str>()? == "per_ann copy device $device"
+                // Neither a viewer nor a member for whom the key is not there, nor through another key.
+                assert ask(s, "vic", .Post, place, "").status == 403 && ask(s, "bob", .Post, place, "").status == 404
+                assert ask(s, "ann", .Post, "/api/keys/key_bob/devices/$device/secret", "").status == 404
+                // A computer that connected by itself, or a server from before, has nothing to copy.
+                let _ = sql"UPDATE device SET secret = NULL WHERE id = $device".exec()?
+                assert told(ask(s, "ann", .Post, place, ""))?.contains("This secret is not kept.")
+                let _ = sql"UPDATE device SET secret = x'01' WHERE id = $device".exec()?
+                assert ask(s, "ann", .Delete, "/api/keys/key_bot/devices/$device", "").status == 204
+                assert sql"SELECT count(*) FROM device WHERE secret IS NOT NULL".scalar<i64>()? == 0 && ask(s, "ann", .Post, place, "").status == 404
+            }
+        }
+    }
+}
+
+test "limits on some models and for each person come back as they were set, with what each has used" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let project = "/api/projects/support"
+                let _ = sql"INSERT INTO spend_part(scope, subject, hour, part, cost, tokens) VALUES(2, 'support', ${NOW - NOW % 3600000}, 'openai/gpt-5.5', 7000, 1), (2, 'support', ${NOW - NOW % 3600000}, '@per_bob', 5000, 1), (2, 'support', ${NOW - NOW % 3600000}, '@per_ann', 2000, 1)".exec()?
+                let given = "{\"members\":[\"per_ann\",\"per_bob\"],\"limits\":[{\"unit\":\"nusd\",\"amount\":900,\"period\":\"month\",\"raised_to\":1000},{\"unit\":\"nusd\",\"amount\":50,\"period\":\"day\"},{\"unit\":\"nusd\",\"amount\":20,\"period\":\"day\",\"only\":\"gpt-*\"},{\"unit\":\"nusd\",\"period\":\"month\",\"each\":\"equal\"}]}"
+                let now = ask(s, "ann", .Patch, project, given).body_text()?
+                for part in [
+                    "\"amount\":900,\"period\":\"month\",\"used\":0,", "\"amount\":50,\"period\":\"day\",\"used\":0,", "\"amount\":20,\"period\":\"day\",\"used\":7,",
+                    "\"amount\":450,\"period\":\"month\",\"used\":5,\"resets_at\":\"2027-01-01T00:00:00Z\",\"raised_to\":500,\"from_settings\":false,\"only\":null,\"each\":\"equal\"",
+                ] { std.test.assert_eq("$part in $now", now.contains(part), true) }
+                // A version from before sees one limit, the first in money, and takes none for another.
+                assert sql"SELECT group_concat(amount) FROM limits WHERE subject = 'support'".scalar<str>()? == "900000"
+                assert ix.store.load_directory(NOW)?.projects.get_cloned("support") is .Some(p) && p.limits.len() == 4
+                // The project cannot be opened to everybody while equal parts divide its limit.
+                assert told(ask(s, "ann", .Patch, project, "{\"members\":null}"))?.contains("Equal parts need a list of people.")
+                assert ask(s, "ann", .Patch, project, "{\"limits\":[],\"members\":null}").status == 200
+                assert sql"SELECT count(*) FROM every_limit WHERE subject = 'support'".scalar<i64>()? == 0
+            }
+        }
+    }
+}
+
+test "a project ends and pays alone, and never without a limit in money" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let made = ask(s, "ann", .Post, "/api/keys", "{\"name\":\"Pilot API\",\"owner\":{\"kind\":\"project\",\"new\":\"Pilot\"}}")
+                let key = std.json.decode<Named>(made.body_text()?)?.id
+                let change = "/api/projects/pilot"
+                assert ask(s, "ann", .Get, change, "").body_text()?.contains("\"expires_at\":null,\"pays_alone\":false")
+
+                assert told(ask(s, "ann", .Patch, change, "{\"pays_alone\":true}"))?.contains("Give Pilot a money limit first. When it pays alone, no other limit holds.")
+                let limits = "\"limits\":[{\"unit\":\"nusd\",\"amount\":5000000000,\"period\":\"month\"}]"
+                assert ask(s, "ann", .Patch, change, "{\"pays_alone\":true,$limits}").body_text()?.contains("\"pays_alone\":true")
+                assert told(ask(s, "ann", .Patch, change, "{\"limits\":[]}"))?.contains("Pilot pays alone, so it cannot be without a money limit. Let its people pay too first.")
+                assert ask(s, "ann", .Get, change, "").body_text()?.contains("\"amount\":5000000000")
+                assert ask(s, "ann", .Patch, change, "{\"pays_alone\":false,\"limits\":[]}").status == 200
+
+                // Its end stops its keys, and a later one starts them again.
+                assert ask(s, "ann", .Patch, change, "{\"expires_at\":\"2026-12-24T09:00:00Z\"}").body_text()?.contains("\"expires_at\":\"2026-12-24T09:00:00Z\"")
+                assert ask(s, "ann", .Get, "/api/keys/$key", "").body_text()?.contains("\"state\":\"project_expired\"")
+                assert ask(s, "ann", .Get, "/api/keys?state=project_expired", "").body_text()?.contains(key) && ask(s, "ann", .Get, "/api/keys?state=expired", "").body_text()?.contains(key)
+                assert ask(s, "ann", .Patch, change, "{\"expires_at\":\"2027-01-23T09:00:00Z\"}").status == 200
+                assert ask(s, "ann", .Get, "/api/keys/$key", "").body_text()?.contains("\"state\":\"ok\"")
+                assert ask(s, "ann", .Patch, change, "{\"expires_at\":null}").body_text()?.contains("\"expires_at\":null")
+                assert told(ask(s, "ann", .Patch, change, "{\"expires_at\":\"soon\"}"))?.contains("must be a time like")
+                assert ask(s, "bob", .Patch, change, "{\"expires_at\":null}").status == 403
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Shown2 { secret: str }
+
+test "everybody sees and touches what their role allows, and nothing else exists for them" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            insert(Entry { id: "ixr_bob", key: "key_bob", person: .Some("per_bob"), project: .Some("support") })?
+            insert(Entry { id: "ixr_bot", provider_id: .Some("req_9") })?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                // Who asks, for what, and how it must end.
+                let cases: Vec<(str, http.Method, str, str, u16)> = [
+                    ("", .Get, "/api/state", "", 401), ("nobody", .Post, "/api/keys", "{}", 401), ("", .Get, "/api/version", "", 200),
+                    ("bob", .Get, "/api/presets", "", 403), ("alice", .Get, "/api/presets", "", 200), ("bob", .Get, "/api/models", "", 200), ("bob", .Get, "/metrics", "", 403), ("vic", .Get, "/metrics", "", 200), ("bob", .Get, "/api/people", "", 403), ("vic", .Get, "/api/people", "", 200), ("bob", .Get, "/api/audit", "", 403),
+                    ("vic", .Patch, "/api/keys/key_ann", "{\"enabled\":false}", 403), ("vic", .Post, "/api/requests/ixr_bob/stop", "", 403),
+                    ("bob", .Get, "/api/keys/key_bob", "", 200), ("bob", .Get, "/api/keys/key_ann", "", 404), ("bob", .Get, "/api/keys/key_bot", "", 404),
+                    ("bob", .Patch, "/api/keys/key_bob", "{\"name\":\"Desk\"}", 200), ("bob", .Patch, "/api/keys/key_ann", "{\"name\":\"Desk\"}", 404),
+                    ("bob", .Delete, "/api/keys/key_ann", "", 404), ("bob", .Post, "/api/keys/key_ann/devices", "{\"name\":\"x\"}", 404),
+                    ("bob", .Post, "/api/keys/key_ann/connect", "", 404), ("bob", .Delete, "/api/keys/key_ann/devices/x", "", 404),
+                    ("bob", .Post, "/api/keys", "{\"name\":\"Mine\",\"owner\":{\"kind\":\"person\",\"id\":\"per_bob\"}}", 201),
+                    ("bob", .Post, "/api/keys", "{\"name\":\"Theirs\",\"owner\":{\"kind\":\"person\",\"id\":\"per_ann\"}}", 403),
+                    ("bob", .Post, "/api/keys", "{\"name\":\"Theirs\",\"owner\":{\"kind\":\"project\",\"id\":\"support\"}}", 403),
+                    ("bob", .Get, "/api/projects/support", "", 200), ("bob", .Get, "/api/projects/secret", "", 404), ("ann", .Get, "/api/projects/secret", "", 200),
+                    ("bob", .Post, "/api/projects", "{\"name\":\"X\"}", 403), ("bob", .Get, "/api/requests/ixr_bob", "", 200),
+                    ("bob", .Get, "/api/requests/ixr_bot", "", 404), ("bob", .Get, "/api/requests/req_9", "", 404), ("vic", .Get, "/api/requests/req_9", "", 200),
+                    ("ann", .Get, "/api/requests/ixr_bob/text/request", "", 403), ("alice", .Get, "/api/requests/ixr_bob/text/request", "", 404),
+                    ("ann", .Patch, "/api/keys/key_bob", "{\"recording_until\":\"2026-12-24T10:00:00Z\"}", 403),
+                    ("alice", .Patch, "/api/keys/key_bob", "{\"recording_until\":\"2026-12-24T10:00:00Z\"}", 200),
+                    ("ann", .Patch, "/api/people/per_alice", "{\"role\":\"member\"}", 403), ("ann", .Patch, "/api/people/per_bob", "{\"role\":\"viewer\"}", 200),
+                    ("alice", .Get, "/api/nothing", "", 404), ("alice", .Get, "/api/keys/%ff%zz", "", 400),
+                ]
+                for (who, method, target, body, status) in cases {
+                    let r = ask(s, who, method, target, body)
+                    if r.status != status { std.sys.Stdio.eprintln("$who $target: ${told(r)?}") }
+                    assert r.status == status
+                }
+                // The same page, filtered by the query and not by the reader.
+                assert ask(s, "bob", .Get, "/api/keys", "").body_text()?.ends_with("\"total\":2}")
+                assert ask(s, "vic", .Get, "/api/keys", "").body_text()?.ends_with("\"total\":4}")
+                assert !ask(s, "bob", .Get, "/api/requests", "").body_text()?.contains("ixr_bot")
+                // A page of somebody else's site cannot change anything for the person who is signed in.
+                assert s.call(http.TestReq.new(.Delete, "/api/keys/key_ann").bearer("ann")).status == 403
+
+                // The owner keeps keys to admins: a member can no longer make or loosen one, but can still switch it off, for good.
+                let _ = sql"INSERT INTO setting(name, value) VALUES('own_keys', 'false')".exec()?
+                assert ask(s, "bob", .Post, "/api/keys", "{\"name\":\"More\",\"owner\":{\"kind\":\"person\",\"id\":\"per_bob\"}}").status == 403
+                assert ask(s, "bob", .Patch, "/api/keys/key_bob", "{\"limits\":[]}").status == 403
+                assert ask(s, "bob", .Patch, "/api/keys/key_bob", "{\"enabled\":false}").status == 200
+                assert ask(s, "bob", .Patch, "/api/keys/key_bob", "{\"enabled\":true}").status == 403
+                assert !ask(s, "bob", .Get, "/api/state", "").body_text()?.contains("manage_own")
+                // Or gives each member a limit for all keys together: a new key has none of its own, and no second key helps.
+                let _ = sql"UPDATE setting SET value = 'true' WHERE name = 'own_keys'".exec()?
+                assert ask(s, "bob", .Patch, "/api/keys/key_bob", "{\"enabled\":true}").status == 200
+                let _ = sql"INSERT INTO setting(name, value) VALUES('member_limit_nusd', '50000000000')".exec()?
+                let usual = "{\"unit\":\"nusd\",\"amount\":50000000000,\"period\":\"month\",\"used\":0,\"resets_at\":\"2027-01-01T00:00:00Z\",\"raised_to\":null,\"from_settings\":true,\"only\":null,\"each\":null}"
+                let made = ask(s, "bob", .Post, "/api/keys", "{\"name\":\"Second\",\"owner\":{\"kind\":\"person\",\"id\":\"per_bob\"}}").body_text()?
+                assert made.contains("\"limits\":[],\"nearest\":{\"owner\":{\"kind\":\"person\",\"id\":\"per_bob\",\"name\":\"Bob\"},\"limit\":$usual}")
+                assert ask(s, "bob", .Get, "/api/overview", "").body_text()?.contains("\"mine\":{\"limits\":[$usual]")
+                // Bob the member and Vic the viewer have it. Alice, an owner, and Ann, an admin, do not.
+                assert ask(s, "alice", .Get, "/api/people", "").body_text()?.split("\"from_settings\":true").len() == 3
+                // Raised once it stays the one from the settings, and one set by hand takes its place.
+                let once = "{\"limits\":[{\"unit\":\"nusd\",\"amount\":1,\"period\":\"day\",\"raised_to\":80000000000,\"from_settings\":true}]}"
+                assert ask(s, "ann", .Patch, "/api/people/per_bob", once).body_text()?.contains("\"limits\":[${usual.replace("\"raised_to\":null", "\"raised_to\":80000000000")}]")
+                assert ask(s, "ann", .Patch, "/api/people/per_bob", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":70000000000,\"period\":\"month\"}]}").body_text()?.contains("\"limits\":[{\"unit\":\"nusd\",\"amount\":70000000000,\"period\":\"month\",\"used\":0,\"resets_at\":\"2027-01-01T00:00:00Z\",\"raised_to\":null,\"from_settings\":false,\"only\":null,\"each\":null}]")
+                assert ask(s, "ann", .Patch, "/api/people/per_bob", "{\"limits\":[]}").body_text()?.contains("\"limits\":[$usual]")
+                // Ann is an admin.
+                for where in ["people/per_ann", "projects/support", "keys/key_bob"] { assert ask(s, "alice", .Patch, "/api/$where", once).status == 400 }
+            }
+        }
+    }
+}
+
+test "every wrong body is refused with a sentence and changes nothing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let cases: Vec<(http.Method, str, str, str)> = [
+                    (.Patch, "/api/keys/key_bot", "", "The body must be one JSON object of the expected shape. It goes wrong at byte 0."),
+                    (.Patch, "/api/keys/key_bot", "{\"nam\":\"x\"}", "There is no field nam here."),
+                    (.Patch, "/api/keys/key_bot", "{\"name\":\"x\",\"name\":\"y\"}", "The field name is given twice."),
+                    (.Patch, "/api/keys/key_bot", "{\"enabled\":null}", "The field enabled cannot be null."),
+                    (.Patch, "/api/keys/key_bot", "{\"enabled\":1}", "The field enabled must be true or false."),
+                    (.Patch, "/api/keys/key_bot", "{\"name\":\"  \"}", "The name is empty."),
+                    (.Patch, "/api/keys/key_bot", "{\"name\":\"a\\nb\"}", "The name must be one line without control characters."),
+                    (.Patch, "/api/keys/key_bot", "{\"models\":[\"gpt-5.5\",\"gpt 5\"]}", "\"gpt 5\" is not a model. Write a name like gpt-6.3-astra, an alias, or a pattern like openai/* or *:free."),
+                    (.Patch, "/api/keys/key_bot", "{\"models\":[\"openai/\"]}", "\"openai/\" is not a model. Write a name like gpt-6.3-astra, an alias, or a pattern like openai/* or *:free."),
+                    (.Patch, "/api/keys/key_bot", "{\"models\":[\"google/*\"]}", "There is no provider \"google\". If it is the maker of a model, write */google/*."),
+                    (.Patch, "/api/keys/key_bot", "{\"expires_at\":\"tomorrow\"}", "The field expires_at must be a time like 2027-01-23T09:00:00Z."),
+                    (.Patch, "/api/keys/key_bot", "{\"recording_until\":\"2026-12-26T09:00:00Z\"}", "Text can be recorded for at most 24 hours ahead."),
+                    (.Patch, "/api/keys/key_bot", "{\"recording_until\":\"2026-12-24T09:00:00Z\"}", "recording_until is already over. Send null to stop recording."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"usd\",\"amount\":1,\"period\":\"day\"}]}", "The unit of a limit must be nusd, tokens or requests."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"requests\",\"amount\":60,\"period\":\"hour\"}]}", "Requests are limited by the minute only."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":60,\"period\":\"minute\"}]}", "Money is limited by the hour or longer: what an answer costs is known only when it is over."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"requests\",\"amount\":60,\"period\":\"minute\",\"raised_to\":90}]}", "A limit for a minute cannot be raised for one minute. Change its amount."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":0,\"period\":\"day\"}]}", "A limit must be between 1 and 9007199254740991."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":9007199254740992,\"period\":\"day\"}]}", "A limit must be between 1 and 9007199254740991."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":1.5,\"period\":\"day\"}]}", "The field limits.amount must be a whole number."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":2,\"period\":\"day\"},7]}", "The field limits must be of another kind."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":2,\"period\":\"year\"}]}", "The period of a limit must be minute, hour, day, week or month."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":2,\"period\":\"day\",\"raised_to\":2}]}", "raised_to must be above the amount and at most 9007199254740991."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":2,\"period\":\"day\"},{\"unit\":\"nusd\",\"amount\":3,\"period\":\"day\"}]}", "There are two limits on the same thing for the same time."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":2,\"period\":\"day\",\"each\":\"amount\"}]}", "Only a project can have a limit for each person."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":2,\"period\":\"day\",\"only\":\"nobody/*\"}]}", "There is no provider \"nobody\". If it is the maker of a model, write */nobody/*."),
+                    (.Patch, "/api/keys/key_bot", "{\"limits\":[{\"unit\":\"tokens\",\"amount\":2,\"period\":\"minute\",\"only\":\"gpt-*\"}]}", "A limit on some models is by the hour or longer: which model answers is known only when it has."),
+                    (.Patch, "/api/projects/support", "{\"limits\":[{\"unit\":\"nusd\",\"period\":\"day\",\"each\":\"equal\"}]}", "Equal parts need a limit on money for the whole project for the same time."),
+                    (.Patch, "/api/projects/support", "{\"limits\":[{\"unit\":\"nusd\",\"amount\":9,\"period\":\"day\"},{\"unit\":\"nusd\",\"period\":\"day\",\"each\":\"equal\"}]}", "Equal parts need a list of people. Support is open to everybody, or to nobody."),
+                    (.Post, "/api/keys", "{\"name\":\"X\"}", "The field owner is missing."),
+                    (.Post, "/api/keys", "{\"name\":\"X\",\"owner\":{\"kind\":\"person\"}}", "The owner must be a person or a project with an id, or a project with the name of a new one."),
+                    (.Post, "/api/projects", "{\"name\":\"Поиск\"}", "\"Поиск\" has no Latin letters or digits to make an ID from. Give the project an ID."),
+                    (.Post, "/api/projects", "{\"name\":\"X\",\"id\":\"A_b\"}", "A project's ID is up to 64 lowercase Latin letters, digits and single hyphens between them."),
+                    (.Patch, "/api/people/per_bob", "{\"role\":\"boss\"}", "The role must be owner, admin, member or viewer."),
+                    (.Get, "/api/usage?from=2026-12-01&to=2026-12-02&group=mood", "", "group must be project, person, key, model, provider or client."),
+                    (.Get, "/api/usage?from=2026-12-02&to=2026-12-01&group=key", "", "The first day comes after the last one."),
+                    (.Get, "/api/usage?from=2024-12-02&to=2026-12-01&group=key", "", "The period is longer than 400 days."),
+                    (.Get, "/api/usage?from=yesterday&to=2026-12-01&group=key", "", "from must be a day like 2026-12-24."),
+                    (.Get, "/api/requests?status=lost", "", "There is no status \"lost\"."), (.Get, "/api/requests?limit=0", "", "limit must be between 1 and 200."),
+                    (.Get, "/api/requests?cursor=!!", "", "This cursor is not one of ours. Start from the first page."),
+                    (.Get, "/api/keys?cursor=MTI", "", "This cursor is not one of ours. Start from the first page."), (.Get, "/api/keys?state=lost", "", "There is no state \"lost\"."),
+                ]
+                for (method, target, body, why) in cases {
+                    let r = told(ask(s, "alice", method, target, body))?
+                    let want = "400 ${std.json.encode(ProblemBody { error: Problem { code: "invalid", message: why.clone() } })}"
+                    if r != want { std.sys.Stdio.eprintln("$target $body\n  got  $r\n  want $want") }
+                    assert r == want
+                }
+                assert sql"SELECT count(*) FROM audit".scalar<i64>()? == 0 && sql"SELECT value FROM meta WHERE name = 'revision'".scalar<i64>()? == 1
+            }
+        }
+    }
+}

@@ -1,0 +1,115 @@
+/// Which of the models of a key a program gets when nobody has chosen one. `among`: places in [[Kit.models]].
+namespace ix.programs
+
+/// Models that were made for what the program speaks.
+fn Kit.natives(k: Kit, p: Program) -> Vec<u64> { [i for i in 0..k.models.len() if p.format == "" || k.models[i].native == p.format] }
+
+/// Models that the program can ask for at all, whoever they were made for.
+fn Kit.askable(k: Kit, p: Program) -> Vec<u64> { [i for i in 0..k.models.len() if p.speaks(k.models[i].formats)] }
+
+/// The models that omp and OpenCode know by themselves.
+fn Kit.at_home(k: Kit) -> Vec<u64> { [i for i in 0..k.models.len() if k.models[i].at_home() is .Some(_)] }
+
+/// The one that `asked` leads to: by its ID, or as the common address finds a name, the nearest spelling first and among
+/// equals the first in the owner's order.
+fn Kit.found(k: Kit, among: Vec<u64>, asked: str) -> Option<Model> {
+    let best: Option<(ix.wire.Spelling, u64)> = .None
+    for i in among {
+        let m: view Model = k.models[i]
+        if m.id == asked { return .Some(m.to_owned()) }
+        if m.provider == "" { continue }
+        let near = ix.wire.spelling(asked, m.name) ?? continue
+        if best is .Some(b) && b.0 <= near { continue }
+        best = .Some((near, i))
+    }
+    .Some(k.models[best?.1].clone())
+}
+
+/// The program's own instructions take some twenty thousand tokens before a person has said a word.
+priv const LEAST_CONTEXT: i64 = 64_000
+
+/// How well a program can work with it, the best first. It hands every model its tools and long instructions. And programs
+/// know a model by its own name, while an alias can lead elsewhere tomorrow.
+priv fn Model.standing(m: Model) -> u8 {
+    let is_able = m.card.tools != .Some(false) && (m.card.context_tokens ?? LEAST_CONTEXT) >= LEAST_CONTEXT
+    (if m.provider == "" { 2u8 } else { 0 }) + if is_able { 0 } else { 1 }
+}
+
+/// Those of the best standing that there is.
+priv fn Kit.fit(k: Kit, among: Vec<u64>) -> Vec<u64> {
+    let best = std.u8.MAX
+    for i in among { best = std.num.min(best, k.models[i].standing()) }
+    among.filter({ i => k.models[i].standing() == best })
+}
+
+/// A cheap one, to try a program with.
+fn Kit.small(k: Kit, among: Vec<u64>) -> Option<Model> {
+    let fit = k.fit(among)
+    let best = fit.get_cloned(0)?
+    for i in fit { if k.models[i].turn < k.models[best].turn { best = i } }
+    .Some(k.models[best].clone())
+}
+
+/// The big ones of the two makers, Anthropic before OpenAI.
+const BIG: [str; 2] = ["claude-opus", "gpt-astra"]
+
+/// More than this for a token in and one out, in picodollars, is somebody's own decision: sixty dollars for a million of both.
+priv const MOST_PRICE: i64 = 60_000_000
+
+/// The main model for a program that has none of its own: the one that has done the most here in thirty days. That counts
+/// in tokens, because in requests some small one would win that the programs ask by themselves. Where nothing has been
+/// asked yet, the newest of the big ones. Where there is none of those, the dearest that came out lately: price tells a
+/// large model from a small one.
+fn Kit.big(k: Kit, among: Vec<u64>) -> Option<Model> {
+    let fit = k.fit(among)
+    let best = fit.get_cloned(0)?
+    for i in fit { if k.models[i].work > k.models[best].work { best = i } }
+    if k.models[best].work > 0 { return .Some(k.models[best].clone()) }
+    for family in BIG { if k.newest(fit, family) is .Some(m) { return .Some(m) } }
+    let last = ""
+    for i in fit { if k.models[i].card.released is .Some(day) && day > last { last = day.clone() } }
+    let year_ago = year_before(last)
+    let rest = fit.filter({ i => (k.models[i].card.released ?? last) >= year_ago && (k.models[i].price ?? 0) <= MOST_PRICE })
+    if rest.is_empty() { return .Some(k.models[best].clone()) }
+    best = rest[0]
+    for i in rest { if k.models[i].size() > k.models[best].size() { best = i } }
+    .Some(k.models[best].clone())
+}
+
+/// Its price, and of two that cost the same its window.
+priv fn Model.size(m: Model) -> (i64, i64) { (m.price ?? 0, m.card.context_tokens ?? 0) }
+
+/// `2025-12-21` for `2026-12-21`.
+priv fn year_before(day: str) -> str {
+    let year = day.split("-")[0].clone()
+    let n = (try std.text.parse_i64(year)).ok() ?? return ""
+    "${n.saturating_sub(1)}${day[year.len()..]}"
+}
+
+/// The one of its family that came out last. Of those that came together the usual one goes before the special ones.
+fn Kit.newest(k: Kit, among: Vec<u64>, family: str) -> Option<Model> {
+    let kin = k.kin(among, family)
+    for r in k.releases.get_cloned(family) ?? [] {
+        for name in r.names { if kin.find({ i => k.models[i].is_called(name) }) is .Some(i) { return .Some(k.models[i].clone()) } }
+    }
+    .None
+}
+
+/// Whether the key has all that a program asks for by itself today, when that is of this `family` and up to `behind`
+/// releases old. An alias does not help: the program asks for the model.
+fn Kit.has_usual(k: Kit, among: Vec<u64>, family: str, behind: u64) -> bool {
+    let kin = k.kin(among, family).filter({ i => k.models[i].provider != "" })
+    let seen: u64 = 0
+    for r in k.releases.get_cloned(family) ?? [] {
+        if !r.is_served { continue }
+        if !kin.any({ i => r.names.any({ n => k.models[i].is_called(n) }) }) { return false }
+        seen += 1
+        if seen > behind { return true }
+    }
+    seen > 0
+}
+
+priv fn Kit.kin(k: Kit, among: Vec<u64>, family: str) -> Vec<u64> { among.filter({ i => k.models[i].card.family is .Some(f) && f == family }) }
+
+/// `name`: from [[ix.price.Release]].
+priv fn Model.is_called(m: Model, name: str) -> bool { ix.wire.common_name(m.card.at_maker ?? m.name) == name }

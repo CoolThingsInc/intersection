@@ -1,0 +1,128 @@
+namespace ix.look
+
+priv const MATCHES: [ix.core.PriceMatch; 10] = [
+    .Own, .Exact, .Alias, .Suffix, .Date, .Asked, .SameAs, .Provider, .Free, .Missing,
+]
+
+/// What was used and how the amount came about, line by line. The amount is the one that was counted then; the
+/// lines are made with the list of today, and where the two differ it says so.
+fn Story.price(s: Story, mut out: Sheet, book: Option<ix.price.Book>) {
+    let d: view ix.store.RequestDetailRow = s.detail
+    let told = ix.core.UsageState.from_number(d.usage_state ?? return)
+    out.gap()
+    if told is .None | .Some(.Nothing) { return out.fact("Cost", "nothing, because no provider did any work", .Plain) }
+    if told is .Some(.Absent) {
+        out.fact("Cost", "unknown: the provider did not say what the answer used", .Uneasy)
+        return s.charge(mut out)
+    }
+    let t = s.tokens()
+    let how: ix.core.PriceMatch = .Missing
+    for m in MATCHES { if d.price_match == .Some(m.word()) { how = m } }
+    let amount = if s.line.cost is .Some(cost) { ix.words.exact_dollars(cost) } else { "unknown" }
+    let receipt: Option<ix.price.Receipt> = if how is .Provider | .Free { .None } else { s.receipt(book, t) }
+    if s.line.cost == .Some(0) && receipt is .Some(r) && (r.sum ?? 0) > 0 {
+        // Such as a prompt that the provider has blocked.
+        out.fact("Cost", "nothing: the provider counted this and does not charge for it", .Plain)
+        out.fact("Tokens", list_of(t), .Plain)
+        return s.charge(mut out)
+    }
+    if receipt is .Some(r) {
+        out.fact("Cost", "$amount, ${s.origin(how)}", .Plain)
+        // A narrow window has no room for the price of a million.
+        let narrow = out.paper.width < 60
+        let count: u64 = if narrow { 10 } else { 12 }
+        for item in r.items {
+            let rate = if item.price is .Some(pico) { "${ix.words.exact_dollars(pico.saturating_mul(per(item.what)))} ${unit_of(item.what)}" } else { "no price" }
+            let cost = if item.cost is .Some(c) { ix.words.exact_dollars(c) } else { "unknown" }
+            out.line("${fit_right(ix.words.grouped(item.count), count)} ${fit(item.what, 17)}${if narrow { "" } else { fit_right(rate, 18) }}${fit_right(cost, 12)}")
+            if item.what == "output" && t.reasoning > 0 {
+                out.line(out.paper.tint("${fit_right(ix.words.grouped(t.reasoning), count)} of them for thinking", .Quiet))
+            }
+        }
+        if r.sum is .Some(sum) && s.line.cost is .Some(cost) && sum != cost && s.rest.segments is .None {
+            out.say("These lines add up to ${ix.words.exact_dollars(sum)}. What counts is the amount above: prices may have changed since, or the provider did not charge for a part.", .Uneasy)
+        }
+    } else {
+        out.fact("Cost", "$amount, ${s.origin(how)}", if how is .Missing { .Uneasy } else { .Plain })
+        out.fact("Tokens", list_of(t), .Plain)
+    }
+    s.shares(mut out)
+    s.charge(mut out)
+}
+
+fn Story.tokens(s: Story) -> ix.core.Tokens {
+    let d: view ix.store.RequestDetailRow = s.detail
+    ix.core.Tokens {
+        input: d.input ?? 0, cache_read: d.cache_read ?? 0, cache_write_short: d.cache_write_short ?? 0, cache_write_long: d.cache_write_long ?? 0,
+        output: d.output ?? 0, reasoning: d.reasoning ?? 0, image_input: d.image_input ?? 0, image_output: d.image_output ?? 0, searches: d.searches ?? 0,
+        audio_input: d.audio_input ?? 0, audio_output: d.audio_output ?? 0, audio_ms: d.audio_ms ?? 0, characters: d.characters ?? 0,
+    }
+}
+
+fn Story.receipt(s: Story, book: Option<ix.price.Book>, t: ix.core.Tokens) -> Option<ix.price.Receipt> {
+    let b = book?
+    let from = s.source?
+    b.receipt(ix.price.Billed {
+        prices: from.list.clone(), answered: (s.rest.served_model ?? "").clone(), asked: s.line.model.clone(), custom: from.custom.clone(),
+        tier: (s.rest.tier ?? "").clone(), zone: (s.rest.zone ?? "").clone(), at_ms: s.line.started_ms,
+    }, t)
+}
+
+/// Where the price was found. Everything but an exact name is worth knowing when an amount looks wrong.
+priv fn Story.origin(s: Story, how: ix.core.PriceMatch) -> str {
+    let model = s.line.model
+    let paid = if s.line.billing == ix.core.Billing.Subscription.number() { ", and a subscription has already paid for it" } else { "" }
+    let from = match how {
+        .Own => "by your own price for $model",
+        .Exact => "by the price list",
+        .Alias => "by the price list, where $model has another name",
+        .Suffix => "by the price list, without the effort in the name $model",
+        .Date => "by the price list, without the date in the name $model",
+        .Asked => "by the price of $model: ${s.rest.served_model ?? "the model that answered"} is not on the list",
+        .SameAs => "by the price of another model, set in the console until the list has $model",
+        .Provider => "as the provider named it",
+        .Free => return "because this provider is free",
+        .Missing => return "because the list has no price for ${s.line.provider}/$model. Set one in the console",
+    }
+    "$from$paid"
+}
+
+/// More than one model worked on the answer.
+priv fn Story.shares(s: Story, mut out: Sheet) {
+    let parts = (try std.json.decode<Vec<Share>>(s.rest.segments ?? "[]")).ok() ?? []
+    for part in parts {
+        let cost = if part.cost_pusd is .Some(c) { ix.words.exact_dollars(c) } else { "an unknown amount" }
+        out.fact("", "$cost of it for ${part.model}", .Plain)
+    }
+}
+
+/// A part of `ix.core.Bill.segments`.
+@derive(std.Json)
+priv struct Share { model: str = "", cost_pusd: Option<i64> = .None }
+
+/// What limits count, where that is not the amount above.
+priv fn Story.charge(s: Story, mut out: Sheet) {
+    let charge = s.rest.charge_cost ?? 0
+    if s.detail.estimated == .Some(true) {
+        out.fact("Limits", "count ${ix.words.exact_dollars(charge)}, an estimate: the answer ended before the provider had told everything", .Uneasy)
+    } else if s.line.cost is .Some(cost) && cost != charge {
+        out.fact("Limits", "count ${ix.words.exact_dollars(charge)}", .Plain)
+    }
+    if s.detail.approx == .Some(true) { out.fact("", "The amount is close, not exact: the provider left out something that changes the price", .Uneasy) }
+    if s.rest.unpriced_tools == .Some(true) { out.fact("", "A tool with a price of its own was used, and the provider did not say how often", .Uneasy) }
+}
+
+priv fn list_of(t: ix.core.Tokens) -> str {
+    let out: Vec<str> = []
+    for (n, what) in [
+        (t.input, "input"), (t.cache_read, "cache read"), (t.cache_write_short, "cache write"), (t.cache_write_long, "long cache write"),
+        (t.output, "output"), (t.image_input, "image input"), (t.image_output, "image output"), (t.searches, "web searches"),
+        (t.audio_input, "sound input"), (t.audio_output, "sound output"), (t.audio_ms, "milliseconds of sound"), (t.characters, "letters read aloud"),
+    ] { if n > 0 { out.push("${ix.words.grouped(n)} $what") } }
+    if out.is_empty() { "none" } else { std.text.join(out, ", ") }
+}
+
+/// Prices of tokens are told by the million, those of searches one by one.
+priv fn per(what: str) -> i64 { if what == "web search" || what == ix.price.SOUND { 1 } else { 1_000_000 } }
+
+priv fn unit_of(what: str) -> str { if what == "web search" { "each" } else if what == ix.price.SOUND { "a minute" } else { "a million" } }

@@ -1,0 +1,31 @@
+namespace ix.egress
+
+/// Google Cloud without a key of its own: the file of a service account, as Google gives it, or whatever this machine has.
+@derive(Eq, std.Json)
+pub struct ServiceAccount {
+    /// `service_account`.
+    @std.Json(rename: "type")
+    pub kind: str
+    pub client_email: str
+    /// PEM, PKCS#8.
+    pub private_key: str
+    pub private_key_id: str = ""
+    pub token_uri: str = "https://oauth2.googleapis.com/token"
+}
+
+/// Everything in Google Cloud. What of it is open, the roles of the account say.
+priv const SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+priv const HOUR_S: i64 = 3_600
+
+/// What proves the account to Google, ready to be signed: RFC 7523.
+fn ServiceAccount.claims(a: ServiceAccount, now_ms: i64) -> str {
+    let now_s = now_ms / 1000
+    let head = "{\"alg\":\"RS256\",\"typ\":\"JWT\"${if a.private_key_id.is_empty() { "" } else { ",\"kid\":${std.json.encode(a.private_key_id)}" }}}"
+    let body = "{\"iss\":${std.json.encode(a.client_email)},\"scope\":\"$SCOPE\",\"aud\":${std.json.encode(a.token_uri)},\"iat\":$now_s,\"exp\":${now_s + HOUR_S}}"
+    "${std.enc.base64_str(head, .UrlNoPad)}.${std.enc.base64_str(body, .UrlNoPad)}"
+}
+
+/// The form that brings a token for it.
+fn ServiceAccount.form(claims: str, signature: [u8]) -> str {
+    "grant_type=${encoded("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=$claims.${std.enc.base64_str(signature, .UrlNoPad)}"
+}

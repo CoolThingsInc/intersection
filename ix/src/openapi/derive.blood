@@ -1,0 +1,90 @@
+/// How a type comes to describe itself: `@derive(ix.openapi.Described)`. Runs in the compiler.
+namespace ix.openapi
+
+@budget(max_steps: 4000000)
+pub fn derive_described(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+/// `if begin(…) { every field; end(…) }; refer(name)`
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let b = std.meta.builder(s)
+    let book = std.meta.param(mut b, 1)
+    let header = std.meta.def_attrs(s, s.target)
+    let closed = std.meta.attr_bool(header, "deny_unknown_fields")?
+    let steps: Vec<std.meta.Expr> = []
+    match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => for f in fields { steps.push(field_step(mut b, s, f, closed)?) },
+        std.meta.DefShape.Enum { linear: false, variants } => {
+            let tag = std.meta.attr_str(header, "tag", "")?
+            if tag == "" { steps.push(words_step(mut b, s, variants)?) }
+            else { for v in variants { steps.push(variant_step(mut b, s, info, v, tag)?) } }
+        },
+        _ => fail std.meta.Refused { field: "", reason: "ix.openapi.Described is for structs and enums that JSON can hold" },
+    }
+    let (begin, end, refer) = (std.meta.declared_use(s, "ix.openapi.begin")?, std.meta.declared_use(s, "ix.openapi.end")?, std.meta.declared_use(s, "ix.openapi.refer")?)
+    let (name, path, doc) = (info.name, info.path, info.doc)
+    steps.push(quote { $end(mut $book) })
+    let all = std.meta.block_stmts(mut b, steps)
+    let nothing = std.meta.unit(mut b)
+    let known = quote { $begin(mut $book, $name, $path, $doc, $closed) }
+    let fill = std.meta.if_expr(mut b, known, all, nothing)
+    let named = quote { $refer($book, $path) }
+    std.meta.emit_one(b, "schema", std.meta.OverflowMode.Default, std.meta.block_tail(mut b, [fill], named))
+}
+
+/// The schema of `ty`, which registers what is inside it.
+priv fn schema_of(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Expr fails { std.meta.Refused } {
+    let book = std.meta.param(mut b, 1)
+    let nothing = std.meta.enum_unit(mut b, std.meta.declared_use(s, "std.Option")?, "None")
+    std.meta.trait_call_typed(mut b, s.trait_def, "schema", [ty], [std.meta.read_arg(nothing), std.meta.inout_arg(book)])
+}
+
+priv fn field_step(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field, closed: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    let book = std.meta.param(mut b, 1)
+    let patch = std.meta.instance_item(s, f.ty, "std.FieldPatch")
+    // What is not written when it is empty may be missing, and never stands there as an empty value.
+    let may_miss = std.meta.attr_bool(f.attrs, "omit_empty")?
+    let ty = if patch is .Some(inner) { inner } else if may_miss { std.meta.instance_item(s, f.ty, "std.Option") ?? f.ty } else { f.ty }
+    if std.meta.attr_bool(f.attrs, "flatten")? {
+        let flatten = std.meta.declared_use(s, "ix.openapi.flatten")?
+        let inner = schema_of(mut b, s, ty)?
+        return quote { { let reference: str = $inner; $flatten(mut $book, reference) } }
+    }
+    let field = std.meta.declared_use(s, "ix.openapi.field")?
+    let name = std.meta.attr_str(f.attrs, "rename", f.name)?
+    // What is always written is always there. In a body, a field with a default may be missing.
+    let required = !may_miss && (!closed || f.default is std.meta.Default.Required)
+    let (doc, is_patch) = (f.doc.clone(), patch is .Some(_))
+    if std.meta.attr_bool(f.attrs, "raw")? { return quote { $field(mut $book, $name, "{}", $required, $doc, $is_patch) } }
+    let inner = schema_of(mut b, s, ty)?
+    quote { { let schema: str = $inner; $field(mut $book, $name, schema, $required, $doc, $is_patch) } }
+}
+
+priv fn words_step(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (book, words) = (std.meta.param(mut b, 1), std.meta.declared_use(s, "ix.openapi.words")?)
+    let all = std.text.join([std.text.camel_case(v.name, '_') for v in variants], " ")
+    quote { $words(mut $book, $all) }
+}
+
+/// Every shape of an enum with a tag is a type of its own: `AttentionLimitNear`.
+priv fn variant_step(mut b: std.meta.Builder, s: std.meta.Schema, info: std.meta.DefInfo, v: std.meta.Variant, tag: str) -> std.meta.Expr
+    fails { std.meta.Refused }
+{
+    let book = std.meta.param(mut b, 1)
+    let (variant, begin, end) = (std.meta.declared_use(s, "ix.openapi.variant")?, std.meta.declared_use(s, "ix.openapi.begin")?, std.meta.declared_use(s, "ix.openapi.end")?)
+    let field = std.meta.declared_use(s, "ix.openapi.field")?
+    let word = std.text.camel_case(v.name, '_')
+    let (name, path, doc) = ("${info.name}${v.name}", "${info.path}.${v.name}", v.doc.clone())
+    let kind = "{\"const\":\"$word\"}"
+    let steps: Vec<std.meta.Expr> = [quote { $field(mut $book, $tag, $kind, true, "", false) }]
+    for f in v.fields { steps.push(field_step(mut b, s, f, false)?) }
+    steps.push(quote { $end(mut $book) })
+    let all = std.meta.block_stmts(mut b, steps)
+    let nothing = std.meta.unit(mut b)
+    let known = quote { $begin(mut $book, $name, $path, $doc, false) }
+    let fill = std.meta.if_expr(mut b, known, all, nothing)
+    let listed = quote { $variant(mut $book, $tag, $word, $path) }
+    std.meta.block_stmts(mut b, [fill, listed])
+}

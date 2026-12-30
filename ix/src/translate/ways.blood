@@ -1,0 +1,22 @@
+/// Which formats stand in for which. Whoever asks for a way and whoever offers models to a program go by this.
+namespace ix.translate
+
+/// The formats that a request can be translated into, best first. Counting tokens stays out: another maker counts them in
+/// another way.
+pub fn ways_from(f: ix.core.Family) -> Vec<ix.core.Family> {
+    match f {
+        .Messages => [.Responses, .Chat],
+        .Responses => [.Messages, .Chat],
+        _ => [],
+    }
+}
+
+/// The body of a client that speaks `from`, in the format `through`.
+pub fn ask(from: ix.core.Family, through: ix.core.Family, body: [u8], to: Able) -> Turned fails { std.json.Bad, Untranslatable } {
+    if from is .Responses { return if through is .Chat { responses_to_chat(body, to)? } else { responses_to_messages(body, to)? } }
+    let half = messages_to_responses(body, to, through is .Chat)?
+    if !(through is .Chat) { return half }
+    let whole = responses_to_chat(half.body, to)?
+    for name in half.dropped { if !whole.dropped.contains(name) { whole.dropped.push(name.clone()) } }
+    whole
+}

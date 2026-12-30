@@ -1,0 +1,68 @@
+/// The one change to a body. On the common address the model names the provider, `openai/gpt-6.3`, or is an alias,
+/// and the provider knows it only by its own name.
+namespace ix.wire
+
+/// Where a body names the model of the request: once, or in every entry of a batch for Gemini.
+@derive(Eq, Show)
+pub struct Places { priv list: Vec<Named> = [] }
+
+/// A value from its first byte to behind its last: with the quotes in JSON, bare in a form.
+@derive(Copy, Eq, Show)
+priv struct Named {
+    from: u64
+    to: u64
+    /// Google writes `models/` in front of the name.
+    in_models: bool = false
+}
+
+pub fn Places.is_empty(p: Places) -> bool { p.list.is_empty() }
+
+/// Writes `model` wherever the body names it. Every other byte stays as it came. `places` go along, so the next
+/// provider can get its own name in the same body. Shorter names are written in place, longer ones take one copy.
+pub fn rename(mut places: Places, move body: Vec<u8>, model: str) -> Vec<u8> {
+    let n = body.len()
+    let (last, grows) = (0u64, false)
+    for p in places.list {
+        // They belong to another body.
+        if p.from < last || p.from >= p.to || p.to > n { return body }
+        last = p.to
+        grows = grows || written(body, p, model).len() > p.to - p.from
+    }
+    if grows {
+        let out = std.bytes.Bytes.with_capacity(n + places.list.len() * (model.len() + 16))
+        let read: u64 = 0
+        for p in mut places.list {
+            out.push_bytes(body[read..p.from])
+            read = p.to
+            let value = written(body, p, model)
+            p.from = out.len()
+            out.push_bytes(value)
+            p.to = out.len()
+        }
+        out.push_bytes(body[read..])
+        return out.into_vec()
+    }
+    let out = std.bytes.Bytes.from_vec(move body)
+    let (read, write) = (0u64, 0u64)
+    for p in mut places.list {
+        let value = written(out, p, model)
+        if write < read { out.copy_within(write, read, p.from - read) }
+        write += p.from - read
+        read = p.to
+        out.copy_from_slice(write, value, 0, value.len())
+        p.from = write
+        write += value.len()
+        p.to = write
+    }
+    if write < read { out.copy_within(write, read, n - read) }
+    out.truncate(write + n - read)
+    out.into_vec()
+}
+
+/// The name the way it stands at `p`. No name in a form begins with a quote.
+priv fn written(body: [u8], p: Named, model: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let name = if p.in_models { "models/$model" } else { model.clone() }
+    if body[p.from] == '"' { std.json.push_str(mut out, name) } else { out.push_str(name) }
+    out
+}

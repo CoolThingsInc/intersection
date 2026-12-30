@@ -1,0 +1,512 @@
+namespace ix.usage
+
+/// A short text kept by value, as it stood in the JSON. What does not fit is cut.
+@derive(Copy)
+struct Word { bytes: [u8; 128] = [0; 128], len: u64 = 0 }
+
+fn Word.set(mut w: Word, raw: [u8]) {
+    // The model comes with every event of a chat, always the same.
+    if std.bytes.eq(w.raw(), raw) { return }
+    let n = std.num.min(raw.len(), PART)
+    for i in 0..n { w.bytes[i] = raw[i] }
+    w.len = n
+}
+
+fn Word.raw(w: Word) -> [u8] { w.bytes[0..w.len] }
+fn Word.is(w: Word, want: str) -> bool { std.bytes.eq(w.raw(), want) }
+fn Word.is_empty(w: Word) -> bool { w.len == 0 }
+
+/// A number no request reaches. A larger one means that the usage is broken, not that it is dear.
+priv const MOST_TOKENS: u64 = 100_000_000
+
+@derive(Copy)
+struct Counts {
+    n: [u64; 18] = [0; 18]
+    /// One bit for every counter that was named.
+    seen: u64 = 0
+}
+
+fn Counts.put(mut c: Counts, what: u64, n: u64) {
+    c.n[what] = n
+    c.seen |= 1u64 << what
+}
+
+fn Counts.has(c: Counts, what: u64) -> bool { (c.seen >> what) & 1 == 1 }
+
+/// Takes over what `fresh` names and keeps the rest: providers leave out what has not changed.
+fn Counts.replace(mut c: Counts, fresh: Counts) {
+    for i in 0..COUNTERS { if fresh.has(i) { c.n[i] = fresh.n[i] } }
+    c.seen |= fresh.seen
+}
+
+fn Counts.add(mut c: Counts, more: Counts) {
+    for i in 0..COUNTERS { c.n[i] = std.num.min(c.n[i] + more.n[i], MOST_TOKENS) }
+    c.seen |= more.seen
+}
+
+/// One call of a model inside an Anthropic request, billed on its own.
+@derive(Copy)
+priv struct Round { model: Word = Word {}, counts: Counts = Counts {} }
+
+/// An Anthropic model that declined before another one took over.
+@derive(Copy)
+priv struct Declined { model: Word, free: bool }
+
+/// Whose counters are being read.
+@derive(Copy, Eq)
+priv enum Owner { Answer, Usage, Round, Modality, Svg }
+
+/// Room for this many rounds and refusals. A request makes a handful.
+priv const MOST_ROUNDS: u64 = 24
+priv const MOST_DECLINED: u64 = 4
+/// Leaves room for the error's name within 2 KB.
+priv const MOST_WORDS: u64 = 1980
+
+/// What an answer has said so far. A usage object counts once it is whole, so a cut never leaves
+/// half of one. Everything else counts at once. Most answers need none of the lists, and thousands may be open, so each
+/// takes its room when its first entry comes, and all of it at once: four allocations at most in the life of an answer.
+struct Notes {
+    family: ix.core.Family
+    /// The answer is a stream of events, each with its own JSON text.
+    events: bool = false
+
+    counts: Counts = Counts {}
+    /// Picodollars, when the provider names what it charged.
+    cost: Option<i64> = .None
+    rounds: Vec<Round>
+    svg: Counts = Counts {}
+    svg_model: Word = Word {}
+    has_usage: bool = false
+    /// All we have are sums that leave out the cache.
+    only_rough: bool = false
+    /// The usage came with the end of the answer or after it, so it will not grow any more.
+    final: bool = false
+
+    // The usage object being read.
+    owner: Owner = .Answer
+    fresh: Counts = Counts {}
+    fresh_cost: Option<i64> = .None
+    fresh_rounds: Vec<Round>
+    has_rounds: bool = false
+    broken: bool = false
+    /// It stood inside a choice, where the cache is left out.
+    rough: bool = false
+    round: Round = Round {}
+    modality: Word = Word {}
+    modality_tokens: u64 = 0
+
+    // The event being read.
+    kind: Word = Word {}
+    brought_usage: bool = false
+
+    model: Word = Word {}
+    stop: Word = Word {}
+    detail: Word = Word {}
+    tier: Word = Word {}
+    speed: Word = Word {}
+    zone: Word = Word {}
+    complete: bool = false
+    unpriced: bool = false
+
+    // Gemini bills a stopped answer up to the chunk before the stop.
+    blocked: bool = false
+    chunks: u64 = 0
+    delivered: Counts = Counts {}
+
+    declined: Vec<Declined>
+    declined_model: Word = Word {}
+    declined_category: Word = Word {}
+    item: Word = Word {}
+    environment: Word = Word {}
+
+    // Text the model wrote, in bytes.
+    text: u64 = 0
+    reasoning: u64 = 0
+    reasoning_content: u64 = 0
+    has_output: bool = false
+
+    failed: bool = false
+    error: std.bytes.Bytes
+    error_name: Word = Word {}
+    error_rank: u64 = 0
+    /// Whose words are being taken down: `.ErrorText` or `.ErrorRaw`.
+    speaker: Place = .Skip
+    said_text: bool = false
+    said_raw: bool = false
+}
+
+fn Notes.new(family: ix.core.Family) -> Notes {
+    Notes { family, rounds: [], fresh_rounds: [], declined: [], error: std.bytes.Bytes.new() }
+}
+
+/// An object opens.
+fn Notes.open(mut n: Notes, place: Place) {
+    match place {
+        .Message | .ResponseEvent | .Chat | .Images | .Sound | .Ranks | .Gemini => { n.start() }
+        .Usage | .ChoiceUsage | .GeminiUsage => {
+            n.owner = .Usage
+            n.rough = place is .ChoiceUsage
+            n.fresh = Counts {}
+            n.fresh_cost = .None
+            n.fresh_rounds.clear()
+            n.has_rounds = false
+            n.broken = false
+        }
+        .Round => {
+            n.owner = .Round
+            n.round = Round {}
+        }
+        .InputModality | .OutputModality => {
+            n.owner = .Modality
+            n.modality.len = 0
+            n.modality_tokens = 0
+        }
+        .Svg => { n.owner = .Svg }
+        .Block => {
+            n.declined_model.len = 0
+            n.declined_category.len = 0
+        }
+        .Item | .ItemInBody => {
+            n.item.len = 0
+            n.environment.len = 0
+        }
+        .Error => { n.failed = true }
+        _ => {}
+    }
+}
+
+/// A list of such places opens.
+fn Notes.list(mut n: Notes, place: Place) {
+    match place {
+        .Round => {
+            n.fresh_rounds.clear()
+            n.has_rounds = true
+        }
+        // Each snapshot lists its kinds of output anew.
+        .OutputModality => { n.fresh.put(IMAGE_OUTPUT, 0) }
+        // `data: [DONE]`, the only list that ever stands where a chunk belongs.
+        .Chat => if n.events { n.complete = true }
+        _ => {}
+    }
+}
+
+/// An object ends as it should.
+fn Notes.close(mut n: Notes, place: Place) {
+    match place {
+        .Usage | .ChoiceUsage | .GeminiUsage => { n.take_usage() }
+        .Round => {
+            n.owner = .Usage
+            n.keep_round()
+        }
+        .InputModality | .OutputModality => {
+            n.owner = .Usage
+            if place is .OutputModality && n.modality.is("IMAGE") {
+                n.fresh.put(IMAGE_OUTPUT, std.num.min(n.fresh.n[IMAGE_OUTPUT] + n.modality_tokens, MOST_TOKENS))
+            }
+            if n.modality.is("AUDIO") && n.modality_tokens > 0 { n.fresh.put(AUDIO, n.modality_tokens) }
+        }
+        .Svg => { n.owner = .Answer }
+        .Block => {
+            if !n.declined_model.is_empty() && n.declined.len() < MOST_DECLINED {
+                if n.declined.cap() == 0 { n.declined.reserve(MOST_DECLINED) }
+                n.declined.push(Declined { model: n.declined_model, free: is_free_refusal(n.declined_category) })
+            }
+        }
+        .Item | .ItemInBody => { if n.is_hosted_tool() { n.unpriced = true } }
+        .Gemini => { n.end_chunk() }
+        _ => {}
+    }
+}
+
+priv fn Notes.keep_round(mut n: Notes) {
+    if n.fresh_rounds.len() < MOST_ROUNDS {
+        if n.fresh_rounds.cap() == 0 { n.fresh_rounds.reserve(MOST_ROUNDS) }
+        n.fresh_rounds.push(n.round)
+        return
+    }
+    // A very long chain of calls. Added to another call of the same model, no token is lost.
+    for i in 0..n.fresh_rounds.len() {
+        if std.bytes.eq(n.fresh_rounds[i].model.raw(), n.round.model.raw()) {
+            n.fresh_rounds[i].counts.add(n.round.counts)
+            return
+        }
+    }
+}
+
+/// The outermost value has ended.
+fn Notes.whole(mut n: Notes) {
+    if !n.events {
+        n.complete = true
+        n.final = n.has_usage
+        return
+    }
+    match n.family {
+        .Messages => {
+            if n.kind.is("message_stop") { n.complete = true }
+            if n.kind.is("message_delta") && n.brought_usage && !n.stop.is_empty() { n.final = true }
+        }
+        .Responses | .Compact => {
+            if n.kind.is("response.completed") || n.kind.is("response.incomplete") || n.kind.is("response.failed") {
+                n.complete = true
+                n.final = n.brought_usage
+            }
+        }
+        .Chat | .Embeddings => {
+            if !n.stop.is_empty() {
+                n.complete = true
+                if n.brought_usage { n.final = true }
+            }
+        }
+        .ImagesGenerate | .ImagesEdit => {
+            if std.bytes.ends_with(n.kind.raw(), ".completed") {
+                n.complete = true
+                if n.brought_usage { n.final = true }
+            }
+        }
+        .Speech | .Transcribe => {
+            if std.bytes.ends_with(n.kind.raw(), ".done") && n.brought_usage {
+                n.complete = true
+                n.final = true
+            }
+        }
+        .Rerank => {}
+        // `end_chunk` has seen to it.
+        .Gemini | .GeminiOther | .CountTokens | .Models => {}
+    }
+}
+
+/// A new JSON text begins: what the last event said about itself is over.
+priv fn Notes.start(mut n: Notes) {
+    n.kind.len = 0
+    n.brought_usage = false
+    n.owner = .Answer
+    if !n.failed {
+        // Other events have fields called `code` and `message` too.
+        n.error.clear()
+        n.error_name.len = 0
+        n.error_rank = 0
+        n.speaker = .Skip
+        n.said_text = false
+        n.said_raw = false
+    }
+}
+
+priv fn Notes.take_usage(mut n: Notes) {
+    n.owner = .Answer
+    if n.broken || n.fresh.seen == 0 && n.fresh_cost is .None && !n.has_rounds { return }
+    if n.rough && n.has_usage && !n.only_rough { return }
+    n.only_rough = n.rough
+    if n.events && n.family is .ImagesGenerate | .ImagesEdit {
+        // Every finished image reports only itself.
+        n.counts.add(n.fresh)
+        if n.fresh_cost is .Some(more) { n.cost = .Some((n.cost ?? 0).saturating_add(more)) }
+    } else {
+        n.counts.replace(n.fresh)
+        if n.fresh_cost is .Some(_) { n.cost = n.fresh_cost }
+    }
+    if n.has_rounds { std.mem.swap(mut n.rounds, mut n.fresh_rounds) }
+    n.has_usage = true
+    n.brought_usage = true
+}
+
+/// A piece of a Gemini stream has ended.
+priv fn Notes.end_chunk(mut n: Notes) {
+    if n.blocked || !n.stop.is_empty() {
+        n.complete = true
+        if n.brought_usage { n.final = true }
+    } else {
+        n.chunks += 1
+        n.delivered = n.counts
+    }
+}
+
+/// Tools that OpenAI runs itself and bills by the call or by the minute.
+priv fn Notes.is_hosted_tool(n: Notes) -> bool {
+    n.item.is("file_search_call") || n.item.is("code_interpreter_call") || n.item.is("image_generation_call")
+        || n.item.is("shell_call") && n.environment.is("container_reference")
+}
+
+/// Anthropic does not bill a refusal before any output in these categories.
+priv fn is_free_refusal(category: Word) -> bool {
+    category.is_empty() || category.is("cyber") || category.is("cryptanalysis") || category.is("general_harms")
+}
+
+/// A number ends. `raw` is everything up to the next comma or bracket.
+fn Notes.number(mut n: Notes, place: Place, raw: [u8]) {
+    match place {
+        .Number(what) => {
+            let count = plain_number(raw) ?? {
+                // A fraction is no count at all, but a minus means that the arithmetic went wrong.
+                if std.bytes.starts_with(raw, "-") { n.broken = true }
+                return
+            }
+            if count > MOST_TOKENS {
+                n.broken = true
+                return
+            }
+            // Input and output both have it, and a zero of one must not hide the other.
+            if what == AUDIO && count == 0 { return }
+            match n.owner {
+                .Answer => { n.counts.put(what, count) }
+                .Usage => { n.fresh.put(what, count) }
+                .Round => { n.round.counts.put(what, count) }
+                .Modality => { n.modality_tokens = count }
+                .Svg => { n.svg.put(what, count) }
+            }
+        }
+        .Seconds => {
+            // The arithmetic is that of money: thousandths of one.
+            let ms = picodollars(raw, 3) ?? return
+            let count = std.num.min(ms.to_u64(), MOST_TOKENS)
+            if n.owner is .Usage {
+                n.fresh.put(SOUND_MS, count)
+            } else if !n.has_usage {
+                n.counts.put(SOUND_MS, count)
+                n.has_usage = true
+            }
+        }
+        .Cost => { n.fresh_cost = picodollars(raw, 12) }
+        .Ticks => { n.fresh_cost = picodollars(raw, 2) }
+        .Word(_) => { n.word(.ErrorNumber, raw) }
+        _ => {}
+    }
+}
+
+/// A short text ends.
+fn Notes.word(mut n: Notes, slot: Slot, raw: [u8]) {
+    // Azure and some others send `"model":""` with events that carry no text.
+    if raw.len() == 0 { return }
+    match slot {
+        .Kind => {
+            n.kind.set(raw)
+            if n.kind.is("error") || n.kind.is("response.failed") { n.failed = true }
+        }
+        .Model => { n.model.set(raw) }
+        .Stop => { n.stop.set(raw) }
+        .Detail => { n.detail.set(raw) }
+        .Tier => { n.tier.set(raw) }
+        .Speed => { n.speed.set(raw) }
+        .Zone => { n.zone.set(raw) }
+        .ErrorCode => { n.name_error(4, raw) }
+        .ErrorStatus => { n.name_error(3, raw) }
+        .ErrorType => { n.name_error(2, raw) }
+        .ErrorNumber => { n.name_error(1, raw) }
+        .RoundModel => { n.round.model.set(raw) }
+        .SvgModel => { n.svg_model.set(raw) }
+        .DeclinedModel => { n.declined_model.set(raw) }
+        .DeclinedCategory => { n.declined_category.set(raw) }
+        .Modality => { n.modality.set(raw) }
+        .ItemType => { n.item.set(raw) }
+        .Environment => { n.environment.set(raw) }
+        .PromptBlock => { n.blocked = true }
+    }
+}
+
+/// Keeps the most telling name: `context_length_exceeded` over `invalid_request_error` over `400`.
+priv fn Notes.name_error(mut n: Notes, rank: u64, raw: [u8]) {
+    if rank <= n.error_rank || std.bytes.eq(raw, "error") { return }
+    n.error_rank = rank
+    n.error_name.set(raw)
+}
+
+/// The model wrote `bytes` more.
+fn Notes.wrote(mut n: Notes, place: Place, bytes: u64) {
+    if bytes == 0 { return }
+    n.has_output = true
+    match place {
+        .Reasoning => { n.reasoning += bytes }
+        .ReasoningContent => { n.reasoning_content += bytes }
+        _ => { n.text += bytes }
+    }
+}
+
+fn Notes.output_bytes(n: Notes) -> u64 { n.text + std.num.max(n.reasoning, n.reasoning_content) }
+
+/// Something without a length: a tool's name, an image, a search.
+fn Notes.sign(mut n: Notes, place: Place) { if place is .Query { n.unpriced = true } else { n.has_output = true } }
+
+/// A piece of an error's text. The first text wins; what a reseller got from its provider follows it.
+fn Notes.complaint(mut n: Notes, place: Place, piece: [u8], ended: bool) {
+    let raw = place is .ErrorRaw
+    let done = if raw { n.said_raw } else { n.said_text }
+    if done || piece.len() == 0 && n.speaker != place { return }
+    if n.speaker != place && !n.error.is_empty() { n.add_words(": ") }
+    n.speaker = place
+    n.add_words(piece)
+    if ended && raw { n.said_raw = true }
+    if ended && !raw { n.said_text = true }
+}
+
+priv fn Notes.add_words(mut n: Notes, piece: [u8]) {
+    if n.error.cap() == 0 { n.error.reserve(MOST_WORDS) }
+    let room = MOST_WORDS.saturating_sub(n.error.len())
+    n.error.push_bytes(piece[0..std.num.min(room, piece.len())])
+}
+
+/// `.None` for anything but plain digits.
+priv fn plain_number(raw: [u8]) -> Option<u64> {
+    if raw.len() == 0 { return .None }
+    let n: u64 = 0
+    for c in raw {
+        if !std.text.is_ascii_digit(c) { return .None }
+        // Stops growing where it is far beyond any count, and long before it would not fit.
+        if n <= MOST_TOKENS { n = n * 10 + (c - '0').to_u64() }
+    }
+    .Some(n)
+}
+
+/// Money written as a JSON number, exponent included, in picodollars, halves up. `unit`: how many zeros
+/// follow the 1 in the picodollars of one, 12 for dollars. Never goes through a float. `.None` for less
+/// than nothing and for more than a request can cost.
+fn picodollars(raw: [u8], unit: i64) -> Option<i64> {
+    let digits: u64 = 0
+    // How many places the digits collected so far stand after the decimal point.
+    let scale: i64 = 0
+    let i: u64 = 0
+    let after_point = false
+    while i < raw.len() {
+        let c = raw[i]
+        if std.text.is_ascii_digit(c) {
+            // 18 digits always fit. Further ones only move the point.
+            if digits < 100_000_000_000_000_000 {
+                digits = digits * 10 + (c - '0').to_u64()
+                if after_point { scale += 1 }
+            } else if !after_point {
+                scale -= 1
+            }
+        } else if c == '.' && !after_point {
+            after_point = true
+        } else {
+            break
+        }
+        i += 1
+    }
+    if i < raw.len() {
+        if raw[i] | 0x20 != 'e' { return .None }
+        let down = i + 1 < raw.len() && raw[i + 1] == '-'
+        let from = if i + 1 < raw.len() && (down || raw[i + 1] == '+') { i + 2 } else { i + 1 }
+        let power = plain_number(raw[from..])?.to_i64()
+        scale = if down { scale + power } else { scale - power }
+    }
+    if digits == 0 { return .Some(0) }
+    let shift = unit - scale
+    let value = digits
+    if shift < -19 { return .Some(0) }
+    if shift > 18 { return .None }
+    if shift < 0 {
+        let half = false
+        for _ in 0..(0 - shift) {
+            half = value % 10 >= 5
+            value /= 10
+        }
+        if half { value += 1 }
+    }
+    for _ in 0..std.num.max(shift, 0) {
+        if value > MOST_PICODOLLARS / 10 { return .None }
+        value *= 10
+    }
+    if value > MOST_PICODOLLARS { .None } else { .Some(value.to_i64()) }
+}
+
+/// A million dollars.
+priv const MOST_PICODOLLARS: u64 = 1_000_000_000_000_000_000

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Damages what a server sends to vendor/ossl/c/ix_tls.c, with the sanitizers watching: tests/tls/fuzz SEED ROUNDS
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+folder=$([ "$(uname)" = Darwin ] && echo macos || echo linux)
+openssl=$(cut -d' ' -f1 "vendor/ossl/lib/$folder/made-of")
+mkdir -p out
+clang -std=c11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all \
+  "-I$openssl/include" tests/tls/fuzz.c "-L$openssl/lib" -lssl -lcrypto -o out/tls-fuzz
+exec out/tls-fuzz "$@"

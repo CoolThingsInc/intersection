@@ -1,0 +1,2224 @@
+{
+  "about": "What providers say about usage, what we read in it and what it costs. Costs are picodollars, worked out by hand in `says`, in micro-USD: tokens times USD per million. Bodies follow the documented shapes; they are not recordings. Prices are a frozen copy: new prices of a vendor do not concern these entries.",
+  "providers": [
+    {"id": "anthropic", "prices": "anthropic", "billing": "billed"},
+    {"id": "openai", "prices": "openai", "billing": "billed"},
+    {"id": "azure", "prices": "azure", "billing": "billed"},
+    {"id": "gemini", "prices": "google", "billing": "billed"},
+    {"id": "openrouter", "prices": "openrouter", "billing": "billed"},
+    {"id": "gateway", "prices": "maker", "billing": "subscription"},
+    {"id": "xai", "prices": "xai", "billing": "billed"},
+    {"id": "groq", "prices": "groq", "billing": "billed"},
+    {"id": "moonshotai", "prices": "moonshotai", "billing": "billed"},
+    {"id": "perplexity", "prices": "perplexity", "billing": "billed"},
+    {"id": "alibaba", "prices": "alibaba", "billing": "billed"},
+    {"id": "nvidia-nim", "prices": "nvidia", "billing": "free"},
+    {"id": "local", "prices": "", "billing": "billed"}
+  ],
+  "prices": {
+    "source": "https://models.dev/experimental/v2.0/providers",
+    "fetched": "2026-12-24",
+    "models": {
+      "anthropic/claude-opus-5-6": {"reasons": true},
+      "anthropic/claude-sonnet-5-6": {"reasons": true, "effort": "low medium high xhigh max"},
+      "google/gemini-3.8-flash": {"reasons": true, "effort": "low medium high"},
+      "google/gemini-3-flash-preview": {"reasons": true, "effort": "low high"}
+    },
+    "offers": {
+      "anthropic": {"maker": "anthropic", "models": [{"model": "claude-sonnet-5-6", "speaks": "messages"}, {"model": "claude-opus-5-6", "speaks": "messages chat"}]},
+      "openai": {"maker": "openai"},
+      "google": {"maker": "google", "models": [{"model": "gemini-3.8-flash", "speaks": "gemini"}, {"model": "gemini-3-flash-preview", "speaks": "gemini"}]}
+    },
+    "lists": {
+      "anthropic": [
+        {"model": "claude-fable-5-2", "in": 8000000, "read": 200000, "short": 10000000, "long": 16000000, "out": 40000000, "search": 10000000000},
+        {
+          "model": "claude-fable-5-2",
+          "zone": "us",
+          "in": 8800000,
+          "read": 220000,
+          "short": 11000000,
+          "long": 17600000,
+          "out": 44000000,
+          "search": 10000000000
+        },
+        {
+          "model": "claude-fable-5-2",
+          "tier": "fast",
+          "in": 16000000,
+          "read": 400000,
+          "short": 20000000,
+          "long": 32000000,
+          "out": 80000000,
+          "search": 10000000000
+        },
+        {
+          "model": "claude-fable-5-2",
+          "zone": "us",
+          "tier": "fast",
+          "in": 17600000,
+          "read": 440000,
+          "short": 22000000,
+          "long": 35200000,
+          "out": 88000000,
+          "search": 10000000000
+        },
+        {"model": "claude-haiku-5-5", "in": 100000, "read": 10000, "short": 125000, "long": 200000, "out": 500000, "search": 10000000000},
+        {
+          "model": "claude-haiku-5-5",
+          "over": 100000,
+          "in": 500000,
+          "read": 50000,
+          "short": 625000,
+          "long": 1000000,
+          "out": 2500000,
+          "search": 10000000000
+        },
+        {
+          "model": "claude-haiku-5-5",
+          "zone": "us",
+          "in": 110000,
+          "read": 11000,
+          "short": 137500,
+          "long": 220000,
+          "out": 550000,
+          "search": 10000000000
+        },
+        {
+          "model": "claude-haiku-5-5",
+          "zone": "us",
+          "over": 100000,
+          "in": 550000,
+          "read": 55000,
+          "short": 687500,
+          "long": 1100000,
+          "out": 2750000,
+          "search": 10000000000
+        },
+        {"model": "claude-opus-5-6", "in": 4000000, "read": 200000, "short": 5000000, "long": 8000000, "out": 20000000, "search": 10000000000},
+        {
+          "model": "claude-opus-5-6",
+          "zone": "us",
+          "in": 4400000,
+          "read": 220000,
+          "short": 5500000,
+          "long": 8800000,
+          "out": 22000000,
+          "search": 10000000000
+        },
+        {"model": "claude-sonnet-5-6", "in": 2000000, "read": 100000, "short": 2500000, "long": 4000000, "out": 10000000, "search": 10000000000},
+        {
+          "model": "claude-sonnet-5-6",
+          "zone": "us",
+          "in": 2200000,
+          "read": 110000,
+          "short": 2750000,
+          "long": 4400000,
+          "out": 11000000,
+          "search": 10000000000
+        }
+      ],
+      "openai": [
+        {"model": "gpt-5.4", "in": 2500000, "read": 250000, "out": 15000000, "search": 10000000000},
+        {"model": "gpt-5.4", "over": 272000, "in": 5000000, "read": 500000, "out": 22500000, "search": 10000000000},
+        {"model": "gpt-5.4", "zone": "*", "in": 2750000, "read": 275000, "out": 16500000, "search": 10000000000},
+        {"model": "gpt-5.4", "zone": "*", "over": 272000, "in": 5500000, "read": 550000, "out": 24750000, "search": 10000000000},
+        {"model": "gpt-5.4", "tier": "priority", "in": 5000000, "read": 500000, "out": 30000000, "search": 10000000000},
+        {"model": "gpt-5.4", "tier": "priority", "over": 272000, "in": 10000000, "read": 1000000, "out": 45000000, "search": 10000000000},
+        {"model": "gpt-5.4", "zone": "*", "tier": "priority", "in": 5500000, "read": 550000, "out": 33000000, "search": 10000000000},
+        {"model": "gpt-5.4", "zone": "*", "tier": "priority", "over": 272000, "in": 11000000, "read": 1100000, "out": 49500000, "search": 10000000000},
+        {"model": "gpt-5.4", "tier": "flex", "in": 1250000, "read": 125000, "out": 7500000, "search": 10000000000},
+        {"model": "gpt-5.4", "tier": "flex", "over": 272000, "in": 2500000, "read": 250000, "out": 11250000, "search": 10000000000},
+        {"model": "gpt-5.4", "zone": "*", "tier": "flex", "in": 1375000, "read": 137500, "out": 8250000, "search": 10000000000},
+        {"model": "gpt-5.4", "zone": "*", "tier": "flex", "over": 272000, "in": 2750000, "read": 275000, "out": 12375000, "search": 10000000000},
+        {"model": "gpt-5.4-mini", "in": 750000, "read": 75000, "out": 4500000, "search": 10000000000},
+        {"model": "gpt-5.4-mini", "zone": "*", "in": 825000, "read": 82500, "out": 4950000, "search": 10000000000},
+        {"model": "gpt-5.4-mini", "tier": "priority", "in": 1500000, "read": 150000, "out": 9000000, "search": 10000000000},
+        {"model": "gpt-5.4-mini", "zone": "*", "tier": "priority", "in": 1650000, "read": 165000, "out": 9900000, "search": 10000000000},
+        {"model": "gpt-5.4-mini", "tier": "flex", "in": 375000, "read": 37500, "out": 2250000, "search": 10000000000},
+        {"model": "gpt-5.4-mini", "zone": "*", "tier": "flex", "in": 412500, "read": 41250, "out": 2475000, "search": 10000000000},
+        {"model": "gpt-5.4-pro", "in": 30000000, "out": 180000000, "search": 10000000000},
+        {"model": "gpt-5.4-pro", "over": 272000, "in": 60000000, "out": 270000000, "search": 10000000000},
+        {"model": "gpt-5.4-pro", "zone": "*", "in": 33000000, "out": 198000000, "search": 10000000000},
+        {"model": "gpt-5.4-pro", "zone": "*", "over": 272000, "in": 66000000, "out": 297000000, "search": 10000000000},
+        {"model": "gpt-5.4-pro", "tier": "flex", "in": 15000000, "out": 90000000, "search": 10000000000},
+        {"model": "gpt-5.4-pro", "tier": "flex", "over": 272000, "in": 30000000, "out": 135000000, "search": 10000000000},
+        {"model": "gpt-5.4-pro", "zone": "*", "tier": "flex", "in": 16500000, "out": 99000000, "search": 10000000000},
+        {"model": "gpt-5.4-pro", "zone": "*", "tier": "flex", "over": 272000, "in": 33000000, "out": 148500000, "search": 10000000000},
+        {"model": "gpt-6.1-terra", "in": 1000000, "read": 50000, "short": 1250000, "long": 2500000, "out": 5000000, "search": 10000000000},
+        {
+          "model": "gpt-6.1-terra",
+          "over": 272000,
+          "in": 2000000,
+          "read": 100000,
+          "short": 2500000,
+          "long": 5000000,
+          "out": 7500000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "zone": "*",
+          "in": 1100000,
+          "read": 55000,
+          "short": 1375000,
+          "long": 2750000,
+          "out": 5500000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "zone": "*",
+          "over": 272000,
+          "in": 2200000,
+          "read": 110000,
+          "short": 2750000,
+          "long": 5500000,
+          "out": 8250000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "tier": "priority",
+          "in": 2000000,
+          "read": 100000,
+          "short": 2500000,
+          "long": 5000000,
+          "out": 10000000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "tier": "priority",
+          "over": 272000,
+          "in": 4000000,
+          "read": 200000,
+          "short": 5000000,
+          "long": 10000000,
+          "out": 15000000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "zone": "*",
+          "tier": "priority",
+          "in": 2200000,
+          "read": 110000,
+          "short": 2750000,
+          "long": 5500000,
+          "out": 11000000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "zone": "*",
+          "tier": "priority",
+          "over": 272000,
+          "in": 4400000,
+          "read": 220000,
+          "short": 5500000,
+          "long": 11000000,
+          "out": 16500000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "tier": "flex",
+          "in": 500000,
+          "read": 25000,
+          "short": 625000,
+          "long": 1250000,
+          "out": 2500000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "tier": "flex",
+          "over": 272000,
+          "in": 1000000,
+          "read": 50000,
+          "short": 1250000,
+          "long": 2500000,
+          "out": 3750000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "zone": "*",
+          "tier": "flex",
+          "in": 550000,
+          "read": 27500,
+          "short": 687500,
+          "long": 1375000,
+          "out": 2750000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.1-terra",
+          "zone": "*",
+          "tier": "flex",
+          "over": 272000,
+          "in": 1100000,
+          "read": 55000,
+          "short": 1375000,
+          "long": 2750000,
+          "out": 4125000,
+          "search": 10000000000
+        },
+        {"model": "gpt-6.2-sol", "in": 2000000, "read": 100000, "short": 2500000, "long": 5000000, "out": 10000000, "search": 10000000000},
+        {
+          "model": "gpt-6.2-sol",
+          "over": 272000,
+          "in": 4000000,
+          "read": 200000,
+          "short": 5000000,
+          "long": 10000000,
+          "out": 15000000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "zone": "*",
+          "in": 2200000,
+          "read": 110000,
+          "short": 2750000,
+          "long": 5500000,
+          "out": 11000000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "zone": "*",
+          "over": 272000,
+          "in": 4400000,
+          "read": 220000,
+          "short": 5500000,
+          "long": 11000000,
+          "out": 16500000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "tier": "priority",
+          "in": 4000000,
+          "read": 200000,
+          "short": 5000000,
+          "long": 10000000,
+          "out": 20000000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "tier": "priority",
+          "over": 272000,
+          "in": 8000000,
+          "read": 400000,
+          "short": 10000000,
+          "long": 20000000,
+          "out": 30000000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "zone": "*",
+          "tier": "priority",
+          "in": 4400000,
+          "read": 220000,
+          "short": 5500000,
+          "long": 11000000,
+          "out": 22000000,
+          "search": 10000000000
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "zone": "*",
+          "tier": "priority",
+          "over": 272000,
+          "in": 8800000,
+          "read": 440000,
+          "short": 11000000,
+          "long": 22000000,
+          "out": 33000000,
+          "search": 10000000000
+        },
+        {"model": "gpt-image-2.5-sunburst", "in": 5000000, "read": 1250000, "image_in": 8000000, "image_out": 30000000},
+        {"model": "text-embedding-3-small", "in": 20000, "out": 0}
+      ],
+      "google": [
+        {"model": "gemini-3-flash-preview", "in": 500000, "read": 50000, "out": 3000000, "search": 14000000000},
+        {"model": "gemini-3-flash-preview", "tier": "priority", "in": 900000, "read": 90000, "out": 5400000, "search": 14000000000},
+        {"model": "gemini-3-flash-preview", "tier": "flex", "in": 250000, "read": 50000, "out": 1500000, "search": 14000000000},
+        {"model": "gemini-3.1-flash-image", "in": 500000, "out": 3000000, "image_out": 60000000, "search": 14000000000},
+        {"model": "gemini-3.8-flash", "in": 750000, "read": 75000, "out": 3750000, "search": 14000000000},
+        {"model": "gemini-3.8-flash", "from": "2027-01-01", "in": 1500000, "read": 150000, "out": 7500000, "search": 14000000000},
+        {"model": "gemini-3.8-flash", "tier": "priority", "in": 1350000, "read": 135000, "out": 6750000, "search": 14000000000},
+        {"model": "gemini-3.8-flash", "tier": "priority", "from": "2027-01-01", "in": 2700000, "read": 270000, "out": 13500000, "search": 14000000000},
+        {"model": "gemini-3.8-flash", "tier": "flex", "in": 375000, "read": 37500, "out": 1875000, "search": 14000000000},
+        {"model": "gemini-3.8-flash", "tier": "flex", "from": "2027-01-01", "in": 750000, "read": 75000, "out": 3750000, "search": 14000000000},
+        {"model": "gemini-4-neon", "in": 3000000, "read": 150000, "out": 15000000, "search": 14000000000},
+        {
+          "model": "gemini-4-neon",
+          "from": "2027-01-12",
+          "in": 3000000,
+          "read": 150000,
+          "short": 3750000,
+          "out": 15000000,
+          "search": 14000000000,
+          "approx": true
+        },
+        {"model": "gemini-4-neon", "tier": "priority", "in": 5400000, "read": 270000, "out": 27000000, "search": 14000000000},
+        {
+          "model": "gemini-4-neon",
+          "tier": "priority",
+          "from": "2027-01-12",
+          "in": 5400000,
+          "read": 270000,
+          "short": 6750000,
+          "out": 27000000,
+          "search": 14000000000,
+          "approx": true
+        },
+        {"model": "gemini-4-neon", "tier": "flex", "in": 1500000, "read": 75000, "out": 7500000, "search": 14000000000},
+        {
+          "model": "gemini-4-neon",
+          "tier": "flex",
+          "from": "2027-01-12",
+          "in": 1500000,
+          "read": 75000,
+          "short": 1875000,
+          "out": 7500000,
+          "search": 14000000000,
+          "approx": true
+        },
+        {"model": "gemini-embedding-2", "in": 200000, "out": 0, "image_in": 450000}
+      ],
+      "openrouter": [
+        {
+          "model": "anthropic/claude-opus-5.6",
+          "in": 4000000,
+          "read": 200000,
+          "short": 5000000,
+          "long": 8000000,
+          "out": 20000000,
+          "search": 10000000000
+        }
+      ],
+      "azure": [
+        {"model": "gpt-6-luna", "in": 100000, "read": 10000, "short": 125000, "long": 250000, "out": 500000, "search": 7000000000},
+        {"model": "gpt-6-luna", "over": 272000, "in": 200000, "read": 20000, "short": 250000, "long": 500000, "out": 750000, "search": 7000000000},
+        {"model": "gpt-6-luna", "zone": "us", "in": 110000, "read": 11000, "short": 137500, "long": 275000, "out": 550000, "search": 7000000000},
+        {
+          "model": "gpt-6-luna",
+          "zone": "us",
+          "over": 272000,
+          "in": 220000,
+          "read": 22000,
+          "short": 275000,
+          "long": 550000,
+          "out": 825000,
+          "search": 7000000000
+        },
+        {"model": "gpt-6-luna", "zone": "eu", "in": 120000, "read": 12000, "short": 150000, "long": 300000, "out": 600000, "search": 7000000000},
+        {
+          "model": "gpt-6-luna",
+          "zone": "eu",
+          "over": 272000,
+          "in": 240000,
+          "read": 24000,
+          "short": 300000,
+          "long": 600000,
+          "out": 900000,
+          "search": 7000000000
+        },
+        {"model": "gpt-6-luna", "tier": "flex", "in": 50000, "read": 5000, "short": 62500, "long": 125000, "out": 250000, "search": 7000000000},
+        {
+          "model": "gpt-6-luna",
+          "tier": "flex",
+          "over": 272000,
+          "in": 100000,
+          "read": 10000,
+          "short": 125000,
+          "long": 250000,
+          "out": 375000,
+          "search": 7000000000
+        },
+        {
+          "model": "gpt-6-luna",
+          "zone": "us",
+          "tier": "flex",
+          "in": 55000,
+          "read": 5500,
+          "short": 68750,
+          "long": 137500,
+          "out": 275000,
+          "search": 7000000000
+        },
+        {
+          "model": "gpt-6-luna",
+          "zone": "us",
+          "tier": "flex",
+          "over": 272000,
+          "in": 110000,
+          "read": 11000,
+          "short": 137500,
+          "long": 275000,
+          "out": 412500,
+          "search": 7000000000
+        },
+        {
+          "model": "gpt-6-luna",
+          "zone": "eu",
+          "tier": "flex",
+          "in": 60000,
+          "read": 6000,
+          "short": 75000,
+          "long": 150000,
+          "out": 300000,
+          "search": 7000000000
+        },
+        {
+          "model": "gpt-6-luna",
+          "zone": "eu",
+          "tier": "flex",
+          "over": 272000,
+          "in": 120000,
+          "read": 12000,
+          "short": 150000,
+          "long": 300000,
+          "out": 450000,
+          "search": 7000000000
+        }
+      ],
+      "xai": [
+        {"model": "grok-4.20-0309-reasoning", "in": 1250000, "read": 200000, "out": 2500000, "search": 5000000000},
+        {"model": "grok-4.20-0309-reasoning", "over": 199999, "in": 2500000, "read": 400000, "out": 5000000, "search": 5000000000},
+        {"model": "grok-4.20-0309-reasoning", "tier": "priority", "in": 2500000, "read": 400000, "out": 5000000, "search": 5000000000},
+        {
+          "model": "grok-4.20-0309-reasoning",
+          "tier": "priority",
+          "over": 199999,
+          "in": 5000000,
+          "read": 800000,
+          "out": 10000000,
+          "search": 5000000000
+        }
+      ],
+      "moonshotai": [{"model": "kimi-k3.1-pro", "in": 2000000, "read": 200000, "short": 2000000, "long": 4000000, "out": 10000000, "search": 5000000000}],
+      "groq": [{"model": "openai/gpt-oss-120b", "in": 330000, "read": 170000, "out": 710000, "search": 5000000000}],
+      "perplexity": [{"model": "sonar-pro", "in": 3000000, "out": 15000000, "search": 6000000000, "approx": true}],
+      "alibaba": [{"model": "kimi-k3.1-pro", "in": 1837000, "read": 184000, "short": 1837000, "long": 3675000, "out": 9611000, "search": 10000000000}]
+    }
+  },
+  "overrides": {
+    "lists": {
+      "anthropic": [
+        {
+          "model": "claude-sonnet-4-5",
+          "in": 3000000,
+          "read": 300000,
+          "short": 3750000,
+          "long": 6000000,
+          "out": 15000000,
+          "why": "https://platform.claude.com/docs/en/about-claude/pricing"
+        }
+      ]
+    },
+    "aliases": [
+      {"list": "google", "name": "gemini-3-flash", "to": "gemini-3-flash-preview"},
+      {"list": "azure", "name": "images-of-the-team", "to": "gpt-6-luna"}
+    ]
+  },
+  "answers": [
+    {
+      "name": "A1 writes for 5 minutes and for an hour, a read, thoughts inside the output",
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "says": "2048*4 + 1800*0.20 + 148*5 + 100*8 + 503*20",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-opus-5-6",
+      "body": "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":2048,\"cache_read_input_tokens\":1800,\"cache_creation_input_tokens\":248,\"cache_creation\":{\"ephemeral_5m_input_tokens\":148,\"ephemeral_1h_input_tokens\":100},\"output_tokens\":503,\"output_tokens_details\":{\"thinking_tokens\":120},\"service_tier\":\"standard\",\"inference_geo\":\"global\"}}",
+      "begins": "\"text\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [
+          {
+            "model": "claude-opus-5-6",
+            "tokens": {"input": 2048, "cache_read": 1800, "cache_write_short": 148, "cache_write_long": 100, "output": 503, "reasoning": 120}
+          }
+        ],
+        "model": "claude-opus-5-6",
+        "stop_reason": "end_turn",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 2048, "cache_read": 1800, "cache_write_short": 148, "cache_write_long": 100, "output": 503, "reasoning": 120},
+        "cost": 20152000000,
+        "charge_cost": 20152000000,
+        "charge_tokens": 4599,
+        "price_match": "exact",
+        "saved": 6292000000
+      }
+    },
+    {
+      "name": "A2 a stream with CRLF; output in the last event is a sum, not an addition",
+      "source": "https://platform.claude.com/docs/en/build-with-claude/streaming",
+      "says": "25*2 + 4096*0.10 + 15*10",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-sonnet-5-6",
+      "body": "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":25,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":4096,\"output_tokens\":1,\"service_tier\":\"standard\"}}}\r\n\r\nevent: content_block_start\r\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\r\n\r\nevent: ping\r\ndata: {\"type\":\"ping\"}\r\n\r\nevent: content_block_delta\r\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\r\n\r\nevent: content_block_stop\r\ndata: {\"type\":\"content_block_stop\",\"index\":0}\r\n\r\nevent: message_delta\r\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":15}}\r\n\r\nevent: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n",
+      "begins": "\"text\":\"H",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-sonnet-5-6", "tokens": {"input": 25, "cache_read": 4096, "output": 15}}],
+        "model": "claude-sonnet-5-6",
+        "stop_reason": "end_turn",
+        "complete": true,
+        "output_bytes": 5
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 25, "cache_read": 4096, "output": 15},
+        "cost": 609600000,
+        "charge_cost": 609600000,
+        "charge_tokens": 4136,
+        "price_match": "exact",
+        "saved": 7782400000
+      }
+    },
+    {
+      "name": "A3 a server tool makes the input grow; cut inside a letter, a number and a blank line",
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "says": "10682*4 + 510*20 + 1 search * 10000",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-opus-5-6",
+      "cuts": [7, 531, 769, 818],
+      "body": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":2679,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":3}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Погода: ясно\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":10682,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":510,\"server_tool_use\":{\"web_search_requests\":1}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+      "begins": "\"text\":\"П",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-opus-5-6", "tokens": {"input": 10682, "output": 510, "searches": 1}}],
+        "model": "claude-opus-5-6",
+        "stop_reason": "end_turn",
+        "complete": true,
+        "output_bytes": 22
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 10682, "output": 510, "searches": 1},
+        "cost": 62928000000,
+        "charge_cost": 62928000000,
+        "charge_tokens": 11192,
+        "price_match": "exact"
+      }
+    },
+    {
+      "name": "A4 the client leaves after two pieces of text",
+      "says": "1000*4 + 50000*0.20 + 1*20; 43 bytes of text are 11 tokens, so the limit gets 10*20 more",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-opus-5-6",
+      "cut_short": true,
+      "body": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":50000,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The quick brown fox jumps over\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" the lazy dog\"}}\n\n",
+      "begins": "\"text\":\"T",
+      "reading": {
+        "state": "partial",
+        "parts": [{"model": "claude-opus-5-6", "tokens": {"input": 1000, "cache_read": 50000, "output": 1}}],
+        "model": "claude-opus-5-6",
+        "complete": false,
+        "output_bytes": 43
+      },
+      "bill": {
+        "usage": "partial",
+        "tokens": {"input": 1000, "cache_read": 50000, "output": 1},
+        "cost": 14020000000,
+        "charge_cost": 14220000000,
+        "charge_tokens": 51011,
+        "price_match": "exact",
+        "estimated": true,
+        "saved": 190000000000
+      }
+    },
+    {
+      "name": "A5 an error inside a 200 stream",
+      "source": "https://platform.claude.com/docs/en/build-with-claude/streaming",
+      "says": "500*4 + 1*20, and nothing estimated: the provider failed",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-opus-5-6",
+      "body": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":500,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+      "begins": "\"text\":\"H",
+      "reading": {
+        "state": "partial",
+        "parts": [{"model": "claude-opus-5-6", "tokens": {"input": 500, "output": 1}}],
+        "model": "claude-opus-5-6",
+        "complete": false,
+        "output_bytes": 2,
+        "failed": true,
+        "error": "overloaded_error: Overloaded"
+      },
+      "bill": {
+        "usage": "partial",
+        "tokens": {"input": 500, "output": 1},
+        "cost": 2020000000,
+        "charge_cost": 2020000000,
+        "charge_tokens": 501,
+        "price_match": "exact"
+      }
+    },
+    {
+      "name": "A6 cached tokens count towards the threshold of 100,000",
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "says": "1*0.50 + 100000*0.05 + 200*2.50",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-haiku-5-5",
+      "body": "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":100000,\"cache_creation_input_tokens\":0,\"output_tokens\":200}}",
+      "begins": "\"text\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-haiku-5-5", "tokens": {"input": 1, "cache_read": 100000, "output": 200}}],
+        "model": "claude-haiku-5-5",
+        "stop_reason": "end_turn",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 1, "cache_read": 100000, "output": 200},
+        "cost": 5500500000,
+        "charge_cost": 5500500000,
+        "charge_tokens": 100201,
+        "price_match": "exact",
+        "saved": 45000000000
+      }
+    },
+    {
+      "name": "A7 an advisor: two models in one answer, and the sums at the top leave one out",
+      "source": "https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool",
+      "says": "Sonnet 1760*2 + 412*0.10 + 531*10, Opus 823*4 + 1612*20",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-sonnet-5-6",
+      "body": "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-6\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1760,\"cache_read_input_tokens\":412,\"cache_creation_input_tokens\":0,\"output_tokens\":531,\"iterations\":[{\"type\":\"message\",\"input_tokens\":412,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":89},{\"type\":\"advisor_message\",\"model\":\"claude-opus-5-6\",\"input_tokens\":823,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":1612},{\"type\":\"message\",\"input_tokens\":1348,\"cache_read_input_tokens\":412,\"cache_creation_input_tokens\":0,\"output_tokens\":442}]}}",
+      "begins": "\"text\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [
+          {"model": "claude-sonnet-5-6", "tokens": {"input": 412, "output": 89}},
+          {"model": "claude-opus-5-6", "tokens": {"input": 823, "output": 1612}},
+          {"model": "claude-sonnet-5-6", "tokens": {"input": 1348, "cache_read": 412, "output": 442}}
+        ],
+        "model": "claude-sonnet-5-6",
+        "stop_reason": "end_turn",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 2583, "cache_read": 412, "output": 2143},
+        "cost": 44403200000,
+        "charge_cost": 44403200000,
+        "charge_tokens": 5138,
+        "price_match": "exact",
+        "segments": [
+          {"model": "claude-sonnet-5-6", "input": 1760, "cache_read": 412, "output": 531, "cost_pusd": 8871200000},
+          {"model": "claude-opus-5-6", "input": 823, "output": 1612, "cost_pusd": 35532000000}
+        ],
+        "saved": 782800000
+      }
+    },
+    {
+      "name": "A8 fast mode, served in the US",
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "says": "(101*16 + 7*80) * 1.1",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-fable-5-2",
+      "body": "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-fable-5-2\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":101,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":7,\"speed\":\"fast\",\"inference_geo\":\"us\"}}",
+      "begins": "\"text\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-fable-5-2", "tokens": {"input": 101, "output": 7}}],
+        "model": "claude-fable-5-2",
+        "stop_reason": "end_turn",
+        "complete": true,
+        "output_bytes": 2,
+        "tier": "fast",
+        "zone": "us"
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 101, "output": 7},
+        "cost": 2393600000,
+        "charge_cost": 2393600000,
+        "charge_tokens": 108,
+        "price_match": "exact",
+        "tier": "fast",
+        "zone": "us"
+      }
+    },
+    {
+      "name": "A9 GPT through CLIProxyAPI over Messages: zeros first, the numbers at the end",
+      "says": "200*2 + 3000*0.10 + 500*2.50 + 50*10; how long the cache lives is lost",
+      "provider": "gateway",
+      "family": "messages",
+      "asked": "gpt-6.2-sol",
+      "body": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"gpt-6.2-sol\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":200,\"output_tokens\":50,\"cache_read_input_tokens\":3000,\"cache_creation_input_tokens\":500,\"output_tokens_details\":{\"thinking_tokens\":32}}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+      "begins": "\"text\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-6.2-sol", "tokens": {"input": 200, "cache_read": 3000, "cache_write_short": 500, "output": 50, "reasoning": 32}}],
+        "model": "gpt-6.2-sol",
+        "stop_reason": "end_turn",
+        "complete": true,
+        "output_bytes": 2,
+        "cache_writes": "no_lifetime"
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 200, "cache_read": 3000, "cache_write_short": 500, "output": 50, "reasoning": 32},
+        "cost": 2450000000,
+        "charge_cost": 2450000000,
+        "charge_tokens": 3750,
+        "price_match": "exact",
+        "approx": true,
+        "saved": 5450000000
+      }
+    },
+    {
+      "name": "R1 a Responses stream: a read, writes for 30 minutes and 12 hours, reasoning, two searches",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "says": "1000*2 + 4000*0.10 + 3000*2.50 + 4000*5 + 900*10 + 2 searches * 10000",
+      "provider": "openai",
+      "family": "responses",
+      "asked": "gpt-6.2-sol",
+      "body": "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1766500000,\"status\":\"in_progress\",\"error\":null,\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":null,\"service_tier\":\"auto\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"Hi\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1766500000,\"status\":\"completed\",\"error\":null,\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":12000,\"input_tokens_details\":{\"cached_tokens\":4000,\"cache_write_tokens\":7000,\"cache_write_tokens_details\":{\"ttl_30m_tokens\":3000,\"ttl_12h_tokens\":4000}},\"output_tokens\":900,\"output_tokens_details\":{\"reasoning_tokens\":640},\"total_tokens\":12900},\"service_tier\":\"default\",\"tool_usage\":{\"web_search\":{\"num_requests\":2}}}}\n\n",
+      "begins": "\"delta\":\"H",
+      "reading": {
+        "state": "final",
+        "parts": [
+          {
+            "model": "gpt-6.2-sol",
+            "tokens": {"input": 1000, "cache_read": 4000, "cache_write_short": 3000, "cache_write_long": 4000, "output": 900, "reasoning": 640, "searches": 2}
+          }
+        ],
+        "model": "gpt-6.2-sol",
+        "stop_reason": "completed",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 1000, "cache_read": 4000, "cache_write_short": 3000, "cache_write_long": 4000, "output": 900, "reasoning": 640, "searches": 2},
+        "cost": 58900000000,
+        "charge_cost": 58900000000,
+        "charge_tokens": 12900,
+        "price_match": "exact",
+        "saved": -5900000000
+      }
+    },
+    {
+      "name": "R2 the priority tier and a prompt over 272,000",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "says": "1*8 + 272000*0.40 + 100*30",
+      "provider": "openai",
+      "family": "responses",
+      "asked": "gpt-6.2-sol",
+      "body": "{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1766500000,\"status\":\"completed\",\"error\":null,\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":{\"input_tokens\":272001,\"input_tokens_details\":{\"cached_tokens\":272000,\"cache_write_tokens\":0},\"output_tokens\":100,\"output_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":272101},\"service_tier\":\"priority\"}",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-6.2-sol", "tokens": {"input": 1, "cache_read": 272000, "output": 100}}],
+        "model": "gpt-6.2-sol",
+        "stop_reason": "completed",
+        "complete": true,
+        "tier": "priority"
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 1, "cache_read": 272000, "output": 100},
+        "cost": 111808000000,
+        "charge_cost": 111808000000,
+        "charge_tokens": 272101,
+        "price_match": "exact",
+        "tier": "priority",
+        "saved": 2067200000000
+      }
+    },
+    {
+      "name": "R3 a Responses stream fails without usage: unknown, not zero",
+      "says": "the provider failed, so the limit is not touched",
+      "provider": "openai",
+      "family": "responses",
+      "asked": "gpt-6.2-sol",
+      "body": "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1766500000,\"status\":\"in_progress\",\"error\":null,\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":null}}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1766500000,\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"The model failed to generate a response.\"},\"model\":\"gpt-6.2-sol\",\"output\":[],\"usage\":null}}\n\n",
+      "reading": {
+        "state": "absent",
+        "model": "gpt-6.2-sol",
+        "stop_reason": "failed",
+        "complete": true,
+        "failed": true,
+        "error": "server_error: The model failed to generate a response."
+      },
+      "bill": {"usage": "absent", "charge_cost": 0, "charge_tokens": 0, "price_match": "exact"}
+    },
+    {
+      "name": "C1 a Chat stream with include_usage: the usage comes after the last choice",
+      "source": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
+      "says": "176*1 + 1024*0.05 + 300*5",
+      "provider": "openai",
+      "family": "chat",
+      "asked": "gpt-6.1-terra",
+      "body": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"gpt-6.1-terra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}],\"usage\":null}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"gpt-6.1-terra\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"gpt-6.1-terra\",\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":300,\"total_tokens\":1500,\"prompt_tokens_details\":{\"cached_tokens\":1024,\"cache_write_tokens\":0,\"audio_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":192,\"audio_tokens\":0,\"accepted_prediction_tokens\":0,\"rejected_prediction_tokens\":0}}}\n\ndata: [DONE]\n\n",
+      "begins": "\"content\":\"H",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-6.1-terra", "tokens": {"input": 176, "cache_read": 1024, "output": 300, "reasoning": 192}}],
+        "model": "gpt-6.1-terra",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 176, "cache_read": 1024, "output": 300, "reasoning": 192},
+        "cost": 1727200000,
+        "charge_cost": 1727200000,
+        "charge_tokens": 1500,
+        "price_match": "exact",
+        "saved": 972800000
+      }
+    },
+    {
+      "name": "C2 a Chat stream without include_usage: a whole answer, no usage",
+      "says": "4000 bytes in are 1000 tokens, 11 bytes out are 3: 1000*1 + 3*5 for the limit",
+      "provider": "openai",
+      "family": "chat",
+      "asked": "gpt-6.1-terra",
+      "input_bytes": 4000,
+      "body": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"gpt-6.1-terra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello there\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"gpt-6.1-terra\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+      "begins": "\"content\":\"H",
+      "reading": {"state": "absent", "model": "gpt-6.1-terra", "stop_reason": "stop", "complete": true, "output_bytes": 11},
+      "bill": {"usage": "absent", "charge_cost": 1015000000, "charge_tokens": 1003, "price_match": "exact", "estimated": true}
+    },
+    {
+      "name": "C3 Claude through CLIProxyAPI over Chat: the same usage comes twice and counts once",
+      "says": "50*4 + 1000*0.20 + 400*5 + 80*20; how long the cache lives is lost",
+      "provider": "gateway",
+      "family": "chat",
+      "asked": "claude-opus-5-6",
+      "body": ": keep-alive\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"claude-opus-5-6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"claude-opus-5-6\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":1450,\"completion_tokens\":80,\"total_tokens\":1530,\"prompt_tokens_details\":{\"cached_tokens\":1000,\"cached_creation_tokens\":400,\"cache_write_tokens\":400},\"completion_tokens_details\":{\"reasoning_tokens\":30}}}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"claude-opus-5-6\",\"choices\":[],\"usage\":{\"prompt_tokens\":1450,\"completion_tokens\":80,\"total_tokens\":1530,\"prompt_tokens_details\":{\"cached_tokens\":1000,\"cached_creation_tokens\":400,\"cache_write_tokens\":400},\"completion_tokens_details\":{\"reasoning_tokens\":30}}}\n\ndata: [DONE]\n\n",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-opus-5-6", "tokens": {"input": 50, "cache_read": 1000, "cache_write_short": 400, "output": 80, "reasoning": 30}}],
+        "model": "claude-opus-5-6",
+        "stop_reason": "tool_calls",
+        "complete": true,
+        "output_bytes": 2,
+        "cache_writes": "no_lifetime"
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 50, "cache_read": 1000, "cache_write_short": 400, "output": 80, "reasoning": 30},
+        "cost": 4000000000,
+        "charge_cost": 4000000000,
+        "charge_tokens": 1530,
+        "price_match": "exact",
+        "approx": true,
+        "saved": 3400000000
+      }
+    },
+    {
+      "name": "C4 OpenRouter: comments, usage next to a choice, and its own price",
+      "source": "https://openrouter.ai/docs/cookbook/administration/usage-accounting",
+      "says": "usage.cost is 0.000484",
+      "provider": "openrouter",
+      "family": "chat",
+      "asked": "anthropic/claude-opus-5.6",
+      "body": ": OPENROUTER PROCESSING\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"anthropic/claude-opus-5.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"anthropic/claude-opus-5.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"anthropic/claude-opus-5.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":21,\"total_tokens\":37,\"prompt_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":7},\"cost\":0.000484,\"is_byok\":false}}\n\ndata: [DONE]\n\n",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "anthropic/claude-opus-5.6", "tokens": {"input": 16, "output": 21, "reasoning": 7}}],
+        "model": "anthropic/claude-opus-5.6",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2,
+        "provider_cost": 484000000
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 16, "output": 21, "reasoning": 7},
+        "cost": 484000000,
+        "charge_cost": 484000000,
+        "charge_tokens": 37,
+        "price_match": "provider"
+      }
+    },
+    {
+      "name": "C5 NVIDIA NIM is free: a known zero",
+      "says": "nothing",
+      "provider": "nvidia-nim",
+      "family": "chat",
+      "asked": "meta/llama-3.1-8b-instruct",
+      "body": "{\"id\":\"chatcmpl-1\",\"object\":\"chat.completion\",\"created\":1766500000,\"model\":\"meta/llama-3.1-8b-instruct\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"total_tokens\":25,\"prompt_tokens_details\":null}}",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "meta/llama-3.1-8b-instruct", "tokens": {"input": 20, "output": 5}}],
+        "model": "meta/llama-3.1-8b-instruct",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {"usage": "final", "tokens": {"input": 20, "output": 5}, "cost": 0, "charge_cost": 0, "charge_tokens": 25, "price_match": "free"}
+    },
+    {
+      "name": "E1 embeddings",
+      "says": "7*0.02",
+      "provider": "openai",
+      "family": "embeddings",
+      "asked": "text-embedding-3-small",
+      "body": "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"embedding\":[0.26726124,0.53452248,0.80178373],\"index\":0}],\"model\":\"text-embedding-3-small\",\"usage\":{\"prompt_tokens\":7,\"total_tokens\":7}}",
+      "reading": {"state": "final", "parts": [{"model": "text-embedding-3-small", "tokens": {"input": 7}}], "model": "text-embedding-3-small", "complete": true},
+      "bill": {"usage": "final", "tokens": {"input": 7}, "cost": 140000, "charge_cost": 140000, "charge_tokens": 7, "price_match": "exact"}
+    },
+    {
+      "name": "G1 a Gemini stream: every event repeats the sums; thoughts and tool prompts stand apart",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "says": "(5000-4096+300)*3 + 4096*0.15 + (40+250)*15",
+      "provider": "gemini",
+      "family": "gemini",
+      "asked": "gemini-4-neon",
+      "body": "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"a\"}]}}],\"usageMetadata\":{\"promptTokenCount\":5000,\"cachedContentTokenCount\":4096,\"candidatesTokenCount\":10,\"thoughtsTokenCount\":200,\"totalTokenCount\":5210},\"modelVersion\":\"gemini-4-neon\",\"responseId\":\"r1\"}\r\n\r\ndata: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"b\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5000,\"cachedContentTokenCount\":4096,\"candidatesTokenCount\":40,\"toolUsePromptTokenCount\":300,\"thoughtsTokenCount\":250,\"totalTokenCount\":5590,\"serviceTier\":\"standard\"},\"modelVersion\":\"gemini-4-neon\",\"responseId\":\"r1\"}\r\n\r\n",
+      "begins": "\"text\":\"a",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gemini-4-neon", "tokens": {"input": 1204, "cache_read": 4096, "output": 290, "reasoning": 250}}],
+        "model": "gemini-4-neon",
+        "stop_reason": "STOP",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 1204, "cache_read": 4096, "output": 290, "reasoning": 250},
+        "cost": 8576400000,
+        "charge_cost": 8576400000,
+        "charge_tokens": 5590,
+        "price_match": "exact",
+        "saved": 11673600000
+      }
+    },
+    {
+      "name": "G2 Gemini blocks the prompt: counted, not billed",
+      "source": "https://aistudio.google.com/docs/billing",
+      "says": "nothing",
+      "provider": "gemini",
+      "family": "gemini",
+      "asked": "gemini-4-neon",
+      "body": "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"},\"usageMetadata\":{\"promptTokenCount\":120,\"totalTokenCount\":120},\"modelVersion\":\"gemini-4-neon\"}",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gemini-4-neon", "tokens": {"input": 120}, "free": true}],
+        "model": "gemini-4-neon",
+        "stop_reason": "blocked",
+        "complete": true
+      },
+      "bill": {"usage": "final", "tokens": {"input": 120}, "cost": 0, "charge_cost": 0, "charge_tokens": 120, "price_match": "exact"}
+    },
+    {
+      "name": "I1 an image edit without a model in the answer: text, picture and output have three prices",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "says": "50*5 + 1000*8 + 1756*30",
+      "provider": "openai",
+      "family": "image_edits",
+      "asked": "gpt-image-2.5-sunburst",
+      "body": "{\"created\":1766500000,\"data\":[{\"b64_json\":\"iVBORw0KGgo=\"}],\"usage\":{\"total_tokens\":2806,\"input_tokens\":1050,\"output_tokens\":1756,\"input_tokens_details\":{\"text_tokens\":50,\"image_tokens\":1000}}}",
+      "begins": "\"b64_json\":\"i",
+      "reading": {"state": "final", "parts": [{"model": "", "tokens": {"input": 50, "image_input": 1000, "image_output": 1756}}], "complete": true},
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 50, "image_input": 1000, "image_output": 1756},
+        "cost": 60930000000,
+        "charge_cost": 60930000000,
+        "charge_tokens": 2806,
+        "price_match": "exact"
+      }
+    },
+    {
+      "name": "I2 an image stream: a preview without usage, then the picture",
+      "says": "10*5 + 40*8 + 50*30",
+      "provider": "openai",
+      "family": "images",
+      "asked": "gpt-image-2.5-sunburst",
+      "body": "event: image_generation.partial_image\ndata: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"AAAA\",\"partial_image_index\":0}\n\nevent: image_generation.completed\ndata: {\"type\":\"image_generation.completed\",\"b64_json\":\"BBBB\",\"usage\":{\"total_tokens\":100,\"input_tokens\":50,\"output_tokens\":50,\"input_tokens_details\":{\"text_tokens\":10,\"image_tokens\":40}}}\n\n",
+      "begins": "\"b64_json\":\"A",
+      "reading": {"state": "final", "parts": [{"model": "", "tokens": {"input": 10, "image_input": 40, "image_output": 50}}], "complete": true},
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 10, "image_input": 40, "image_output": 50},
+        "cost": 1870000000,
+        "charge_cost": 1870000000,
+        "charge_tokens": 100,
+        "price_match": "exact"
+      }
+    },
+    {
+      "name": "X1 refused with 429: nothing to pay for",
+      "says": "nothing",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-opus-5-6",
+      "status": 429,
+      "body": "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Rate limited\"},\"request_id\":\"req_1\"}",
+      "reading": {"state": "nothing", "complete": true, "error": "rate_limit_error: Rate limited"},
+      "bill": {"usage": "nothing", "cost": 0, "charge_cost": 0, "charge_tokens": 0, "price_match": "free"}
+    },
+    {
+      "name": "A10 one model declines before a word, the next answers: the first attempt is free",
+      "source": "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback/pricing",
+      "says": "412*4 + 264*20",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-fable-5-2",
+      "body": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":412,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"fallback\",\"from\":{\"model\":\"claude-fable-5-2\"},\"to\":{\"model\":\"claude-opus-5-6\"},\"trigger\":{\"type\":\"refusal\",\"category\":\"cyber\"}}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Start with bounds checks.\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":412,\"output_tokens\":264,\"iterations\":[{\"type\":\"message\",\"model\":\"claude-fable-5-2\",\"input_tokens\":535,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0},{\"type\":\"fallback_message\",\"model\":\"claude-opus-5-6\",\"input_tokens\":412,\"output_tokens\":264,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}]}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+      "begins": "\"text\":\"S",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-fable-5-2", "tokens": {"input": 535}, "free": true}, {"model": "claude-opus-5-6", "tokens": {"input": 412, "output": 264}}],
+        "model": "claude-opus-5-6",
+        "stop_reason": "end_turn",
+        "complete": true,
+        "output_bytes": 25
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 947, "output": 264},
+        "cost": 6928000000,
+        "charge_cost": 6928000000,
+        "charge_tokens": 1211,
+        "price_match": "exact",
+        "segments": [
+          {"model": "claude-fable-5-2", "input": 535, "cost_pusd": 0},
+          {"model": "claude-opus-5-6", "input": 412, "output": 264, "cost_pusd": 6928000000}
+        ]
+      }
+    },
+    {
+      "name": "A11 the same, declined in a category that is billed",
+      "source": "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/server-side-fallback/pricing",
+      "says": "535*8 + 412*4 + 264*20",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-fable-5-2",
+      "body": "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[{\"type\":\"fallback\",\"from\":{\"model\":\"claude-fable-5-2\"},\"to\":{\"model\":\"claude-opus-5-6\"},\"trigger\":{\"type\":\"refusal\",\"category\":\"bio\"}},{\"type\":\"text\",\"text\":\"Start with bounds checks.\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":412,\"output_tokens\":264,\"iterations\":[{\"type\":\"message\",\"model\":\"claude-fable-5-2\",\"input_tokens\":535,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0},{\"type\":\"fallback_message\",\"model\":\"claude-opus-5-6\",\"input_tokens\":412,\"output_tokens\":264,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}]}}",
+      "begins": "\"text\":\"S",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-fable-5-2", "tokens": {"input": 535}}, {"model": "claude-opus-5-6", "tokens": {"input": 412, "output": 264}}],
+        "model": "claude-opus-5-6",
+        "stop_reason": "end_turn",
+        "complete": true,
+        "output_bytes": 25
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 947, "output": 264},
+        "cost": 11208000000,
+        "charge_cost": 11208000000,
+        "charge_tokens": 1211,
+        "price_match": "exact",
+        "segments": [
+          {"model": "claude-fable-5-2", "input": 535, "cost_pusd": 4280000000},
+          {"model": "claude-opus-5-6", "input": 412, "output": 264, "cost_pusd": 6928000000}
+        ]
+      }
+    },
+    {
+      "name": "A12 a refusal before a word, with nobody to take over",
+      "source": "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing",
+      "says": "nothing",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-fable-5-2",
+      "body": "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-fable-5-2\",\"content\":[],\"stop_reason\":\"refusal\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":535,\"output_tokens\":0},\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"No.\"}}",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-fable-5-2", "tokens": {"input": 535}, "free": true}],
+        "model": "claude-fable-5-2",
+        "stop_reason": "refusal",
+        "complete": true
+      },
+      "bill": {"usage": "final", "tokens": {"input": 535}, "cost": 0, "charge_cost": 0, "charge_tokens": 535, "price_match": "exact"}
+    },
+    {
+      "name": "A13 a refusal in the middle of the answer is billed",
+      "source": "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback/pricing",
+      "says": "535*8 + 9*40",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-fable-5-2",
+      "body": "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-fable-5-2\",\"content\":[{\"type\":\"text\",\"text\":\"First, \"}],\"stop_reason\":\"refusal\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":535,\"output_tokens\":9},\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"No.\"}}",
+      "begins": "\"text\":\"F",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-fable-5-2", "tokens": {"input": 535, "output": 9}}],
+        "model": "claude-fable-5-2",
+        "stop_reason": "refusal",
+        "complete": true,
+        "output_bytes": 7
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 535, "output": 9},
+        "cost": 4640000000,
+        "charge_cost": 4640000000,
+        "charge_tokens": 544,
+        "price_match": "exact"
+      }
+    },
+    {
+      "name": "A14 a tool call: its name is the first sign, its arguments are text",
+      "source": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
+      "says": "100*4 + 2000*8 + 60*20",
+      "provider": "anthropic",
+      "family": "messages",
+      "asked": "claude-opus-5-6",
+      "body": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":2000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":2000},\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"C:\\\\\\\\Юг\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":2000,\"output_tokens\":60}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+      "begins": "\"name\":\"r",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-opus-5-6", "tokens": {"input": 100, "cache_write_long": 2000, "output": 60}}],
+        "model": "claude-opus-5-6",
+        "stop_reason": "tool_use",
+        "complete": true,
+        "output_bytes": 19
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 100, "cache_write_long": 2000, "output": 60},
+        "cost": 17600000000,
+        "charge_cost": 17600000000,
+        "charge_tokens": 2160,
+        "price_match": "exact",
+        "saved": -8000000000
+      }
+    },
+    {
+      "name": "R4 the new name of the priority tier",
+      "source": "https://developers.openai.com/api/docs/guides/fast-mode",
+      "says": "10*4 + 20*20",
+      "provider": "openai",
+      "family": "responses",
+      "asked": "gpt-6.2-sol",
+      "body": "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"error\":null,\"model\":\"gpt-6.2-sol\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20,\"total_tokens\":30},\"service_tier\":\"fast\"}",
+      "begins": "\"text\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-6.2-sol", "tokens": {"input": 10, "output": 20}}],
+        "model": "gpt-6.2-sol",
+        "stop_reason": "completed",
+        "complete": true,
+        "cache_writes": "unsaid",
+        "output_bytes": 2,
+        "tier": "priority"
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 10, "output": 20},
+        "cost": 440000000,
+        "charge_cost": 440000000,
+        "charge_tokens": 30,
+        "price_match": "exact",
+        "tier": "priority"
+      }
+    },
+    {
+      "name": "R5 stopped by the length limit, after a file search with a fee of its own",
+      "source": "https://developers.openai.com/api/reference/resources/responses/streaming-events",
+      "says": "300*2 + 4000*10",
+      "provider": "openai",
+      "family": "responses",
+      "asked": "gpt-6.2-sol",
+      "body": "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"model\":\"gpt-6.2-sol\",\"usage\":null}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"file_search_call\",\"id\":\"fs_1\",\"status\":\"in_progress\"}}\n\nevent: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"delta\":\"Hm\"}\n\nevent: response.code_interpreter_call_code.done\ndata: {\"type\":\"response.code_interpreter_call_code.done\",\"item_id\":\"ci_1\",\"code\":\"print(1)\"}\n\nevent: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"status\":\"incomplete\",\"error\":null,\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"model\":\"gpt-6.2-sol\",\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Hm\"}]}],\"usage\":{\"input_tokens\":300,\"input_tokens_details\":{\"cached_tokens\":0,\"cache_write_tokens\":0},\"output_tokens\":4000,\"output_tokens_details\":{\"reasoning_tokens\":3900},\"total_tokens\":4300},\"service_tier\":\"default\"}}\n\n",
+      "begins": "\"delta\":\"H",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-6.2-sol", "tokens": {"input": 300, "output": 4000, "reasoning": 3900}}],
+        "model": "gpt-6.2-sol",
+        "stop_reason": "max_output_tokens",
+        "complete": true,
+        "output_bytes": 2,
+        "unpriced_tools": true
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 300, "output": 4000, "reasoning": 3900},
+        "cost": 40600000000,
+        "charge_cost": 40600000000,
+        "charge_tokens": 4300,
+        "price_match": "exact",
+        "unpriced_tools": true
+      }
+    },
+    {
+      "name": "R6 Claude through CLIProxyAPI over Responses: cache writes are hidden in the input",
+      "says": "1450*4 + 80*20, too low if anything was written to the cache",
+      "provider": "gateway",
+      "family": "responses",
+      "asked": "claude-opus-5-6",
+      "body": "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"model\":\"claude-opus-5-6\",\"output\":[],\"usage\":{\"input_tokens\":1450,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":80,\"output_tokens_details\":{\"reasoning_tokens\":20},\"total_tokens\":1530}}}\n\n",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "claude-opus-5-6", "tokens": {"input": 1450, "output": 80, "reasoning": 20}}],
+        "model": "claude-opus-5-6",
+        "stop_reason": "completed",
+        "complete": true,
+        "cache_writes": "unsaid"
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 1450, "output": 80, "reasoning": 20},
+        "cost": 7400000000,
+        "charge_cost": 7400000000,
+        "charge_tokens": 1530,
+        "price_match": "exact",
+        "approx": true
+      }
+    },
+    {
+      "name": "R7 an error event with its fields at the top",
+      "source": "https://developers.openai.com/api/reference/resources/responses/streaming-events",
+      "provider": "openai",
+      "family": "responses",
+      "asked": "gpt-6.2-sol",
+      "body": "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"model\":\"gpt-6.2-sol\",\"usage\":null}}\n\nevent: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"Something “broke”.\",\"param\":null,\"sequence_number\":1}\n\n",
+      "reading": {"state": "absent", "model": "gpt-6.2-sol", "complete": false, "failed": true, "error": "server_error: Something “broke”."},
+      "bill": {"usage": "absent", "charge_cost": 0, "charge_tokens": 0, "price_match": "exact"}
+    },
+    {
+      "name": "C6 Azure: a first event without a model, a dated name in the others, keys in another order",
+      "source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/content-streaming",
+      "says": "100*0.10 + 4*0.50",
+      "provider": "azure",
+      "family": "chat",
+      "asked": "gpt-6-luna",
+      "body": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"\",\"choices\":[],\"prompt_filter_results\":[{\"prompt_index\":0,\"content_filter_results\":{\"hate\":{\"filtered\":false,\"severity\":\"safe\"}}}]}\n\ndata: {\"choices\":[{\"content_filter_results\":{},\"delta\":{\"content\":\"Hi\",\"refusal\":null,\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0}],\"created\":1,\"id\":\"x\",\"model\":\"gpt-6-luna-2026-11-17\",\"usage\":null}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"gpt-6-luna-2026-11-17\",\"choices\":[],\"usage\":{\"completion_tokens\":4,\"prompt_tokens\":100,\"total_tokens\":104}}\n\ndata: [DONE]\n\n",
+      "begins": "\"content\":\"H",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-6-luna-2026-11-17", "tokens": {"input": 100, "output": 4}}],
+        "model": "gpt-6-luna-2026-11-17",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 100, "output": 4},
+        "cost": 12000000,
+        "charge_cost": 12000000,
+        "charge_tokens": 104,
+        "price_match": "date"
+      }
+    },
+    {
+      "name": "C7 xAI: reasoning stands apart, only the total gives it away",
+      "source": "https://docs.grok.com/developers/rest-api-reference/inference/chat-completions",
+      "says": "32*1.25 + (9+94)*2.50",
+      "provider": "xai",
+      "family": "chat",
+      "asked": "grok-4.20-0309-reasoning",
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"grok-4.20-0309-reasoning\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_content\":\"Let me think\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":9,\"total_tokens\":135,\"prompt_tokens_details\":{\"text_tokens\":32,\"audio_tokens\":0,\"image_tokens\":0,\"cached_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":94,\"audio_tokens\":0}}}",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "grok-4.20-0309-reasoning", "tokens": {"input": 32, "output": 103, "reasoning": 94}}],
+        "model": "grok-4.20-0309-reasoning",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 14
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 32, "output": 103, "reasoning": 94},
+        "cost": 297500000,
+        "charge_cost": 297500000,
+        "charge_tokens": 135,
+        "price_match": "exact"
+      }
+    },
+    {
+      "name": "C8 OpenRouter: the upstream fails in the middle",
+      "source": "https://openrouter.ai/docs/api_reference/errors-and-debugging",
+      "provider": "openrouter",
+      "family": "chat",
+      "asked": "anthropic/claude-opus-5.6",
+      "body": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"anthropic/claude-opus-5.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\",\"reasoning\":\"Hm\",\"reasoning_content\":\"Hm\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"anthropic/claude-opus-5.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"error\"}],\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\",\"metadata\":{\"error_type\":\"rate_limit_exceeded\"}}}\n\n",
+      "begins": "\"content\":\"H",
+      "reading": {
+        "state": "absent",
+        "model": "anthropic/claude-opus-5.6",
+        "stop_reason": "error",
+        "complete": true,
+        "output_bytes": 5,
+        "failed": true,
+        "error": "rate_limit_exceeded: Rate limit exceeded"
+      },
+      "bill": {"usage": "absent", "charge_cost": 0, "charge_tokens": 0, "price_match": "exact"}
+    },
+    {
+      "name": "C9 OpenRouter: an error in the body of a 200",
+      "source": "https://openrouter.ai/docs/api_reference/errors-and-debugging",
+      "provider": "openrouter",
+      "family": "chat",
+      "asked": "anthropic/claude-opus-5.6",
+      "body": "{\"error\":{\"code\":502,\"message\":\"Provider returned error\",\"metadata\":{\"provider_name\":\"Anthropic\",\"raw\":\"{\\\"type\\\":\\\"error\\\"}\"}}}",
+      "reading": {"state": "absent", "complete": true, "failed": true, "error": "502: Provider returned error: {\"type\":\"error\"}"},
+      "bill": {"usage": "absent", "charge_cost": 0, "charge_tokens": 0, "price_match": "exact"}
+    },
+    {
+      "name": "C10 usage in every event, and the client leaves early",
+      "says": "40*1 + 6*5; 45 bytes of text are 12 tokens, so the limit gets 6*5 more",
+      "provider": "openai",
+      "family": "chat",
+      "asked": "gpt-6.1-terra",
+      "cut_short": true,
+      "body": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"gpt-6.1-terra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello, how can I\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":5,\"total_tokens\":45}}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"gpt-6.1-terra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" help you today, dear friend?\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":6,\"total_tokens\":46}}\n\n",
+      "begins": "\"content\":\"H",
+      "reading": {
+        "state": "partial",
+        "parts": [{"model": "gpt-6.1-terra", "tokens": {"input": 40, "output": 6}}],
+        "model": "gpt-6.1-terra",
+        "complete": false,
+        "output_bytes": 45
+      },
+      "bill": {
+        "usage": "partial",
+        "tokens": {"input": 40, "output": 6},
+        "cost": 70000000,
+        "charge_cost": 100000000,
+        "charge_tokens": 52,
+        "price_match": "exact",
+        "estimated": true
+      }
+    },
+    {
+      "name": "C11 sound costs more than text, and the list has no price for it",
+      "says": "20*1 + 300*5, as if it were text",
+      "provider": "openai",
+      "family": "chat",
+      "asked": "gpt-6.1-terra",
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"gpt-6.1-terra\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":300,\"total_tokens\":320,\"prompt_tokens_details\":{\"audio_tokens\":0},\"completion_tokens_details\":{\"audio_tokens\":280}}}",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-6.1-terra", "tokens": {"input": 20, "output": 300}}],
+        "model": "gpt-6.1-terra",
+        "stop_reason": "stop",
+        "complete": true,
+        "approx": true
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 20, "output": 300},
+        "cost": 1520000000,
+        "charge_cost": 1520000000,
+        "charge_tokens": 320,
+        "price_match": "exact",
+        "approx": true
+      }
+    },
+    {
+      "name": "C12 more in the cache than in the prompt: no sums from such numbers",
+      "says": "40 bytes in are 10 tokens, 2 bytes out are 1: 10*1 + 1*5 for the limit",
+      "provider": "openai",
+      "family": "chat",
+      "asked": "gpt-6.1-terra",
+      "input_bytes": 40,
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"gpt-6.1-terra\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":3,\"total_tokens\":23,\"prompt_tokens_details\":{\"cached_tokens\":21}}}",
+      "begins": "\"content\":\"o",
+      "reading": {"state": "absent", "model": "gpt-6.1-terra", "stop_reason": "stop", "complete": true, "output_bytes": 2},
+      "bill": {"usage": "absent", "charge_cost": 15000000, "charge_tokens": 11, "price_match": "exact", "estimated": true}
+    },
+    {
+      "name": "C13 a tier that the list does not know: no cost, and the standard price for the limit",
+      "provider": "openai",
+      "family": "chat",
+      "asked": "gpt-6.1-terra",
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"gpt-6.1-terra\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":3,\"total_tokens\":23},\"service_tier\":\"scale\"}",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-6.1-terra", "tokens": {"input": 20, "output": 3}}],
+        "model": "gpt-6.1-terra",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2,
+        "tier": "scale"
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 20, "output": 3},
+        "charge_cost": 35000000,
+        "charge_tokens": 23,
+        "price_match": "missing",
+        "estimated": true,
+        "tier": "scale"
+      }
+    },
+    {
+      "name": "C14 a model without a price borrows another one for a while",
+      "says": "20*1 + 3*5",
+      "provider": "openai",
+      "family": "chat",
+      "asked": "gpt-7-nova",
+      "same_as": "openai/gpt-6.1-terra",
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"gpt-7-nova-2027-01-05\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":3,\"total_tokens\":23}}",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-7-nova-2027-01-05", "tokens": {"input": 20, "output": 3}}],
+        "model": "gpt-7-nova-2027-01-05",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 20, "output": 3},
+        "cost": 35000000,
+        "charge_cost": 35000000,
+        "charge_tokens": 23,
+        "price_match": "same_as"
+      }
+    },
+    {
+      "name": "C15 a model without a price: unknown, and nothing for the limit",
+      "provider": "openai",
+      "family": "chat",
+      "asked": "gpt-7-nova",
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"gpt-7-nova\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":3,\"total_tokens\":23}}",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-7-nova", "tokens": {"input": 20, "output": 3}}],
+        "model": "gpt-7-nova",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {"usage": "final", "tokens": {"input": 20, "output": 3}, "charge_cost": 0, "charge_tokens": 23, "price_match": "missing"}
+    },
+    {
+      "name": "C16 compressed: we cannot read it, and say so",
+      "says": "37 bytes in are 10 tokens, and behind 18 compressed ones stand at most 90 of text, 23 tokens: 10*1+23*5 for the limit",
+      "provider": "gateway",
+      "family": "chat",
+      "asked": "gpt-6.1-terra",
+      "encoding": "gzip",
+      "input_bytes": 37,
+      "body": "\u001f\b not really gzip",
+      "reading": {"state": "absent", "complete": true, "output_bytes": 90},
+      "bill": {"usage": "absent", "charge_cost": 125000000, "charge_tokens": 33, "price_match": "exact", "estimated": true}
+    },
+    {
+      "name": "C17 xAI names what it charged, in ticks of a ten-billionth of a dollar",
+      "source": "https://docs.grok.com/developers/cost-tracking",
+      "says": "158500 ticks",
+      "provider": "xai",
+      "family": "responses",
+      "asked": "grok-4.20-0309-reasoning",
+      "body": "{\"id\":\"r\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"grok-4.20-0309-reasoning\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello!\"}]}],\"usage\":{\"input_tokens\":199,\"output_tokens\":1,\"total_tokens\":200,\"cost_in_usd_ticks\":158500}}",
+      "begins": "\"text\":\"H",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "grok-4.20-0309-reasoning", "tokens": {"input": 199, "output": 1}}],
+        "model": "grok-4.20-0309-reasoning",
+        "stop_reason": "completed",
+        "complete": true,
+        "cache_writes": "unsaid",
+        "output_bytes": 6,
+        "provider_cost": 15850000
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 199, "output": 1},
+        "cost": 15850000,
+        "charge_cost": 15850000,
+        "charge_tokens": 200,
+        "price_match": "provider"
+      }
+    },
+    {
+      "name": "C18 Moonshot without include_usage: sums inside the choice, and no word about the cache",
+      "source": "https://platform.kimi.ai/docs/api/chat",
+      "says": "373*2 + 93*10, too much if anything was read from the cache",
+      "provider": "moonshotai",
+      "family": "chat",
+      "asked": "kimi-k3.1-pro",
+      "body": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"kimi-k3.1-pro\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"kimi-k3.1-pro\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\",\"usage\":{\"prompt_tokens\":373,\"completion_tokens\":93,\"total_tokens\":466}}]}\n\ndata: [DONE]\n\n",
+      "begins": "\"content\":\"H",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "kimi-k3.1-pro", "tokens": {"input": 373, "output": 93}}],
+        "model": "kimi-k3.1-pro",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2,
+        "approx": true
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 373, "output": 93},
+        "cost": 1676000000,
+        "charge_cost": 1676000000,
+        "charge_tokens": 466,
+        "price_match": "exact",
+        "approx": true
+      }
+    },
+    {
+      "name": "C19 Moonshot with include_usage: the full usage follows and wins",
+      "source": "https://platform.kimi.ai/docs/api/chat",
+      "says": "17*2 + 100*0.20 + 256*2 + 93*10; an hour in the cache costs twice as much, and the answer does not tell",
+      "provider": "moonshotai",
+      "family": "chat",
+      "asked": "kimi-k3.1-pro",
+      "body": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"kimi-k3.1-pro\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"kimi-k3.1-pro\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\",\"usage\":{\"prompt_tokens\":373,\"completion_tokens\":93,\"total_tokens\":466}}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"kimi-k3.1-pro\",\"choices\":[],\"usage\":{\"prompt_tokens\":373,\"completion_tokens\":93,\"total_tokens\":466,\"completion_tokens_details\":{\"reasoning_tokens\":71},\"prompt_tokens_details\":{\"cache_write_tokens\":256,\"cached_tokens\":100}}}\n\ndata: [DONE]\n\n",
+      "begins": "\"content\":\"H",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "kimi-k3.1-pro", "tokens": {"input": 17, "cache_read": 100, "cache_write_short": 256, "output": 93, "reasoning": 71}}],
+        "model": "kimi-k3.1-pro",
+        "stop_reason": "stop",
+        "complete": true,
+        "cache_writes": "no_lifetime",
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 17, "cache_read": 100, "cache_write_short": 256, "output": 93, "reasoning": 71},
+        "cost": 1496000000,
+        "charge_cost": 1496000000,
+        "charge_tokens": 466,
+        "approx": true, "price_match": "exact",
+        "saved": 180000000
+      }
+    },
+    {
+      "name": "C20 Groq: a stream has its usage among fields of its own",
+      "source": "https://github.com/groq/groq-typescript/blob/main/src/resources/chat/completions.ts",
+      "says": "18*0.33 + 556*0.71",
+      "provider": "groq",
+      "family": "chat",
+      "asked": "openai/gpt-oss-120b",
+      "body": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"openai/gpt-oss-120b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}],\"x_groq\":{\"id\":\"req_1\"}}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"openai/gpt-oss-120b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"openai/gpt-oss-120b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"x_groq\":{\"id\":\"req_1\",\"usage\":{\"queue_time\":0.037493756,\"prompt_tokens\":18,\"prompt_time\":0.000680594,\"completion_tokens\":556,\"completion_time\":0.463333333,\"total_tokens\":574,\"total_time\":0.464013927}}}\n\ndata: [DONE]\n\n",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "openai/gpt-oss-120b", "tokens": {"input": 18, "output": 556}}],
+        "model": "openai/gpt-oss-120b",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 18, "output": 556},
+        "cost": 400700000,
+        "charge_cost": 400700000,
+        "charge_tokens": 574,
+        "price_match": "exact"
+      }
+    },
+    {
+      "name": "C21 Perplexity names its cost in an object, zero until the end",
+      "source": "https://github.com/perplexityai/perplexity-py/blob/main/src/perplexity/types/shared/usage_info.py",
+      "says": "total_cost is 0.006942",
+      "provider": "perplexity",
+      "family": "chat",
+      "asked": "sonar-pro",
+      "body": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"sonar-pro\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Paris\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":1,\"total_tokens\":15,\"search_context_size\":\"low\",\"cost\":{\"input_tokens_cost\":0.0,\"output_tokens_cost\":0.0,\"total_cost\":0.0}}}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1766500000,\"model\":\"sonar-pro\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":60,\"total_tokens\":74,\"search_context_size\":\"low\",\"cost\":{\"input_tokens_cost\":4.2e-05,\"output_tokens_cost\":0.0009,\"request_cost\":0.006,\"total_cost\":0.006942}}}\n\n",
+      "begins": "\"content\":\"P",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "sonar-pro", "tokens": {"input": 14, "output": 60}}],
+        "model": "sonar-pro",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 5,
+        "provider_cost": 6942000000
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 14, "output": 60},
+        "cost": 6942000000,
+        "charge_cost": 6942000000,
+        "charge_tokens": 74,
+        "price_match": "provider"
+      }
+    },
+    {
+      "name": "C22 Alibaba names cache writes twice and splits them like Anthropic",
+      "source": "https://www.alibabacloud.com/help/en/model-studio/explicit-cache-qwen4",
+      "says": "(256+1048)*1.837 + 1000*3.675 + 128*9.611",
+      "provider": "alibaba",
+      "family": "chat",
+      "asked": "kimi-k3.1-pro",
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"kimi-k3.1-pro\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2304,\"completion_tokens\":128,\"total_tokens\":2432,\"prompt_tokens_details\":{\"text_tokens\":2304,\"cached_tokens\":0,\"cache_write_tokens\":2048,\"cache_creation_input_tokens\":2048,\"cache_type\":\"ephemeral\",\"cache_creation\":{\"ephemeral_5m_input_tokens\":1048,\"ephemeral_1h_input_tokens\":1000}},\"completion_tokens_details\":{}}}",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "kimi-k3.1-pro", "tokens": {"input": 256, "cache_write_short": 1048, "cache_write_long": 1000, "output": 128}}],
+        "model": "kimi-k3.1-pro",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 256, "cache_write_short": 1048, "cache_write_long": 1000, "output": 128},
+        "cost": 7300656000,
+        "charge_cost": 7300656000,
+        "charge_tokens": 2432,
+        "price_match": "exact",
+        "saved": -1838000000
+      }
+    },
+    {
+      "name": "C23 the vendor names no price for the cache of this model: unknown, not free",
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "says": "100*30 + 5*180 for the limit, as if nothing had been cached",
+      "provider": "openai",
+      "family": "chat",
+      "asked": "gpt-5.4-pro",
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"gpt-5.4-pro\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"total_tokens\":105,\"prompt_tokens_details\":{\"cached_tokens\":80}}}",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gpt-5.4-pro", "tokens": {"input": 20, "cache_read": 80, "output": 5}}],
+        "model": "gpt-5.4-pro",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 20, "cache_read": 80, "output": 5},
+        "charge_cost": 3900000000,
+        "charge_tokens": 105,
+        "price_match": "missing",
+        "estimated": true
+      }
+    },
+    {
+      "name": "S1 a model of one's own, with one's own prices: what is not named costs as much as the nearest",
+      "says": "100*0.10 + 5*0.40",
+      "provider": "local",
+      "family": "chat",
+      "asked": "our-tune",
+      "own_prices": [{"in": 100000, "out": 400000}],
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"/models/our-tune\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"total_tokens\":105,\"prompt_tokens_details\":{\"cached_tokens\":80}}}",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "/models/our-tune", "tokens": {"input": 20, "cache_read": 80, "output": 5}}],
+        "model": "/models/our-tune",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 20, "cache_read": 80, "output": 5},
+        "cost": 12000000,
+        "charge_cost": 12000000,
+        "charge_tokens": 105,
+        "price_match": "own"
+      }
+    },
+    {
+      "name": "S2 the same model without a price",
+      "provider": "local",
+      "family": "chat",
+      "asked": "our-tune",
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"/models/our-tune\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5,\"total_tokens\":105,\"prompt_tokens_details\":{\"cached_tokens\":80}}}",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "/models/our-tune", "tokens": {"input": 20, "cache_read": 80, "output": 5}}],
+        "model": "/models/our-tune",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2
+      },
+      "bill": {"usage": "final", "tokens": {"input": 20, "cache_read": 80, "output": 5}, "charge_cost": 0, "charge_tokens": 105, "price_match": "missing"}
+    },
+    {
+      "name": "S3 the owner's price stands above the one that the provider names",
+      "says": "16*1 + 21*2",
+      "provider": "openrouter",
+      "family": "chat",
+      "asked": "anthropic/claude-opus-5.6",
+      "own_prices": [{"in": 1000000, "out": 2000000}],
+      "body": "{\"id\":\"1\",\"object\":\"chat.completion\",\"model\":\"anthropic/claude-opus-5.6\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":21,\"total_tokens\":37,\"completion_tokens_details\":{\"reasoning_tokens\":7},\"cost\":0.000484}}",
+      "begins": "\"content\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "anthropic/claude-opus-5.6", "tokens": {"input": 16, "output": 21, "reasoning": 7}}],
+        "model": "anthropic/claude-opus-5.6",
+        "stop_reason": "stop",
+        "complete": true,
+        "output_bytes": 2,
+        "provider_cost": 484000000
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 16, "output": 21, "reasoning": 7},
+        "cost": 58000000,
+        "charge_cost": 58000000,
+        "charge_tokens": 37,
+        "price_match": "own"
+      }
+    },
+    {
+      "name": "G3 stopped for safety in the middle: earlier pieces are billed, the stopped one is not",
+      "source": "https://aistudio.google.com/docs/billing",
+      "says": "100*3 + (10+30)*15",
+      "provider": "gemini",
+      "family": "gemini",
+      "asked": "gemini-4-neon",
+      "body": "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"One \"}]}}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":10,\"thoughtsTokenCount\":30,\"totalTokenCount\":140},\"modelVersion\":\"gemini-4-neon\"}\r\n\r\ndata: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"two\"}]},\"finishReason\":\"SAFETY\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":14,\"thoughtsTokenCount\":30,\"totalTokenCount\":144},\"modelVersion\":\"gemini-4-neon\"}\r\n\r\n",
+      "begins": "\"text\":\"O",
+      "reading": {
+        "state": "final",
+        "parts": [
+          {"model": "gemini-4-neon", "tokens": {"input": 100, "output": 40, "reasoning": 30}},
+          {"model": "gemini-4-neon", "tokens": {"output": 4}, "free": true}
+        ],
+        "model": "gemini-4-neon",
+        "stop_reason": "SAFETY",
+        "complete": true,
+        "output_bytes": 7
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 100, "output": 44, "reasoning": 30},
+        "cost": 900000000,
+        "charge_cost": 900000000,
+        "charge_tokens": 144,
+        "price_match": "exact"
+      }
+    },
+    {
+      "name": "G4 stopped for reciting, in one piece: free",
+      "source": "https://aistudio.google.com/docs/billing",
+      "says": "nothing",
+      "provider": "gemini",
+      "family": "gemini",
+      "asked": "gemini-4-neon",
+      "body": "{\"candidates\":[{\"index\":0,\"finishReason\":\"RECITATION\"}],\"usageMetadata\":{\"promptTokenCount\":100,\"candidatesTokenCount\":14,\"totalTokenCount\":114},\"modelVersion\":\"gemini-4-neon\"}",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gemini-4-neon", "tokens": {"input": 100, "output": 14}, "free": true}],
+        "model": "gemini-4-neon",
+        "stop_reason": "RECITATION",
+        "complete": true
+      },
+      "bill": {"usage": "final", "tokens": {"input": 100, "output": 14}, "cost": 0, "charge_cost": 0, "charge_tokens": 114, "price_match": "exact"}
+    },
+    {
+      "name": "G5 a stream without alt=sse is a JSON list",
+      "source": "https://aistudio.google.com/api-reference/generate-content",
+      "says": "9*3 + 3*15",
+      "provider": "gemini",
+      "family": "gemini",
+      "asked": "gemini-4-neon",
+      "body": "[{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":1,\"totalTokenCount\":10},\"modelVersion\":\"gemini-4-neon\"}\r\n,\r\n{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\" there\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":3,\"totalTokenCount\":12},\"modelVersion\":\"gemini-4-neon\"}\r\n]\r\n",
+      "begins": "\"text\":\"H",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gemini-4-neon", "tokens": {"input": 9, "output": 3}}],
+        "model": "gemini-4-neon",
+        "stop_reason": "STOP",
+        "complete": true,
+        "output_bytes": 8
+      },
+      "bill": {"usage": "final", "tokens": {"input": 9, "output": 3}, "cost": 72000000, "charge_cost": 72000000, "charge_tokens": 12, "price_match": "exact"}
+    },
+    {
+      "name": "G6 a picture and a few words: two prices for the output",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "says": "12*0.50 + (15+20)*3 + 1120*60",
+      "provider": "gemini",
+      "family": "gemini",
+      "asked": "gemini-3.1-flash-image",
+      "body": "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgow0KGgo\"}},{\"text\":\"A cat\"}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":1135,\"thoughtsTokenCount\":20,\"totalTokenCount\":1167,\"promptTokensDetails\":[{\"modality\":\"TEXT\",\"tokenCount\":12}],\"candidatesTokensDetails\":[{\"modality\":\"IMAGE\",\"tokenCount\":1120},{\"modality\":\"TEXT\",\"tokenCount\":15}]},\"modelVersion\":\"gemini-3.1-flash-image\"}",
+      "begins": "\"data\":\"i",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gemini-3.1-flash-image", "tokens": {"input": 12, "output": 35, "reasoning": 20, "image_output": 1120}}],
+        "model": "gemini-3.1-flash-image",
+        "stop_reason": "STOP",
+        "complete": true,
+        "output_bytes": 5
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 12, "output": 35, "reasoning": 20, "image_output": 1120},
+        "cost": 67311000000,
+        "charge_cost": 67311000000,
+        "charge_tokens": 1167,
+        "price_match": "exact"
+      }
+    },
+    {
+      "name": "G7 a search whose price is not in the answer, and a tool call with an object for arguments",
+      "source": "https://aistudio.google.com/api-reference/generate-content",
+      "says": "9*3 + 3*15",
+      "provider": "gemini",
+      "family": "gemini",
+      "asked": "gemini-4-neon",
+      "body": "{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"find\",\"args\":{\"q\":\"a}b\"}}}]},\"finishReason\":\"STOP\",\"groundingMetadata\":{\"webSearchQueries\":[\"cats\"]}}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":3,\"totalTokenCount\":12},\"modelVersion\":\"gemini-4-neon\"}",
+      "begins": "\"name\":\"f",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gemini-4-neon", "tokens": {"input": 9, "output": 3}}],
+        "model": "gemini-4-neon",
+        "stop_reason": "STOP",
+        "complete": true,
+        "output_bytes": 9,
+        "unpriced_tools": true
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 9, "output": 3},
+        "cost": 72000000,
+        "charge_cost": 72000000,
+        "charge_tokens": 12,
+        "price_match": "exact",
+        "unpriced_tools": true
+      }
+    },
+    {
+      "name": "G8 an embedding does not name its model",
+      "source": "https://aistudio.google.com/api-reference/embeddings",
+      "says": "8*0.20",
+      "provider": "gemini",
+      "family": "gemini_other",
+      "asked": "gemini-embedding-2",
+      "body": "{\"embedding\":{\"values\":[0.1,-0.2]},\"usageMetadata\":{\"promptTokenCount\":8}}",
+      "reading": {"state": "final", "parts": [{"model": "", "tokens": {"input": 8}}], "complete": true},
+      "bill": {"usage": "final", "tokens": {"input": 8}, "cost": 1600000, "charge_cost": 1600000, "charge_tokens": 8, "price_match": "exact"}
+    },
+    {
+      "name": "G9 a count of tokens is not usage",
+      "source": "https://aistudio.google.com/api-reference/tokens",
+      "says": "nothing",
+      "provider": "gemini",
+      "family": "gemini_other",
+      "asked": "gemini-4-neon",
+      "body": "{\"totalTokens\":31,\"promptTokensDetails\":[{\"modality\":\"TEXT\",\"tokenCount\":31}]}",
+      "reading": {"state": "nothing", "complete": true},
+      "bill": {"usage": "nothing", "cost": 0, "charge_cost": 0, "charge_tokens": 0, "price_match": "free"}
+    },
+    {
+      "name": "G10 from 12 January Gemini bills cache writes that it does not report",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "says": "1000*1.50 + 500*0.075 + 10*7.50, too low if anything was written",
+      "provider": "gemini",
+      "family": "gemini",
+      "asked": "gemini-4-neon",
+      "at": "2027-01-12",
+      "body": "{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1500,\"cachedContentTokenCount\":500,\"candidatesTokenCount\":10,\"totalTokenCount\":1510,\"serviceTier\":\"flex\"},\"modelVersion\":\"gemini-4-neon\"}",
+      "begins": "\"text\":\"o",
+      "reading": {
+        "state": "final",
+        "parts": [{"model": "gemini-4-neon", "tokens": {"input": 1000, "cache_read": 500, "output": 10}}],
+        "model": "gemini-4-neon",
+        "stop_reason": "STOP",
+        "complete": true,
+        "output_bytes": 2,
+        "tier": "flex"
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 1000, "cache_read": 500, "output": 10},
+        "cost": 1612500000,
+        "charge_cost": 1612500000,
+        "charge_tokens": 1510,
+        "price_match": "exact",
+        "approx": true,
+        "tier": "flex",
+        "saved": 712500000
+      }
+    },
+    {
+      "name": "I3 two pictures in one stream: each reports only itself",
+      "source": "https://developers.openai.com/api/reference/resources/images/methods/edit",
+      "says": "2*(10*5 + 40*8) + (50+60)*30",
+      "provider": "openai",
+      "family": "image_edits",
+      "asked": "gpt-image-2.5-sunburst",
+      "body": "event: image_edit.partial_image\ndata: {\"type\":\"image_edit.partial_image\",\"b64_json\":\"AAAA\",\"partial_image_index\":0}\n\nevent: image_edit.completed\ndata: {\"type\":\"image_edit.completed\",\"b64_json\":\"BBBB\",\"usage\":{\"total_tokens\":100,\"input_tokens\":50,\"output_tokens\":50,\"input_tokens_details\":{\"text_tokens\":10,\"image_tokens\":40}}}\n\nevent: image_edit.completed\ndata: {\"type\":\"image_edit.completed\",\"b64_json\":\"BBBB\",\"usage\":{\"total_tokens\":110,\"input_tokens\":50,\"output_tokens\":60,\"input_tokens_details\":{\"text_tokens\":10,\"image_tokens\":40}}}\n\n",
+      "begins": "\"b64_json\":\"A",
+      "reading": {"state": "final", "parts": [{"model": "", "tokens": {"input": 20, "image_input": 80, "image_output": 110}}], "complete": true},
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 20, "image_input": 80, "image_output": 110},
+        "cost": 4040000000,
+        "charge_cost": 4040000000,
+        "charge_tokens": 210,
+        "price_match": "exact"
+      }
+    },
+    {
+      "name": "I4 a drawing in SVG: another model wrote it",
+      "source": "https://developers.openai.com/api/reference/resources/images/methods/generate",
+      "says": "10*5 + 100*30, and 700*2 + 900*10 for the author",
+      "provider": "openai",
+      "family": "images",
+      "asked": "gpt-image-2.5-sunburst",
+      "body": "{\"created\":1766500000,\"data\":[{\"b64_json\":\"PHN2Zz4=\"}],\"svg_usage\":{\"input_tokens\":700,\"model\":\"gpt-6.2-sol\",\"output_tokens\":900,\"reasoning_tokens\":300,\"total_tokens\":1600},\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"image_tokens\":0,\"text_tokens\":10},\"output_tokens\":100,\"total_tokens\":110}}",
+      "begins": "\"b64_json\":\"P",
+      "reading": {
+        "state": "final",
+        "parts": [
+          {"model": "", "tokens": {"input": 10, "image_output": 100}},
+          {"model": "gpt-6.2-sol", "tokens": {"input": 700, "output": 900, "reasoning": 300}}
+        ],
+        "complete": true
+      },
+      "bill": {
+        "usage": "final",
+        "tokens": {"input": 710, "output": 900, "reasoning": 300, "image_output": 100},
+        "cost": 13450000000,
+        "charge_cost": 13450000000,
+        "charge_tokens": 1710,
+        "price_match": "exact",
+        "segments": [
+          {"model": "gpt-image-2.5-sunburst", "input": 10, "image_output": 100, "cost_pusd": 3050000000},
+          {"model": "gpt-6.2-sol", "input": 700, "output": 900, "cost_pusd": 10400000000}
+        ]
+      }
+    },
+    {
+      "name": "I5 the client leaves before the picture: the limit gets the dearest one",
+      "source": "https://developers.openai.com/api/docs/guides/image-generation",
+      "says": "100 bytes in are 25 tokens: 25*5 + 7024*30 for the limit",
+      "provider": "openai",
+      "family": "images",
+      "asked": "gpt-image-2.5-sunburst",
+      "input_bytes": 100,
+      "cut_short": true,
+      "body": "event: image_generation.partial_image\ndata: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"AAAA\",\"partial_image_index\":0}\n\n",
+      "begins": "\"b64_json\":\"A",
+      "reading": {"state": "absent"},
+      "bill": {"usage": "absent", "charge_cost": 210845000000, "charge_tokens": 7049, "price_match": "exact", "estimated": true}
+    },
+    {
+      "name": "M1 a list of models costs nothing",
+      "says": "nothing",
+      "provider": "openai",
+      "family": "models",
+      "asked": "",
+      "body": "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-6.2-sol\",\"object\":\"model\"}]}",
+      "reading": {"state": "nothing", "complete": true},
+      "bill": {"usage": "nothing", "cost": 0, "charge_cost": 0, "charge_tokens": 0, "price_match": "free"}
+    },
+    {
+      "name": "M2 so does counting tokens",
+      "says": "nothing",
+      "provider": "anthropic",
+      "family": "count_tokens",
+      "asked": "claude-opus-5-6",
+      "body": "{\"input_tokens\":2095}",
+      "reading": {"state": "nothing", "complete": true},
+      "bill": {"usage": "nothing", "cost": 0, "charge_cost": 0, "charge_tokens": 0, "price_match": "free"}
+    }
+  ],
+  "errors": [
+    {
+      "name": "Anthropic",
+      "body": "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"max_tokens: 999999 > 128000\"},\"request_id\":\"req_1\"}",
+      "words": "invalid_request_error: max_tokens: 999999 > 128000"
+    },
+    {
+      "name": "OpenAI, with a code",
+      "body": "{\"error\":{\"message\":\"This model's maximum context length is 400000 tokens.\",\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"context_length_exceeded\"}}",
+      "words": "context_length_exceeded: This model's maximum context length is 400000 tokens."
+    },
+    {
+      "name": "OpenAI, without a code",
+      "body": "{\n  \"error\": {\n    \"message\": \"Billing hard limit has been reached\",\n    \"type\": \"invalid_request_error\",\n    \"param\": null,\n    \"code\": null\n  }\n}\n",
+      "words": "invalid_request_error: Billing hard limit has been reached"
+    },
+    {
+      "name": "Gemini",
+      "body": "{\"error\":{\"code\":401,\"message\":\"API key not valid.\",\"status\":\"UNAUTHENTICATED\",\"details\":[{\"@type\":\"x\",\"message\":\"other\"}]}}",
+      "words": "UNAUTHENTICATED: API key not valid."
+    },
+    {
+      "name": "Gemini's OpenAI path wraps it in a list",
+      "body": "[{\"error\":{\"code\":400,\"message\":\"Model not found\",\"status\":\"INVALID_ARGUMENT\"}}]",
+      "words": "INVALID_ARGUMENT: Model not found"
+    },
+    {
+      "name": "OpenRouter: the code is a number",
+      "body": "{\"error\":{\"message\":\"User not found.\",\"code\":401},\"user_id\":\"u\"}",
+      "words": "401: User not found."
+    },
+    {
+      "name": "OpenRouter with the upstream's words",
+      "body": "{\"error\":{\"message\":\"Provider returned error\",\"code\":429,\"metadata\":{\"raw\":\"{\\\"detail\\\":\\\"slow down\\\"}\",\"provider_name\":\"X\"}}}",
+      "words": "429: Provider returned error: {\"detail\":\"slow down\"}"
+    },
+    {
+      "name": "NVIDIA: a problem document",
+      "body": "{\"status\":403,\"title\":\"Forbidden\",\"detail\":\"Authorization failed\"}",
+      "words": "Forbidden: Authorization failed"
+    },
+    {"name": "plain text", "body": "404 page not found\n", "words": "404 page not found"},
+    {
+      "name": "FastAPI, as behind many NIM models",
+      "body": "{\"detail\":[{\"type\":\"missing\",\"loc\":[\"body\",\"messages\"],\"msg\":\"Field required\",\"input\":{}}]}",
+      "words": "Field required"
+    },
+    {
+      "name": "vLLM",
+      "body": "{\"object\":\"error\",\"message\":\"The model `x` does not exist.\",\"type\":\"NotFoundError\",\"param\":null,\"code\":404}",
+      "words": "NotFoundError: The model `x` does not exist."
+    },
+    {
+      "name": "an event",
+      "body": "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+      "words": "overloaded_error: Overloaded"
+    },
+    {"name": "the error is a string", "body": "{\"error\":\"model \\\"x\\\" not found\"}", "words": "model \"x\" not found"},
+    {
+      "name": "a page from a proxy",
+      "body": "<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body></body></html>",
+      "words": "502 Bad Gateway"
+    },
+    {"name": "only a name", "body": "{\"error\":{\"type\":\"api_error\",\"message\":\"\"}}", "words": "api_error"},
+    {"name": "JSON that says nothing we know", "body": "{\"ok\":false,\"why\":\"because\"}", "words": "{\"ok\":false,\"why\":\"because\"}"},
+    {"name": "nothing", "body": "", "words": ""}
+  ],
+  "lookups": [
+    {"provider": "anthropic", "model": "claude-haiku-5-5", "prompt": 100000, "match": "exact", "in": 100000, "out": 500000},
+    {"provider": "anthropic", "model": "claude-haiku-5-5", "prompt": 100001, "match": "exact", "in": 500000, "out": 2500000},
+    {"provider": "openai", "model": "gpt-6.2-sol", "prompt": 272001, "tier": "priority", "match": "exact", "in": 8000000, "out": 30000000},
+    {"provider": "openai", "model": "gpt-6.2-sol-2026-11-17", "prompt": 10, "match": "date", "in": 2000000, "out": 10000000},
+    {"provider": "anthropic", "model": "claude-sonnet-5-6-20261103", "prompt": 10, "match": "date", "in": 2000000, "out": 10000000},
+    {"provider": "anthropic", "model": "claude-sonnet-5-6@20261103", "prompt": 10, "match": "date", "in": 2000000, "out": 10000000},
+    {"provider": "gateway", "model": "claude-fable-5-2(high)", "prompt": 10, "match": "suffix", "in": 8000000, "out": 40000000},
+    {
+      "provider": "gateway",
+      "model": "claude-sonnet-5-6-20261103-thinking",
+      "prompt": 10,
+      "match": "suffix",
+      "in": 2000000,
+      "out": 10000000,
+      "says": "the effort goes first, then the date"
+    },
+    {"provider": "gateway", "model": "gemini-3-flash-medium", "prompt": 10, "says": "it has no such effort, so this may be another model"},
+    {"provider": "gateway", "model": "openai/gpt-6.2-sol", "prompt": 10, "match": "exact", "in": 2000000, "out": 10000000, "says": "who made it stands before the name"},
+    {"provider": "gateway", "model": "our-tune", "prompt": 10, "says": "nobody knows who made it, so it is not billed as anybody's"},
+    {"provider": "gateway", "model": "gpt-7", "prompt": 10, "says": "it sounds like one of OpenAI's, and that proves nothing"},
+    {"provider": "anthropic", "model": "claude-fable-5-2(high)", "prompt": 10, "match": "suffix", "in": 8000000, "out": 40000000},
+    {
+      "provider": "openai",
+      "model": "gpt-5.4-pro",
+      "prompt": 10,
+      "match": "exact",
+      "in": 30000000,
+      "out": 180000000,
+      "says": "not the price of gpt-5.4"
+    },
+    {"provider": "openai", "model": "gpt-5.4", "prompt": 10, "match": "exact", "in": 2500000, "out": 15000000},
+    {
+      "provider": "gateway",
+      "model": "gemini-3.8-flash-high",
+      "prompt": 10,
+      "at": "2026-12-31T23:59:59.999Z",
+      "match": "suffix",
+      "in": 750000,
+      "out": 3750000
+    },
+    {
+      "provider": "gateway",
+      "model": "gemini-3.8-flash-high",
+      "prompt": 10,
+      "at": "2027-01-01T00:00:00Z",
+      "match": "suffix",
+      "in": 1500000,
+      "out": 7500000
+    },
+    {"provider": "gateway", "model": "gemini-3-flash", "prompt": 10, "match": "alias", "in": 500000, "out": 3000000},
+    {
+      "provider": "gateway",
+      "model": "gemini-3-flash-low",
+      "prompt": 10,
+      "match": "suffix",
+      "in": 500000,
+      "out": 3000000,
+      "says": "the alias of the shorter name"
+    },
+    {"provider": "nvidia-nim", "model": "minimaxai/minimax-m3", "prompt": 10, "match": "free", "in": 0, "out": 0},
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5-20250929",
+      "prompt": 10,
+      "match": "date",
+      "in": 3000000,
+      "out": 15000000,
+      "says": "a row of our own"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "prompt": 10,
+      "zone": "eu",
+      "match": "exact",
+      "in": 2200000,
+      "out": 11000000,
+      "says": "one price for every zone but the global one"
+    },
+    {
+      "provider": "openai",
+      "model": "text-embedding-3-small",
+      "prompt": 10,
+      "zone": "eu",
+      "match": "exact",
+      "in": 20000,
+      "out": 0,
+      "says": "the zone changes nothing for this model"
+    },
+    {"provider": "azure", "model": "gpt-6-luna", "prompt": 10, "zone": "us", "match": "exact", "in": 110000, "out": 550000},
+    {"provider": "azure", "model": "gpt-6-luna", "prompt": 10, "zone": "eu", "match": "exact", "in": 120000, "out": 600000},
+    {
+      "provider": "azure",
+      "model": "gpt-6-luna",
+      "prompt": 10,
+      "zone": "mars",
+      "approx": true,
+      "match": "exact",
+      "in": 100000,
+      "out": 500000,
+      "says": "the list knows no such zone"
+    },
+    {"provider": "local", "model": "our-tune", "prompt": 10, "says": "no list, no price"},
+    {"provider": "openai", "model": "gpt-6.2-sol-mini", "prompt": 10, "says": "the beginning of a name proves nothing"},
+    {"provider": "openai", "model": "gpt-6.2", "prompt": 10, "says": "nor does a name that others begin with"},
+    {"provider": "openai", "model": "gpt-5.4-pro-2026-1-1", "prompt": 10, "says": "not a date"},
+    {"provider": "openai", "model": "gpt-5.4-0314", "prompt": 10, "says": "four digits may be a version"},
+    {"provider": "openai", "model": "-2026-11-17", "prompt": 10, "says": "nothing but a date"},
+    {"provider": "openai", "model": "", "prompt": 10},
+    {"provider": "gateway", "model": "(high)", "prompt": 10}
+  ]
+}

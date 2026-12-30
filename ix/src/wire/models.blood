@@ -1,0 +1,248 @@
+/// Which models a rule or an account opens, by patterns. `*` stands for any run of characters, slashes too, and case does
+/// not matter. A pattern with a slash is held against the whole name and nothing else, so `openai/*` never opens
+/// `openrouter/openai/gpt-…`. One without is a name as people write it, and opens the model wherever it is: `*:free`,
+/// `gpt-6.1`. With `!` in front it closes what it fits, whatever else the list opens, and a list of nothing else opens the
+/// rest.
+namespace ix.wire
+
+/// Whether the list of a rule opens this model. An empty one opens nothing.
+pub fn allows(patterns: Vec<str>, provider: str, model: str) -> bool { opens(patterns, "$provider/$model", model) }
+
+/// Whether the list of an account opens a model of its provider. The provider is known there, so the whole name is the
+/// provider's own: `google/*` at OpenRouter.
+pub fn serves(patterns: Vec<str>, model: str) -> bool { opens(patterns, model, model) }
+
+/// The same for a model that was asked for by an alias. The name of the alias opens it too, unless the list closes the
+/// model. An alias itself cannot be closed: what is closed is always a model.
+pub fn allows_by(patterns: Vec<str>, provider: str, model: str, alias: str) -> bool {
+    let name: [u8] = alias
+    judge(patterns, "$provider/$model", model, patterns.any({ p => matches(p, name, false) }))
+}
+
+/// Whether nothing but what the list names is closed: `!*opus*`.
+pub fn is_except(patterns: Vec<str>) -> bool { !patterns.is_empty() && patterns.all({ p => closes(p) }) }
+
+priv fn closes(pattern: [u8]) -> bool { !pattern.is_empty() && pattern[0] == '!' }
+
+priv fn opens(patterns: Vec<str>, whole: [u8], model: [u8]) -> bool { judge(patterns, whole, model, false) }
+
+/// `open`: something else has opened it already, but what the list closes stays closed.
+priv fn judge(patterns: Vec<str>, whole: [u8], model: [u8], open: bool) -> bool {
+    let bare = last_part(model)
+    let short = undated(bare)
+    let found = open
+    let only_closes = !patterns.is_empty()
+    for p in patterns {
+        let pattern: [u8] = p
+        if closes(pattern) { if fits(pattern[1..], whole, model, bare, short) { return false } } else {
+            only_closes = false
+            found = found || fits(pattern, whole, model, bare, short)
+        }
+    }
+    found || only_closes
+}
+
+priv fn fits(pattern: [u8], whole: [u8], model: [u8], bare: [u8], short: [u8]) -> bool {
+    if matches(pattern, whole, false) { return true }
+    if pattern.is_empty() || std.bytes.rfind_byte(pattern, '/') is .Some(_) { return false }
+    // A pattern without a date is for the model of any date, and one with a date only for that.
+    matches(pattern, model, false) || matches(pattern, bare, true) || (short.len() < bare.len() && matches(pattern, short, true))
+}
+
+/// Whether at least one model of `provider` can be open, known to us or not.
+pub fn allows_provider(patterns: Vec<str>, provider: str) -> bool {
+    let open = is_except(patterns)
+    for p in patterns {
+        let pattern: [u8] = p
+        if closes(pattern) { if covers(pattern[1..], provider) { return false } } else { open = open || reaches(pattern, provider) }
+    }
+    open
+}
+
+/// Whether every model of the provider fits: `openai/*`.
+priv fn covers(pattern: [u8], provider: [u8]) -> bool {
+    let n = pattern.len()
+    if n == 0 || pattern[n - 1] != '*' { return false }
+    if n == 1 { return true }
+    pattern[n - 2] == '/' && matches(pattern[..n - 2], provider, false)
+}
+
+/// The usual walk with one step back: after a mismatch the last `*` takes one more character. `loose`: a dot and a dash
+/// in a version are the same.
+@overflow(wrap)
+priv fn matches(pattern: [u8], name: [u8], loose: bool) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<u64> = .None
+    let taken: u64 = 0
+    while i < name.len() {
+        if j < pattern.len() && pattern[j] == '*' {
+            star = .Some(j)
+            taken = i
+            j += 1
+        } else if j < pattern.len() && (same_letter(pattern[j], name[i]) || (loose && is_version_mark(pattern, j) && is_version_mark(name, i))) {
+            i += 1
+            j += 1
+        } else if star is .Some(at) {
+            taken += 1
+            i = taken
+            j = at + 1
+        } else {
+            return false
+        }
+    }
+    while j < pattern.len() && pattern[j] == '*' { j += 1 }
+    j == pattern.len()
+}
+
+/// A name without a slash can be a model of anybody. Otherwise a pattern has to repeat `provider/` letter by letter up to
+/// its first `*`. From there on some model always fits.
+priv fn reaches(pattern: [u8], provider: [u8]) -> bool {
+    if !pattern.is_empty() && std.bytes.rfind_byte(pattern, '/') is .None { return true }
+    for i in 0..provider.len() + 1 {
+        if i == pattern.len() { return false }
+        if pattern[i] == '*' { return true }
+        let want: u8 = if i < provider.len() { provider[i] } else { '/' }
+        if !same_letter(pattern[i], want) { return false }
+    }
+    pattern.len() > provider.len() + 1
+}
+
+@inline
+priv fn same_letter(a: u8, b: u8) -> bool { std.text.ascii_lower(a) == std.text.ascii_lower(b) }
+
+@derive(Eq, Show)
+pub struct BadList { pub why: str }
+
+/// What may stay of a provider's own list of models.
+@derive(Eq, Show)
+pub struct Sieve {
+    /// The lists of the rules. Each of them has to open a model.
+    pub rules: Vec<Vec<str>> = []
+    /// The lists of the open accounts of the provider. One of them has to open it. `.None`: one of them may use everything.
+    pub accounts: Option<Vec<Vec<str>>> = .None
+}
+
+priv fn Sieve.lets(s: Sieve, provider: str, model: str) -> bool {
+    if !s.rules.all({ patterns => allows(patterns, provider, model) }) { return false }
+    if s.accounts is .Some(lists) { lists.any({ patterns => serves(patterns, model) }) } else { true }
+}
+
+/// A provider's model list with only the entries that `sieve` lets through, each byte for byte as it came. An entry
+/// without a readable name is dropped. Everything around the entries stays, except that `first_id`, `last_id` and
+/// `has_more` of Anthropic's pages follow the entries that are left.
+pub fn filter_models(provider: str, sieve: Sieve, body: [u8]) -> Vec<u8> fails { BadList } {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let first = ""
+    let last = ""
+    let lists: u64 = 0
+    // Where the paging fields stand in `body`. They may come before the entries they depend on.
+    let paging: Vec<Paging> = []
+    let copied: u64 = 0
+    let kept: Vec<u8> = []
+    let list_at: u64 = 0
+    try {
+        let page = std.json.Cursor.new(body)
+        while page.next_field()? is .Some(field) {
+            let is_list = field.key_eq("data") || field.key_eq("models")
+            let what: Option<Mark> = if field.key_eq("first_id") { .Some(.First) }
+                else if field.key_eq("last_id") { .Some(.Last) }
+                else if field.key_eq("has_more") { .Some(.More) }
+                else { .None }
+            // The reader stands right behind the value.
+            let len = field.value.raw()?.len()
+            let to = page.offset()
+            let from = to - len
+            if what is .Some(w) { paging.push(Paging { from, to, what: w }) }
+            if is_list {
+                lists += 1
+                list_at = from
+                copied = to
+                kept = allowed_entries(provider, sieve, body[from..to], mut first, mut last)?
+            }
+        }
+        if !page.at_end() { fail BadList { why: "something follows the JSON" } }
+    } catch {
+        std.json.Bad { at, .. } => fail BadList { why: "it is not JSON at byte $at" },
+        _ => ?,
+    }
+    if lists != 1 { fail BadList { why: "it holds no list of models" } }
+    let at: u64 = 0
+    let listed = false
+    for i in 0..paging.len() + 1 {
+        let next: Option<Paging> = paging.get_cloned(i)
+        let here = if next is .Some(p) { p.from } else { body.len() }
+        if !listed && list_at < here {
+            out.push_bytes(body[at..list_at])
+            out.push_bytes(kept)
+            at = copied
+            listed = true
+        }
+        out.push_bytes(body[at..here])
+        if next is .Some(p) {
+            match p.what {
+                .First => push_id(mut out, first),
+                .Last => push_id(mut out, last),
+                // Nobody can ask for the page after an empty one.
+                .More => if last == "" { out.push_str("false") } else { out.push_bytes(body[p.from..p.to]) },
+            }
+            at = p.to
+        }
+    }
+    out.into_vec()
+}
+
+@derive(Copy, Eq)
+priv enum Mark { First, Last, More }
+
+@derive(Copy)
+priv struct Paging { from: u64, to: u64, what: Mark }
+
+priv fn push_id(mut out: std.bytes.Bytes, id: str) {
+    if id == "" { out.push_str("null") } else { std.json.push_str(mut out, id) }
+}
+
+/// The list with its brackets. Notes the first and the last name that stay.
+priv fn allowed_entries(provider: str, sieve: Sieve, list: [u8], mut first: str, mut last: str) -> Vec<u8>
+    fails { std.json.Bad }
+{
+    let out = std.bytes.Bytes.with_capacity(list.len())
+    out.push_byte('[')
+    let entries = std.json.Cursor.new(list)
+    while entries.next_elem()? is .Some(entry) {
+        let raw = entry.raw()?
+        let name = entry_name(raw) ?? continue
+        // Gemini writes `models/gemini-…`, and requests name the model without it.
+        let plain = if name.starts_with("models/") { name["models/".len()..].clone() } else { name.clone() }
+        if !sieve.lets(provider, plain) { continue }
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_bytes(raw)
+        if first == "" { first = name.clone() }
+        last = move name
+    }
+    out.push_byte(']')
+    out.into_vec()
+}
+
+/// `id` at OpenAI and Anthropic, `name` at Gemini, `slug` in the catalogue that Codex asks for. `.None` when
+/// an entry has none of them, or says it twice.
+pub fn entry_name(raw: [u8]) -> Option<str> {
+    for key in ["id", "slug", "name"] {
+        let entry = std.json.Cursor.new(raw)
+        let found: Option<str> = .None
+        let times: u64 = 0
+        try {
+            while entry.next_field()? is .Some(f) {
+                if f.key_eq(key) {
+                    times += 1
+                    found = .Some(f.value.as_str()?)
+                }
+            }
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        if times > 1 { return .None }
+        if found is .Some(name) && name != "" { return found }
+    }
+    .None
+}

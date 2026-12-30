@@ -1,0 +1,141 @@
+/// Command line. Each command lives in its own file under `cli/`.
+namespace ix
+
+@derive(cli.Command)
+pub enum Tool {
+    @cli.Command(help: "Run everything: the port, the gateway behind it, hourly copies of the database")
+    Start,
+    @cli.Command(help: "Run the gateway")
+    Serve {
+        @cli.Command(help: "How long running answers may go on after SIGTERM", default: "3600000", value_name: "MS")
+        drain_ms: u64,
+    },
+    @cli.Command(help: "Try everything here and now: a gateway, a fake provider, a made-up company, a ready key")
+    Dev {
+        @cli.Command(short: "p", help: "Port to listen on, 0 for any", default: "18080")
+        port: u16,
+        @cli.Command(help: "Keep the database at the end and go on with it the next time")
+        keep: bool,
+    },
+    @cli.Command(help: "Follow requests as they happen. Reads the database only, so the gateway notices nothing")
+    Tail {
+        @cli.Command(help: "Only failed ones")
+        failed: bool,
+        @cli.Command(help: "Only this key, by name", value_name: "NAME")
+        key: Option<str>,
+        @cli.Command(help: "Only this project", value_name: "ID")
+        project: Option<str>,
+        @cli.Command(help: "Only models with this in their name, such as openai/ or opus", value_name: "TEXT")
+        model: Option<str>,
+        @cli.Command(short: "n", help: "Start with this many past requests", default: "10")
+        lines: u64,
+        @cli.Command(help: "Print JSON, one request in a line")
+        json: bool,
+    },
+    @cli.Command(help: "Show everything about one request, also while the gateway is down")
+    Show {
+        @cli.Command(positional: true, help: "Its number, the beginning of it, the provider's number or a pasted error; - reads stdin", value_name: "WHAT")
+        what: Vec<str>,
+        @cli.Command(help: "Print JSON, as the API does")
+        json: bool,
+    },
+    @cli.Command(help: "Play a recorded exchange again and show the first byte that is not as it was")
+    Replay {
+        @cli.Command(positional: true, help: "Number of the request or a folder with a recording", value_name: "WHAT")
+        what: str,
+        @cli.Command(help: "Ask the provider itself, through the running gateway. This costs money, so it asks first")
+        real: bool,
+        @cli.Command(short: "y", help: "Do not ask")
+        yes: bool,
+        @cli.Command(help: "Cut the answer at random places, repeatable by seed", value_name: "SEED")
+        split: Option<u64>,
+        @cli.Command(help: "Keep it as a test, texts replaced", value_name: "DIR")
+        save: Option<str>,
+    },
+    @cli.Command(help: "Bring providers, projects, people, sign-in and settings to what a file says")
+    Apply {
+        @cli.Command(positional: true, help: "JSON file, or - for stdin")
+        file: str,
+        @cli.Command(short: "y", help: "Do not ask")
+        yes: bool,
+    },
+    @cli.Command(help: "Print the setup as a file for `ix apply`, without secrets")
+    Export,
+    @cli.Command(help: "Print the link that makes the first owner")
+    Setup,
+    @cli.Command(help: "Print a link that signs somebody in, once and for ten minutes")
+    Login {
+        @cli.Command(positional: true, help: "Their address")
+        email: str,
+    },
+    @cli.Command(help: "Run a fake provider; the model's name picks its behaviour")
+    Fake {
+        @cli.Command(short: "p", help: "Port to listen on", default: "18081")
+        port: u16,
+    },
+    @cli.Command(help: "Copy the database and check the copy")
+    Backup {
+        @cli.Command(positional: true, help: "Where to; the folder of hourly copies by default", value_name: "FILE")
+        to: Option<str>,
+        @cli.Command(help: "Make this hour's copy unless it is there, and delete old ones")
+        hourly: bool,
+    },
+    @cli.Command(help: "Put a copy in the place of the database; the present one is kept beside it")
+    Restore {
+        @cli.Command(positional: true, help: "The copy: its name in the list of backups, 2026-12-24T11.db, or the path of a file", value_name: "FILE")
+        from: str,
+    },
+    @cli.Command(help: "Check this installation and say what to do")
+    Doctor {
+        @cli.Command(help: "Print JSON")
+        json: bool,
+    },
+    @cli.Command(help: "Exit 0 when the local gateway answers")
+    Health,
+    @cli.Command(help: "Print every reason a request can fail, as JSON")
+    Reasons,
+    @cli.Command(help: "Print the settings in force, as JSON")
+    Config,
+    @cli.Command(help: "Print the API as OpenAPI 3.1, as JSON")
+    Api,
+    @cli.Command(help: "Print every metric of /metrics, as JSON")
+    Metrics,
+    @cli.Command(help: "Print version, commit and build time, as JSON")
+    Version,
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let tool = try { cli.try_parse_env_as<Tool>("ix", "")? } catch { u => return ix.cli.usage(u) }
+    provide { ix.start.Umask } { ix.start.keep_private() }
+    match tool {
+        // Only `main` may bring the thread pool. Several threads read variables, and the system's own way is not for that.
+        .Serve { drain_ms } => provide { std.tasks.PoolTasks, ix.gate.Peers.Live, std.sys.Env.Snapshot, ossl.Native, ix.disk.DiskCalls, ix.start.Descriptors } { ix.cli.serve(drain_ms) },
+        // Only `main` may bring what reaches the system directly.
+        .Start => provide { std.sys.ProcSys, ix.start.Descriptors } { ix.cli.start(program()) },
+        .Backup { to, hourly } => ix.cli.backup(to, hourly, program()),
+        .Restore { from } => ix.cli.restore(from, program()),
+        .Dev { port, keep } => provide { std.os.Libc } { ix.cli.dev(port, keep, program()) },
+        .Tail { failed, key, project, model, lines, json } => ix.cli.tail(ix.cli.Following { failed, key, project, model, lines, json }),
+        .Show { what, json } => ix.cli.show(std.text.join(what, " "), json),
+        .Replay { what, real, yes, split, save } => provide { std.os.Libc } { ix.cli.replay(ix.cli.Playing { what, split, save, real, yes }, program()) },
+        .Apply { file, yes } => ix.cli.apply(file, yes),
+        .Export => ix.cli.export(),
+        .Setup => ix.cli.setup(),
+        .Login { email } => ix.cli.login(email),
+        .Fake { port } => ix.cli.fake(port),
+        .Doctor { json } => provide { ossl.Native, ix.disk.DiskCalls } { provide { ix.egress.Egress.Command(ix.egress.Proxies.of_command(), ix.egress.Machine.of_env()) } { ix.cli.doctor(json, program()) } },
+        .Health => ix.cli.health(),
+        .Reasons => ix.cli.reasons(),
+        .Config => ix.cli.config(),
+        .Api => ix.cli.api(),
+        .Metrics => ix.cli.metrics(),
+        .Version => ix.cli.version(),
+    }
+}
+
+/// The path we were started by. Kept as it was given, because after an upgrade it leads to the new version,
+/// while the system names the file that is running.
+priv fn program() -> str needs { std.sys.Env, std.sys.Process } {
+    let given = std.text.from_utf8_lossy((std.os.argv0_bytes() ?? std.bytes.Bytes.new()).view_of())
+    if given.contains("/") { given } else { std.sys.Process.self_path() ?? given }
+}

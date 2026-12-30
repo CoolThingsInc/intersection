@@ -1,0 +1,302 @@
+namespace ix.desk
+
+/// One limit, two requests that overlap, two midnights, a change of the limit and a second process that
+/// spends from the same budget. The limit can also go and come back: a member becomes an admin, or somebody
+/// clears it. All numbers are cents.
+@derive(Copy, Eq, Hash, Show)
+priv struct World {
+    day: u8 = 0
+    big: bool = false
+    monthly: bool = false
+    /// There is no limit at the moment. What is spent then counts when there is one again.
+    gone: bool = false
+    /// What was really spent, by the day the requests were accepted in. Only the model knows it.
+    owed: [u8; 3] = [0; 3]
+    /// In the database.
+    stored: [u8; 3] = [0; 3]
+    /// Charged by this process and not written yet.
+    queued: [u8; 3] = [0; 3]
+    /// The database's last word about the window, as the ledger remembers it, and the day it is about.
+    seen: u8 = 0
+    seen_day: u8 = 0
+    /// Spent by the other process in this window since that word.
+    missed: u8 = 0
+    /// The day each request was accepted in, plus one. 0: it is not running.
+    running: [u8; 2] = [0; 2]
+    starts: u8 = 0
+    others: u8 = 0
+    changes: u8 = 0
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Move {
+    Start { who: u8 }
+    Finish { who: u8, cost: u8 }
+    /// The scribe writes everything that waits.
+    Write
+    /// The scribe reads the sums, as it does every second beside another process.
+    Look
+    /// A request of the other process ends, accepted today or yesterday.
+    Other { ago: u8 }
+    Midnight
+    NewAmount
+    NewPeriod
+    Goes
+    Comes
+}
+
+/// Mistakes one could make in the ledger. The model has to notice each.
+@derive(Copy, Eq)
+priv enum Planted { Nothing, ChargesToday, LookForgetsQueued, WriteCountsTwice, WriteTrustsOldWindow, NewAmountForgets, FreeIsForgotten }
+
+@derive(Copy)
+priv struct Budget { planted: Planted = .Nothing, starts: u8 = 3, others: u8 = 2, changes: u8 = 2 }
+
+priv fn World.cap(w: World) -> u8 { if w.big { 4 } else { 2 } }
+
+/// The part of `days` that lies in the current window.
+priv fn World.in_window(w: World, days: [u8; 3]) -> u8 { if w.monthly { days[0] + days[1] + days[2] } else { days[w.day] } }
+
+/// What the ledger should answer.
+priv fn World.used(w: World) -> u8 {
+    let known: u8 = if w.monthly || w.seen_day == w.day { w.seen } else { 0 }
+    known + w.in_window(w.queued)
+}
+
+priv fn World.look(mut w: World) {
+    if w.gone {
+        w.seen = 0
+        w.seen_day = 0
+        w.missed = 0
+        return
+    }
+    w.seen = w.in_window(w.stored)
+    w.seen_day = if w.monthly { 0 } else { w.day }
+    w.missed = 0
+}
+
+impl verify.Model<World, Move> for Budget {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World {}) }
+
+    fn actions(m: Self, w: World, mut out: Vec<Move>) {
+        for who in 0..2u8 {
+            if w.running[who] == 0 {
+                if w.starts < m.starts { out.push(.Start { who }) }
+            } else {
+                for cost in 1..=2u8 { out.push(.Finish { who, cost }) }
+            }
+        }
+        if w.queued != [0; 3] { out.push(.Write) }
+        out.push(.Look)
+        if w.others < m.others {
+            out.push(.Other { ago: 0 })
+            if w.day > 0 { out.push(.Other { ago: 1 }) }
+        }
+        if w.day < 2 { out.push(.Midnight) }
+        if w.changes < m.changes {
+            for change in [Move.NewAmount, .NewPeriod, .Goes, .Comes] { if w.gone == (change is .Comes) { out.push(change) } }
+        }
+    }
+
+    fn step(m: Self, w: World, a: Move) -> Option<World> {
+        let n = w
+        match a {
+            .Start { who } => {
+                if !w.gone && w.used() >= w.cap() { return .None }
+                n.running[who] = w.day + 1
+                n.starts += 1
+            },
+            .Finish { who, cost } => {
+                if w.running[who] == 0 { return .None }
+                let accepted = w.running[who] - 1
+                n.owed[accepted] += cost
+                if !(w.gone && m.planted is .FreeIsForgotten) { n.queued[if m.planted is .ChargesToday { w.day } else { accepted }] += cost }
+                n.running[who] = 0
+            },
+            .Write => {
+                let old_window = w.gone || !w.monthly && w.seen_day != w.day
+                for d in 0..3u8 { n.stored[d] += w.queued[d] }
+                if !(m.planted is .WriteCountsTwice) { n.queued = [0; 3] }
+                if !old_window {
+                    n.seen += w.in_window(w.queued)
+                } else if m.planted is .WriteTrustsOldWindow {
+                    n.seen += w.queued[w.seen_day]
+                } else {
+                    n.look()
+                }
+            },
+            .Look => {
+                n.look()
+                if m.planted is .LookForgetsQueued { n.queued = [0; 3] }
+            },
+            .Other { ago } => {
+                let d = w.day - ago
+                n.owed[d] += 1
+                n.stored[d] += 1
+                n.others += 1
+                if !w.gone && (w.monthly || ago == 0) { n.missed += 1 }
+            },
+            .Midnight => {
+                n.day += 1
+                if !w.monthly { n.missed = 0 }
+            },
+            .NewAmount => {
+                n.big = !w.big
+                n.changes += 1
+                n.look()
+                if m.planted is .NewAmountForgets { n.seen = 0 }
+            },
+            .NewPeriod => {
+                n.monthly = !w.monthly
+                n.changes += 1
+                n.look()
+            },
+            .Goes | .Comes => {
+                n.gone = !w.gone
+                n.changes += 1
+                n.look()
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        for d in 0..3u8 {
+            if w.stored[d] + w.queued[d] != w.owed[d] { broken.push(verify.FailureId.invariant("every charge is in its day, once", .Custom("day"))) }
+        }
+        if !w.gone && w.used() + w.missed != w.in_window(w.owed) { broken.push(verify.FailureId.invariant("the ledger lacks only what the other process just spent", .Custom("used"))) }
+    }
+}
+
+impl verify.Named<Move> for Budget {
+    fn action_name(_m: Self, a: Move) -> str { "$a" }
+}
+
+/// The real ledger, with a database of three numbers beside it and used the way the scribe uses it.
+priv struct Real {
+    ledger: Ledger
+    w: World = World {}
+}
+
+priv fn Real.now(r: Real) -> i64 { ms("2026-12-10T07:00:00Z") + r.w.day.to_i64() * DAY }
+
+priv fn Real.row(r: Real, day: u8, cost: u8) -> Spent {
+    Spent { scope: .Key, subject: "k", hour_ms: plus_5().hour_start(ms("2026-12-10T07:00:00Z") + day.to_i64() * DAY), amount: Amount { cost: cost.to_i64() } }
+}
+
+/// The limit with its window and sum, read from the database.
+priv fn Real.read(r: Real) -> Gauges {
+    if r.w.gone { return Gauges.of([]) }
+    let l = limit(.Money, r.w.cap().to_i64(), if r.w.monthly { .Month } else { .Day })
+    let g = gauge(l, r.now(), 0)
+    for d in 0..3u8 { if g.window.holds(r.row(d, 0).hour_ms) { g.stored += r.w.stored[d].to_i64() } }
+    Gauges.of([g])
+}
+
+priv fn Real.renew(mut r: Real, written: Vec<Spent>) {
+    let fresh = r.read()
+    r.ledger.renew(sums(written), mut fresh)
+}
+
+/// The one limit of the ledger, as it stands inside. `.None`: it is gone.
+priv fn Real.gauge(r: Real) -> Option<Gauge> { r.ledger.gauges.keys.get_cloned("k").map({ move g => g[0].clone() }) }
+
+impl verify.Sut<World, Move> for Real {
+    fn reset(mut sut: Self) {
+        sut.ledger = Ledger.new()
+        sut.w = World {}
+        sut.renew([])
+    }
+
+    fn apply(mut sut: Self, a: Move) fails { verify.Refused } {
+        match a {
+            .Start { who } => {
+                if sut.ledger.reached(plus_5(), .Key, "k", sut.now()) is .Some(_) { fail verify.Refused {} }
+                sut.w.running[who] = sut.w.day + 1
+                sut.w.starts += 1
+            },
+            .Finish { who, cost } => {
+                sut.ledger.charge(sut.row(sut.w.running[who] - 1, cost))
+                sut.w.running[who] = 0
+            },
+            .Write => {
+                let written = sut.ledger.unwritten.rows()
+                for d in 0..3u8 { for s in written { if s.hour_ms == sut.row(d, 0).hour_ms { sut.w.stored[d] += s.amount.cost.to_u8() } } }
+                // Without a limit there is no window that could be over.
+                if sut.gauge() is .Some(g) && !g.window.holds(sut.now()) { sut.renew(written) } else { sut.ledger.settle(sums(written), sums(written)) }
+            },
+            .Look => sut.renew([]),
+            .Other { ago } => {
+                sut.w.stored[sut.w.day - ago] += 1
+                sut.w.others += 1
+            },
+            .Midnight => sut.w.day += 1,
+            .NewAmount => {
+                sut.w.big = !sut.w.big
+                sut.w.changes += 1
+                sut.renew([])
+            },
+            .NewPeriod => {
+                sut.w.monthly = !sut.w.monthly
+                sut.w.changes += 1
+                sut.renew([])
+            },
+            .Goes | .Comes => {
+                sut.w.gone = !sut.w.gone
+                sut.w.changes += 1
+                sut.renew([])
+            },
+        }
+    }
+
+    /// What the ledger holds is read from the ledger. What only the model knows is worked out from that.
+    fn observe(sut: Self) -> World {
+        let w = sut.w
+        for d in 0..3u8 {
+            w.queued[d] = 0
+            for s in sut.ledger.unwritten.rows() { if s.hour_ms == sut.row(d, 0).hour_ms { w.queued[d] += s.amount.cost.to_u8() } }
+            w.owed[d] = w.stored[d] + w.queued[d]
+        }
+        let hit = sut.ledger.reached(plus_5(), .Key, "k", sut.now())
+        let .Some(g) = sut.gauge() else {
+            w.seen = 0
+            w.seen_day = 0
+            w.missed = 0
+            return if hit is .None { w } else { World { day: 99, ..w } }
+        }
+        w.seen = g.stored.to_u8()
+        w.seen_day = 0
+        if !w.monthly { for d in 0..3u8 { if g.window.holds(sut.row(d, 0).hour_ms) { w.seen_day = d } } }
+        w.missed = w.in_window(w.owed) - w.used()
+        // The answer itself, not only what it is made of.
+        let right = if w.used() >= w.cap() { hit is .Some(r) && r.used == w.used().to_i64() } else { hit is .None }
+        if right { w } else { World { day: 99, ..w } }
+    }
+}
+
+test "no order of two requests, two midnights, changed limits and a second process breaks a limit" {
+    let space = verify.spec<Budget, World, Move>(Budget {}).explore(.{ name: "limit" })
+    assert space.states_len() > 100_000
+}
+
+test "the real ledger does the same as the model at every step" {
+    let spec = verify.spec<Budget, World, Move>(Budget { starts: 2, others: 1, changes: 2 })
+    let space = spec.explore(.{ name: "ledger" })
+    assert space.states_len() > 1_000
+    spec.conform(space, mut Real { ledger: Ledger.new() }, .{ name: "ledger" })
+}
+
+priv fn verdict(planted: Planted) -> verify.Proof<Move> {
+    verify.spec<Budget, World, Move>(Budget { planted, starts: 2, others: 1, changes: 2 }).try_explore(.{ name: "limit" }).verdict
+}
+
+test "the model notices each mistake one could make" {
+    verify.assert_all_break([
+        verify.breaks("a late cost goes to the day it ended in", verdict(.ChargesToday), kind: .Some(.Custom("day"))),
+        verify.breaks("reading the sums forgets what waits", verdict(.LookForgetsQueued), kind: .Some(.Custom("day"))),
+        verify.breaks("a written charge still waits", verdict(.WriteCountsTwice), kind: .Some(.Custom("day"))),
+        verify.breaks("a write after midnight goes to yesterday's sum", verdict(.WriteTrustsOldWindow), kind: .Some(.Custom("used"))),
+        verify.breaks("a new amount forgets what was spent", verdict(.NewAmountForgets), kind: .Some(.Custom("used"))),
+        verify.breaks("what is spent without a limit is forgotten", verdict(.FreeIsForgotten), kind: .Some(.Custom("day"))),
+    ])
+}

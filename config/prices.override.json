@@ -1,0 +1,18 @@
+{
+  "lists": {
+    "anthropic": [
+      {"model":"claude-opus-4","in":15000000,"read":1500000,"short":18750000,"long":30000000,"out":75000000,"search":10000000000,"why":"https://platform.claude.com/docs/en/about-claude/pricing"},
+      {"model":"claude-opus-4-1","in":15000000,"read":1500000,"short":18750000,"long":30000000,"out":75000000,"search":10000000000,"why":"https://platform.claude.com/docs/en/about-claude/pricing"},
+      {"model":"claude-sonnet-4","in":3000000,"read":300000,"short":3750000,"long":6000000,"out":15000000,"search":10000000000,"why":"https://platform.claude.com/docs/en/about-claude/pricing"},
+      {"model":"claude-sonnet-4-5","in":3000000,"read":300000,"short":3750000,"long":6000000,"out":15000000,"search":10000000000,"why":"https://platform.claude.com/docs/en/about-claude/pricing"}
+    ],
+    "openai": [
+      {"model":"omni-moderation-latest","in":0,"out":0,"why":"free: https://developers.openai.com/api/docs/models/omni-moderation-latest"},
+      {"model":"omni-moderation-2024-09-26","in":0,"out":0,"why":"free: https://developers.openai.com/api/docs/models/omni-moderation-latest"}
+    ]
+  },
+  "aliases": [
+    {"list":"google","name":"gemini-3-flash","to":"gemini-3-flash-preview","why":"gateways with a Gemini subscription offer it under this name"}
+  ],
+  "makers": {"ali":"alibaba","claude":"anthropic","gemini":"google","google gemini":"google","moonshot":"moonshotai","zhipu":"zhipuai","zhipu_4v":"zhipuai"}
+}

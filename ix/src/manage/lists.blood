@@ -1,0 +1,437 @@
+/// Lists of keys, projects and people: searched, narrowed, in some order and a page at a time. A service with a key for every
+/// customer has thousands, so only what a page shows is read in full.
+namespace ix.manage
+
+/// Rows that stand together: those of one owner, or everything in one state.
+@derive(std.Json, ix.openapi.Described)
+pub struct ListSection {
+    /// What it is a section of. One of `person`, `project`, `state`, `open_to` or `role`.
+    kind: str
+    /// ID of the owner or the word for the state or the role. For `open_to` it is `everybody` or `chosen`.
+    id: str
+    /// Of an owner. Otherwise the same as `id`.
+    name: str
+    /// How many rows it has on all pages.
+    rows: i64
+    /// Spent by all of them this month.
+    cost_nusd: i64
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct KeyPage {
+    items: Vec<Key>
+    /// In the order of the rows. Empty without `group`.
+    sections: Vec<ListSection>
+    /// `cursor` of the next page. `null`: this was the last.
+    next: Option<str>
+    /// How many there are on all pages.
+    total: i64
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct ProjectPage {
+    items: Vec<Project>
+    /// In the order of the rows. Empty without `group`.
+    sections: Vec<ListSection>
+    /// `cursor` of the next page. `null`: this was the last.
+    next: Option<str>
+    /// How many there are on all pages.
+    total: i64
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct PersonPage {
+    items: Vec<Person>
+    /// In the order of the rows. Empty without `group`.
+    sections: Vec<ListSection>
+    /// `cursor` of the next page. `null`: this was the last.
+    next: Option<str>
+    /// How many there are on all pages.
+    total: i64
+}
+
+priv const LIST: u64 = 50
+
+/// Where a row stands in a list: in its section, by whatever the list is sorted by, then by name without regard to letter
+/// case and by ID, because names repeat. Lower ranks stand first.
+@derive(std.Json)
+priv struct Stand {
+    section_rank: i64 = 0
+    /// Its name, then its ID.
+    section: str = ""
+    rank: i64 = 0
+    name: str
+    id: str
+}
+
+priv struct Place { spot: Stand, at: u64 }
+
+priv fn Place.of(name: str, id: str, at: u64) -> Place { Place { spot: Stand { name: std.text.ascii_lower_str(name), id: id.clone() }, at } }
+
+/// `back`: names go from the end of the alphabet. Whatever has a rank has been turned round there.
+priv fn Stand.order(a: Stand, b: Stand, back: bool) -> Ordering {
+    let names = if back { b.name.cmp(a.name) } else { a.name.cmp(b.name) }
+    a.section_rank.cmp(b.section_rank).then(a.section.cmp(b.section)).then(a.rank.cmp(b.rank)).then(names).then(a.id.cmp(b.id))
+}
+
+priv struct Slice { rows: Vec<u64>, next: Option<str> }
+
+/// The rows after the cursor, one page of them. The cursor names the last row shown and where it stood, so what appears or
+/// goes meanwhile moves nothing.
+priv fn slice(move places: Vec<Place>, given: Vec<(str, str)>, most: u64, back: bool = false) -> Slice fails { ix.store.Refused } {
+    let size = page_size(given, LIST, most)?
+    places.sort_by({ (a: Place, b: Place) -> Ordering => a.spot.order(b.spot, back) })
+    let rows: Vec<u64> = []
+    let last: Option<str> = .None
+    let after: Option<Stand> = if value(given, "cursor") is .Some(c) { .Some(shown_last(c)?) } else { .None }
+    for p in places {
+        if after is .Some(a) && !(p.spot.order(a, back) is .Greater) { continue }
+        if rows.len() == size { return Slice { rows, next: last } }
+        rows.push(p.at)
+        last = .Some(std.enc.base64_str(std.json.encode(p.spot), .UrlNoPad))
+    }
+    Slice { rows, next: .None }
+}
+
+priv fn shown_last(cursor: str) -> Stand fails { ix.store.Refused } {
+    let bytes = (try std.enc.base64_decode_vec(cursor, .UrlNoPad)).ok() ?? fail bad_cursor()
+    (try std.json.decode<Stand>(std.text.from_utf8_lossy(bytes))).ok() ?? fail bad_cursor()
+}
+
+/// What a list is sorted by.
+struct Order { by: str, back: bool }
+
+fn Order.of(given: Vec<(str, str)>, known: [str], usual: str = "name") -> Order fails { ix.store.Refused } {
+    let text = value(given, "sort") ?? usual
+    let back = text.starts_with("-")
+    let by: str = if back { text[1..].clone() } else { text.clone() }
+    if !known.any({ x => x == by }) { fail ix.store.Refused.Invalid { why: "sort must be one of ${std.text.join(known.to_vec(), ", ")}, with - in front for the other way round." } }
+    Order { by, back }
+}
+
+priv fn Order.rank(o: Order, n: i64) -> i64 { if o.back { -n } else { n } }
+
+/// Rows without a limit stand last either way: they are not what somebody looks for who sorts by it.
+priv fn Order.rank_of_share(o: Order, share: Option<f64>) -> i64 {
+    let .Some(s) = share else { return std.i64.MAX }
+    o.rank((std.num.min(s, 1_000_000.0) * 1_000_000.0).to_i64())
+}
+
+fn grouped(given: Vec<(str, str)>, known: [str]) -> Option<str> fails { ix.store.Refused } {
+    let by = value(given, "group") ?? return .None
+    if !known.any({ x => x == by }) { fail ix.store.Refused.Invalid { why: "group must be one of ${std.text.join(known.to_vec(), ", ")}." } }
+    .Some(by)
+}
+
+/// `.None`: it is not said.
+priv fn yes_or_no(given: Vec<(str, str)>, name: str) -> Option<bool> fails { ix.store.Refused } {
+    let text = value(given, name) ?? return .None
+    if text != "true" && text != "false" { fail ix.store.Refused.Invalid { why: "$name must be true or false." } }
+    .Some(text == "true")
+}
+
+/// `.None`: it is not said.
+priv fn days_in(given: Vec<(str, str)>, name: str) -> Option<i64> fails { ix.store.Refused } {
+    let text = value(given, name) ?? return .None
+    let days = (try std.num.parse_i64(text)).ok() ?? 0
+    if days < 1 || days > 36_500 { fail ix.store.Refused.Invalid { why: "$name must be a number of days." } }
+    .Some(days)
+}
+
+/// Sections while they are counted. `rank`: the lower ones stand first, and those that are equal go by name.
+priv struct Sections { list: Vec<(ListSection, i64)>, at: Map<str, u64> }
+
+priv fn Sections.new() -> Sections { Sections { list: [], at: Map.new() } }
+
+priv fn Sections.add(mut s: Sections, kind: str, id: str, name: str, rank: i64, cost: i64) {
+    let known = "$kind $id"
+    let i = s.at.get_cloned(known) ?? s.list.len()
+    if i == s.list.len() {
+        s.at.insert(known, i)
+        s.list.push((ListSection { kind: kind.clone(), id: id.clone(), name: name.clone(), rows: 0, cost_nusd: 0 }, rank))
+    }
+    s.list[i].0.rows += 1
+    s.list[i].0.cost_nusd = s.list[i].0.cost_nusd.saturating_add(cost)
+}
+
+/// Where the rows of a section stand. `by_cost`: whoever has spent most first, or least.
+priv fn Sections.spot(s: Sections, kind: str, id: str, by_cost: Option<Order>) -> (i64, str) {
+    let i = s.at.get_cloned("$kind $id") ?? return (0, "")
+    let x: view ListSection = s.list[i].0
+    let rank = if by_cost is .Some(o) { o.rank(x.cost_nusd) } else { s.list[i].1 }
+    (rank, "${std.text.ascii_lower_str(x.name)} ${x.id}")
+}
+
+/// `heads`: kind and ID of the section of every place, or nothing at all.
+priv fn Sections.place(s: Sections, mut places: Vec<Place>, heads: Vec<(str, str)>, by_cost: Option<Order>) {
+    for i in 0..heads.len() {
+        let (rank, name) = s.spot(heads[i].0, heads[i].1, by_cost)
+        places[i].spot.section_rank = rank
+        places[i].spot.section = name
+    }
+}
+
+priv fn Sections.shown(s: Sections, by_cost: Option<Order>) -> Vec<ListSection> {
+    let out = [x.0.clone() for x in s.list]
+    out.sort_by({ (a: ListSection, b: ListSection) -> Ordering => {
+        let (x, y) = (s.spot(a.kind, a.id, by_cost), s.spot(b.kind, b.id, by_cost))
+        x.0.cmp(y.0).then(x.1.cmp(y.1))
+    } })
+    out
+}
+
+pub fn bad_cursor() -> ix.store.Refused { ix.store.Refused.Invalid { why: "This cursor is not one of ours. Start from the first page." } }
+
+pub fn page_size(given: Vec<(str, str)>, usual: u64, most: u64) -> u64 fails { ix.store.Refused } {
+    let .Some(text) = value(given, "limit") else { return usual }
+    let n = std.num.parse_u64(text) ?? 0
+    if n < 1 || n > most { fail ix.store.Refused.Invalid { why: "limit must be between 1 and $most." } }
+    n
+}
+
+/// A parameter of the query. An empty one is the same as none: `?search=&state=`.
+pub fn value(given: Vec<(str, str)>, name: str) -> Option<str> { filled(http.Form.get_cloned(given, name) ?? "") }
+
+pub fn filled(text: str) -> Option<str> { if text == "" { .None } else { .Some(text.clone()) } }
+
+priv fn holds(text: str, search: str) -> bool { (try std.text.find_fold_from(text, search, 0)).ok() is .Some(_) }
+
+priv const KEY_STATES: [str; 7] = ["ok", "off", "expired", "limited", "owner_blocked", "owner_suspended", "project_expired"]
+
+priv const PROJECT_STATES: [str; 4] = ["ok", "limited", "ended", "blocked"]
+priv const KEY_ORDERS: [str; 5] = ["name", "owner", "spent", "limit", "used"]
+priv const PROJECT_ORDERS: [str; 4] = ["name", "spent", "limit", "keys"]
+priv const KEY_GROUPS: [str; 2] = ["owner", "state"]
+priv const PERSON_ORDERS: [str; 5] = ["name", "role", "spent", "limit", "seen"]
+priv const PERSON_GROUPS: [str; 1] = ["role"]
+priv const PROJECT_GROUPS: [str; 2] = ["state", "open_to"]
+priv const ONE_DAY_MS: i64 = 86_400_000
+
+/// Under which head a key in this state stands, and which comes first.
+priv fn head_of(state: str) -> (str, i64) {
+    match state { "ok" => ("ok", 0), "limited" => ("limited", 1), "expired" | "project_expired" => ("expired", 2), "off" => ("off", 3), _ => ("owner_blocked", 4) }
+}
+
+/// For whoever looks for a key that has stopped, these are the same.
+priv fn is_among(state: str, wanted: str) -> bool {
+    state == wanted || state == "project_expired" && wanted == "expired" || state == "owner_suspended" && wanted == "owner_blocked"
+}
+
+pub fn key_page(h: Here, sight: ix.store.Sight, query: str, most: u64) -> KeyPage needs { ix.desk.Rest, sql.Db } fails { sql.Error, ix.store.Refused } {
+    let given = http.Form.parse(query)
+    let rows = ix.store.keys(sight)?
+    let names = ix.store.names()?
+    let (search, state, person, project, provider) = (value(given, "search"), value(given, "state"), value(given, "person"), value(given, "project"), value(given, "provider"))
+    if state is .Some(s) && !KEY_STATES.any({ x => x == s }) { fail ix.store.Refused.Invalid { why: "There is no state \"$s\"." } }
+    let (order, group, has_limit) = (Order.of(given, KEY_ORDERS)?, grouped(given, KEY_GROUPS)?, yes_or_no(given, "has_limit")?)
+    let unused_days = days_in(given, "unused_days")?
+    let found: Set<str> = Set.new()
+    if search is .Some(s) {
+        for d in ix.store.device_words(sight)? { if holds(d.name, s) || holds(d.tail, s) { let _ = found.insert(d.key.clone()) } }
+    }
+    let last: Map<str, i64> = Map.new()
+    if unused_days is .Some(_) || order.by == "used" { for u in ix.store.last_uses(sight)? { last.insert(u.key.clone(), u.last_ms) } }
+    let costs: Map<str, Tally> = Map.new()
+    if group is .Some(_) || order.by == "spent" {
+        for c in ix.store.key_costs(h.month(), sight)? {
+            let t = costs.get_cloned(c.key) ?? Tally {}
+            t.add(c.billing, c.cost, 0, 0, 0)
+            costs.insert(c.key.clone(), t)
+        }
+    }
+    let owners: Map<str, Standing> = Map.new()
+    let places: Vec<Place> = []
+    let sections = Sections.new()
+    let heads: Vec<(str, str)> = []
+    let person_kind = ix.core.OwnerKind.Person.number()
+    for i in 0..rows.len() {
+        let k = rows[i]
+        let personal = k.owner_kind == person_kind
+        if person is .Some(id) && (!personal || k.owner != id) { continue }
+        if project is .Some(id) && (personal || k.owner != id) { continue }
+        if search is .Some(s) && !(holds(k.name, s) || found.contains(k.id) || holds(names.owner_name(k.owner_kind, k.owner), s)) { continue }
+        let used = last.get_cloned(k.id) ?? 0
+        if unused_days is .Some(days) && used > h.now_ms - days * ONE_DAY_MS { continue }
+        // Only what somebody has asked about: each of these reads the limits of every key.
+        if provider is .Some(id) && !known_owner(h, mut owners, k)?.lets(k, id) { continue }
+        let head = if state is .Some(_) || group == .Some("state") { key_state(h, k, known_owner(h, mut owners, k)?)? } else { "" }
+        if state is .Some(s) && !is_among(head, s) { continue }
+        let share: Option<f64> = if has_limit is .Some(_) || order.by == "limit" { key_share(h, k, known_owner(h, mut owners, k)?)? } else { .None }
+        if has_limit is .Some(wanted) && wanted != (share is .Some(_)) { continue }
+        let cost = nano((costs.get_cloned(k.id) ?? Tally {}).cost)
+        let p = Place.of(k.name, k.id, i)
+        match order.by {
+            "spent" => { p.spot.rank = order.rank(cost) },
+            "used" => { p.spot.rank = order.rank(used) },
+            "limit" => { p.spot.rank = order.rank_of_share(share) },
+            _ => {},
+        }
+        if group is .Some(by) {
+            let (kind, id): (str, str) = if by == "state" { ("state", head_of(head).0) } else { (if personal { "person" } else { "project" }, k.owner.clone()) }
+            let (name, rank): (str, i64) = if by == "state" { (id.clone(), head_of(head).1) } else { (names.owner_name(k.owner_kind, k.owner), if personal { 1 } else { 0 }) }
+            sections.add(kind, id, name, rank, cost)
+            heads.push((kind, id))
+        }
+        places.push(p)
+    }
+    if order.by == "owner" { by_owner(mut places, rows, names, order) }
+    let by_cost: Option<Order> = if group == .Some("owner") && order.by == "spent" { .Some(Order { by: order.by.clone(), back: order.back }) } else { .None }
+    sections.place(mut places, heads, by_cost)
+    let total = places.len().to_i64()
+    let part = slice(move places, given, most, order.back && order.by == "name")?
+    let running = ix.store.running(sight)?
+    let items: Vec<Key> = []
+    for i in part.rows {
+        let owner = known_owner(h, mut owners, rows[i])?
+        items.push(key_view(h, rows[i], owner, running)?)
+    }
+    KeyPage { items, sections: sections.shown(by_cost), next: part.next, total }
+}
+
+/// Their owners in the order of their names, as numbers: those are easily turned round.
+priv fn by_owner(mut places: Vec<Place>, rows: Vec<ix.store.KeyRow>, names: ix.store.Names, order: Order) {
+    let all: Vec<str> = []
+    for p in places { all.push(owner_word(names, rows[p.at])) }
+    let sorted = all.clone()
+    sorted.sort()
+    let rank: Map<str, i64> = Map.new()
+    for i in 0..sorted.len() { if !rank.contains(sorted[i]) { rank.insert(sorted[i].clone(), i.to_i64()) } }
+    for i in 0..places.len() { places[i].spot.rank = order.rank(rank.get_cloned(all[i]) ?? 0) }
+}
+
+priv fn owner_word(names: ix.store.Names, k: ix.store.KeyRow) -> str { "${std.text.ascii_lower_str(names.owner_name(k.owner_kind, k.owner))} ${k.owner}" }
+
+/// Many keys have one owner, so each is looked at once.
+priv fn known_owner(h: Here, mut owners: Map<str, Standing>, k: ix.store.KeyRow) -> Standing needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let id = "${k.owner_kind} ${k.owner}"
+    if owners.get_cloned(id) is .Some(s) { return s }
+    let s = standing(h, k.owner_kind, k.owner)? ?? Standing.gone(k)
+    owners.insert(id, s.clone())
+    s
+}
+
+pub fn one_key(h: Here, sight: ix.store.Sight, id: str) -> Key needs { ix.desk.Rest, sql.Db } fails { sql.Error, ix.store.Refused } {
+    for k in ix.store.keys(sight)? {
+        if k.id == id {
+            let owner = standing(h, k.owner_kind, k.owner)? ?? Standing.gone(k)
+            return key_view(h, k, owner, ix.store.running(sight)?)?
+        }
+    }
+    fail ix.store.Refused.NotFound { why: "There is no key \"$id\"." }
+}
+
+pub fn project_page(h: Here, sight: ix.store.Sight, query: str, most: u64) -> ProjectPage needs { ix.desk.Rest, sql.Db } fails { sql.Error, ix.store.Refused } {
+    let given = http.Form.parse(query)
+    let rows = ix.store.projects(sight)?
+    let (search, state, person) = (value(given, "search"), value(given, "state"), value(given, "person"))
+    if state is .Some(s) && !PROJECT_STATES.any({ x => x == s }) { fail ix.store.Refused.Invalid { why: "There is no state \"$s\"." } }
+    let (order, group, has_limit) = (Order.of(given, PROJECT_ORDERS)?, grouped(given, PROJECT_GROUPS)?, yes_or_no(given, "has_limit")?)
+    let keys = ix.store.keys(sight)?
+    let kind = ix.core.OwnerKind.Project.number()
+    let places: Vec<Place> = []
+    let sections = Sections.new()
+    let heads: Vec<(str, str)> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if search is .Some(s) && !holds(r.name, s) && !holds(r.id, s) { continue }
+        if person is .Some(id) && !r.open && !ix.store.members(r.id)?.any({ m => m.id == id }) { continue }
+        let stands: Option<Standing> = if state is .Some(_) || group == .Some("state") || has_limit is .Some(_) || order.by == "limit" { standing(h, kind, r.id)? } else { .None }
+        let head = if stands is .Some(s) { s.state_of_project() } else { "ok" }
+        let share: Option<f64> = if stands is .Some(s) { s.share() } else { .None }
+        if state is .Some(s) && head != s { continue }
+        if has_limit is .Some(wanted) && wanted != (share is .Some(_)) { continue }
+        let cost: i64 = 0
+        if group is .Some(_) || order.by == "spent" { for t in ix.store.project_total(r.id, h.month(), sight)? { cost = cost.saturating_add(nano(t.cost)) } }
+        let p = Place.of(r.name, r.id, i)
+        match order.by {
+            "spent" => { p.spot.rank = order.rank(cost) },
+            "limit" => { p.spot.rank = order.rank_of_share(share) },
+            "keys" => {
+                let count: i64 = 0
+                for k in keys { if k.owner_kind == kind && k.owner == r.id { count += 1 } }
+                p.spot.rank = order.rank(count)
+            },
+            _ => {},
+        }
+        if group is .Some(by) {
+            let id: str = if by == "state" { head } else if r.open { "everybody" } else { "chosen" }
+            let rank: i64 = if by == "state" { PROJECT_STATES.find_index({ x => x == id }).unwrap_or(0).to_i64() } else if r.open { 0 } else { 1 }
+            sections.add(by, id, id, rank, cost)
+            heads.push((by.clone(), id.clone()))
+        }
+        places.push(p)
+    }
+    sections.place(mut places, heads, .None)
+    let total = places.len().to_i64()
+    let part = slice(move places, given, most, order.back && order.by == "name")?
+    let running = ix.store.running(sight)?
+    let items: Vec<Project> = []
+    for i in part.rows { items.push(project_view(h, rows[i], sight, keys, running)?) }
+    ProjectPage { items, sections: sections.shown(.None), next: part.next, total }
+}
+
+pub fn one_project(h: Here, sight: ix.store.Sight, id: str) -> Project needs { ix.desk.Rest, sql.Db } fails { sql.Error, ix.store.Refused } {
+    for p in ix.store.projects(sight)? {
+        if p.id == id { return project_view(h, p, sight, ix.store.keys(sight)?, ix.store.running(sight)?)? }
+    }
+    fail ix.store.Refused.NotFound { why: "There is no project \"$id\"." }
+}
+
+pub fn person_page(h: Here, query: str, most: u64) -> PersonPage needs { ix.desk.Rest, sql.Db } fails { sql.Error, ix.store.Refused } {
+    let given = http.Form.parse(query)
+    let rows = ix.store.people(.All)?
+    let c = crowd(.All)?
+    let (search, active) = (value(given, "search"), value(given, "active"))
+    if active is .Some(a) && a != "true" && a != "false" { fail ix.store.Refused.Invalid { why: "active must be true or false." } }
+    let (order, group, has_limit, unseen_days) = (Order.of(given, PERSON_ORDERS)?, grouped(given, PERSON_GROUPS)?, yes_or_no(given, "has_limit")?, days_in(given, "unseen_days")?)
+    let role = value(given, "role")
+    if role is .Some(r) && ix.core.Role.from_word(r) is .None { fail ix.store.Refused.Invalid { why: "There is no role \"$r\"." } }
+    let kind = ix.core.OwnerKind.Person.number()
+    let costs: Map<str, i64> = Map.new()
+    if group is .Some(_) || order.by == "spent" {
+        let owners: Map<str, str> = Map.new()
+        for k in c.keys { if k.owner_kind == kind { owners.insert(k.id.clone(), k.owner.clone()) } }
+        for x in ix.store.key_costs(h.month(), .All)? {
+            if owners.get_cloned(x.key) is .Some(owner) { costs.insert(owner.clone(), (costs.get_cloned(owner) ?? 0).saturating_add(nano(x.cost))) }
+        }
+    }
+    let places: Vec<Place> = []
+    let sections = Sections.new()
+    let heads: Vec<(str, str)> = []
+    for i in 0..rows.len() {
+        let p = rows[i]
+        if active is .Some(a) && p.active != (a == "true") { continue }
+        if role is .Some(r) && p.role != r { continue }
+        if unseen_days is .Some(days) && (p.seen_ms ?? 0) > h.now_ms - days * ONE_DAY_MS { continue }
+        if search is .Some(s) && !holds(p.name, s) && !holds(p.email, s) && !(c.groups_of(p.id).any { g => holds(g, s) }) { continue }
+        let share: Option<f64> = if has_limit is .Some(_) || order.by == "limit" { if standing(h, kind, p.id)? is .Some(s) { s.share() } else { .None } } else { .None }
+        if has_limit is .Some(wanted) && wanted != (share is .Some(_)) { continue }
+        let cost = costs.get_cloned(p.id) ?? 0
+        // Whoever may do most stands first.
+        let power = ix.core.ROLES.find_index({ r => r.word() == p.role }).unwrap_or(ix.core.ROLES.len()).to_i64()
+        let x = Place.of(p.name, p.id, i)
+        match order.by {
+            "spent" => { x.spot.rank = order.rank(cost) },
+            "seen" => { x.spot.rank = order.rank(p.seen_ms ?? 0) },
+            "role" => { x.spot.rank = order.rank(power) },
+            "limit" => { x.spot.rank = order.rank_of_share(share) },
+            _ => {},
+        }
+        if group is .Some(_) {
+            sections.add("role", p.role, p.role, power, cost)
+            heads.push(("role", p.role.clone()))
+        }
+        places.push(x)
+    }
+    sections.place(mut places, heads, .None)
+    let total = places.len().to_i64()
+    let part = slice(move places, given, most, order.back && order.by == "name")?
+    let items: Vec<Person> = []
+    for i in part.rows { items.push(person_view(h, rows[i], c)?) }
+    PersonPage { items, sections: sections.shown(.None), next: part.next, total }
+}
+
+pub fn one_person(h: Here, id: str) -> Person needs { ix.desk.Rest, sql.Db } fails { sql.Error, ix.store.Refused } {
+    let p = ix.store.people(.Own { person: id.clone() })?.get_cloned(0) ?? fail ix.store.Refused.NotFound { why: "There is no person \"$id\"." }
+    person_view(h, p, crowd(.All)?)?
+}

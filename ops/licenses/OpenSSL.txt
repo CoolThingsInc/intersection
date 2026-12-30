@@ -1,0 +1,4 @@
+Copyright (c) 1998-2026 The OpenSSL Project Authors
+Copyright (c) 1995-1998 Eric A. Young, Tim J. Hudson
+
+The text of this license is in the file LICENSE beside this one.

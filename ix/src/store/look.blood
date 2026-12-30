@@ -1,0 +1,117 @@
+/// The database for commands that only look. It is opened for reading, so nothing is made, brought up to date or
+/// locked: a gateway beside us notices nothing, and without one it works just the same. Any statement that would
+/// change something is refused.
+///
+///     provide { ix.store.Look(path) } { let r = ix.store.request(id, .All)? }
+namespace ix.store
+
+pub layer Look(path: str): sql.Db needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let db: std.sync.Mutex<bsqlite.Database> = open_to_look(path)?
+    defer stop_looking(move db)
+
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !(kind is .Query) { fail sql.Error.Usage }
+        db.with { mut d => .Rows { rows: rows_of(mut d, s, params)? } }
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail sql.Error.Usage }
+    // Everything read between these two is as it was at one moment.
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        db.with { mut d => say(mut d, "BEGIN")? }
+        1
+    }
+    fn commit(_tx: u64) fails { sql.Error } { db.with { mut d => say(mut d, "COMMIT")? } }
+    fn rollback(_tx: u64) fails { sql.Error } { db.with { mut d => say(mut d, "ROLLBACK")? } }
+}
+
+priv fn open_to_look(path: str) -> std.sync.Mutex<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let until_ns = std.sys.Clock.now() + PATIENCE_NS
+    loop {
+        match (try bsqlite.Database.open(path)) {
+            .Ok(db) => {
+                db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+                return std.sync.Mutex.new(move db)
+            },
+            .Err(e) => if !is_worth_another_try(e, until_ns) { fail told_as(e) },
+        }
+    }
+}
+
+/// Whoever opens the file or tidies it up holds it for a moment: a gateway, or somebody else who looks.
+priv const PATIENCE_NS: u64 = BUSY_MS * 1_000_000
+
+priv fn is_worth_another_try(e: bsqlite.Error, until_ns: u64) -> bool needs { std.sys.Clock } {
+    if !(e is .Busy) || std.sys.Clock.now() >= until_ns { return false }
+    std.sys.Clock.sleep(std.time.millis(5))
+    true
+}
+
+priv fn stop_looking(move db: std.sync.Mutex<bsqlite.Database>) needs { std.sys.Fs } {
+    bsqlite.Database.close(std.sync.Mutex.into_inner(move db))
+}
+
+priv fn say(mut d: bsqlite.Database, statement: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let until_ns = std.sys.Clock.now() + PATIENCE_NS
+    loop {
+        match (try d.exec(statement)) {
+            .Ok(_) => return,
+            .Err(e) => if !is_worth_another_try(e, until_ns) { fail told_as(e) },
+        }
+    }
+}
+
+priv fn ask(mut d: bsqlite.Database, statement: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let until_ns = std.sys.Clock.now() + PATIENCE_NS
+    loop {
+        match (try d.query_params(statement, params)) {
+            .Ok(found) => return move found,
+            .Err(e) => if !is_worth_another_try(e, until_ns) { fail told_as(e) },
+        }
+    }
+}
+
+priv fn rows_of(mut d: bsqlite.Database, statement: str, params: [sql.Val]) -> sql.Rows needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let given: Vec<bsqlite.OwnedVal> = []
+    for p in params {
+        given.push(match p {
+            .Null => .Null,
+            .Bool(b) => bsqlite.OwnedVal.bool(b),
+            .Int(n) => .Int(n),
+            .Real(f) => .Real(f),
+            .Text(t) => bsqlite.OwnedVal.text(t),
+            .Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
+            .Ext { .. } => fail sql.Error.Usage,
+        })
+    }
+    let found = ask(mut d, statement, given.view_of())?
+    let items: Vec<sql.Record> = []
+    for row in found.rows {
+        let vals: Vec<sql.Val> = []
+        for v in row.vals {
+            vals.push(match v {
+                .Null => .Null,
+                .Int(n) => .Int(n),
+                .Real(f) => .Real(f),
+                .Text(t) => .Text(std.text.from_utf8_lossy(t)),
+                .Blob(b) => .Bytes(b.clone()),
+            })
+        }
+        items.push(sql.Record { vals })
+    }
+    sql.Rows { columns: [c.name.clone() for c in found.columns], items }
+}
+
+/// The same words that the writing connection uses.
+priv fn told_as(e: bsqlite.Error) -> sql.Error {
+    match e {
+        .Io | .BrokenPipe => .Connection,
+        .Busy => .Busy,
+        .Constraint => .Constraint,
+        .Sql { at } => .Syntax { at },
+        .NotFound => .NotFound,
+        .Mismatch | .IntegerOverflow => .Decode,
+        .Transaction => .Transaction,
+        .Usage | .Unsupported | .Ambiguous => .Usage,
+        .Truncated | .Corrupt | .InvalidHeader | .ResourceLimit | .Full => .Internal,
+    }
+}

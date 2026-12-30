@@ -1,0 +1,397 @@
+namespace ix.providers
+
+/// What a made-up provider answers to one call. `key`: the field and the value that carry the credential, empty for
+/// a call without one, `*` for any. `status` 0: no answer at all. `model`: only for a question to this one.
+priv struct Row {
+    call: str
+    key: str = "*"
+    status: u16 = 200
+    body: str = ""
+    model: str = ""
+}
+
+/// A provider made of rows. The first that fits answers, and everything else is an empty 404. It writes down every
+/// call, and `silent` stands for a host that never answers.
+priv layer Vendor(rows: Vec<Row>, silent: Option<ix.egress.Cause>, heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ix.egress.Egress {
+    fn apply(move _places: Vec<ix.egress.Destination>) {}
+    fn call(_to: str, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> ix.egress.Reply fails { ix.egress.EgressError } {
+        fail ix.egress.EgressError.Refused { why: "only `ask` reaches an account that is not saved" }
+    }
+    fn ask(place: ix.egress.Destination, method: str, target: str, headers: Vec<(str, str)>, body: [u8], _timeout_ms: u64) -> ix.egress.Reply
+        fails { ix.egress.EgressError }
+    {
+        // OpenRouter gives a list of another shape to whoever sends this field, and Anthropic nothing without it.
+        // As the way out writes it.
+        let (header, before) = key_header(place.kind ?? .Compatible, target)
+        let is_anthropic = header == "x-api-key" && !place.value.is_empty() || target.ends_with("/messages")
+        if headers.any({ h => h.0 == "anthropic-version" }) != is_anthropic { fail ix.egress.EgressError.Refused { why: "anthropic-version where it does not belong" } }
+        std.sync.Shared.with_mutex(heard, { mut v => v.push("$method ${place.address}$target ${std.text.from_utf8_lossy(body)}") })
+        if silent is .Some(cause) { fail ix.egress.EgressError.NoAnswer { cause, why: "" } }
+        let reply = played(rows, "$method $target", if place.value.is_empty() { "" } else { "$header: $before${place.value}" }, std.text.from_utf8_lossy(body))
+        if reply.status == 0 { fail ix.egress.EgressError.NoAnswer { cause: .TooLate, why: "" } }
+        reply
+    }
+}
+
+priv fn played(rows: Vec<Row>, call: str, key: str, asked: str) -> ix.egress.Reply {
+    for r in rows {
+        if r.call == call && (r.key == "*" || r.key == key) && (r.model.is_empty() || asked.contains("\"model\":\"${r.model}\"")) { return ix.egress.Reply { status: r.status, headers: if r.status == 429 { [("Retry-After", "20")] } else { [] }, body: std.bytes.of_str(r.body) } }
+    }
+    ix.egress.Reply { status: 404, headers: [], body: [] }
+}
+
+priv const PRICES: str = r#"{"source":"","fetched":"2026-12-24","lists":{"acme":[{"model":"small","in":1,"out":1},{"model":"large","in":5,"out":25},{"model":"guard-1","in":0,"out":0},{"model":"text-embed","in":1}]},"offers":{"acme":{"models":[{"model":"text-embed","speaks":"embeddings","makes":"embedding"}]}}}"#
+priv const NOW: i64 = 1_798_113_600_000
+
+priv fn provider(kind: ix.core.Kind, formats: Vec<str>) -> ix.core.Provider {
+    ix.core.Provider { id: "acme", name: "Acme", kind, billing: .Billed, prices: "acme", formats: formats.clone() }
+}
+
+priv fn trial(address: str, kind: ix.core.Kind, formats: Vec<str>) -> Trial {
+    Trial { provider: provider(kind, formats), address: address.clone(), secret: "k-right" }
+}
+
+/// The outcome in one line, and what the provider has heard.
+priv fn tried(t: Trial, rows: Vec<Row>, silent: Option<ix.egress.Cause>) -> (Outcome, Vec<str>)
+    needs { std.sys.Clock } fails { ix.price.BadPrices }
+{
+    let book = ix.price.Book.read(PRICES, r#"{"lists":{}}"#)?
+    let heard: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    let o = provide { Vendor(rows, silent, heard) } { try_account(t, book, NOW) }
+    let calls = std.sync.Shared.with_mutex(heard, { mut v => v.clone() })
+    std.sync.Shared.release_mutex(move heard)
+    (o, calls)
+}
+
+priv fn row(call: str, key: str, status: u16, body: str) -> Row { Row { call: call.clone(), key: key.clone(), status, body: body.clone() } }
+
+priv const LIST: str = r#"{"object":"list","data":[{"id":"small"},{"id":"large"},{"id":"guard-1"},{"id":"unheard-of"}]}"#
+priv const RIGHT: str = "authorization: Bearer k-right"
+priv const WRONG_KEY: str = r#"{"error":{"message":"Invalid API Key","type":"invalid_request_error","code":"invalid_api_key"}}"#
+priv const SAID: str = r#"{"choices":[{"message":{"content":"Hi"}}],"error":null}"#
+
+/// A usual vendor: the list and Chat, both only for the right key.
+priv fn usual() -> Vec<Row> {
+    [
+        row("GET /v1/models", RIGHT, 200, LIST), row("GET /v1/models", "*", 401, WRONG_KEY),
+        row("POST /v1/chat/completions", RIGHT, 200, SAID), row("POST /v1/chat/completions", "*", 401, WRONG_KEY),
+    ]
+}
+
+test "a list that only the right key gets is proof enough, and nothing is spent" {
+    provide { std.sys.Host } {
+        let (o, heard) = tried(trial("https://api.acme.example", .Compatible, ["chat"]), usual(), .None)?
+        assert o.ok && o.message is .None && o.models == 4 && o.priced == 3 && o.model is .None && o.formats == ["chat"] && o.paths.is_empty()
+        assert heard == ["GET https://api.acme.example/v1/models ", "GET https://api.acme.example/v1/models "]
+    }
+}
+
+test "asked for an answer, it takes the preset's model, or else the cheapest that can chat" {
+    provide { std.sys.Host } {
+        let t = trial("https://api.acme.example", .Compatible, ["chat"])
+        t.answer = true
+        let (o, heard) = tried(t, usual(), .None)?
+        assert o.ok && o.model == .Some("small") && heard.len() == 2
+        assert heard[1] == r#"POST https://api.acme.example/v1/chat/completions {"model":"small","max_tokens":16,"messages":[{"role":"user","content":"Say hi."}]}"#
+        t.ask = ["retired", "large"]
+        assert tried(t, usual(), .None)?.0.model == .Some("large")
+        t.provider.kind = .OpenAi
+        assert tried(t, usual(), .None)?.1[1].contains("max_completion_tokens")
+    }
+}
+
+test "where everybody gets the list, only an answer proves the key" {
+    provide { std.sys.Host } {
+        // OpenRouter and NVIDIA.
+        let open: Vec<Row> = [row("GET /v1/models", "*", 200, LIST), row("POST /v1/chat/completions", "*", 403, r#"{"status":403,"title":"Forbidden","detail":"Authorization failed"}"#)]
+        let (o, heard) = tried(trial("https://api.acme.example", .Compatible, ["chat"]), open, .None)?
+        assert !o.ok && heard.len() == 3
+        assert o.message == .Some("Acme does not accept this key. Check that it was copied whole, and that nobody has withdrawn it.")
+        // A server of one's own that wants no key: there is nothing to prove.
+        let t = trial("http://ollama:11434", .Compatible, ["chat"])
+        t.secret = ""
+        let (o, heard) = tried(t, open, .None)?
+        assert o.ok && o.model is .None && heard.len() == 1
+    }
+}
+
+/// The sentence for a wrong list or a wrong answer.
+priv fn told(status: u16, body: str, listed: bool) -> str needs { std.sys.Clock } fails { ix.price.BadPrices } {
+    let t = trial("https://api.acme.example", .Compatible, ["chat"])
+    t.answer = true
+    let rows: Vec<Row> = if listed {
+        [row("GET /v1/models", "*", 200, LIST), row("POST /v1/chat/completions", "*", status, body)]
+    } else {
+        [row("GET /v1/models", "*", status, body)]
+    }
+    let (o, _) = tried(t, rows, .None)?
+    assert o.ok == (o.message is .None)
+    o.message ?? "it works"
+}
+
+test "whatever is wrong, a person reads what to do" {
+    provide { std.sys.Host } {
+        // The status and the body, whether the list went well, and the sentence.
+        let rows: Vec<(u16, str, bool, str)> = [
+            (400, r#"{"code":"invalid-argument","error":"Incorrect API key provided."}"#, false, "Acme does not accept this key. Check that it was copied whole, and that nobody has withdrawn it."),
+            (402, r#"{"error":{"message":"Insufficient Balance"}}"#, true, "There is no money left at Acme, or a spend limit set there is reached. The key itself is right."),
+            (403, r#"{"error":{"message":"No","code":"unsupported_country_region_territory"}}"#, true, "Acme does not serve the country that this gateway calls from. The key is not to blame."),
+            (429, "", true, "The key is right, but Acme asks to slow down. Try again in 20 seconds."),
+            (529, "", true, "Acme is overloaded at the moment. Try again in a minute."),
+            (404, r#"{"error":{"message":"The model small does not exist"}}"#, true, "The key is right, but Acme does not have small for it: \"The model small does not exist\"."),
+            (500, "<html>Internal Server Error</html>", true, "Acme answered 500 and did not say why."),
+            (500, "upstream\nfailed", false, "Acme answered 500: \"upstream failed\"."),
+            (200, "<!DOCTYPE html><html></html>", false, "api.acme.example answers with a web page, not with an API. An API often has an address of its own, such as api.example.com, or a path such as /api."),
+            (200, r#"{"status":"ok"}"#, false, "api.acme.example answers, but speaks none of the formats that we know. Take the address that its manual calls the base URL."),
+            (405, "<html><h1>Method Not Allowed</h1></html>", true, "api.acme.example answers with a web page, not with an API. An API often has an address of its own, such as api.example.com, or a path such as /api."),
+            // OpenRouter sends an error under 200.
+            (200, r#"{"error":{"message":"Provider disconnected","code":502}}"#, true, "Acme answered 200: \"Provider disconnected\"."),
+            // The model has thought for all of its sixteen tokens. Everything we wanted to know is known.
+            (400, r#"{"error":{"message":"Could not finish the message because max_tokens or model output limit was reached. Please try again with higher max_tokens."}}"#, true, "it works"),
+        ]
+        for r in rows { std.test.assert_eq("${r.0} ${r.1}", told(r.0, r.1, r.2)?, r.3) }
+    }
+}
+
+test "when nobody answers, the sentence says where to look" {
+    provide { std.sys.Host } {
+        let rows: Vec<(str, ix.egress.Cause, str)> = [
+            ("https://api.acmee.example", .NoName, "There is no address api.acmee.example. Check the spelling."),
+            ("http://ollama:11434", .NoName, "There is no address ollama:11434. Check the spelling. A name without a dot is known only inside one network, so both containers have to be in it."),
+            ("https://llm.acme.example:8443/v1", .Nobody, "Nothing answers at llm.acme.example:8443. Check the address and the port, and whether a firewall lets this gateway out."),
+            ("http://localhost:1234", .Nobody, "Nothing answers at localhost:1234. Inside a container, localhost is the container itself: use the name of the other container, or host.docker.internal for the computer they run on."),
+            ("https://llm.acme.example", .BadCertificate, "The certificate of llm.acme.example is not trusted here, or it is for another name. For a certificate authority of your own, set IX_CA_FILE."),
+            ("https://10.0.0.5:8000", .NoTls, "10.0.0.5:8000 does not speak HTTPS. If it is inside your network, write http:// in front of it."),
+            ("https://10.0.0.5:8000", .TooLate, "10.0.0.5:8000 took the call and did not answer in time. Check the port, and http or https. If it is still loading a model, try again."),
+            ("http://10.0.0.5:22", .Broken, "10.0.0.5:22 closed the connection without an answer. Check the port, and http or https."),
+        ]
+        for r in rows {
+            let (o, heard) = tried(trial(r.0, .Compatible, []), [], .Some(r.1))?
+            std.test.assert_eq(r.0, o.message, .Some(r.2.clone()))
+            assert !o.ok && heard.len() == 1
+        }
+    }
+}
+
+test "an address of one's own is found to speak what it speaks, where it speaks it" {
+    provide { std.sys.Host } {
+        let missing = r#"{"error":{"message":"messages: Field required"}}"#
+        // Address, paths that are read, and the formats and own paths that have to come out.
+        let rows: Vec<(str, Vec<str>, Vec<str>, Vec<(str, str)>)> = [
+            ("https://gw.acme.example", ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/embeddings", "/v1/images/generations"], ["messages", "responses", "chat", "embeddings", "images"], []),
+            ("https://api.z.ai/api/paas/v4", ["/api/paas/v4/chat/completions", "/api/anthropic/v1/messages"], ["messages", "chat"], [("messages", "/api/anthropic/v1/messages")]),
+            ("https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1", ["/openai/v1/chat/completions", "/openai/v1/responses", "/anthropic/v1/messages"], ["messages", "responses", "chat"], [("messages", "/anthropic/v1/messages")]),
+            ("https://api.deepinfra.com/v1/openai", ["/v1/openai/chat/completions", "/v1/openai/embeddings"], ["chat", "embeddings"], [("chat", "/v1/openai/chat/completions"), ("embeddings", "/v1/openai/embeddings"), ("models", "/v1/openai/models")]),
+            ("https://api.perplexity.ai", ["/chat/completions"], ["chat"], [("chat", "/chat/completions"), ("models", "/models")]),
+        ]
+        for r in rows {
+            let vendor: Vec<Row> = [row("POST $path", "*", 400, missing) for path in r.1]
+            // Somewhere below stands the list, at two of them without our version.
+            for at in ["/v1/models", "/api/paas/v4/models", "/openai/v1/models", "/v1/openai/models", "/models"] { vendor.push(row("GET $at", RIGHT, 200, LIST)) }
+            let (o, _) = tried(trial(r.0, .Compatible, []), vendor, .None)?
+            std.test.assert_eq(r.0, (o.ok, o.message.clone(), o.formats.clone(), o.models), (true, .None, r.2.clone(), 4u64))
+            let paths = o.paths.into_entries()
+            paths.sort()
+            std.test.assert_eq(r.0, paths, r.3)
+        }
+    }
+}
+
+test "a server that says yes to everything speaks nothing" {
+    provide { std.sys.Host } {
+        // LM Studio answers every unknown path with 200.
+        let rows: Vec<Row> = [row("GET /v1/models", "*", 200, LIST)]
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/images/generations", "/v1/messages", "/anthropic/v1/messages", "/chat/completions", "/responses", "/embeddings", "/images/generations"] {
+            rows.push(row("POST $path", "*", 200, r#"{"error":"Unexpected endpoint or method. (POST $path)"}"#))
+        }
+        let (o, _) = tried(trial("http://localhost:1234", .Compatible, []), rows, .None)?
+        assert !o.ok && o.message == .Some("localhost:1234 answers, but speaks none of the formats that we know. Take the address that its manual calls the base URL.")
+    }
+}
+
+test "without a list an answer is asked for, of whomever the preset or the owner names" {
+    provide { std.sys.Host } {
+        let t = trial("https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1", .Compatible, ["messages", "chat"])
+        t.ask = ["gpt-oss"]
+        let rows: Vec<Row> = [row("POST /openai/v1/chat/completions", RIGHT, 200, SAID)]
+        let (o, heard) = tried(t, rows, .None)?
+        assert o.ok && o.models == 0 && o.model == .Some("gpt-oss") && heard.len() == 2
+        // The one of the preset is not for this account.
+        t.models = .Some(["eu.*", "eu.anthropic.claude-haiku-5-5"])
+        assert tried(t, rows, .None)?.0.model == .Some("eu.anthropic.claude-haiku-5-5")
+    }
+}
+
+test "Azure is asked for what is deployed there, whichever address its portal has shown" {
+    provide { std.sys.Host } {
+        let deployed = r#"{"data":[{"model":"text-embedding-3-small","id":"text-embed","object":"deployment"},{"model":"gpt-6.1","id":"our-gpt","status":"succeeded","object":"deployment"}],"object":"list"}"#
+        for (address, path) in [
+            ("https://acme.openai.azure.com", "/openai"), ("https://acme.openai.azure.com/", "/openai"), ("https://acme.openai.azure.com/openai/", "/openai"),
+            ("https://acme.openai.azure.com/openai/v1", "/openai"), ("https://apis.example.com/llm", "/llm/openai"), ("https://apis.example.com/llm/openai/v1", "/llm/openai"),
+        ] {
+            let list = "$path/deployments?api-version=2023-03-15-preview"
+            let t = trial(address, .Azure, ["responses", "chat"])
+            t.answer = true
+            // All that could be deployed stands at the usual place. Nobody should look there.
+            let rows: Vec<Row> = [row("GET $list", "api-key: k-right", 200, deployed), row("GET $path/v1/models", "*", 200, LIST), row("POST $path/v1/chat/completions", "api-key: k-right", 200, SAID)]
+            let (o, heard) = tried(t, rows, .None)?
+            std.test.assert_eq(address, (o.ok, o.models, o.model.clone(), heard.len()), (true, 2u64, .Some("our-gpt"), 2u64))
+            std.test.assert_eq("the list of $address", heard[0].ends_with("$list "), true)
+        }
+    }
+}
+
+test "a model that is gone, busy or broken is not the end" {
+    provide { std.sys.Host } {
+        let t = trial("https://api.acme.example", .Compatible, ["chat"])
+        t.answer = true
+        for status in [410u16, 404, 503, 429, 500] {
+            let rows: Vec<Row> = [
+                row("GET /v1/models", RIGHT, 200, LIST), Row { call: "POST /v1/chat/completions", model: "small", status, body: "{}" },
+                Row { call: "POST /v1/chat/completions", model: "large", key: RIGHT, body: SAID },
+            ]
+            let (o, heard) = tried(t, rows, .None)?
+            std.test.assert_eq("after $status", (o.ok, o.model.clone(), heard.len()), (true, .Some("large"), 3u64))
+        }
+    }
+}
+
+test "an account is tried with what it may be asked for" {
+    provide { std.sys.Host } {
+        let t = trial("https://api.acme.example", .Compatible, ["chat"])
+        t.ask = ["small"]
+        t.answer = true
+        let cases: Vec<(Vec<str>, u64, u64, str)> = [(["large", "unheard-of"], 2, 1, "large"), (["S*"], 1, 1, "small"), (["unheard*", "guard-1"], 2, 1, "unheard-of")]
+        for (list, models, priced, model) in cases {
+            t.models = .Some(list.clone())
+            let (o, heard) = tried(t, usual(), .None)?
+            std.test.assert_eq(std.text.join(list, " "), (o.models, o.priced, o.model.clone(), heard.len()), (models, priced, .Some(model.clone()), 2u64))
+        }
+        // Nothing fits, and nothing is spent to find it out.
+        t.models = .Some(["*:fre", "openai/*"])
+        let (o, heard) = tried(t, usual(), .None)?
+        assert !o.ok && o.models == 0 && heard.len() == 1 && o.message == .Some("Acme has no model that the list of this account lets through. It writes them like large.")
+        // A name in full may be one that the provider does not list. It is asked, although nobody wanted an answer.
+        t.answer = false
+        t.models = .Some(["*:fre", "secret-preview"])
+        let (o, heard) = tried(t, usual(), .None)?
+        assert o.ok && o.models == 0 && o.model == .Some("secret-preview") && heard.len() == 2
+    }
+}
+
+/// Who is asked, the first three.
+priv fn asked(billing: ix.core.Billing, ask: Vec<str>, names: Vec<str>) -> str fails { ix.price.BadPrices } {
+    let lists = r#"{"lists":{
+        "acme":[{"model":"google/gemma-3-4b-it:free","in":0,"out":0},{"model":"google/gemma-3-4b-it","in":9,"out":9},{"model":"google/gemma-3-12b-it","in":3,"out":3},{"model":"guard-1","in":1,"out":1}],
+        "other":[{"model":"Gemma-3-4b-it","in":1,"out":2},{"model":"gemma-3-12b-it","in":9,"out":9},{"model":"meta/Llama-4.1","in":4,"out":4},{"model":"meta/llama-4.1:free","in":0,"out":0}]
+    },"source":"","fetched":"2026-12-24"}"#
+    let book = ix.price.Book.read(lists, r#"{"lists":{}}"#)?
+    let t = trial("https://api.acme.example", .Compatible, ["chat"])
+    t.provider.billing = billing
+    t.ask = ask.clone()
+    std.text.join(whom_to_ask(t, names, usual_prices(book, NOW), book, NOW), " ")
+}
+
+test "whoever is asked is small, can chat, and is still sold somewhere" {
+    // As at NVIDIA: nothing has a price, and the first by the alphabet is long gone.
+    let free: Vec<str> = ["bigcode/starcoder2-15b", "google/gemma-3-12b-it", "google/gemma-3-4b-it", "guard-1", "meta/llama-4-1", "nvidia/nemotron-3.5-decision-8b", "nvidia/nemotron-3.5-embed-1b"]
+    assert asked(.Free, [], free)? == "google/gemma-3-4b-it google/gemma-3-12b-it meta/llama-4-1"
+    assert asked(.Free, ["gone", "meta/llama-4-1"], free)? == "meta/llama-4-1 google/gemma-3-4b-it google/gemma-3-12b-it"
+    // What is given away says nothing about the money, so it comes last, even behind what nobody knows.
+    assert asked(.Billed, [], ["google/gemma-3-12b-it", "google/gemma-3-4b-it:free", "unheard-of"])? == "google/gemma-3-12b-it unheard-of google/gemma-3-4b-it:free"
+    // An account for nothing else. Whether a price list has them already does not matter.
+    let gifts: Vec<str> = ["a/unheard-of:free", "google/gemma-3-12b-it:free", "google/gemma-3-4b-it:free", "meta/llama-4.1:free"]
+    assert asked(.Billed, [], gifts)? == "google/gemma-3-4b-it:free google/gemma-3-12b-it:free meta/llama-4.1:free"
+    // Its own price counts, and not what others take.
+    assert asked(.Billed, [], ["google/gemma-3-12b-it", "google/gemma-3-4b-it"])? == "google/gemma-3-12b-it google/gemma-3-4b-it"
+}
+
+test "a model that is closed to the account leaves a sentence about the first one" {
+    provide { std.sys.Host } {
+        // Whichever of the two is named in the body.
+        let closed = r#"{"error":{"message":"No access to the model","code":"model_not_found"}}"#
+        let t = trial("https://api.acme.example", .Compatible, ["chat"])
+        t.answer = true
+        let (o, heard) = tried(t, [row("GET /v1/models", "*", 200, LIST), row("POST /v1/chat/completions", "*", 403, closed)], .None)?
+        assert !o.ok && heard.len() == 4 && o.message is .Some(m) && m.starts_with("The key is right, but Acme does not have small for it: ")
+        for h in heard { assert !h.contains("guard-1") }
+    }
+}
+
+test "a key that cannot be sent is not sent" {
+    provide { std.sys.Host } {
+        for bad in ["k-right\n", "k right", "Bearer k", "k\r\nx-admin: 1", "ключ", "\u{0}"] {
+            let t = trial("https://api.acme.example", .Compatible, ["chat"])
+            t.secret = bad.clone()
+            let (o, heard) = tried(t, usual(), .None)?
+            assert !o.ok && heard.is_empty() && o.message is .Some(m) && m.contains("Copy it once more")
+        }
+    }
+}
+
+test "long lists come page by page, and a list without an end ends" {
+    provide { std.sys.Host } {
+        let t = trial("https://api.acme.example", .Anthropic, ["messages"])
+        let key = "x-api-key: k-right"
+        let rows: Vec<Row> = [
+            row("GET /v1/models?limit=1000", key, 200, r#"{"data":[{"id":"small"},{"id":"large"}],"has_more":true,"last_id":"a/b c"}"#),
+            row("GET /v1/models?limit=1000&after_id=a%2Fb%20c", key, 200, r#"{"data":[{"id":"large"},{"id":"tiny"}],"has_more":false,"last_id":"tiny"}"#),
+        ]
+        assert tried(t, rows, .None)?.0.models == 3
+        let google = trial("https://api.acme.example", .Gemini, ["gemini"])
+        let rows: Vec<Row> = [
+            row("GET /v1beta/models?pageSize=1000", "x-goog-api-key: k-right", 200, r#"{"models":[{"name":"models/small"}],"nextPageToken":"p2"}"#),
+            row("GET /v1beta/models?pageSize=1000&pageToken=p2", "x-goog-api-key: k-right", 200, r#"{"models":[{"name":"models/large"}]}"#),
+        ]
+        let (o, _) = tried(google, rows, .None)?
+        assert o.models == 2 && o.priced == 2
+        // It promises the same page again and again.
+        let endless: Vec<Row> = [row("GET /v1/models?limit=1000", key, 200, r#"{"data":[{"id":"x"}],"has_more":true,"last_id":"x"}"#), row("GET /v1/models?limit=1000&after_id=x", key, 200, r#"{"data":[{"id":"x"}],"has_more":true,"last_id":"x"}"#)]
+        let (o, heard) = tried(t, endless, .None)?
+        assert o.models == 1 && heard.len() < 5
+    }
+}
+
+test "every shape of a list is read, and nothing else is one" {
+    for (body, names) in [
+        (r#"{"object":"list","data":[{"id":"a","owned_by":"x"},{"id":"b","object":"model"}]}"#, [("a", "x"), ("b", "")]),
+        // Together.
+        (r#" [{"id":"a"},{"id":"b"}]"#, [("a", ""), ("b", "")]),
+        (r#"{"models":[{"name":"models/a","version":"1"},{"name":"b"}]}"#, [("a", ""), ("b", "")]),
+        // Whatever stands where the owner should.
+        (r#"{"data":[{"id":"a","owned_by":null},{"owned_by":["x"],"id":"b"}]}"#, [("a", ""), ("b", "")]),
+        (r#"{"data":[{"id":"a","owned_by":""},{"id":"b","owned_by":"y","owned_by":"z"}]}"#, [("a", ""), ("b", "y")]),
+        // Entries that no request could name.
+        (r#"{"data":[{"id":""},{"id":"a"},{"id":"x\ny"},{"id":7},{},{"id":"b"},{"id":"q\"q"}]}"#, [("a", ""), ("b", "")]),
+    ] {
+        let page = read_page(body)
+        assert page is .Some(_)
+        if page is .Some(p) { std.test.assert_eq(body, p.entries, [(n.0.clone(), n.1.clone()) for n in names]) }
+    }
+    for body in ["", "null", "{}", "7", "\"data\"", r#"{"data":7}"#, r#"{"data":{"id":"a"}}"#, r#"{"data":[{"id":"a"}]"#, r#"{"data":[]} x"#, "<html>", r#"{"error":{}}"#] {
+        assert read_page(body) is .None
+    }
+}
+
+priv const WORDS: [str; 14] = [
+    LIST, SAID, WRONG_KEY, "", "{", "[]", "{}", "null", "<html>", r#"{"data":[{"id":"small"}],"has_more":true,"last_id":"z"}"#, r#"{"error":7}"#, r#"{"error":{"message":""}}"#,
+    r#"[{"id":"image-1"}]"#, "model",
+]
+
+test "whatever a provider answers, there is an outcome and never a crash" {
+    provide { std.sys.Host } {
+        verify.property(.{ name: "a drawn provider", seed: 11, trials: 3_000 }) { mut t =>
+            let paths = ["/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/responses", "/models", "/chat/completions", "/v1beta/models?pageSize=1000"]
+            let rows: Vec<Row> = [
+                row("${if path.contains("models") { "GET" } else { "POST" }} $path", ["*", RIGHT][t.pick(2)], [200u16, 200, 400, 401, 403, 404, 429, 500, 0, 999][t.pick(10)], if t.pick(4) == 0 { t.utf8(60) } else { WORDS[t.pick(14)] })
+                for path in paths
+            ]
+            let one = trial(["https://api.acme.example", "https://api.acme.example/v1/", "http://x", "", "://", "https:///a//b"][t.pick(6)], [ix.core.Kind.Compatible, .Gemini, .Azure, .OpenRouter][t.pick(4)], if t.bool() { [] } else { ["chat"] })
+            one.answer = t.bool()
+            one.secret = if t.bool() { "k-right" } else { "" }
+            let (o, _) = tried(one, rows, .None) ?? return false
+            // Good news has a reason: a list, or somebody who has answered. Bad news has a sentence.
+            if o.ok { o.message is .None && !o.formats.is_empty() } else { o.message is .Some(m) && !m.is_empty() }
+        }
+    }
+}

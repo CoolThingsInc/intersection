@@ -1,0 +1,449 @@
+namespace ix.desk
+
+/// What the data plane, the scribe and the management share: the rules with the ledger, behind one
+/// lock, the price list, and the line of records that wait for the disk. `serve` makes one, every task
+/// borrows it, and every layer that needs it gets a share of its own:
+///
+///     let office = ix.desk.Office.new(book)
+///     defer office.release()
+///     let failed = scope {
+///         // Opens the database and reads the rules, then writes until the line is closed and empty.
+///         let scribe = fork { write_down(office, cuts, data, config) }
+///         let failed = if office.wait_open() {
+///             let api = fork { manage(office, ..) }    // provides `Reload.Live` and `Rest.Live`
+///             let failed = provide { ix.desk.Desk.Live(office.share()) } { try ix.gate.run(move srv, setup, cuts) } is .Err(_)
+///             ..                                       // stop the management, `api.join_ok()`
+///             failed
+///         } else { true }
+///         office.retire()                              // no more records: the scribe writes the rest and ends
+///         scribe.join_ok()
+///         failed
+///     }
+///
+///     /// A layer is provided in a function that the fork calls: in the fork's own block it is refused.
+///     priv fn write_down(office: ix.desk.Office, ..) needs { .. } {
+///         provide { ix.gate.Streams.Live(cuts.sink(), data.share()), ix.telemetry.Telemetry.Live(..) } {
+///             ix.scribe.run(office, config)
+///         }
+///     }
+///
+/// Not marked `linear`, because a shareable layer could not hold it then. It must be released all the
+/// same: the compiler sees the counted handle inside.
+pub struct Office {
+    priv inside: std.sync.Shared<Inside>
+    /// The end of the line where records go in.
+    priv records: std.sync.Sink<std.Box<ix.scribe.Op>>
+}
+
+priv struct Inside {
+    rules: std.sync.Mutex<Rules>
+    /// Held only for a moment, to use the book or to take a share of it.
+    prices: std.sync.Mutex<std.sync.Shared<ix.price.Book>>
+    /// The line keeps the size of its worst moment for ever. In boxes that is a few bytes for every record, not a
+    /// kilobyte.
+    line: std.sync.Channel<std.Box<ix.scribe.Op>>
+    /// Records that are written down. Whoever brings a new one throws two of these away, because their texts were made in
+    /// its thread. The runtime uses a small block that another thread has freed only again when all its neighbours are free
+    /// too, and looks for such places too seldom: thrown away by the scribe, a request cost 80 bytes for ever.
+    used: std.sync.Mutex<Vec<ix.scribe.Op>>
+    /// What became of the last `Reread`. `asking` is held by the one task that waits for it.
+    answers: std.sync.Channel<Option<sql.Error>>
+    asking: std.sync.Mutex<()>
+    open: std.sync.Latch
+    leaving: std.sync.Atomic<bool>
+    /// The disk, while it is nearly full.
+    low_disk: std.sync.Mutex<Option<ix.disk.Volume>>
+    /// Answers that did not get into the line, until the scribe has counted them.
+    left_out: std.sync.Mutex<Vec<LeftOut>>
+    behind: std.sync.Mutex<Behind>
+    /// How many requests are at a provider that takes only so many at once. Nobody else is counted.
+    crowd: std.sync.Mutex<Map<str, u64>>
+}
+
+/// So many records wait only when the disk does not keep up. A second of a busy gateway has a few thousand. From here on
+/// what cost nothing stays out, and new requests wait. A record has 1 or 2 KB, and those who run add one each.
+priv const CROWDED: u64 = 10_000
+
+/// Answers that nobody has written down, by what the counters tell apart.
+@derive(Copy, Eq, Show)
+pub struct LeftOut { pub state: ix.core.State, pub reason: Option<ix.core.Reason>, pub n: u64 }
+
+priv fn Inside.leaves_out(i: Inside, state: ix.core.State, reason: Option<ix.core.Reason>) -> bool {
+    if i.line.len() < CROWDED { return false }
+    i.left_out.with { mut all => count_one(mut all, state, reason) }
+    true
+}
+
+priv fn count_one(mut all: Vec<LeftOut>, state: ix.core.State, reason: Option<ix.core.Reason>) {
+    for i in 0..all.len() {
+        if all[i].state == state && all[i].reason == reason {
+            all[i].n += 1
+            return
+        }
+    }
+    all.push(LeftOut { state, reason, n: 1 })
+}
+
+pub fn Office.new(move prices: ix.price.Book) -> Office {
+    // Without an end of its own: a full line would lose a record, and that is money. What bounds it is the scribe,
+    // which ends the process when it cannot write for long, and what may come in while it is `CROWDED`.
+    let line = std.sync.Channel.unbounded<std.Box<ix.scribe.Op>>()
+    let records = line.sink()
+    let inside = std.sync.Shared.new(Inside {
+        rules: std.sync.Mutex.new(Rules.new()),
+        prices: std.sync.Mutex.new(std.sync.Shared.new(move prices)),
+        line: move line,
+        used: std.sync.Mutex.new([]),
+        answers: std.sync.Channel.new<Option<sql.Error>>(1),
+        asking: std.sync.Mutex.new(()),
+        open: std.sync.Latch.new(1),
+        leaving: std.sync.Atomic.new(false),
+        low_disk: std.sync.Mutex.new(.None),
+        left_out: std.sync.Mutex.new([]),
+        behind: std.sync.Mutex.new(Behind {}),
+        crowd: std.sync.Mutex.new(Map.new<str, u64>()),
+    })
+    Office { inside: move inside, records: move records }
+}
+
+pub fn Office.share(o: Office) -> Office { Office { inside: o.inside.share(), records: o.records.share() } }
+
+pub fn Office.release(move o: Office) {
+    let Office { inside, records } = move o
+    records.release()
+    std.sync.Shared.release_with(move inside) { move i => empty(move i) }
+}
+
+priv fn empty(move i: Inside) {
+    let Inside { rules, prices, line, used, answers, asking, low_disk, left_out, behind, crowd, .. } = move i
+    let _ = std.sync.Mutex.into_inner(move crowd)
+    let _ = std.sync.Mutex.into_inner(move used)
+    let _ = std.sync.Mutex.into_inner(move behind)
+    let _ = std.sync.Mutex.into_inner(move low_disk)
+    let _ = std.sync.Mutex.into_inner(move left_out)
+    let _ = std.sync.Mutex.into_inner(move rules)
+    std.sync.Mutex.into_inner(move prices).release()
+    std.sync.Channel.release(move line)
+    std.sync.Channel.release(move answers)
+    std.sync.Mutex.into_inner(move asking)
+}
+
+// The data plane. Nothing here waits, except for a lock that is held for microseconds.
+
+/// The desk of a running gateway.
+pub layer Desk.Live(move o: Office): Desk {
+    defer let_go(move o)
+    fn identify(candidates: Vec<Candidate>, now_ms: i64) -> Result<Caller, ix.refusal.Refusal> {
+        o.inside.with { i => i.identify(candidates, now_ms) }
+    }
+    fn recognise(candidates: Vec<Candidate>) -> Option<Caller> { o.inside.with { i => i.recognise(candidates) } }
+    fn admit(caller: Caller, ask: Ask, now_ms: i64) -> Result<Admission, ix.refusal.Refusal> {
+        o.inside.with { i => i.admit(caller, ask, now_ms) }
+    }
+    fn placed(caller: Caller, ask: Ask) -> Option<Admission> { o.inside.with { i => i.placed(caller, ask) } }
+    fn account_failed(account: str, model: str, family: ix.core.Family, trouble: Trouble, now_ms: i64) {
+        o.inside.with { i => i.account_failed(account, model, family, trouble, now_ms) }
+    }
+    fn enter(provider: str, most: u64) -> bool { o.inside.with { i => i.enter(provider, most) } }
+    fn leave(provider: str) { o.inside.with { i => i.leave(provider) } }
+    fn has_provider(id: str) -> bool { o.inside.with { i => i.has_provider(id) } }
+    fn may_continue(caller: Caller, project: Option<str>) -> bool { o.inside.with { i => i.may_continue(caller, project) } }
+    fn sieve(key: str, provider: str) -> Option<ix.wire.Sieve> { o.inside.with { i => i.sieve(key, provider) } }
+    fn list_for(key: str, now_ms: i64) -> Vec<OnList> { o.inside.with { i => i.list_for(key, now_ms) } }
+    fn bill(to: ix.core.Target, reading: ix.usage.Reading, facts: ix.price.Facts) -> ix.core.Bill {
+        o.inside.with { i => i.bill(to, reading, facts) }
+    }
+    fn wording() -> ix.refusal.Wording { o.inside.with { i => i.wording() } }
+    fn is_behind() -> bool { o.waiting() >= CROWDED }
+    fn had_to_wait(refused: bool, now_ms: i64) { o.inside.with { i => i.note_wait(refused, now_ms) } }
+    fn start(move s: ix.core.Started) { o.post(.Start { started: move s }) }
+    fn finish(s: ix.core.Started, move f: ix.core.Finished) {
+        // Charged first and sent after, so that the scribe never settles what is not charged yet.
+        o.inside.with { i => i.close(s, f) }
+        o.post(.Finish { started: s.clone(), finished: move f })
+    }
+    fn answer(move s: ix.core.Started, move f: ix.core.Finished) {
+        if !o.inside.with({ i => i.leaves_out(f.state, f.reason) }) { o.post(.Answer { started: move s, finished: move f }) }
+    }
+    fn tape(move t: ix.scribe.TapeOp) { o.post(.Tape { op: move t }) }
+}
+
+priv fn let_go(move o: Office) { o.release() }
+
+/// Sends a record to the scribe. Never waits. The line has no end, so only a closed one refuses, and by
+/// then every request has ended.
+priv fn Office.post(o: Office, move op: ix.scribe.Op) {
+    let _ = o.records.try_send(std.Box.new(move op)).is_ok()
+    o.inside.with { i => i.throw_away() }
+}
+
+// Whoever runs the process.
+
+/// Waits until the rules are in force. `false`: the scribe has given up on the database.
+pub fn Office.wait_open(o: Office) -> bool {
+    o.inside.with { i =>
+        i.open.wait()
+        i.rules.with { r => r.directory.revision > 0 }
+    }
+}
+
+/// This process takes no new requests and only finishes what runs. Other versions and `ix doctor` see it.
+pub fn Office.leave(o: Office) { o.inside.with { i => i.leaving.store(true, .Release) } }
+
+/// No more records will come. The scribe writes what is left and ends.
+pub fn Office.retire(o: Office) { o.records.close() }
+
+// The management.
+
+/// Has the scribe read the rules again and waits until they are in force. One task reads and writes the
+/// ledger, so a sum can never miss a record that was committed while it was being read.
+pub fn Office.reread(o: Office) fails { sql.Error } {
+    let trouble = o.inside.with { i => i.ask_and_wait() }
+    if trouble is .Some(e) { fail e }
+}
+
+/// The price list in force. A share, to be released: a newer list can take its place at any time.
+pub fn Office.prices(o: Office) -> std.sync.Shared<ix.price.Book> { o.inside.with { i => i.share_prices() } }
+
+/// Puts a newer price list in force. Running requests are billed by it when they end.
+pub fn Office.use_prices(o: Office, move newer: ix.price.Book) {
+    let book = std.sync.Shared.new(move newer)
+    o.inside.with { i => i.swap_prices(mut book) }
+    book.release()
+}
+
+/// Temporary prices that the list has made superfluous.
+pub fn Office.settled_prices(o: Office, now_ms: i64) -> Vec<str> { o.inside.with { i => i.settled_prices(now_ms) } }
+
+/// The scribe has looked at the disk. `.None`: there is room.
+pub fn Office.note_disk(o: Office, low: Option<ix.disk.Volume>) { o.inside.with { i => i.note_disk(low) } }
+
+pub fn Office.low_disk(o: Office) -> Option<ix.disk.Volume> { o.inside.with { i => i.disk() } }
+
+pub fn Office.resting(o: Office, now_ms: i64) -> Vec<Resting> { o.inside.with { i => i.resting(now_ms) } }
+
+pub fn Office.again(o: Office, b: Blocked, now_ms: i64) -> Option<Passage> { o.inside.with { i => i.again(b, now_ms) } }
+
+pub fn Office.strained(o: Office, now_ms: i64) -> Vec<ix.notify.Event> { o.inside.with { i => i.strained(now_ms) } }
+
+pub fn Office.this_minute(o: Office, scope: ix.core.Scope, id: str, unit: ix.core.Unit, now_ms: i64) -> i64 {
+    o.inside.with { i => i.this_minute(scope, id, unit, now_ms) }
+}
+
+/// The accounts of a running gateway.
+pub layer Rest.Live(move o: Office): Rest needs { std.sys.Clock } {
+    defer let_go(move o)
+    fn now() -> Vec<Resting> { o.resting(std.sys.Clock.wall().ns / 1_000_000) }
+    fn low_disk() -> Option<ix.disk.Volume> { o.low_disk() }
+    fn behind() -> Behind { o.behind() }
+    fn again(b: Blocked) -> Option<Passage> { o.again(b, std.sys.Clock.wall().ns / 1_000_000) }
+    fn this_minute(scope: ix.core.Scope, id: str, unit: ix.core.Unit) -> i64 { o.this_minute(scope, id, unit, std.sys.Clock.wall().ns / 1_000_000) }
+}
+
+// The scribe.
+
+pub fn Office.is_leaving(o: Office) -> bool { o.inside.with { i => i.leaving.load(.Acquire) } }
+
+/// When requests had to wait for the disk.
+pub fn Office.behind(o: Office) -> Behind { o.inside.with { i => i.behind.with { b => b } } }
+
+/// Records that wait for the disk.
+pub fn Office.waiting(o: Office) -> u64 { o.inside.with { i => i.line.len() } }
+
+/// What did not get into the line since the last time.
+pub fn Office.left_out(o: Office) -> Vec<LeftOut> { o.inside.with { i => i.left_out.with { mut all => std.mem.replace(mut all, []) } } }
+
+/// Waits up to `wait_ns` for records and takes up to `most` of them. `false`: the line is closed and empty.
+pub fn Office.take(o: Office, mut batch: Vec<ix.scribe.Op>, most: u64, wait_ns: u64) -> bool {
+    o.inside.with { i => i.take(mut batch, most, wait_ns) }
+}
+
+/// The records of `batch` are written down. It comes back empty.
+pub fn Office.put_back(o: Office, mut batch: Vec<ix.scribe.Op>) { o.inside.with { i => i.put_back(mut batch) } }
+
+/// Puts new rules in force, all at once.
+pub fn Office.install(o: Office, move directory: Directory, gauges: Vec<Gauge>) {
+    let seats: Set<str> = Set.new()
+    for d in directory.devices.values_view() { let _ = seats.insert(d.id.clone()) }
+    // Arranged and thrown away outside the lock, only swapped inside.
+    let fresh = Gauges.of(gauges)
+    o.inside.with { i => i.install(mut directory, mut seats, mut fresh) }
+    o.let_in()
+}
+
+/// The records behind `queued` are written, and `counted` is what they added to the database.
+pub fn Office.settle(o: Office, queued: Sums, counted: Sums) { o.inside.with { i => i.settle(queued, counted) } }
+
+/// The same, or nothing written at all, and then the database was read: `gauges` hold everything.
+pub fn Office.renew(o: Office, queued: Sums, gauges: Vec<Gauge>) {
+    let fresh = Gauges.of(gauges)
+    o.inside.with { i => i.renew(queued, mut fresh) }
+}
+
+/// Answers the task that waits in `reread`.
+pub fn Office.answer(o: Office, trouble: Option<sql.Error>) { let _ = o.inside.with { i => i.answers.try_send(trouble).is_ok() } }
+
+/// The scribe has ended. Nobody may wait for it any more.
+pub fn Office.abandon(o: Office) {
+    o.inside.with { i => i.answers.close() }
+    o.let_in()
+}
+
+/// Lets go of whoever waits in `wait_open`.
+priv fn Office.let_in(o: Office) { o.inside.with { i => if !i.open.try_wait() { i.open.count_down() } } }
+
+// Behind the handle. A closure cannot reach through another one in 0.0.20, so each step has a name.
+
+priv fn Inside.identify(i: Inside, candidates: Vec<Candidate>, now_ms: i64) -> Result<Caller, ix.refusal.Refusal> {
+    i.rules.with { r => r.identify(candidates, now_ms) }
+}
+
+priv fn Inside.recognise(i: Inside, candidates: Vec<Candidate>) -> Option<Caller> { i.rules.with { r => r.recognise(candidates) } }
+
+priv fn Inside.admit(i: Inside, caller: Caller, ask: Ask, now_ms: i64) -> Result<Admission, ix.refusal.Refusal> {
+    i.prices.with { book => i.admit_by(book, caller, ask, now_ms) }
+}
+
+priv fn Inside.admit_by(
+    i: Inside, prices: std.sync.Shared<ix.price.Book>, caller: Caller, ask: Ask, now_ms: i64,
+) -> Result<Admission, ix.refusal.Refusal> {
+    prices.with { book => i.admit_with(book, caller, ask, now_ms) }
+}
+
+priv fn Inside.admit_with(i: Inside, book: ix.price.Book, caller: Caller, ask: Ask, now_ms: i64) -> Result<Admission, ix.refusal.Refusal> {
+    i.rules.with { mut r => r.admit(book, caller, ask, now_ms) }
+}
+
+priv fn Inside.again(i: Inside, b: Blocked, now_ms: i64) -> Option<Passage> { i.rules.with { r => r.directory.again(b, now_ms) } }
+
+priv fn Inside.placed(i: Inside, caller: Caller, ask: Ask) -> Option<Admission> { i.rules.with { mut r => r.placed(caller, ask) } }
+
+priv fn Inside.bill(i: Inside, to: ix.core.Target, reading: ix.usage.Reading, facts: ix.price.Facts) -> ix.core.Bill {
+    let custom = i.rules.with { r => r.directory.custom_price(to.provider, facts.asked_model) }
+    let known = ix.price.Facts { custom, ..facts.clone() }
+    i.prices.with { book => bill_by(book, to, reading, known) }
+}
+
+priv fn bill_by(prices: std.sync.Shared<ix.price.Book>, to: ix.core.Target, reading: ix.usage.Reading, facts: ix.price.Facts) -> ix.core.Bill {
+    prices.with { book => book.bill(to, reading, facts) }
+}
+
+priv fn Inside.this_minute(i: Inside, scope: ix.core.Scope, id: str, unit: ix.core.Unit, now_ms: i64) -> i64 {
+    let minute = ix.core.Limit { unit, amount: 0, period: .Minute }
+    let s = i.rules.with { r => r.ledger.state_of(r.directory.calendar, scope, id, minute, now_ms) }
+    if s is .Some(x) { x.used } else { 0 }
+}
+
+priv fn Inside.settled_prices(i: Inside, now_ms: i64) -> Vec<str> { i.prices.with { book => i.settled_by(book, now_ms) } }
+
+priv fn Inside.settled_by(i: Inside, prices: std.sync.Shared<ix.price.Book>, now_ms: i64) -> Vec<str> { prices.with { book => i.settled_with(book, now_ms) } }
+
+priv fn Inside.settled_with(i: Inside, book: ix.price.Book, now_ms: i64) -> Vec<str> { i.rules.with { r => r.settled_prices(book, now_ms) } }
+
+priv fn Inside.share_prices(i: Inside) -> std.sync.Shared<ix.price.Book> { i.prices.with { book => book.share() } }
+
+priv fn Inside.swap_prices(i: Inside, mut newer: std.sync.Shared<ix.price.Book>) { i.prices.with { mut book => std.mem.swap(mut book, mut newer) } }
+
+priv fn Inside.account_failed(i: Inside, account: str, model: str, family: ix.core.Family, trouble: Trouble, now_ms: i64) {
+    i.rules.with { mut r => r.account_failed(account, model, family, trouble, now_ms) }
+}
+
+priv fn Inside.enter(i: Inside, provider: str, most: u64) -> bool { i.crowd.with { mut c => take_place(mut c, provider, most) } }
+
+priv fn Inside.leave(i: Inside, provider: str) { i.crowd.with { mut c => give_back(mut c, provider) } }
+
+priv fn take_place(mut crowd: Map<str, u64>, provider: str, most: u64) -> bool {
+    let there = crowd.get_cloned(provider) ?? 0
+    if there >= most { return false }
+    crowd.insert(provider.clone(), there + 1)
+    true
+}
+
+priv fn give_back(mut crowd: Map<str, u64>, provider: str) {
+    let there = crowd.remove(provider) ?? return
+    if there > 1 { crowd.insert(provider.clone(), there - 1) }
+}
+
+priv fn Inside.note_disk(i: Inside, low: Option<ix.disk.Volume>) { i.low_disk.with { mut v => v = low.clone() } }
+
+priv fn Inside.note_wait(i: Inside, refused: bool, now_ms: i64) { i.behind.with { mut b => b.note(refused, now_ms) } }
+
+priv fn Inside.disk(i: Inside) -> Option<ix.disk.Volume> { i.low_disk.with { v => v.clone() } }
+
+priv fn Inside.resting(i: Inside, now_ms: i64) -> Vec<Resting> { i.rules.with { r => r.resting(now_ms) } }
+
+priv fn Inside.strained(i: Inside, now_ms: i64) -> Vec<ix.notify.Event> { i.rules.with { r => r.strained(now_ms) } }
+
+priv fn Inside.has_provider(i: Inside, id: str) -> bool { i.rules.with { r => r.directory.provider_at(id) is .Some(_) } }
+
+priv fn Inside.list_for(i: Inside, key: str, now_ms: i64) -> Vec<OnList> {
+    let seen = i.rules.with { r => r.sight_of(key) }
+    let prices = i.share_prices()
+    defer prices.release()
+    prices.with { book => seen.list_for(key, book, now_ms) }
+}
+
+priv fn Inside.wording(i: Inside) -> ix.refusal.Wording {
+    i.rules.with { r => ix.refusal.Wording { public_url: r.directory.public_url.clone(), calendar: r.directory.calendar.clone() } }
+}
+
+priv fn Inside.may_continue(i: Inside, caller: Caller, project: Option<str>) -> bool {
+    i.rules.with { r => r.may_continue(caller, project) }
+}
+
+priv fn Inside.sieve(i: Inside, key: str, provider: str) -> Option<ix.wire.Sieve> { i.rules.with { r => r.sieve(key, provider) } }
+
+priv fn Inside.close(i: Inside, s: ix.core.Started, f: ix.core.Finished) { i.rules.with { mut r => r.close(s, f) } }
+
+priv fn Inside.ask_and_wait(i: Inside) -> Option<sql.Error> {
+    i.asking.with { _ =>
+        if i.line.try_send(std.Box.new(ix.scribe.Op.Reread)).is_ok() {
+            i.answers.recv() catch { std.sync.ChannelClosed {} => .Some(sql.Error.Connection) }
+        } else {
+            .Some(sql.Error.Connection)
+        }
+    }
+}
+
+priv fn Inside.take(i: Inside, mut batch: Vec<ix.scribe.Op>, most: u64, wait_ns: u64) -> bool {
+    let got = i.line.recv_timeout(wait_ns)
+    if got is .Err(.Closed) { return false }
+    let .Some(first) = got.ok() else {
+        // An idle moment, and nobody will come for the pile soon. The room of a busy one goes back with it.
+        batch = []
+        i.used.with { mut pile => pile = [] }
+        return true
+    }
+    batch.push(first.take())
+    while batch.len() < most {
+        let next = i.line.try_recv().ok() ?? break
+        batch.push(next.take())
+    }
+    true
+}
+
+priv fn Inside.put_back(i: Inside, mut batch: Vec<ix.scribe.Op>) { i.used.with { mut pile => put_on(mut pile, mut batch) } }
+
+priv fn put_on(mut pile: Vec<ix.scribe.Op>, mut batch: Vec<ix.scribe.Op>) {
+    // Nearly always, and then nothing is copied.
+    if pile.is_empty() { std.mem.swap(mut pile, mut batch) }
+    while batch.try_pop() is .Some(op) { pile.push(move op) }
+}
+
+/// Two for each that comes, so the pile gets smaller. While the scribe holds it for a moment, it can wait for the next.
+priv fn Inside.throw_away(i: Inside) { let _ = i.used.try_with { mut pile => take_two(mut pile) } }
+
+priv fn take_two(mut pile: Vec<ix.scribe.Op>) { for _ in 0..2 { let _ = pile.try_pop() } }
+
+priv fn Inside.install(i: Inside, mut directory: Directory, mut seats: Set<str>, mut fresh: Gauges) {
+    i.rules.with { mut r =>
+        r.rests.follow(directory)
+        std.mem.swap(mut r.directory, mut directory)
+        std.mem.swap(mut r.seats, mut seats)
+        r.ledger.renew(Sums.new(), mut fresh)
+    }
+}
+
+priv fn Inside.settle(i: Inside, queued: Sums, counted: Sums) { i.rules.with { mut r => r.ledger.settle(queued, counted) } }
+
+priv fn Inside.renew(i: Inside, queued: Sums, mut fresh: Gauges) { i.rules.with { mut r => r.ledger.renew(queued, mut fresh) } }

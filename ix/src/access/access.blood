@@ -1,0 +1,33 @@
+/// Who is behind a browser or a script: sessions, API tokens, sign-in.
+namespace ix.access
+
+/// Somebody the console or the API answers to.
+@derive(Eq, Show)
+pub struct Actor {
+    /// Empty for an API token that belongs to nobody.
+    pub person: str
+    pub name: str
+    pub role: ix.core.Role
+    /// Set when an API token is calling.
+    pub token: str = ""
+}
+
+pub fn Actor.may(a: Actor, p: ix.core.Permission) -> bool { a.role.may(p) }
+
+/// What the audit log says about them.
+pub fn Actor.label(a: Actor) -> str { if a.token.is_empty() { a.person.clone() } else { "token:${a.token}" } }
+
+/// Not `shareable`: it reads the database, and a connection belongs to one thread.
+pub service Access {
+    /// Reads the session cookie or `Authorization: Bearer ixa_…`. Costs one lookup in the database.
+    /// `.None` when neither opens anything. A database that does not answer is not the same as nobody.
+    fn who(req: http.Request, now_ms: i64) -> Option<Actor> fails { sql.Error }
+    /// Whether a changing call really comes from our own page: `Origin`, and JSON as its type. Tokens need neither.
+    fn is_ours(req: http.Request) -> bool fails { sql.Error }
+}
+
+/// For tests: everybody is Alice, in this role.
+pub layer Access.Always(role: ix.core.Role): Access {
+    fn who(_req: http.Request, _now_ms: i64) -> Option<Actor> { .Some(Actor { person: "per_test", name: "Alice", role }) }
+    fn is_ours(_req: http.Request) -> bool { true }
+}

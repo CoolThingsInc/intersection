@@ -1,0 +1,296 @@
+/// One HTTP/1.1 exchange of our own on the calling thread, and the words for what can go wrong in any.
+namespace http
+
+/// Fallback deadline in milliseconds used when both the active phase and `total_ms` are `0`
+/// (disabled). Matches `std.os.timeout_ms`'s 2,000,000-second clamp so `fetch_once_timed` does
+/// not interpret `0` as an immediate timeout or pass an oversized `timespec` to OS pollers.
+pub const CLIENT_FETCH_NO_TIMEOUT_MS: u64 = 2_000_000_000u64;
+
+priv fn client_fetch_parse_url(method: Method, url: str) -> Url fails { ClientError } {
+    try {
+        http.parse_url(url)?
+    } catch {
+        http.BadUrl { url: bad } => fail ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.InvalidUrl { detail: "bad url: $bad" },
+        },
+    }
+}
+
+priv fn client_fetch_headers_str(req: ClientRequest) -> str fails { ClientError } {
+    let entries: [ClientHeader] = req.headers.entries()
+    let count: u64 = entries.len()
+    let has_ct: bool = req.headers.contains("Content-Type")
+    let cap: u64 = if !has_ct { 64u64 } else { 0u64 }
+    for i in 0u64..count {
+        cap += entries[i].name.len + entries[i].value.len() + 4u64
+    }
+    let out: str = std.text.with_capacity(cap)
+    for i in 0u64..count {
+        let name: str = entries[i].name
+        out.push(name)
+        out.push(": ")
+        try {
+            std.text.push_utf8(mut out, entries[i].value.view_of())?
+        } catch {
+            std.Malformed { at } => {
+                let bad_byte: u8 = if at < entries[i].value.len() { entries[i].value[at] } else { 0u8 }
+                fail ClientError.Request {
+                    method: req.method,
+                    url: req.url.clone(),
+                    kind: RequestError.InvalidHeader {
+                        err: InvalidHeader.BadValueByte { name: name.clone(), at, byte: bad_byte },
+                    },
+                }
+            },
+        }
+        out.push("\r\n")
+    }
+    if !has_ct {
+        match req.body.default_content_type() {
+            .Some(ct) => {
+                out.push("Content-Type: ")
+                out.push(ct)
+                out.push("\r\n")
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn client_fetch_error_url(req_url: str, fallback_url: str) -> str {
+    if req_url.len() > 0u64 { req_url.clone() } else { fallback_url.clone() }
+}
+
+priv fn client_fetch_is_connect_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        std.sys.IoKind.Other { code } =>
+            code == std.os.ECONNREFUSED
+                || code == std.os.EHOSTUNREACH
+                || code == std.os.ENETUNREACH
+                || code == std.os.EADDRNOTAVAIL,
+        _ => false,
+    }
+}
+
+priv fn client_fetch_tls_kind(err: ossl.Error) -> TlsErrorKind {
+    match err {
+        .Cert { fault, .. } => match fault { .Expired => .Expired, .UnknownAuthority => .UnknownCa, .WrongName => .HostnameMismatch, .Bad => .BadCert }
+        .NotTls => .NotTls
+        .Protocol { .. } => .Protocol
+        .Cut | .Io { .. } => .Closed
+    }
+}
+
+/// Maps every `http.FetchError` variant exhaustively onto `ClientError`, tagging the result
+/// with the active request's `method` and `url`.
+///
+/// `FetchError.Timeout` and `std.sys.IoKind.TimedOut` report `RequestError.Timeout` with `phase`
+/// (the phase that expired). `FetchError.Reply` and `FetchError.TooLarge` do not carry the HTTP
+/// status code, so they report `status: 0` on `ClientError.Response`.
+priv fn map_fetch_error_with_phase(method: Method, url: str, err: FetchError, phase: TimeoutPhase) -> ClientError {
+    match err {
+        FetchError.BadUrl { url: bad } => ClientError.Request {
+            method,
+            url: client_fetch_error_url(url, bad),
+            kind: RequestError.InvalidUrl { detail: "bad url: $bad" },
+        },
+        FetchError.Insecure { url: bad } => ClientError.Request {
+            method,
+            url: client_fetch_error_url(url, bad),
+            kind: RequestError.Insecure,
+        },
+        FetchError.Downgrade { url: target } => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.Downgrade { target: target.clone() },
+        },
+        FetchError.BadRedirect { why } => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.BadRedirect { detail: why.clone() },
+        },
+        FetchError.TooManyRedirects { max } => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.TooManyRedirects { max },
+        },
+        FetchError.NoAddress { host, why } => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.Dns { host: host.clone(), detail: why.clone() },
+        },
+        FetchError.BadAddress { addr } => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.Dns { host: "", detail: "not a canonical address: $addr" },
+        },
+        FetchError.UnsupportedAddress { addr } => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.Connect { detail: "address family not supported: $addr" },
+        },
+        FetchError.PrivateAddress { host, addr } => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.Connect { detail: "private address $addr for $host is not allowed" },
+        },
+        FetchError.Timeout {} => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.Timeout { phase },
+        },
+        FetchError.Cancelled {} => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.Cancelled,
+        },
+        FetchError.Network { err: io } => {
+            let kind: RequestError = match io.kind {
+                std.sys.IoKind.TimedOut => RequestError.Timeout { phase },
+                _ => if client_fetch_is_connect_io(io) {
+                    RequestError.Connect { detail: std.text.show(io) }
+                } else {
+                    RequestError.Transport { detail: std.text.show(io) }
+                },
+            }
+            ClientError.Request { method, url: url.clone(), kind }
+        },
+        FetchError.Proxy { why } => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.Proxy { detail: why.clone() },
+        },
+        FetchError.Tls { err: tls_err } => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.Tls {
+                kind: client_fetch_tls_kind(tls_err),
+                detail: tls_err.why(),
+            },
+        },
+        FetchError.Reply { err: bad } => ClientError.Response {
+            method,
+            url: url.clone(),
+            status: 0u16,
+            headers: ClientHeaders.new(),
+            body: [],
+            kind: ResponseError.Malformed { detail: "bad reply at byte ${bad.at}" },
+        },
+        FetchError.TooLarge { err: big } => ClientError.Response {
+            method,
+            url: url.clone(),
+            status: 0u16,
+            headers: ClientHeaders.new(),
+            body: [],
+            kind: ResponseError.BodyTooLarge { seen: big.len, max: big.max },
+        },
+        FetchError.Short {} => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.BodyRead { detail: "connection ended before reply completed" },
+        },
+    }
+}
+
+/// Maps every `http.FetchError` variant onto `ClientError` with `TimeoutPhase.Total` for timeout
+/// errors, tagging the result with the active request's `method` and `url`.
+priv fn map_fetch_error_for(method: Method, url: str, err: FetchError) -> ClientError {
+    map_fetch_error_with_phase(method, url, err, TimeoutPhase.Total)
+}
+
+/// Maps every `http.FetchError` variant exhaustively onto `ClientError` using `Method.Get` and
+/// the error's own URL when present (otherwise `""`).
+priv fn map_fetch_error(err: FetchError) -> ClientError {
+    map_fetch_error_for(Method.Get, "", err)
+}
+
+priv fn client_fetch_malformed_headers(method: Method, url: str, status: u16, detail: str) -> ClientError {
+    ClientError.Response {
+        method,
+        url: url.clone(),
+        status,
+        headers: ClientHeaders.new(),
+        body: [],
+        kind: ResponseError.Malformed { detail: detail.clone() },
+    }
+}
+
+@cold
+priv fn client_fetch_parse_header_err(raw: str, at: u64, method: Method, url: str, status: u16) -> ClientHeaders fails { ClientError } {
+    let total: u64 = raw.len()
+    let end: u64 = http.line_end_of(raw, at, total)
+    if end == total || end + 1u64 >= total {
+        fail client_fetch_malformed_headers(method, url, status, "response header line missing CRLF terminator")
+    }
+    if end == at {
+        fail client_fetch_malformed_headers(method, url, status, "unexpected empty line in response headers")
+    }
+    let colon: u64 = http.colon_in(raw, at, end)
+    if colon == at || colon >= end {
+        fail client_fetch_malformed_headers(method, url, status, "response header line missing name or colon")
+    }
+    let name: str = raw[at..colon].clone()
+    let v0: u64 = 0u64; let v1: u64 = 0u64
+    trim_ows(raw, colon + 1u64, end, mut v0, mut v1)
+    let val: str = if v0 == v1 { "" } else { raw[v0..v1].clone() }
+    let tmp: ClientHeaders = ClientHeaders.new()
+    try {
+        tmp.append(name, val)?
+    } catch {
+        err => {
+            let msg: str = std.text.show(err)
+            fail client_fetch_malformed_headers(method, url, status, "invalid response header: $msg")
+        },
+    }
+    tmp
+}
+
+@overflow(wrap)
+priv fn client_fetch_parse_headers(raw: str, method: Method, url: str, status: u16) -> ClientHeaders fails { ClientError } {
+    let rb: [u8] = raw
+    let total: u64 = rb.len
+    let cap_est: u64 = if total == 0u64 { 0u64 } else { std.num.min<u64>(64u64, total / 24u64 + 4u64) }
+    let out: ClientHeaders = client_headers_with_cap(cap_est)
+    let at: u64 = 0u64
+    while at < total {
+        let colon: u64 = scan_nibble_not_32(rb, at, total, TCHAR_LOW32, TCHAR_HIGH32, TCHAR_LOW, TCHAR_HIGH)
+        if colon == at || colon >= total || rb[colon] != 58u8 {
+            return client_fetch_parse_header_err(raw, at, method, url, status)?
+        }
+        let end: u64 = scan_field_value_inner(rb, colon + 1u64, total)
+        if end + 1u64 >= total || rb[end] != 13u8 || rb[end + 1u64] != 10u8 {
+            return client_fetch_parse_header_err(raw, at, method, url, status)?
+        }
+        let v0: u64 = 0u64; let v1: u64 = 0u64
+        trim_ows(rb, colon + 1u64, end, mut v0, mut v1)
+        client_headers_push_validated(mut out, raw[at..colon].clone(), rb[v0..v1])
+        at = end + 2u64
+    }
+    out
+}
+
+/// Parses CRLF-terminated `Name: value\r\n` response header lines (as returned in
+/// `http.Reply.headers`) into a validated `ClientHeaders`, preserving insertion order,
+/// original ASCII casing, and duplicate header names while trimming optional surrounding HTTP
+/// whitespace (`SP` / `HTAB`) from values.
+pub fn from_fetch_headers(raw: str) -> ClientHeaders fails { ClientError } {
+    client_fetch_parse_headers(raw, Method.Get, "", 0u16)?
+}
+
+/// One whole exchange over a connection of its own, waiting on the calling thread. No redirects are followed.
+/// Not a layer: one that needs OpenSSL could stand only in `main`.
+pub fn http.exchange(req: ClientRequest) -> ClientResponse
+    needs { ossl.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup } fails { ClientError }
+{
+    let url = client_fetch_parse_url(req.method, req.url)?
+    let headers = client_fetch_headers_str(req)?
+    defer std.text.zeroize(mut headers)
+    let reply = fetch_once_timed(url, req.method, headers, req.body, req.max_response_bytes, req.timeout, true, true, req.via) catch {
+        FetchTimedError { err, phase } => fail map_fetch_error_with_phase(req.method, req.url, err, phase),
+    }
+    let Reply { status, headers: lines, body, trailers: _ } = move reply
+    ClientResponse { status, headers: client_fetch_parse_headers(lines, req.method, req.url, status)?, body, method: req.method, url: req.url.clone() }
+}

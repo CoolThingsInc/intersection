@@ -1,0 +1,53 @@
+/// Keeps the lists of models and the prices fresh while the gateway runs.
+namespace ix.providers
+
+/// Whoever has added a provider or a key waits no longer than this for its models. A look costs two small queries.
+priv const LOOK_NS: u64 = 2_000_000_000
+
+/// Runs on a thread of its own until `stop` is closed, because a provider may take its time.
+pub fn run(stop: std.sync.Channel<bool>, office: ix.desk.Office, config: ix.core.Config)
+    needs { ix.egress.Egress, ix.vault.Vault, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let path = std.path.join(config.data, "ix.db")
+    let keeper = Keeper.new()
+    let opening = ix.store.Opening.new()
+    let said = false
+    loop {
+        let trouble: Option<sql.Error> = try {
+            provide { sql.sqlite.Open(path, ix.store.options()) } {
+                opening.succeeded()
+                loop {
+                    // A process on its way out leaves this to the one that takes over.
+                    if !office.is_leaving() {
+                        ix.egress.Egress.renew()
+                        look(mut keeper, office, config, std.sys.Clock.wall().ns / 1_000_000)?
+                        said = false
+                    }
+                    if stop.recv_timeout(LOOK_NS) is .Err(.Closed) { break }
+                }
+            }
+            .None
+        } catch { e => .Some(e) }
+        let .Some(e) = trouble else { return }
+        if (try opening.wait(e)) is .Err(last) {
+            // Once, and not every two seconds.
+            if !said { std.sys.Stdio.eprintln("ix: cannot look after model lists and prices: $last") }
+            said = true
+            if stop.recv_timeout(LOOK_NS) is .Err(.Closed) { return }
+            opening = ix.store.Opening.new()
+        }
+    }
+}
+
+priv fn look(mut keeper: Keeper, office: ix.desk.Office, config: ix.core.Config, now_ms: i64)
+    needs { ix.egress.Egress, ix.vault.Vault, sql.Db, std.sys.Env, std.sys.Fs } fails { sql.Error }
+{
+    let known = office.prices()
+    defer known.release()
+    if known.with({ book => (try renew_lists(mut keeper, book, now_ms)) }) is .Err(e) { fail e }
+    if !ix.settings.load()?.fresh_prices { return }
+    let prices = office.prices()
+    let newer = prices.with { book => renew_prices(config, book, now_ms) }
+    prices.release()
+    if newer is .Some(book) { office.use_prices(book) }
+}

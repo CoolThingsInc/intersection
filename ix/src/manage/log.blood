@@ -1,0 +1,119 @@
+/// `GET /audit`: who changed what, newest first.
+namespace ix.manage
+
+/// Who has done something.
+@derive(std.Json, ix.openapi.Described)
+priv struct DeedActor {
+    /// One of `person`, `token`, `sign_in`, `device` or `server`. `sign_in`: a sign-in provider or SCIM. `server`: the command `ix`.
+    kind: str
+    id: str
+    name: str
+}
+
+/// What it was done to.
+@derive(std.Json, ix.openapi.Described)
+priv struct DeedTarget {
+    /// `key`, `project`, `person`, `provider`, `account`, `settings` and others.
+    kind: str
+    id: str
+    name: str
+}
+
+/// Something that somebody changed.
+@derive(std.Json, ix.openapi.Described)
+priv struct Deed {
+    id: str
+    at: str
+    actor: DeedActor
+    /// The IP address that it came from.
+    address: Option<str>
+    /// A verb: `create`, `change`, `delete`, `connect`, `read` and others.
+    action: str
+    target: DeedTarget
+    /// What each field was and what it is: `{"enabled":[true,false]}`.
+    @std.Json(raw: true)
+    changes: str
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct DeedPage {
+    items: Vec<Deed>
+    /// `cursor` of the next page. `null`: this was the last.
+    next: Option<str>
+}
+
+pub fn deed_page(h: Here, query: str, most: u64) -> DeedPage needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let given = http.Form.parse(query)
+    let size = page_size(given, 50, most)?
+    let wanted = ix.store.AuditFilter {
+        actor: value(given, "person"), from_ms: day_start(h, given, "from")?, to_ms: day_end(h, given, "to")?, before: before(given)?,
+        limit: size.to_i64() + 1,
+    }
+    let search = value(given, "search")
+    let known = Known { names: ix.store.names()?, tokens: ix.store.token_names()?, sign_ins: ix.store.sign_in_names()?, setup: ix.store.setup_names()?, machines: ix.store.machine_names()? }
+    let items: Vec<Deed> = []
+    let last: i64 = 0
+    // A search looks at names, which the database does not have beside the lines, so it reads on until the page is full.
+    loop {
+        let found = ix.store.audit_lines(wanted)?
+        for l in found {
+            if items.len() == size { return DeedPage { items, next: .Some(seq_cursor(last)) } }
+            let d = deed(l, known)
+            last = l.id
+            if search is .Some(s) && !(holds(d.actor.name, s) || holds(d.target.name, s) || holds(d.action, s) || holds(d.target.kind, s)) { continue }
+            items.push(d)
+        }
+        if found.len().to_i64() < wanted.limit { return DeedPage { items, next: .None } }
+        wanted.before = .Some(last)
+    }
+}
+
+/// Everything that has a name, deleted things too where their rows are kept.
+priv struct Known {
+    names: ix.store.Names
+    tokens: Map<str, str>
+    sign_ins: Map<str, str>
+    setup: Map<str, str>
+    machines: Map<str, str>
+}
+
+priv fn deed(l: ix.store.AuditLine, k: Known) -> Deed {
+    let person = ix.core.OwnerKind.Person.number()
+    let actor = if l.actor.starts_with("token:") {
+        let id: str = l.actor[6..].clone()
+        DeedActor { kind: "token", id: id.clone(), name: k.tokens.get_cloned(id) ?? id }
+    } else if l.actor.starts_with("sign_in:") {
+        let id: str = l.actor[8..].clone()
+        DeedActor { kind: "sign_in", id: id.clone(), name: if id == "scim" { "SCIM" } else { k.sign_ins.get_cloned(id) ?? id } }
+    } else if l.actor.starts_with("per_") { DeedActor { kind: "person", id: l.actor.clone(), name: k.names.owner_name(person, l.actor) } }
+    else if l.actor.starts_with("con_") || l.actor.starts_with("dev_") { DeedActor { kind: "device", id: l.actor.clone(), name: k.machines.get_cloned(l.actor) ?? l.actor.clone() } }
+    // The command `ix` on the server itself.
+    else { DeedActor { kind: "server", id: "", name: "ix" } }
+    let target = match l.target_kind {
+        "key" => k.names.key_name(l.target),
+        "person" => k.names.owner_name(person, l.target),
+        "project" => k.names.owner_name(ix.core.OwnerKind.Project.number(), l.target),
+        "settings" => "Settings",
+        "provider" | "account" | "channel" => k.setup.get_cloned(l.target) ?? name_in(l),
+        "sign_in" => k.sign_ins.get_cloned(l.target) ?? name_in(l),
+        "token" => k.tokens.get_cloned(l.target) ?? name_in(l),
+        "device" => k.machines.get_cloned(l.target) ?? name_in(l),
+        _ => name_in(l),
+    }
+    Deed {
+        id: "${l.id}", at: instant_text(l.at_ms), actor, address: filled(l.ip), action: l.action.clone(),
+        target: DeedTarget { kind: l.target_kind.clone(), id: l.target.clone(), name: target }, changes: l.changes.clone(),
+    }
+}
+
+@derive(std.Json)
+priv struct Called { name: Vec<Option<str>> = [], email: Vec<Option<str>> = [] }
+
+/// What is gone without a row still has the name that it was created or deleted with. An invitation is known by the
+/// address it went to.
+priv fn name_in(l: ix.store.AuditLine) -> str {
+    let c = (try std.json.decode<Called>(l.changes)).ok() ?? Called {}
+    for n in c.name { if n is .Some(text) { return text.clone() } }
+    for e in c.email { if e is .Some(text) { return text.clone() } }
+    l.target.clone()
+}

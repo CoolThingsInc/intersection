@@ -1,0 +1,411 @@
+/// The checks of a request in their order, as `ARCHITECTURE.md` lists them: identity, access, money. The first one that does not
+/// pass answers. Everything is looked up in memory. Two checks are not here, because they need the
+/// connection and not the rules: the size of the body and `busy`.
+namespace ix.desk
+
+/// The rules in force: what the database said last, and beside it what only this process knows.
+pub struct Rules {
+    pub directory: Directory
+    /// Devices that may still call, by id.
+    pub seats: Set<str>
+    pub ledger: Ledger
+    pub rests: Rests
+    pub conversations: Conversations
+}
+
+pub fn Rules.new() -> Rules {
+    Rules {
+        directory: Directory.empty(), seats: Set.new(), ledger: Ledger.new(), rests: Rests.new(), conversations: Conversations.new(),
+    }
+}
+
+/// Whose key is it, and may it be used at all.
+pub fn Rules.identify(r: Rules, candidates: Vec<Candidate>, now_ms: i64) -> Result<Caller, ix.refusal.Refusal> {
+    let given: view Candidate = candidates[presented(r.directory, candidates)?]
+    let .Some(device) = r.directory.devices.get_view(given.digest) else { return .Err(.KeyNotFound { tail: given.tail.clone() }) }
+    let .Some(key) = r.directory.keys.get_view(device.key) else { return .Err(.KeyNotFound { tail: given.tail.clone() }) }
+    if standing(r.directory, key, now_ms) is .Some(why) { return .Err(why) }
+    .Ok(caller_of(key, device, key.recording_until_ms > now_ms))
+}
+
+/// Whose key it is, whether or not it may be used.
+pub fn Rules.recognise(r: Rules, candidates: Vec<Candidate>) -> Option<Caller> {
+    let .Ok(at) = presented(r.directory, candidates) else { return .None }
+    let .Some(device) = r.directory.devices.get_view(candidates[at].digest) else { return .None }
+    let .Some(key) = r.directory.keys.get_view(device.key) else { return .None }
+    .Some(caller_of(key, device, false))
+}
+
+/// Which of the candidates is the one key of ours.
+priv fn presented(d: Directory, candidates: Vec<Candidate>) -> Result<u64, ix.refusal.Refusal> {
+    let mine: Option<u64> = .None
+    for i in 0..candidates.len() {
+        let c: view Candidate = candidates[i]
+        // Somebody else's token, a login to claude.ai for one. It is not our business.
+        if !c.ours && !d.devices.contains(c.digest) { continue }
+        if mine is .Some(m) && candidates[m].digest != c.digest { return .Err(.AmbiguousKey) }
+        mine = .Some(i)
+    }
+    let .Some(at) = mine else { return .Err(.KeyRequired) }
+    .Ok(at)
+}
+
+priv fn caller_of(key: KeyEntry, device: DeviceEntry, recording: bool) -> Caller {
+    Caller { key: key.id.clone(), device: device.id.clone(), owner: key.owner.clone(), recording }
+}
+
+/// Everything but identity, for a caller that `identify` let in, and then where to go. The key and its owner are looked at again:
+/// between the two calls the body arrived, that can take minutes, and the key may have been switched off
+/// meanwhile.
+pub fn Rules.admit(mut r: Rules, book: ix.price.Book, caller: Caller, ask: Ask, now_ms: i64) -> Result<Admission, ix.refusal.Refusal> {
+    let placed = r.place(caller, ask, now_ms)?
+    let admission = r.judge(book, caller, ask, move placed, now_ms)?
+    if admission.targets.get_view(0) is .Some(first) {
+        r.rests.on_trial(first.account, first.model ?? ask.model ?? "", ask.family, now_ms)
+    }
+    if !ask.costs_nothing {
+        if !admission.pays_alone {
+            r.ledger.beat(.Key, caller.key, 1, 0, now_ms)
+            if caller.owner.kind is .Person { r.ledger.beat(.Person, caller.owner.id, 1, 0, now_ms) }
+        }
+        if admission.project is .Some(id) { r.ledger.beat(.Project, id, 1, 0, now_ms) }
+    }
+    .Ok(admission)
+}
+
+/// May the key still be used, and for which project does it work. What a conversation says
+/// about its project is remembered even when the request is refused later: a project that has nothing left
+/// would otherwise be free for the next request that keeps silent about it.
+priv fn Rules.place(mut r: Rules, caller: Caller, ask: Ask, now_ms: i64) -> Result<Admission, ix.refusal.Refusal> {
+    if !ask.provider.is_empty() && r.directory.refuses_path(ask) is .Some(why) { return .Err(why) }
+    let .Some(key) = r.directory.keys.get_view(caller.key) else { return .Err(.KeyNotFound { tail: "" }) }
+    if !r.seats.contains(caller.device) { return .Err(.KeyNotFound { tail: "" }) }
+    if standing(r.directory, key, now_ms) is .Some(why) { return .Err(why) }
+    let placed = project_of(r.directory, key, ask, earlier(mut r.conversations, key, ask))?
+    if has_memory(key, ask) && !is_silent(ask) { r.conversations.names(key.id, ask.session, placed.project) }
+    .Ok(placed)
+}
+
+/// For which project a request works that was refused for something else. The journal wants to know.
+pub fn Rules.placed(mut r: Rules, caller: Caller, ask: Ask) -> Option<Admission> {
+    let .Some(key) = r.directory.keys.get_view(caller.key) else { return .None }
+    project_of(r.directory, key, ask, earlier(mut r.conversations, key, ask)).ok()
+}
+
+priv fn has_memory(key: KeyEntry, ask: Ask) -> bool { key.owner.kind is .Person && !ask.session.is_empty() }
+priv fn is_silent(ask: Ask) -> bool { ask.project_header is .None && ask.repository is .None }
+
+/// What the conversation named before. A project's key works for its project, whatever the conversation says.
+priv fn earlier(mut c: Conversations, key: KeyEntry, ask: Ask) -> Option<str> {
+    if has_memory(key, ask) && is_silent(ask) { c.project_of(key.id, ask.session) } else { .None }
+}
+
+/// The provider, the model and the money, and then the way.
+priv fn Rules.judge(
+    r: Rules, book: ix.price.Book, caller: Caller, ask: Ask, move admission: Admission, now_ms: i64,
+) -> Result<Admission, ix.refusal.Refusal> {
+    let d: view Directory = r.directory
+    let .Some(key) = d.keys.get_view(caller.key) else { return .Err(.KeyNotFound { tail: "" }) }
+    let person = if key.owner.kind is .Person { d.people.get_view(key.owner.id) } else { Option<view OwnerEntry>.None }
+    let project = if admission.project is .Some(id) { d.projects.get_view(id) } else { Option<view OwnerEntry>.None }
+    if project is .Some(p) && p.stopped(now_ms) is .Some(why) { return .Err(why) }
+
+    // On the common address the gate writes the list.
+    if ask.is_list() && ask.provider.is_empty() { return .Ok(admission) }
+    let bounds = d.bounds(key, project)
+    let alone = admission.pays_alone
+    let payers: Vec<Payer> = if ask.costs_nothing { [] } else { payers_of(key, person, project, alone) }
+    let model: str = ask.model ?? ""
+    let open = d.best_of(book, bounds, d.open_ways(bounds, ask, payers.any({ p => p.needs_model() }))?, now_ms)
+    if payers.any({ p => p.needs_price() }) {
+        let first: Option<ix.refusal.Refusal> = .None
+        let priced: Vec<Way> = []
+        for w in open {
+            let names = names_on(d, w, ask)
+            let limited = payers.find({ p => p.needs_price_for(names) })
+            if limited is .Some(p) && without_price(d, book, ask, w, now_ms) is .Some(unknown) {
+                if first is .None { first = .Some(.ModelUnpriced { model: unknown.clone(), limited: p.name.to_owned() }) }
+            } else { priced.push(w.clone()) }
+        }
+        if priced.is_empty() && first is .Some(why) { return .Err(why.clone()) }
+        open = move priced
+    }
+    if !ask.costs_nothing {
+        let who: Option<str> = if key.owner.kind is .Person { .Some(key.owner.id.clone()) } else { .None }
+        for p in payers { if p.exhausted(r, who, now_ms) is .Some(why) { return .Err(why) } }
+        if payers.any({ p => p.limits.any({ l => l.only != "" }) }) {
+            // Whoever has asked by an alias gets the next model that has something left.
+            let first: Option<ix.refusal.Refusal> = .None
+            let left: Vec<Way> = []
+            for w in open {
+                let names = names_on(d, w, ask)
+                let spent: Option<ix.refusal.Refusal> = .None
+                for p in payers { if spent is .None { spent = p.exhausted_by(r, names, now_ms) } }
+                if spent is .None { left.push(w.clone()) } else if first is .None { first = move spent }
+            }
+            if left.is_empty() && first is .Some(why) { return .Err(why.clone()) }
+            open = move left
+        }
+    }
+    let targets = targets_of(d, bounds, r.rests, open, ask, if ask.session.is_empty() { key.id } else { ask.session }, now_ms)
+    if targets.is_empty() { return .Err(.ProviderNotConfigured { provider: d.providers[open[0].at].provider.id.clone() }) }
+    for t in mut targets {
+        if t.through is .None { continue }
+        let known = if t.model is .Some(named) { book.look(t.prices, named, "") } else { book.look(t.prices, model, "") }
+        t.efforts = known.card.effort.clone() ?? []
+        t.longest = known.card.output_tokens
+    }
+    .Ok(Admission { targets, ..admission })
+}
+
+/// The first model on this way that has no price. A request can name others beside the one it asks for, and the
+/// provider may run and charge any of them.
+priv fn without_price(d: Directory, book: ix.price.Book, ask: Ask, w: Way, now_ms: i64) -> Option<str> {
+    let p: view ix.core.Provider = d.providers[w.at].provider
+    let at = target(p, "", w, ask.format)
+    if !book.knows(at, w.model, d.custom_price(p.id, w.model), now_ms) { return .Some("${p.id}/${w.model}") }
+    for other in ask.others { if !book.knows(at, other, d.custom_price(p.id, other), now_ms) { return .Some("${p.id}/$other") } }
+    .None
+}
+
+/// Every way that the rules of access and the lists of the accounts leave open. Never empty: when
+/// nothing is, the refusal names what the first one lacks. `has_money`: a money limit holds, so the model has to be known.
+fn Directory.open_ways(d: Directory, bounds: Bounds, ask: Ask, has_money: bool) -> Result<Ways, ix.refusal.Refusal> {
+    if d.provider_at(ask.provider) is .Some(at) && bounds.refuses_provider(d, d.providers[at]) is .Some(why) { return .Err(why) }
+    if ask.model is .None && !ask.is_list() && (ask.provider.is_empty() || bounds.has_models() || has_money || !d.takes_unread(bounds, ask.provider)) {
+        return .Err(.ModelUnreadable { why: if ask.trouble.is_empty() { "the request names no model" } else { ask.trouble.clone() } })
+    }
+    let model: str = ask.model ?? ""
+    let wrong = d.wrong_format(bounds, ask, model)
+    if wrong is .Some((true, why)) { return .Err(why.clone()) }
+    let ways = d.ways(ask, model) ?? return .Err(if wrong is .Some((_, why)) { why.clone() } else { .ModelNotFound { model: model.clone(), near: d.near(bounds, model, ask.format) } })
+    let first = ways.list[0].clone()
+    ways.list.retain { w => d.is_offered(w, ask) }
+    if ways.list.is_empty() { return .Err(.ModelNotOffered { provider: d.providers[first.at].provider.id.clone(), model: d.not_offered(first, ask) }) }
+    let alias: str = if ways.alias { model } else { "" }
+    let list = ways.list.filter({ w => bounds.lets(d.providers[w.at], ask, w, alias) })
+    if list.is_empty() && bounds.refuses(d, ask, ways.list[0], alias) is .Some(why) { return .Err(why) }
+    .Ok(Ways { list, alias: ways.alias })
+}
+
+/// The provider that the model is named with is there and does not speak the format. `true`: nobody else can be meant. At
+/// Vertex AI the format depends on the model, so the path alone could not say it. Elsewhere another provider may call its
+/// own model `openai/gpt-…`. Whoever may not use the provider hears nothing of it here.
+priv fn Directory.wrong_format(d: Directory, bounds: Bounds, ask: Ask, model: str) -> Option<(bool, ix.refusal.Refusal)> {
+    if model.is_empty() || ask.format.is_empty() { return .None }
+    let slash = (try model.find("/")).ok() ?? model.len()
+    let (id, name): (str, str) = if !ask.provider.is_empty() { (ask.provider.clone(), model.clone()) } else if slash + 1 < model.len() { (model[..slash].clone(), model[slash + 1..].clone()) } else { return .None }
+    let at = d.provider_at(id)?
+    let p: view ProviderEntry = d.providers[at]
+    if p.reach(ask, name) is .Some(_) || bounds.refuses_provider(d, p) is .Some(_) { return .None }
+    let narrow = p.provider.clone()
+    let is_vertex = narrow.kind is .Vertex
+    if is_vertex { narrow.formats.retain { f => ix.wire.vertex_speaks(f, name) } }
+    .Some((is_vertex, ix.wire.no_format(narrow, ask.family)))
+}
+
+/// Those of the open ways that are really tried. An alias says itself who stands in for whom.
+priv fn Directory.best_of(d: Directory, book: ix.price.Book, bounds: Bounds, move open: Ways, now_ms: i64) -> Vec<Way> {
+    let Ways { list, alias } = move open
+    if alias { return list }
+    // One model at several providers. Whoever has no account to go through is passed over, unless nobody has one.
+    let there = list.filter({ w => bounds.has_account(d.providers[w.at]) })
+    d.without_surprise(if there.is_empty() { list } else { there }, book, now_ms)
+}
+
+/// Whether a running answer may go on. Its time, its model and its limits were settled when it was
+/// accepted, so this asks only about what somebody switches off.
+pub fn Rules.may_continue(r: Rules, caller: Caller, project: Option<str>) -> bool {
+    let .Some(key) = r.directory.keys.get_view(caller.key) else { return false }
+    if !r.seats.contains(caller.device) || standing(r.directory, key, std.i64.MIN) is .Some(_) { return false }
+    let .Some(id) = project else { return true }
+    let .Some(p) = r.directory.projects.get_view(id) else { return false }
+    !p.blocked
+}
+
+/// What a finished request changes in memory: it is charged, and an account that did its work is well again, for this model at least.
+pub fn Rules.close(mut r: Rules, s: ix.core.Started, f: ix.core.Finished) {
+    for c in charges(s, f, r.directory.calendar) {
+        if c.part == "" { r.ledger.beat(c.scope, c.subject, 0, c.amount.tokens, f.at_ms) }
+        r.ledger.charge(c)
+    }
+    if !(f.state is .Ok) { return }
+    if f.account.is_empty() { r.rests.worked(s.account, s.model, s.family) } else { r.rests.worked(f.account, f.model, s.family) }
+}
+
+/// An account that the rules no longer know cannot rest: nobody would wake it.
+pub fn Rules.account_failed(mut r: Rules, account: str, model: str, family: ix.core.Family, trouble: Trouble, now_ms: i64) {
+    // Without a name nobody can say which model is missing.
+    if trouble is .Missing && model.is_empty() { return }
+    if r.directory.account(account) is .Some(a) { r.rests.failed(a, model, family, trouble, now_ms) }
+}
+
+/// Accounts and models that rest, and accounts whose credential was refused and has not worked since. A model that is
+/// missing where nobody has promised it is some client's mistake and no news of the account.
+pub fn Rules.resting(r: Rules, now_ms: i64) -> Vec<Resting> {
+    let out: Vec<Resting> = []
+    for x in r.rests.now(now_ms) {
+        for p in r.directory.providers {
+            let Some(a) = p.accounts.find({ a => a.id == x.account }) else { continue }
+            if x.trouble is .Missing && x.model is .Some(model) && !p.models.contains(model) { continue }
+            out.push(Resting { provider: p.provider.id.clone(), name: a.name.clone(), ..x.clone() })
+        }
+    }
+    out
+}
+
+/// Limits of which four fifths or more are used, with whoever they belong to. Not those of a minute: before anybody has read
+/// the message, the limit has started anew.
+pub fn Rules.strained(r: Rules, now_ms: i64) -> Vec<ix.notify.Event> {
+    let d: view Directory = r.directory
+    let out: Vec<ix.notify.Event> = []
+    for k in d.keys.values_view() { r.strain(mut out, .Key, k.id, k.name, k.limits, now_ms) }
+    for p in d.people.values_view() { r.strain(mut out, .Person, p.id, p.name, p.limits, now_ms) }
+    for p in d.projects.values_view() { r.strain(mut out, .Project, p.id, p.name, p.limits, now_ms) }
+    out
+}
+
+priv fn Rules.strain(
+    r: Rules, mut out: Vec<ix.notify.Event>, scope: ix.core.Scope, id: str, name: str, limits: Vec<ix.core.Limit>, now_ms: i64,
+) {
+    for limit in limits {
+        // Nobody else can do anything about the part of one person.
+        if limit.period is .Minute || !(limit.each is .No) { continue }
+        let .Some(x) = r.ledger.state_of(r.directory.calendar, scope, id, limit, now_ms) else { continue }
+        if x.used < x.amount - x.amount / 5 { continue }
+        let who = ix.notify.Subject { scope, id: id.clone(), name: name.clone() }
+        out.push(if x.used >= x.amount {
+            .LimitReached { who, limit: limit.clone(), used: x.used, resets_ms: x.resets_ms }
+        } else {
+            .LimitNear { who, limit: limit.clone(), used: x.used, resets_ms: x.resets_ms }
+        })
+    }
+}
+
+/// Temporary prices, `provider/model`, that nobody needs any more: the list has one for the model itself.
+pub fn Rules.settled_prices(r: Rules, book: ix.price.Book, now_ms: i64) -> Vec<str> {
+    let d: view Directory = r.directory
+    let out: Vec<str> = []
+    d.prices.for_each { name, custom =>
+        if custom is .SameAs { .. } && d.has_list_price(book, name, now_ms) { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn Directory.has_list_price(d: Directory, book: ix.price.Book, name: str, now_ms: i64) -> bool {
+    let slash = name.find("/") ?? return false
+    let .Some(at) = d.provider_at(name[..slash]) else { return false }
+    // A provider that names the price only with its answer still needs the one the owner has set.
+    book.shown(d.providers[at].provider, name[slash + 1..], .None, now_ms) is .Some(price) && price.from is .List | .Free
+}
+
+/// What the key may see of the provider's own list. `.None`: all of it.
+pub fn Rules.sieve(r: Rules, key: str, provider: str) -> Option<ix.wire.Sieve> {
+    let d: view Directory = r.directory
+    let bounds = if d.keys.get_view(key) is .Some(k) { d.bounds(k) } else { Bounds.none() }
+    let s = ix.wire.Sieve { rules: bounds.lists() }
+    if d.provider_at(provider) is .Some(at) { s.accounts = d.providers[at].offered(bounds) }
+    if s.rules.is_empty() && s.accounts is .None { .None } else { .Some(s) }
+}
+
+/// The key and its owner. `.None`: nothing against it.
+priv fn standing(d: Directory, key: KeyEntry, now_ms: i64) -> Option<ix.refusal.Refusal> {
+    if !key.enabled { return .Some(.KeyInactive { key: key.name.clone() }) }
+    if key.expires_ms is .Some(at_ms) && now_ms >= at_ms { return .Some(.KeyExpired { key: key.name.clone(), at_ms }) }
+    match key.owner.kind {
+        .Person => {
+            // Somebody who is not on the list of people cannot be known to be active.
+            let .Some(p) = d.people.get_view(key.owner.id) else {
+                return .Some(.OwnerSuspended { person: key.owner.id.clone(), key: key.name.clone() })
+            }
+            if p.suspended { return .Some(.OwnerSuspended { person: p.name.clone(), key: key.name.clone() }) }
+            if p.blocked { return .Some(.OwnerBlocked { owner: p.name.clone() }) }
+        },
+        .Project => {
+            let .Some(p) = d.projects.get_view(key.owner.id) else { return .Some(.OwnerBlocked { owner: key.owner.id.clone() }) }
+            return p.stopped(now_ms)
+        },
+    }
+    .None
+}
+
+/// Why nothing works for this project: it is blocked, or its time is over.
+priv fn OwnerEntry.stopped(p: OwnerEntry, now_ms: i64) -> Option<ix.refusal.Refusal> {
+    if p.blocked { return .Some(.OwnerBlocked { owner: p.name.clone() }) }
+    let at_ms = p.expires_ms?
+    if now_ms >= at_ms { .Some(.ProjectExpired { project: p.name.clone(), at_ms }) } else { .None }
+}
+
+/// A project may be open to everybody or only to its members.
+priv fn OwnerEntry.is_open_to(p: OwnerEntry, person: str) -> bool { if p.members is .Some(list) { list.contains(person) } else { true } }
+
+/// Which project it counts for. A project's key always counts for its own project. `earlier`: what the conversation named
+/// before, for a request that names nothing. Whether the project is blocked is asked later, because one that
+/// is blocked refuses every request that works for it, whoever's key it comes with.
+priv fn project_of(d: Directory, key: KeyEntry, ask: Ask, earlier: Option<str>) -> Result<Admission, ix.refusal.Refusal> {
+    if key.owner.kind is .Project {
+        if ask.project_header is .Some(named) && named != key.owner.id {
+            return .Err(.ProjectNotFound { value: named.clone(), key: .Some(key.name.clone()) })
+        }
+        return .Ok(Admission { project: .Some(key.owner.id.clone()), project_from: .Key })
+    }
+    if ask.project_header is .Some(named) {
+        let .Some(p) = d.projects.get_view(named) else { return .Err(.ProjectNotFound { value: named.clone(), key: .None }) }
+        if !p.is_open_to(key.owner.id) { return .Err(.ProjectNotFound { value: named.clone(), key: .None }) }
+        return .Ok(Admission { project: .Some(named.clone()), project_from: .Header, pays_alone: p.pays_alone })
+    }
+    // Nobody named this project: the folder did, or the conversation once. When it is closed to the person,
+    // the request goes without.
+    let found = if ask.repository is .Some(remote) { d.repositories.get_view(remote).map({ move id => id.to_owned() }) } else { earlier.clone() }
+    if found is .Some(id) && d.projects.get_view(id) is .Some(p) && p.is_open_to(key.owner.id) {
+        return .Ok(Admission { project: .Some(id.clone()), project_from: if ask.repository is .Some(_) { .Repository } else { .Session }, pays_alone: p.pays_alone })
+    }
+    .Ok(Admission { project: .None, project_from: .Nowhere })
+}
+
+/// Whose limits a request counts for, in the order they are checked.
+@derive(Copy)
+priv struct Payer { scope: ix.core.Scope, id: view str, name: view str, limits: view Vec<ix.core.Limit> }
+
+priv fn payers_of(key: view KeyEntry, person: Option<view OwnerEntry>, project: Option<view OwnerEntry>, alone: bool) -> Vec<Payer> {
+    let out: Vec<Payer> = []
+    if !alone { out.push(Payer { scope: .Key, id: key.id, name: key.name, limits: key.limits }) }
+    if !alone && person is .Some(p) { out.push(Payer { scope: .Person, id: p.id, name: p.name, limits: p.limits }) }
+    if project is .Some(p) { out.push(Payer { scope: .Project, id: p.id, name: p.name, limits: p.limits }) }
+    out
+}
+
+/// Every model that a request names, as the provider of this way would get it.
+priv fn names_on(d: Directory, w: Way, ask: Ask) -> Vec<str> {
+    let id: view str = d.providers[w.at].provider.id
+    let out: Vec<str> = ["$id/${w.model}"]
+    for other in ask.others { out.push("$id/$other") }
+    out
+}
+
+/// Money has to know what a model costs, and a limit on some models which one it is.
+priv fn Payer.needs_model(p: Payer) -> bool { p.limits.any({ l => l.unit is .Money || l.only != "" }) }
+
+priv fn Payer.needs_price(p: Payer) -> bool { p.limits.any({ l => l.unit is .Money }) }
+
+priv fn Payer.needs_price_for(p: Payer, models: Vec<str>) -> bool {
+    p.limits.any({ l => l.unit is .Money && (l.only == "" || models.any({ m => within(l.only, m) })) })
+}
+
+/// The limits of one owner.
+priv fn Payer.exhausted(p: Payer, r: Rules, person: Option<str>, now_ms: i64) -> Option<ix.refusal.Refusal> {
+    if p.limits.is_empty() { return .None }
+    .Some(p.refusal(r.ledger.reached(r.directory.calendar, p.scope, p.id, now_ms, person)?))
+}
+
+/// The same for the limits on some models only.
+priv fn Payer.exhausted_by(p: Payer, r: Rules, models: Vec<str>, now_ms: i64) -> Option<ix.refusal.Refusal> {
+    .Some(p.refusal(r.ledger.reached_by(r.directory.calendar, p.scope, p.id, models, now_ms)?))
+}
+
+priv fn Payer.refusal(p: Payer, hit: Standing) -> ix.refusal.Refusal {
+    .LimitReached {
+        scope: p.scope, id: p.id.to_owned(), name: p.name.to_owned(), unit: hit.unit, amount: hit.amount, used: hit.used, period: hit.period,
+        resets_ms: hit.resets_ms, only: hit.only.clone(), each: hit.each,
+    }
+}

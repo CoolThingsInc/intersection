@@ -1,0 +1,20 @@
+/// What somebody does not want to see on Overview for a while. Each hides for themselves, so it is no business of the audit log.
+namespace ix.store
+
+@derive(sql.Row)
+priv struct Hidden { what: str }
+
+/// `actor`: a person, or a token as the audit log names it.
+pub fn hidden(actor: str, now_ms: i64) -> Set<str> needs { sql.Db } fails { sql.Error } {
+    let out: Set<str> = Set.new()
+    for h in sql"SELECT what FROM hidden WHERE actor = $actor AND until_ms > $now_ms".query_as<Hidden>()? { let _ = out.insert(h.what.clone()) }
+    out
+}
+
+pub fn hide(mut tx: sql.Tx, actor: str, what: str, until_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO hidden(actor, what, until_ms) VALUES($actor, $what, $until_ms) ON CONFLICT(actor, what) DO UPDATE SET until_ms = excluded.until_ms")?
+}
+
+pub fn show_again(mut tx: sql.Tx, actor: str, what: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM hidden WHERE actor = $actor AND what = $what")?
+}

@@ -1,0 +1,438 @@
+/// People, projects and keys the way the API shows them.
+namespace ix.manage
+
+@derive(std.Json, ix.openapi.Described)
+pub struct Limit {
+    /// One of `nusd`, `tokens` or `requests`.
+    unit: str
+    /// In billionths of a dollar, in tokens or in requests.
+    amount: i64
+    /// One of `minute`, `hour`, `day`, `week` or `month`.
+    period: str
+    /// Since the period began, by everything that the limit counts.
+    used: i64
+    /// When it is counted from zero again.
+    resets_at: str
+    /// A higher amount that holds until `resets_at`. `null`: it is not raised.
+    raised_to: Option<i64>
+    /// Nobody has set it for this person: the settings give it to each member.
+    from_settings: bool
+    /// Only these models count: `openai/*`, `*/claude-opus*`. `null`: everything does.
+    only: Option<str>
+    /// Of a project: `amount` is for each person apart, or `equal` parts of the limit for all. `used` is then that of whoever
+    /// has used most. `null`: it is for all together.
+    each: Option<str>
+}
+
+/// Spent in the current month.
+@derive(Copy, std.Json, ix.openapi.Described)
+pub struct Month {
+    cost_nusd: i64
+    /// The part that a subscription has already paid for.
+    subscription_nusd: i64
+    requests: i64
+    /// Requests whose cost nobody knows. They are not in the cost.
+    unpriced: i64
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct Named {
+    id: str
+    name: str
+}
+
+/// What may be used. Rules only narrow: a request passes when every rule that applies to it lets it through.
+@derive(std.Json, ix.openapi.Described)
+pub struct AccessRule {
+    /// `null`: all providers, also one that is added later. A list opens only what it names. An empty one opens none.
+    providers: Option<Vec<ix.core.OpenProvider>>
+    /// As in a key. `null`: all models. An empty list: none.
+    models: Option<Vec<str>>
+    /// Nobody has set it for this person: the settings give it to each member.
+    from_settings: bool
+}
+
+pub fn access_rule(a: Option<ix.core.Access>, from_settings: bool = false) -> Option<AccessRule> {
+    if a is .Some(rule) { .Some(AccessRule { providers: rule.providers.clone(), models: rule.models.clone(), from_settings }) } else { .None }
+}
+
+priv fn rule_of_person(p: ix.store.PersonRow, h: Here) -> Option<AccessRule> {
+    let (rule, from_settings) = ix.store.access_of(p, h.settings)?
+    access_rule(.Some(rule), from_settings)
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct Project {
+    /// A word made of the name, and the value of `x-ix-project`. It stays when the name changes.
+    id: str
+    name: str
+    /// None of its keys work.
+    blocked: bool
+    /// Then its keys stop working, and nobody can name it any more. `null`: it does not end.
+    expires_at: Option<str>
+    /// A request with a personal key counts for the limits of the project, and not for those of the person and the key.
+    pays_alone: bool
+    /// How many it has.
+    keys: i64
+    /// Requests that are running now.
+    running: i64
+    /// Git repositories that belong to it: `github.com/acme/support`.
+    repositories: Vec<str>
+    /// `null`: open to everybody.
+    members: Option<Vec<Named>>
+    limits: Vec<Limit>
+    /// Holds for its keys and for every request that counts for it. `null`: there is none.
+    access: Option<AccessRule>
+    /// For a member: only their own requests.
+    month: Month
+}
+
+/// The group that gives a person their role.
+@derive(std.Json, ix.openapi.Described)
+pub struct RoleFrom {
+    /// Name of the sign-in provider.
+    sign_in: str
+    group: str
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct Person {
+    id: str
+    name: str
+    email: str
+    /// One of `owner`, `admin`, `member` or `viewer`.
+    role: str
+    /// `false`: suspended. They cannot sign in, and their keys do not work.
+    active: bool
+    /// Their keys do not work, but they can sign in.
+    blocked: bool
+    /// ID of the sign-in provider that they come from. `null`: they were invited.
+    origin: Option<str>
+    /// IDs of the sign-in providers that open this account.
+    connected: Vec<str>
+    /// As the sign-in provider names them.
+    groups: Vec<str>
+    /// `null`: the role was given in the console, and only then can it be changed there.
+    role_from: Option<RoleFrom>
+    /// How many they have.
+    keys: i64
+    /// Requests that are running now.
+    running: i64
+    last_seen_at: Option<str>
+    limits: Vec<Limit>
+    /// Holds for all their keys together. `null`: there is none.
+    access: Option<AccessRule>
+    month: Month
+}
+
+/// A machine that has a secret of its own.
+@derive(std.Json, ix.openapi.Described)
+pub struct Device {
+    id: str
+    /// One of `computer` or `server`.
+    kind: str
+    name: str
+    /// The last four characters of its secret.
+    tail: str
+    /// Programs that work through the gateway there, by its own last check: `claude-code`, `codex`, `omp`, `opencode`.
+    tools: Vec<str>
+    /// The line that connected it: `Connect.id`.
+    connect_id: Option<str>
+    /// How its programs are set up. `null`: by hand, or before there was a choice.
+    setup: Option<ix.programs.Setup>
+    created_at: str
+    last_used_at: Option<str>
+    /// Its secret can be copied again.
+    kept: bool
+}
+
+/// Who a key belongs to.
+@derive(std.Json, ix.openapi.Described)
+pub struct Owner {
+    /// One of `person` or `project`.
+    pub kind: str
+    pub id: str
+    pub name: str
+}
+
+/// Who has a limit.
+@derive(std.Json, ix.openapi.Described)
+pub struct Holder {
+    /// One of `key`, `person` or `project`.
+    pub kind: str
+    pub id: str
+    pub name: str
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct Key {
+    id: str
+    name: str
+    devices: Vec<Device>
+    owner: Owner
+    enabled: bool
+    /// One of `ok`, `off`, `expired`, `limited`, `owner_blocked`, `owner_suspended` or `project_expired`. Whether it works, or why not.
+    state: str
+    created_at: str
+    /// `null`: never.
+    expires_at: Option<str>
+    last_used_at: Option<str>
+    /// Requests that are running now.
+    running: i64
+    /// Its own list, like `models`. `null`: all providers. An empty list: none.
+    providers: Option<Vec<ix.core.OpenProvider>>
+    /// What it may use: `openai/*`, `*:free`, `gpt-6.3-astra` at any open provider, or the name of an alias. `null`: all models. An
+    /// empty list: none.
+    models: Option<Vec<str>>
+    /// What holds for its owner, and so for the key as well, whatever stands in its own lists. `null`: nothing.
+    owner_access: Option<AccessRule>
+    /// Its texts are recorded until then. `null`: they are not.
+    recording_until: Option<str>
+    /// Only its own. Those of its owner are with the owner.
+    limits: Vec<Limit>
+    /// `null`: nothing limits it.
+    nearest: Option<Nearest>
+    month: Month
+}
+
+/// The limit that will stop a key first, its own or its owner's.
+@derive(std.Json, ix.openapi.Described)
+pub struct Nearest {
+    owner: Holder
+    limit: Limit
+}
+
+pub fn instant_text(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms.saturating_mul(1_000_000) }) }
+
+pub fn when(ms: Option<i64>) -> Option<str> { if ms is .Some(at) { .Some(instant_text(at)) } else { .None } }
+
+pub fn nano(pico: i64) -> i64 { pico / ix.core.PICO_PER_NANO }
+
+priv fn add_rows(mut t: Tally, rows: Vec<ix.store.TotalRow>) { for r in rows { t.add(r.billing, r.cost, r.requests, 0, r.unpriced) } }
+
+priv fn Tally.month(t: Tally) -> Month {
+    Month { cost_nusd: nano(t.cost), subscription_nusd: nano(t.subscription), requests: t.requests, unpriced: t.unpriced }
+}
+
+/// A limit and how far it is used.
+pub struct Gauge {
+    pub shown: Limit
+    /// Never for a minute: that passes before anybody has looked.
+    pub reached: bool
+    pub used: i64
+    pub ceiling: i64
+    pub window: ix.desk.Window
+}
+
+priv fn Gauge.share(g: Gauge) -> f64 { if g.ceiling <= 0 { 1.0 } else { g.used.to_f64() / g.ceiling.to_f64() } }
+
+/// `.None`: a unit or a period that only a newer version knows.
+pub fn gauge(h: Here, l: ix.store.LimitRow) -> Option<Gauge> needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let .Some(unit) = ix.core.Unit.from_number(l.unit) else { return .None }
+    let .Some(period) = ix.core.Period.from_number(l.period) else { return .None }
+    let .Some(scope) = ix.core.Scope.from_number(l.scope) else { return .None }
+    let .Some(each) = ix.core.Each.from_number(l.each_person) else { return .None }
+    let w = h.calendar.window(period, h.now_ms)
+    let raised: Option<i64> = if l.raised_until_ms is .Some(until) && until > h.now_ms { l.raised_to } else { .None }
+    let used = if period is .Minute { ix.desk.Rest.this_minute(scope, l.subject, unit) } else {
+        let u = ix.store.used_of(scope, l.subject, ix.core.Limit { unit, amount: l.amount, period, only: l.only_model.clone(), each }, w)?
+        u.by_person.fold(u.all, { most, x => std.num.max(most, x.1) })
+    }
+    let (word, scale) = (unit.word(), if unit is .Money { ix.core.PICO_PER_NANO } else { 1 })
+    let ceiling = raised ?? l.amount
+    .Some(Gauge {
+        shown: Limit {
+            unit: word, amount: l.amount / scale, period: period.word(), used: used / scale, resets_at: instant_text(w.end_ms),
+            raised_to: if raised is .Some(r) { .Some(r / scale) } else { .None }, from_settings: l.from_settings,
+            only: if l.only_model == "" { .None } else { .Some(l.only_model.clone()) }, each: each.word(),
+        },
+        // One person who has used up a part, or one model, does not stop the others.
+        reached: used >= ceiling && !(period is .Minute) && each is .No && l.only_model == "", used, ceiling, window: w,
+    })
+}
+
+priv fn gauges(h: Here, scope: ix.core.Scope, subject: str) -> Vec<Gauge> needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let out: Vec<Gauge> = []
+    for l in ix.store.limits(scope, subject, h.settings, h.now_ms)? { if gauge(h, l)? is .Some(g) { out.push(g) } }
+    out
+}
+
+priv fn is_reached(gs: Vec<Gauge>) -> bool { gs.any { g => g.reached } }
+
+/// The owner of keys, as far as it decides whether they work.
+pub struct Standing {
+    pub owner: Owner
+    priv blocked: bool
+    /// Only a project: its time is over.
+    priv ended: bool
+    priv suspended: bool
+    priv gauges: Vec<Gauge>
+    priv access: Option<AccessRule>
+}
+
+/// An owner whose row is gone: possible only in a database that somebody edited by hand. Its keys do not work.
+pub fn Standing.gone(k: ix.store.KeyRow) -> Standing {
+    let kind = if k.owner_kind == ix.core.OwnerKind.Person.number() { "person" } else { "project" }
+    Standing { owner: Owner { kind, id: k.owner.clone(), name: k.owner.clone() }, blocked: false, ended: false, suspended: true, gauges: [], access: .None }
+}
+
+/// `.None`: no such owner any more.
+pub fn standing(h: Here, kind: i64, id: str) -> Option<Standing> needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    if kind == ix.core.OwnerKind.Person.number() {
+        let p = ix.store.people(.Own { person: id.clone() })?.get_cloned(0) ?? return .None
+        let owner = Owner { kind: "person", id: id.clone(), name: p.name.clone() }
+        return .Some(Standing { owner, blocked: p.blocked, ended: false, suspended: !p.active, gauges: gauges(h, .Person, id)?, access: rule_of_person(p, h) })
+    }
+    let p = ix.store.project(id)? ?? return .None
+    let owner = Owner { kind: "project", id: id.clone(), name: p.name.clone() }
+    .Some(Standing { owner, blocked: p.blocked, ended: p.expires_ms is .Some(at) && h.now_ms >= at, suspended: false, gauges: gauges(h, .Project, id)?, access: access_rule(ix.store.access_in(p.access)) })
+}
+
+/// Why a request with this key would be refused now, in the order the desk asks.
+pub fn key_state(h: Here, k: ix.store.KeyRow, owner: Standing) -> str needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    if !k.enabled { return "off" }
+    if k.expires_ms is .Some(at) && h.now_ms >= at { return "expired" }
+    if owner.suspended { return "owner_suspended" }
+    if owner.blocked { return "owner_blocked" }
+    if owner.ended { return "project_expired" }
+    if is_reached(owner.gauges) || is_reached(gauges(h, .Key, k.id)?) { "limited" } else { "ok" }
+}
+
+/// Why nothing works for a project now.
+pub fn Standing.state_of_project(s: Standing) -> str {
+    if s.blocked { "blocked" } else if s.ended { "ended" } else if is_reached(s.gauges) { "limited" } else { "ok" }
+}
+
+/// How much of the limit is used that comes first, its own or its owner's: 1 is all of it. `.None`: nothing limits it.
+pub fn key_share(h: Here, k: ix.store.KeyRow, owner: Standing) -> Option<f64> needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let most = fullest(gauges(h, .Key, k.id)?)
+    let theirs = owner.share()
+    if (theirs ?? -1.0) > (most ?? -1.0) { theirs } else { most }
+}
+
+/// Not the part of one person: it is that of whoever has used most.
+pub fn Standing.share(s: Standing) -> Option<f64> { fullest([g.clone() for g in s.gauges if g.shown.each is .None]) }
+
+priv fn fullest(gs: Vec<Gauge>) -> Option<f64> {
+    let most: Option<f64> = .None
+    for g in gs { if g.share() > (most ?? -1.0) { most = .Some(g.share()) } }
+    most
+}
+
+/// Whether the lists of the key and of its owner leave anything of a provider.
+pub fn Standing.lets(s: Standing, k: ix.store.KeyRow, provider: str) -> bool {
+    let own = AccessRule { providers: ix.store.providers_in(k.providers), models: ix.store.patterns_in(k.models), from_settings: false }
+    own.reaches(provider) && (if s.access is .Some(rule) { rule.reaches(provider) } else { true })
+}
+
+priv fn AccessRule.reaches(a: AccessRule, provider: str) -> bool {
+    (if a.providers is .Some(list) { list.any({ p => p.id == provider }) } else { true }) && (if a.models is .Some(patterns) { ix.wire.allows_provider(patterns, provider) } else { true })
+}
+
+pub fn key_view(h: Here, k: ix.store.KeyRow, owner: Standing, running: Vec<ix.store.RunningRow>) -> Key needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let streams: i64 = 0
+    for r in running { if r.key == k.id { streams += r.requests } }
+    let last: Option<i64> = .None
+    let devices: Vec<Device> = []
+    for d in ix.store.devices(k.id)? {
+        if d.last_used_ms is .Some(at) && at > (last ?? 0) { last = .Some(at) }
+        if d.deleted_ms is .None { devices.push(device_view(d)) }
+    }
+    let recording: Option<i64> = if k.recording_until_ms is .Some(until) && until > h.now_ms { .Some(until) } else { .None }
+    let month = Tally {}
+    add_rows(mut month, ix.store.key_total(k.id, h.month())?)
+    let own = gauges(h, .Key, k.id)?
+    let nearest: Option<Nearest> = .None
+    let most: f64 = -1.0
+    for g in own {
+        if g.share() > most {
+            most = g.share()
+            nearest = .Some(Nearest { owner: Holder { kind: "key", id: k.id.clone(), name: k.name.clone() }, limit: g.shown.clone() })
+        }
+    }
+    // Not the part of one person: it is that of whoever has used most.
+    for g in owner.gauges {
+        if g.shown.each is .None && g.share() > most {
+            most = g.share()
+            nearest = .Some(Nearest { owner: Holder { kind: owner.owner.kind.clone(), id: owner.owner.id.clone(), name: owner.owner.name.clone() }, limit: g.shown.clone() })
+        }
+    }
+    Key {
+        id: k.id.clone(), name: k.name.clone(), devices, owner: owner.owner.clone(), enabled: k.enabled,
+        state: key_state(h, k, owner)?, created_at: instant_text(k.created_ms), expires_at: when(k.expires_ms), last_used_at: when(last),
+        running: streams, providers: ix.store.providers_in(k.providers), models: ix.store.patterns_in(k.models), owner_access: owner.access.clone(), recording_until: when(recording),
+        limits: [g.shown.clone() for g in own], nearest, month: month.month(),
+    }
+}
+
+pub fn device_view(d: ix.store.DeviceRow) -> Device {
+    Device {
+        id: d.id.clone(), kind: ix.store.DeviceKind.word_of(d.kind), name: d.name.clone(), tail: d.tail.clone(), tools: words(d.tools),
+        connect_id: d.connect.clone(), setup: if d.setup is .Some(_) { .Some(ix.programs.Chosen.read(d.setup).as_told()) } else { .None },
+        created_at: instant_text(d.created_ms), last_used_at: when(d.last_used_ms), kept: d.kept,
+    }
+}
+
+/// A stored JSON list of words.
+pub fn words(json: str) -> Vec<str> { (try std.json.decode<Vec<str>>(json)).ok() ?? [] }
+
+pub fn project_view(h: Here, p: ix.store.ProjectRow, sight: ix.store.Sight, keys: Vec<ix.store.KeyRow>, running: Vec<ix.store.RunningRow>) -> Project
+    needs { ix.desk.Rest, sql.Db } fails { sql.Error }
+{
+    let kind = ix.core.OwnerKind.Project.number()
+    let count: i64 = 0
+    for k in keys { if k.owner_kind == kind && k.owner == p.id { count += 1 } }
+    let streams: i64 = 0
+    for r in running { if r.project is .Some(id) && id == p.id { streams += r.requests } }
+    let members: Option<Vec<Named>> = if p.open { .None } else {
+        .Some([Named { id: m.id.clone(), name: m.name.clone() } for m in ix.store.members(p.id)?])
+    }
+    let month = Tally {}
+    add_rows(mut month, ix.store.project_total(p.id, h.month(), sight)?)
+    Project {
+        id: p.id.clone(), name: p.name.clone(), blocked: p.blocked, expires_at: when(p.expires_ms), pays_alone: p.pays_alone, keys: count, running: streams, repositories: ix.store.repositories(p.id)?,
+        members, limits: [g.shown.clone() for g in gauges(h, .Project, p.id)?], access: access_rule(ix.store.access_in(p.access)), month: month.month(),
+    }
+}
+
+/// What all people of a list need, read once.
+pub struct Crowd {
+    priv keys: Vec<ix.store.KeyRow>
+    priv running: Vec<ix.store.RunningRow>
+    priv groups: Vec<ix.store.GroupRow>
+    /// Which sign-in providers open whose account.
+    priv connected: Vec<ix.store.GroupRow>
+    priv sign_ins: Map<str, str>
+}
+
+pub fn crowd(sight: ix.store.Sight) -> Crowd needs { sql.Db } fails { sql.Error } {
+    Crowd {
+        keys: ix.store.keys(sight)?, running: ix.store.running(sight)?, groups: ix.store.groups()?, connected: ix.store.connected()?,
+        sign_ins: ix.store.sign_in_names()?,
+    }
+}
+
+pub fn Crowd.groups_of(c: Crowd, person: str) -> Vec<str> { [g.name.clone() for g in c.groups if g.person == person] }
+
+pub fn person_view(h: Here, p: ix.store.PersonRow, c: Crowd) -> Person needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let kind = ix.core.OwnerKind.Person.number()
+    let count: i64 = 0
+    let month = Tally {}
+    for k in c.keys {
+        if k.owner_kind == kind && k.owner == p.id {
+            count += 1
+            add_rows(mut month, ix.store.key_total(k.id, h.month())?)
+        }
+    }
+    let streams: i64 = 0
+    for r in c.running { if r.person is .Some(id) && id == p.id { streams += r.requests } }
+    let from: Option<RoleFrom> = if p.role_group == "" { .None } else {
+        .Some(RoleFrom { sign_in: c.sign_ins.get_cloned(p.role_sign_in) ?? p.role_sign_in.clone(), group: p.role_group.clone() })
+    }
+    Person {
+        id: p.id.clone(), name: p.name.clone(), email: p.email.clone(), role: p.role.clone(), active: p.active, blocked: p.blocked,
+        origin: if p.origin == "" { .None } else { .Some(p.origin.clone()) }, connected: [x.name.clone() for x in c.connected if x.person == p.id],
+        groups: c.groups_of(p.id), role_from: from, keys: count,
+        running: streams, last_seen_at: when(p.seen_ms), limits: [g.shown.clone() for g in gauges(h, .Person, p.id)?], access: rule_of_person(p, h), month: month.month(),
+    }
+}

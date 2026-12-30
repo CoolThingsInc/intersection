@@ -1,0 +1,135 @@
+namespace ix.egress
+
+/// An Amazon made of rows: `METHOD address` and what is answered. It writes down every call with its fields and its body.
+priv layer Amazon(rows: Vec<(str, u16, str)>, heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Errand {
+    fn go(url: str, method: str, headers: Vec<(str, str)>, body: str) -> Reply fails { EgressError } { played(rows, "$method $url", heard, headers, body)? }
+    fn here(origin: str, method: str, target: str, headers: Vec<(str, str)>) -> Reply fails { EgressError } { played(rows, "$method $origin$target", heard, headers, "")? }
+    fn sign(pem: str, _text: str) -> Option<Vec<u8>> { if pem.contains("RSA") { .Some([1u8, 2, 3]) } else { .None } }
+}
+
+priv fn played(rows: Vec<(str, u16, str)>, call: str, heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>, headers: Vec<(str, str)>, body: str) -> Reply fails { EgressError } {
+    let fields = std.text.join(["${h.0}=${h.1}" for h in headers], ";")
+    std.sync.Shared.with_mutex(heard, { mut v => v.push("$call [$fields] $body") })
+    for r in rows {
+        let raw: [u8] = r.2
+        if r.0 == call { return Reply { status: r.1, headers: [], body: raw.to_vec() } }
+    }
+    fail EgressError.NoAnswer { cause: .Nobody, why: "nobody at $call" }
+}
+
+priv const NOW_MS: i64 = 1_798_358_400_000
+priv const HOST: str = "bedrock-runtime.eu-west-1.amazonaws.com"
+priv const HANDED: str = r#"{"Code":"Success","AccessKeyId":"ASIAHANDED","SecretAccessKey":"s","Token":"t","Expiration":"2026-12-27T10:00:00Z"}"#
+priv const FROM_STS: str = "<R><Credentials><AccessKeyId>ASIAROLE</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t+/=</SessionToken><Expiration>2026-12-27T09:00:00Z</Expiration></Credentials></R>"
+
+/// Eight in the morning, for ever.
+priv layer Morning(): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: NOW_MS * 1_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// The inside of the key for Bedrock or why there is none, and the calls it took.
+priv fn made(secret: str, m: Machine, rows: Vec<(str, u16, str)>) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let heard = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer heard.release_mutex()
+    let .Ok(.Some(g)) = (try grant_in(secret)) else { return ("no grant", []) }
+    let out = provide { Amazon(rows, heard), Morning } {
+        match (try mint(g, HOST, m)) {
+            .Ok(t) => "${t.until_ns / S} ${std.text.from_utf8_lossy((std.enc.base64_decode_vec(t.value["bedrock-api-key-".len()..], .Standard) ?? []).view_of())}",
+            .Err(e) => "${if e.refused { "a person: " } else { "later: " }}${e.why}",
+        }
+    }
+    (out, std.sync.Shared.with_mutex(heard, { mut v => v.clone() }))
+}
+
+/// The token or why there is none.
+priv fn minted(secret: str, m: Machine, rows: Vec<(str, u16, str)>) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let heard = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer heard.release_mutex()
+    let .Ok(.Some(g)) = (try grant_in(secret)) else { return ("no grant", []) }
+    let out = provide { Amazon(rows, heard), Morning } {
+        match (try mint(g, "aiplatform.googleapis.com", m)) { .Ok(t) => t.value.clone(), .Err(e) => e.why.clone() }
+    }
+    (out, std.sync.Shared.with_mutex(heard, { mut v => v.clone() }))
+}
+
+test "a role is found where Amazon puts it, and the key ends with it" {
+    provide { std.sys.Host } {
+        // An access key of its own asks nobody.
+        let (own, none) = made(r#"{"cloud":"aws","access_key_id":"AKIAOWN","secret_access_key":"s"}"#, Machine {}, [])
+        assert own.starts_with("43190 bedrock.amazonaws.com/?") && own.contains("Credential=AKIAOWN%2F20261227%2Feu-west-1") && none.is_empty()
+
+        let ec2 = "http://169.254.169.254/latest/meta-data/iam/security-credentials/"
+        let machine: Vec<(str, u16, str)> = [("PUT http://169.254.169.254/latest/api/token", 200u16, "pass"), ("GET $ec2", 200u16, "gate\n"), ("GET ${ec2}gate", 200u16, HANDED.clone())]
+        let (there, calls) = made(r#"{"cloud":"aws"}"#, Machine {}, machine)
+        // Two hours are left of what the machine has.
+        assert there.starts_with("7190 ") && there.contains("Credential=ASIAHANDED%2F") && there.contains("X-Amz-Expires=7200") && there.contains("X-Amz-Security-Token=t&")
+        assert calls.len() == 3 && calls[2] == "GET ${ec2}gate [x-aws-ec2-metadata-token=pass] "
+
+        let (task, _) = made(r#"{"cloud":"aws"}"#, Machine { near: "/v2/x?a=1", pass: "Basic abc" }, [("GET http://169.254.170.2/v2/x?a=1", 200u16, HANDED.clone())])
+        assert task.contains("ASIAHANDED")
+
+        let sts = "POST https://sts.eu-west-1.amazonaws.com/"
+        let (role, asked) = made(r#"{"cloud":"aws","access_key_id":"AKIAOWN","secret_access_key":"s","role_arn":"arn:aws:iam::123456789012:role/a+b","external_id":"x y"}"#.replace("x y", "x-y"), Machine {}, [(sts, 200u16, FROM_STS)])
+        assert role.starts_with("3590 ") && role.contains("ASIAROLE") && role.contains("Security-Token=t%2B%2F%3D")
+        assert asked[0].contains("Action=AssumeRole&") && asked[0].contains("role%2Fa%2Bb") && asked[0].ends_with("&ExternalId=x-y") && asked[0].contains("SignedHeaders=content-type;host;x-amz-date,")
+    }
+}
+
+test "a pod shows its token, and reads it anew each time" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.path.join(dir.path(), "token")
+        let m = Machine { role: "arn:aws:iam::1:role/pod", pod_file: file.clone() }
+        let sts = "POST https://sts.eu-west-1.amazonaws.com/"
+        for word in ["first", "second"] {
+            let line: [u8] = "$word\n"
+            std.sys.Fs.write(file, line.to_vec())?
+            let (key, calls) = made(r#"{"cloud":"aws"}"#, m, [(sts.clone(), 200u16, FROM_STS.clone())])
+            assert key.contains("ASIAROLE") && calls[0].ends_with("&WebIdentityToken=$word") && !calls[0].contains("authorization=")
+        }
+    }
+}
+
+test "without a role it is said what is missing" {
+    provide { std.sys.Host } {
+        let (nobody, _) = made(r#"{"cloud":"aws"}"#, Machine {}, [])
+        assert nobody.starts_with("a person: This machine has no role")
+        let denied = "<ErrorResponse><Error><Code>AccessDenied</Code><Message>User: arn:aws:iam::1:user/a is not authorized to perform: sts:AssumeRole on resource: arn:aws:iam::1:role/b</Message></Error></ErrorResponse>"
+        let (no, _) = made(r#"{"cloud":"aws","access_key_id":"A","secret_access_key":"s","role_arn":"arn:aws:iam::1:role/b"}"#, Machine {}, [("POST https://sts.eu-west-1.amazonaws.com/", 403u16, denied)])
+        assert no.starts_with("a person: ") && no.contains("not authorized to perform: sts:AssumeRole")
+        let (away, _) = made(r#"{"cloud":"aws","access_key_id":"A","secret_access_key":"s","role_arn":"arn:aws:iam::1:role/b"}"#, Machine {}, [])
+        assert away.starts_with("later: ")
+    }
+}
+
+test "Google takes a signed word of a service account, or knows the machine" {
+    provide { std.sys.Host } {
+        let answer = r#"{"access_token":"ya29.x","expires_in":3599,"token_type":"Bearer"}"#
+        let file = r#"{"type":"service_account","project_id":"acme","private_key_id":"abcd1234","private_key":"-----BEGIN RSA PRIVATE KEY-----\\n","client_email":"gate@acme.example","token_uri":"https://oauth2.googleapis.com/token","universe_domain":"googleapis.com"}"#
+        let (token, calls) = minted(file, Machine {}, [("POST https://oauth2.googleapis.com/token", 200u16, answer.clone())])
+        assert token == "ya29.x" && calls.len() == 1 && calls[0].contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=") && calls[0].ends_with(".AQID")
+        let claims = std.text.from_utf8_lossy((std.enc.base64_decode_vec(calls[0].split(".")[calls[0].split(".").len() - 2], .UrlNoPad) ?? []).view_of())
+        assert claims == r#"{"iss":"gate@acme.example","scope":"https://www.googleapis.com/auth/cloud-platform","aud":"https://oauth2.googleapis.com/token","iat":1798358400,"exp":1798362000}"#
+        let (other, _) = minted(file.replace("RSA PRIVATE", "EC PRIVATE"), Machine {}, [])
+        assert other.contains("no RSA key")
+        let (gone, _) = minted(file, Machine {}, [("POST https://oauth2.googleapis.com/token", 400u16, r#"{"error":"invalid_grant","error_description":"Invalid grant: account not found"}"#)])
+        assert gone.contains("account not found")
+
+        let (own, asked) = minted(r#"{"cloud":"google"}"#, Machine {}, [("GET http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token", 200u16, answer)])
+        assert own == "ya29.x" && asked[0].contains("[metadata-flavor=Google]")
+        let (nobody, _) = minted(r#"{"cloud":"google"}"#, Machine {}, [])
+        assert nobody.contains("This machine has no account of Google Cloud")
+        assert uses_machine(r#"{"cloud":"google"}"#) && !uses_machine(file) && known_by(file) == "abcd1234"
+    }
+}
+
+test "only what a cloud has written down is asked for the keys of the machine" {
+    for host in ["169.254.169.254", "169.254.170.2", "169.254.170.23", "[fd00:ec2::23]", "127.0.0.1"] { assert is_hand(host) }
+    for host in ["169.254.1.1", "example.com", "10.0.0.1", "169.254.169.254.example.com", ""] { assert !is_hand(host) }
+    // Whoever may only add providers cannot lend out the role of the machine.
+    assert uses_machine(r#"{"cloud":"aws","role_arn":"arn:aws:iam::1:role/b"}"#) && !uses_machine(r#"{"cloud":"aws","access_key_id":"A","secret_access_key":"s"}"#) && !uses_machine("sk-1")
+}

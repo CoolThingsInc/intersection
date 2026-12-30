@@ -1,0 +1,129 @@
+/// Filters and paths of SCIM as far as directories use them: `userName eq "bob" and active eq true`,
+/// `emails[type eq "work"].value`, `members[value eq "per_1"]`. RFC 7644, 3.4.2.2 and 3.5.2.
+namespace ix.access.scim
+
+/// An error the way SCIM tells it. `kind` is one of its own words, `invalidFilter`, `uniqueness`; empty: none fits.
+@derive(Eq, Show)
+pub struct Wrong {
+    pub status: u16
+    pub kind: str = ""
+    pub why: str
+}
+
+/// An attribute, or some of its values: `members[value eq "per_1"]`. Names are in lower case, because SCIM does not
+/// tell `userName` from `username`, and without the name of the core schema in front.
+@derive(Eq, Show)
+pub struct Place {
+    pub attr: str
+    /// What stands in the brackets.
+    pub only: Option<Term> = .None
+}
+
+@derive(Eq, Show)
+pub struct Term { pub attr: str, pub value: str }
+
+@derive(Eq, Show)
+pub struct Condition { pub place: Place, pub value: str }
+
+priv const MOST_BYTES: u64 = 4_000
+priv const MOST_CONDITIONS: u64 = 10
+priv const CORE: [str; 2] = ["urn:ietf:params:scim:schemas:core:2.0:user:", "urn:ietf:params:scim:schemas:core:2.0:group:"]
+
+/// All conditions of a filter. Directories join them by `and` and compare with `eq`; anything else is refused,
+/// because guessing would hand out the wrong people.
+pub fn conditions(filter: str) -> Vec<Condition> fails { Wrong } {
+    let r = Reader { text: filter.clone() }
+    let out: Vec<Condition> = []
+    loop {
+        let place = r.place()?
+        r.equals()?
+        out.push(Condition { place, value: r.value()? })
+        r.spaces()
+        if r.is_done() { return out }
+        if !r.word().eq_ignore_ascii_case("and") || out.len() >= MOST_CONDITIONS { fail bad("Conditions can only be joined by \"and\", $MOST_CONDITIONS at most.") }
+    }
+}
+
+/// The path of a change.
+pub fn place_of(path: str) -> Place fails { Wrong } {
+    let r = Reader { text: path.clone() }
+    let place = r.place() catch { Wrong { why, .. } => fail Wrong { status: 400, kind: "invalidPath", why } }
+    r.spaces()
+    if !r.is_done() { fail Wrong { status: 400, kind: "invalidPath", why: "\"$path\" is not a path." } }
+    place
+}
+
+/// `userName`, `urn:ietf:params:scim:schemas:core:2.0:User:userName`: both `username`.
+pub fn plain(attr: str) -> str {
+    let name = std.text.ascii_lower_str(attr)
+    for prefix in CORE { if name.starts_with(prefix) { return name[prefix.len()..].clone() } }
+    name
+}
+
+priv struct Reader { text: str, at: u64 = 0 }
+
+priv fn bad(why: str) -> Wrong { Wrong { status: 400, kind: "invalidFilter", why: why.clone() } }
+
+priv fn Reader.next(r: Reader) -> Option<u8> { if r.at < r.text.len() { .Some(r.text.byte(r.at)) } else { .None } }
+
+priv fn Reader.is_done(r: Reader) -> bool { r.at >= r.text.len() }
+
+priv fn Reader.spaces(mut r: Reader) { while r.next() is .Some(b) && b == ' ' { r.at += 1 } }
+
+/// A name or a bare value: up to a space, a bracket or a quotation mark.
+priv fn Reader.word(mut r: Reader) -> str {
+    let from = r.at
+    while r.next() is .Some(b) && !(match b { ' ' | '[' | ']' | '(' | ')' | '"' => true, _ => false }) { r.at += 1 }
+    r.text[from..r.at].clone()
+}
+
+priv fn Reader.place(mut r: Reader) -> Place fails { Wrong } {
+    if r.text.len() > MOST_BYTES || !std.text.is_ascii(r.text[..std.num.min(r.at, r.text.len())]) { fail bad("The filter is too long.") }
+    r.spaces()
+    let attr = plain(r.word())
+    if attr == "" { fail bad("A condition has to begin with the name of an attribute.") }
+    let place = Place { attr }
+    if r.next() is .Some(b) && b == '[' {
+        r.at += 1
+        r.spaces()
+        let inner = plain(r.word())
+        r.equals()?
+        place.only = .Some(Term { attr: inner, value: r.value()? })
+        r.spaces()
+        if !(r.next() is .Some(c) && c == ']') { fail bad("A bracket is not closed.") }
+        r.at += 1
+        // `.value` behind the bracket.
+        let rest = std.text.ascii_lower_str(r.word())
+        if rest != "" && !rest.starts_with(".") { fail bad("\"$rest\" cannot follow a bracket.") }
+        place.attr.push(rest)
+    }
+    place
+}
+
+priv fn Reader.equals(mut r: Reader) fails { Wrong } {
+    r.spaces()
+    let word = r.word()
+    if !word.eq_ignore_ascii_case("eq") { fail bad("Only the comparison \"eq\" is supported, not \"$word\".") }
+}
+
+/// A text in quotation marks, or `true`, `42`, and what some write without them.
+priv fn Reader.value(mut r: Reader) -> str fails { Wrong } {
+    r.spaces()
+    if !(r.next() is .Some(b) && b == '"') {
+        let word = r.word()
+        return if word == "" { fail bad("A value is missing.") } else { word }
+    }
+    let from = r.at
+    r.at += 1
+    loop {
+        match r.next() {
+            .Some('"') => break,
+            // What follows is part of the text, also a quotation mark.
+            .Some('\\') => r.at += 2,
+            .Some(_) => r.at += 1,
+            .None => fail bad("A quotation mark is not closed."),
+        }
+    }
+    r.at += 1
+    std.json.decode<str>(r.text[from..r.at]) catch { _ => fail bad("A value is not a proper text.") }
+}

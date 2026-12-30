@@ -1,0 +1,38 @@
+namespace ix.look
+
+/// What `ix show --json` adds to a request as the API shows it.
+@derive(std.Json)
+pub struct Extras {
+    why: Option<str>
+    fix: Option<str>
+    device: Option<str>
+    ip: Option<str>
+    stream: bool
+    request_bytes: i64
+    response_bytes: Option<i64>
+    served_model: Option<str>
+    stop_reason: Option<str>
+    /// The lines behind the amount by the prices of today, in picodollars.
+    receipt: Vec<Row>
+    /// What limits count, in picodollars.
+    charge_pusd: Option<i64>
+}
+
+@derive(std.Json)
+priv struct Row { what: str, count: i64, price_pusd: Option<i64>, cost_pusd: Option<i64> }
+
+pub fn Story.extras(s: Story, book: Option<ix.price.Book>) -> Extras {
+    let why = s.why()
+    let receipt = s.receipt(book, s.tokens())
+    let rows: Vec<Row> = if receipt is .Some(r) {
+        [Row { what: i.what.clone(), count: i.count, price_pusd: i.price, cost_pusd: i.cost } for i in r.items]
+    } else { [] }
+    Extras {
+        why: if why is .Some(w) { .Some(w.what.clone()) } else { .None }, fix: if why is .Some(w) { .Some(w.fix.clone()) } else { .None },
+        device: filled(s.device), ip: filled(s.rest.ip), stream: s.rest.stream,
+        request_bytes: s.rest.request_bytes, response_bytes: s.rest.response_bytes, served_model: s.rest.served_model.clone(),
+        stop_reason: s.rest.stop_reason.clone(), receipt: rows, charge_pusd: s.rest.charge_cost,
+    }
+}
+
+priv fn filled(text: str) -> Option<str> { if text == "" { .None } else { .Some(text.clone()) } }

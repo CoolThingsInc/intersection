@@ -1,0 +1,49 @@
+namespace ix.gate
+
+/// Whether a load balancer stands in front of us. Either it asks `/healthz` all the time, and from another
+/// computer or container, while our own health check comes from here. Or it asks nothing, as Caddy with copies
+/// that come and go, and shows itself only by the requests it brings.
+///
+/// It matters when the gateway stops: a balancer goes on sending requests until it has asked again.
+/// So the gateway first says that it is leaving, serves everybody for a moment, and only then stops.
+pub struct Balancer {
+    priv seen_ms: std.sync.Atomic<i64>
+    priv warned: std.sync.Atomic<bool>
+}
+
+/// A balancer that asks less often than this is too slow for the moment we give it anyway.
+priv const RECENT_MS: i64 = 60_000
+
+pub fn Balancer.new() -> Balancer { Balancer { seen_ms: std.sync.Atomic.new(-RECENT_MS), warned: std.sync.Atomic.new(false) } }
+
+fn Balancer.saw(b: Balancer, visitor: Option<std.sys.IpAddr>, now_ms: i64) {
+    let Some(ip) = visitor else { return }
+    if !is_this_computer(ip) { b.seen_ms.store(now_ms, .Release) }
+}
+
+/// A request came. A proxy goes on using the connections it keeps with us, and when one closes under its hands,
+/// it repeats a GET by itself but never a POST.
+fn Balancer.brought(b: Balancer, visitor: Option<std.sys.IpAddr>, proxies: Vec<ix.core.Network>, now_ms: i64) {
+    if visitor is .Some(ip) && is_trusted(ip, proxies) { b.saw(visitor, now_ms) }
+}
+
+priv fn is_this_computer(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(short) => short.octets()[0] == 127,
+        .V6(long) => {
+            let o = long.octets()
+            for i in 0..15 { if o[i] != 0 { return false } }
+            o[15] == 1
+        },
+    }
+}
+
+pub fn Balancer.is_there(b: Balancer, now_ms: i64) -> bool {
+    now_ms.saturating_sub(b.seen_ms.load(.Acquire)) < RECENT_MS
+}
+
+/// From now on `/healthz` says that we are leaving. A gateway that is replaced by another on the same port must
+/// not say it: the balancer would leave the new one alone too.
+pub fn Balancer.warn(b: Balancer) { b.warned.store(true, .Release) }
+
+fn Balancer.is_warned(b: Balancer) -> bool { b.warned.load(.Acquire) }

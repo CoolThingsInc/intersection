@@ -1,0 +1,263 @@
+/// An hour of work that never was, so that the console, `ix tail` and `ix show` have something to show. It is
+/// always the same hour, moved to now. The records are made of the parts that real ones are made of, and are
+/// written by the same code: prices, sums and limits come out as they would.
+namespace ix.dev
+
+priv const HOUR_MS: i64 = 3_600_000
+/// How many requests besides those that use up the limits.
+priv const USUAL: u64 = 220
+/// So many large ones bring a key to where its limit should stand.
+priv const LARGE: u64 = 8
+
+/// What a program does all day.
+@derive(Copy)
+priv enum Habit { Coding, Naming, Answering, Indexing, Summing, Wrong }
+
+@derive(Copy)
+priv struct Event {
+    at_ms: i64
+    habit: Habit
+    /// Of the large ones: how many are still to come, this one included.
+    left: u64 = 0
+}
+
+priv struct Writer {
+    company: Company
+    book: ix.price.Book
+    calendar: ix.desk.Calendar
+    rng: std.rand.Rng
+    numbers: ix.gate.Numbers
+    ops: Vec<ix.scribe.Op> = []
+    /// Picodollars that the two limited keys have used today.
+    near: i64
+    empty: i64
+    now_ms: i64
+}
+
+/// Writes the hour before `now_ms`, unless there have been requests in it.
+pub fn write_hour(c: Company, book: ix.price.Book, now_ms: i64) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    if ix.store.newest_request_ms()? > now_ms - HOUR_MS { return }
+    let calendar = ix.desk.Calendar.utc()
+    let today = calendar.window(.Day, now_ms)
+    let w = Writer {
+        company: c.clone(), book: book.clone(), calendar: calendar.clone(), rng: std.rand.seeded(7), numbers: ix.gate.Numbers.new(7), now_ms,
+        near: ix.store.spent_in(.Key, c.near.id, today)?.cost, empty: ix.store.spent_in(.Key, c.empty.id, today)?.cost,
+    }
+    for e in w.events(today.start_ms) { w.happen(e) }
+    let _ = ix.store.write(w.ops, "ix-dev-hour", calendar)?
+}
+
+/// Everything that happens, in order. `today_ms`: when the limits began anew.
+priv fn Writer.events(mut w: Writer, today_ms: i64) -> Vec<Event> {
+    let from = w.now_ms - HOUR_MS
+    let out: Vec<Event> = []
+    for _ in 0..USUAL {
+        // Nothing may end after now.
+        let at_ms = from + w.rng.below((HOUR_MS - 90_000).to_u64()).to_i64()
+        let draw = w.rng.below(100)
+        let habit: Habit = if draw < 30 { .Coding } else if draw < 42 { .Naming } else if draw < 72 { .Answering } else if draw < 97 { .Indexing } else { .Wrong }
+        out.push(Event { at_ms, habit })
+    }
+    // Large requests that bring two keys to their limits, in the part of the hour that counts for today. The last
+    // third of it is left for what is refused after that.
+    let begin = std.num.max(today_ms, w.now_ms - 15 * 60_000)
+    let step = (w.now_ms - 60_000 - begin) * 2 / 3 / LARGE.to_i64()
+    for i in 0..LARGE {
+        let at_ms = begin + std.num.max(step, 0) * i.to_i64()
+        out.push(Event { at_ms, habit: .Summing, left: LARGE - i })
+    }
+    out.sort_by_key({ e => e.at_ms })
+    out
+}
+
+/// One kind of request, as its program sends it.
+priv struct Shape {
+    made: Made
+    family: ix.core.Family
+    path: str
+    client: str
+    ip: str
+    asked: str = ""
+    provider: str
+    model: str
+    stream: bool = true
+    tokens: ix.core.Tokens
+}
+
+priv fn Writer.between(mut w: Writer, low: i64, high: i64) -> i64 { low + w.rng.below((high - low + 1).to_u64()).to_i64() }
+
+priv fn Writer.happen(mut w: Writer, e: Event) {
+    match e.habit {
+        .Coding => {
+            let long = w.between(20_000, 140_000)
+            w.serve(e.at_ms, Shape {
+                made: w.company.fine.clone(), family: .Messages, path: "/v1/messages", client: "claude-cli/2.1.357 (external, cli)", ip: "10.0.4.7",
+                provider: "anthropic", model: "claude-opus-5-6",
+                tokens: ix.core.Tokens { input: w.between(40, 3_000), cache_read: long, cache_write_short: w.between(400, 6_000), output: w.between(90, 2_600) },
+            })
+        },
+        .Naming => w.serve(e.at_ms, Shape {
+            made: w.company.fine.clone(), family: .Messages, path: "/v1/messages", client: "claude-cli/2.1.357 (external, cli)", ip: "10.0.4.7",
+            provider: "anthropic", model: "claude-haiku-5-5", stream: false,
+            tokens: ix.core.Tokens { input: w.between(300, 2_400), output: w.between(12, 180) },
+        }),
+        .Answering => w.serve(e.at_ms, Shape {
+            made: w.company.near.clone(), family: .Chat, path: "/v1/chat/completions", client: "python-httpx/0.28.1", ip: "10.0.7.21",
+            asked: "fast", provider: "anthropic", model: "claude-haiku-5-5",
+            tokens: ix.core.Tokens { input: w.between(600, 5_000), cache_read: 1_800, output: w.between(60, 700) },
+        }),
+        .Indexing => w.serve(e.at_ms, Shape {
+            made: w.company.empty.clone(), family: .Responses, path: "/openai/v1/responses", client: "OpenAI/Python 2.9.0", ip: "10.0.7.30",
+            provider: "openai", model: "gpt-6-luna", stream: false,
+            tokens: ix.core.Tokens { input: w.between(900, 9_000), output: w.between(40, 500) },
+        }),
+        .Summing => {
+            // 92 % of one limit, and a little more than the whole of the other.
+            let near = NEAR_LIMIT_USD * ix.core.PICO_PER_USD / 100 * 92
+            let empty = EMPTY_LIMIT_USD * ix.core.PICO_PER_USD / 100 * 101
+            if w.near < near { w.serve_large(e.at_ms, w.company.near.clone(), "anthropic", "claude-opus-5-6", (near - w.near) / e.left.to_i64()) }
+            if w.empty < empty { w.serve_large(e.at_ms, w.company.empty.clone(), "openai", "gpt-6.2-sol", (empty - w.empty) / e.left.to_i64()) }
+        },
+        .Wrong => w.refuse_stranger(e.at_ms),
+    }
+}
+
+/// A request of which the input alone costs about `cost`.
+priv fn Writer.serve_large(mut w: Writer, at_ms: i64, made: Made, provider: str, model: str, cost: i64) {
+    let target = target_of(w.company, provider, model)
+    let one = ix.core.Tokens { input: 1_000, output: 0 }
+    let price = w.bill(target, model, one, at_ms, false).charge_cost / 1_000
+    if price <= 0 { return }
+    w.serve(at_ms, Shape {
+        made: made.clone(), family: if provider == "openai" { .Responses } else { .Messages }, path: if provider == "openai" { "/openai/v1/responses" } else { "/v1/messages" },
+        client: "nightly-report/1.4", ip: "10.0.7.40", provider: provider.clone(), model: model.clone(),
+        tokens: ix.core.Tokens { input: cost / price + 1, output: w.between(300, 900) },
+    })
+}
+
+priv fn target_of(c: Company, provider: str, model: str) -> ix.core.Target {
+    ix.core.Target {
+        provider: provider.clone(), account: c.accounts.get_cloned("$provider/Main") ?? "", kind: if provider == "openai" { .OpenAi } else { .Anthropic },
+        model: .Some(model.clone()), prices: provider.clone(),
+    }
+}
+
+priv fn Writer.bill(w: Writer, to: ix.core.Target, model: str, t: ix.core.Tokens, at_ms: i64, cut: bool) -> ix.core.Bill {
+    let reading = ix.usage.Reading {
+        state: if cut { .Partial } else { .Final }, parts: [ix.usage.Part { model: "", tokens: t }], model: model.clone(), complete: !cut,
+        output_bytes: std.num.max(t.output, 0).to_u64() * 4,
+    }
+    w.book.bill(to, reading, ix.price.Facts { asked_model: model.clone(), started_ms: at_ms, cut_short: cut })
+}
+
+/// How a request that went to a provider can end.
+priv struct End {
+    state: ix.core.State = .Ok
+    reason: Option<ix.core.Reason> = .None
+    status: u16 = 200
+    said: str = ""
+    stop: str = "end_turn"
+}
+
+priv fn Writer.end(mut w: Writer) -> End {
+    let draw = w.rng.below(100)
+    if draw < 2 {
+        End { state: .Failed, reason: .Some(.ProviderLimit), status: 429, stop: "", said: "rate_limit_error: This request would exceed your organization's rate limit of 400,000 input tokens per minute." }
+    } else if draw < 3 {
+        End { state: .Failed, reason: .Some(.ProviderFailed), status: 500, stop: "", said: "api_error: Internal server error" }
+    } else if draw < 4 {
+        End { state: .Failed, reason: .Some(.ProviderRejected), status: 400, stop: "", said: "invalid_request_error: messages: at least one message is required" }
+    } else if draw < 5 {
+        End { state: .Failed, reason: .Some(.StreamBroken), stop: "" }
+    } else if draw < 7 {
+        End { state: .Cancelled, reason: .Some(.ClientLeft), stop: "" }
+    } else { End {} }
+}
+
+priv fn Writer.serve(mut w: Writer, at_ms: i64, s: Shape) {
+    let started = ix.core.Started {
+        id: w.numbers.next(at_ms), at_ms, key: s.made.id.clone(), device: s.made.device.clone(), person: s.made.person.clone(), project: s.made.project.clone(),
+        project_from: if s.made.project is .Some(_) { .Key } else { .Nowhere }, provider: s.provider.clone(), family: s.family, method: "POST",
+        path: s.path.clone(), model: s.model.clone(), asked: s.asked.clone(), stream: s.stream, client: s.client.clone(), ip: s.ip.clone(),
+        request_bytes: std.num.max(ix.core.Tokens.total(s.tokens) - s.tokens.output, 0).to_u64() * 4,
+    }
+    let limit = if s.made.id == w.company.near.id { (w.near, NEAR_LIMIT_USD) } else if s.made.id == w.company.empty.id { (w.empty, EMPTY_LIMIT_USD) } else { (0i64, 1i64) }
+    if limit.0 >= limit.1 * ix.core.PICO_PER_USD { return w.refuse_empty(started, s.made, limit.0, limit.1) }
+
+    let to = target_of(w.company, s.provider, s.model)
+    started.account = to.account.clone()
+    let end = if s.client.starts_with("nightly") { End {} } else { w.end() }
+    let checked = w.between(140, 380).to_u64()
+    let marks = ix.core.Marks { checked, sent: checked + w.between(40, 160).to_u64() }
+    // Half of the time the first account of the alias has not rested enough and is asked in vain. The revoked one is
+    // asked once in a while too.
+    let attempts = ""
+    let (first, failed_status): (str, u16) = if s.asked != "" && w.rng.below(2) == 0 { (w.company.accounts.get_cloned("openai/Main") ?? "", 529) }
+        else if s.provider == "openai" && w.rng.below(12) == 0 { (w.company.old_account(), 401) }
+        else { ("", 0) }
+    if failed_status != 0 {
+        let model = if failed_status == 529 { OVERLOADED } else { s.model }
+        marks.head = marks.sent + w.between(60_000, 220_000).to_u64()
+        attempts = "[{\"provider\":\"openai\",\"account\":\"$first\",\"model\":\"$model\",\"status\":$failed_status,\"us\":${marks.head}}]"
+        started.provider = "openai"
+        started.account = first
+        started.model = model.clone()
+    }
+    marks.head = std.num.max(marks.head, marks.sent) + w.between(380_000, 1_900_000).to_u64()
+    let answered = end.status == 200
+    let output = if end.reason is .None { s.tokens.output } else { s.tokens.output / 3 }
+    if answered { marks.first_token = marks.head + w.between(9_000, 400_000).to_u64() }
+    // About 90 tokens a second.
+    marks.done = std.num.max(marks.first_token, marks.head) + if answered { std.num.max(output, 1).to_u64() * 11_000 } else { 300 }
+    let bill = if answered {
+        w.bill(to, s.model, ix.core.Tokens { output, ..s.tokens }, at_ms, !(end.reason is .None))
+    } else {
+        w.book.bill(to, ix.usage.Reading { state: .Nothing }, ix.price.Facts { asked_model: s.model.clone(), started_ms: at_ms })
+    }
+    if s.made.id == w.company.near.id && w.is_today(at_ms) { w.near += bill.charge_cost }
+    if s.made.id == w.company.empty.id && w.is_today(at_ms) { w.empty += bill.charge_cost }
+    let finished = ix.core.Finished {
+        id: started.id.clone(), at_ms: at_ms + (marks.done / 1000).to_i64(), state: end.state, reason: end.reason, http_status: end.status, marks,
+        response_bytes: if answered { std.num.max(output, 1).to_u64() * 90 } else { 210 }, provider: s.provider.clone(), account: to.account.clone(),
+        model: s.model.clone(), billing: .Some(.Billed), attempts, served_model: if answered { s.model.clone() } else { "" },
+        provider_request_id: "req_${std.text.fmt_hex_u64(w.rng.next(), 16)}", stop_reason: end.stop.clone(), provider_error: end.said.clone(), bill: .Some(bill),
+        passed_over: end.status == 429,
+    }
+    w.ops.push(.Finish { started, finished })
+}
+
+priv fn Writer.is_today(w: Writer, at_ms: i64) -> bool { w.calendar.window(.Day, w.now_ms).holds(at_ms) }
+
+/// The answer that a used-up limit gives. Its numbers are those of the moment.
+priv fn Writer.refuse_empty(mut w: Writer, move started: ix.core.Started, made: Made, used: i64, limit_usd: i64) {
+    let why = ix.refusal.Refusal.LimitReached {
+        scope: .Key, id: made.id.clone(), name: made.name.clone(), unit: .Money, amount: limit_usd * ix.core.PICO_PER_USD, used, period: .Day,
+        resets_ms: w.calendar.window(.Day, started.at_ms).end_ms,
+    }
+    started.provider = ""
+    started.model = ""
+    w.refuse(move started, why)
+}
+
+/// Programs that nobody has connected, and one that asks for a model from its dreams.
+priv fn Writer.refuse_stranger(mut w: Writer, at_ms: i64) {
+    let started = ix.core.Started {
+        id: w.numbers.next(at_ms), at_ms, family: .Chat, method: "POST", path: "/v1/chat/completions", client: "curl/8.7.1", ip: "10.0.9.88", request_bytes: 212,
+    }
+    if w.rng.below(3) > 0 { return w.refuse(started, .KeyNotFound { tail: "x7Qp" }) }
+    let made = w.company.near.clone()
+    let asking = ix.core.Started {
+        key: made.id.clone(), device: made.device.clone(), project: made.project.clone(), project_from: .Key, client: "python-httpx/0.28.1", ip: "10.0.7.21",
+        asked: "gpt-9-turbo", ..started
+    }
+    w.refuse(asking, .ModelNotFound { model: "gpt-9-turbo", near: [] })
+}
+
+priv fn Writer.refuse(mut w: Writer, move started: ix.core.Started, why: ix.refusal.Refusal) {
+    let checked = w.between(90, 310).to_u64()
+    let finished = ix.core.Finished {
+        id: started.id.clone(), at_ms: started.at_ms, state: .Failed, reason: .Some(why.reason()), details: why.details(), http_status: why.http(),
+        marks: ix.core.Marks { checked, done: checked }, response_bytes: 340,
+    }
+    w.ops.push(.Answer { started, finished })
+}

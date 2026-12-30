@@ -1,0 +1,141 @@
+namespace ix.programs
+
+/// What a key has for one program, and what would be written into it now.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct Fit {
+    /// One of `ready`, `needs_model` or `no_model`. `needs_model`: no model of the key was made for this program, but it can work
+    /// with one that somebody chooses. `no_model`: it can work with none of them. What is chosen does not matter here.
+    state: str
+    /// Why it is not ready, in a sentence for people.
+    why: Option<str>
+    /// Claude Code and Codex: what is written into it now, the choice or the model that stands in where its own is closed to
+    /// the key. `null`: its own.
+    @std.Json(omit_empty: true)
+    uses: Option<InUse>
+    /// The others: which of their own providers, `anthropic` and `openai`, the key has something for. Empty: `how` cannot be
+    /// `instead`.
+    @std.Json(omit_empty: true)
+    instead: Option<Vec<str>>
+}
+
+/// The models in the settings of a program that asks for models by itself.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct InUse {
+    model: Option<str>
+    @std.Json(omit_empty: true)
+    opus: Option<Option<str>>
+    @std.Json(omit_empty: true)
+    sonnet: Option<Option<str>>
+    @std.Json(omit_empty: true)
+    haiku: Option<Option<str>>
+}
+
+@derive(Copy, Eq, Show)
+enum State { Ready, NeedsModel, NoModel }
+
+fn State.word(s: State) -> str { match s { .Ready => "ready", .NeedsModel => "needs_model", .NoModel => "no_model" } }
+
+fn Kit.state(k: Kit, p: Program) -> State {
+    if !k.natives(p).is_empty() { .Ready } else if k.askable(p).is_empty() { .NoModel } else { .NeedsModel }
+}
+
+fn Kit.why(k: Kit, p: Program) -> Option<str> {
+    match k.state(p) {
+        .Ready => .None,
+        .NeedsModel => {
+            // One made for it may still turn up there.
+            let who = [s.0.clone() for s in k.silent if s.1.contains(p.format)]
+            .Some(if who.is_empty() { "No model of this key was made for ${p.title}. Choose the one it should use." } else { k.not_known_yet(who) })
+        },
+        .NoModel => {
+            let who = [s.0.clone() for s in k.silent if p.speaks(s.1)]
+            if !who.is_empty() { return .Some(k.not_known_yet(who)) }
+            .Some(
+                if p.speaks(k.spoken) { "${p.title} cannot work with any model that this key may use. ${k.more}" }
+                else { "No provider here has a model that ${p.title} can work with." },
+            )
+        },
+    }
+}
+
+priv fn Kit.not_known_yet(k: Kit, who: Vec<str>) -> str {
+    "${k.at.name} does not know yet which models there are at ${std.text.join(who, " and ")}. Try again in a moment. If that does not help, ${k.at.public_url}/#providers shows why."
+}
+
+/// Why there is no model for any program, when the key is not to blame. A new installation has no provider, and a provider
+/// that was added or has moved names its models a few seconds later.
+pub fn Kit.nothing_yet(k: Kit) -> Option<str> {
+    if !k.models.is_empty() { return .None }
+    if !k.silent.is_empty() { return .Some(k.not_known_yet([s.0.clone() for s in k.silent])) }
+    if k.spoken.is_empty() { .Some("${k.at.name} has no provider yet that these tools can work with. Add one at ${k.at.public_url}/#providers and try again.") } else { .None }
+}
+
+/// The model that somebody has chosen for a setting. `.None`: nobody has, or the key has no such model for this program any more.
+fn Kit.chosen(k: Kit, c: Chosen, p: Program, setting: str) -> Option<Model> { k.found(k.askable(p), c.word(p.id, setting)?) }
+
+/// `anthropic`, `openai`: where the gateway can stand in the place of what a program has itself.
+fn Kit.homes(k: Kit) -> Vec<str> {
+    let known = k.at_home()
+    [h.0.clone() for h in HOMES if known.any({ i => k.models[i].maker == h.0 })]
+}
+
+fn Kit.way(k: Kit, c: Chosen, p: Program) -> str {
+    let asked = c.word(p.id, "how") ?? return p.usual_way()
+    // The key may have lost what it had when this was chosen, and a newer version may know more ways.
+    if !p.has_way(asked) || asked == "instead" && k.homes().is_empty() { p.usual_way() } else { asked }
+}
+
+/// One program as it will be set up now. Nothing chosen: on, if there is a model.
+fn Kit.settled(k: Kit, c: Chosen, p: Program) -> Settled {
+    let how = k.way(c, p)
+    let models: Vec<(str, Option<str>)> = []
+    for s in p.settings() {
+        let m = k.chosen(c, p, s.0)
+        let fits = if how == "instead" { m is .Some(x) && x.at_home() is .Some(_) } else { m is .Some(_) }
+        models.push((s.0.clone(), if fits { c.word(p.id, s.0) } else { .None }))
+    }
+    let state = k.state(p)
+    let can = state is .Ready || state is .NeedsModel && models[0].1 is .Some(_)
+    Settled { on: can && (c.on(p.id) ?? true), how, models }
+}
+
+/// What is set up when the script runs now.
+pub fn Kit.setup(k: Kit, c: Chosen) -> Setup { setup_of(c.name() ?? k.name, k.programs, |p| k.settled(c, p)) }
+
+/// What stands in the settings of a program that speaks one format. Where nobody has chosen a model it takes its own, and
+/// when that one is closed to the key, it would be refused at the first real question. So then another stands in.
+fn Kit.uses(k: Kit, c: Chosen, p: Program) -> Settled {
+    let s = k.settled(c, p)
+    let natives = k.natives(p)
+    let models: Vec<(str, Option<str>)> = []
+    let families = p.settings()
+    for i in 0..s.models.len() {
+        let (setting, asked) = s.models[i].clone()
+        let family = families[i].1
+        models.push((setting.clone(), if asked is .Some(_) { asked }
+            else if natives.is_empty() { s.models[0].1.clone() }
+            else if family == "" || k.has_usual(natives, family, p.behind) { .None }
+            else { k.stand_in(natives, setting, family) }))
+    }
+    Settled { on: s.on, how: s.how.clone(), models }
+}
+
+priv fn Kit.stand_in(k: Kit, natives: Vec<u64>, setting: str, family: str) -> Option<str> {
+    let near = k.newest(natives, family) ?? if setting == "haiku" { k.small(natives)? } else { k.big(natives)? }
+    .Some(near.written())
+}
+
+/// What the key has for each program, by its name.
+pub fn Kit.fits(k: Kit, c: Chosen) -> Map<str, Fit> {
+    let homes = k.homes()
+    let out: Map<str, Fit> = Map.new()
+    for p in k.programs {
+        let u = k.uses(c, p)
+        out.insert(p.id.clone(), Fit {
+            state: k.state(p).word(), why: k.why(p),
+            uses: if p.format == "" { .None } else { .Some(InUse { model: u.models[0].1.clone(), opus: u.model("opus"), sonnet: u.model("sonnet"), haiku: u.model("haiku") }) },
+            instead: if p.format == "" { .Some(homes.clone()) } else { .None },
+        })
+    }
+    out
+}

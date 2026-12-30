@@ -1,0 +1,469 @@
+namespace ix.fake
+
+/// What the fake reads in a request before it answers.
+priv struct Ask {
+    family: ix.core.Family
+    model: str
+    stream: bool = false
+    /// OpenAI reports usage at the end of a Chat stream only when asked to.
+    include_usage: bool = false
+    /// Embeddings as text of little-endian floats: what OpenAI's own SDK asks for.
+    base64: bool = false
+    /// How many texts to embed.
+    inputs: u64 = 1
+    /// Which of Gemini's calls: `generateContent`, `countTokens`, …
+    action: str = ""
+    /// Gemini streams events with `?alt=sse` and one JSON array without it.
+    sse: bool = true
+    /// OpenRouter sends comments, always reports usage and names the price.
+    openrouter: bool = false
+    /// Hex digits that belong to this request alone.
+    id: str
+}
+
+/// 24 December 2025: an answer must not depend on the clock.
+priv const CREATED: i64 = 1_766_534_400
+/// What OpenRouter says an answer cost, in dollars.
+pub const OPENROUTER_COST: str = "0.012345"
+
+/// What an answer to `family` says it used. A stream of Chat says so only when asked to.
+pub fn used(family: ix.core.Family) -> ix.core.Tokens {
+    let text = ix.core.Tokens { input: 1_000, cache_read: 5_000, cache_write_short: 200, cache_write_long: 100, output: 50, reasoning: 20 }
+    match family {
+        .Messages | .Responses | .Compact => text,
+        // Chat does not tell short writes from long ones.
+        .Chat => ix.core.Tokens { cache_write_short: 300, cache_write_long: 0, ..text },
+        .Gemini => ix.core.Tokens { cache_write_short: 0, cache_write_long: 0, ..text },
+        .Embeddings => ix.core.Tokens { input: 1_000 },
+        .ImagesGenerate => ix.core.Tokens { input: 50, image_output: 1_756 },
+        .ImagesEdit => ix.core.Tokens { input: 50, image_input: 1_000, image_output: 1_756 },
+        // Nobody asks it for these.
+        .Speech | .Transcribe | .Rerank | .CountTokens | .GeminiOther | .Models => ix.core.Tokens {},
+    }
+}
+
+priv const SAYS: [str; 11] = ["This ", "answer ", "comes ", "from ", "the ", "fake ", "provider. ", "No ", "model ", "wrote ", "it."]
+
+/// The text of an answer in the pieces a stream sends it in. `bytes` asks for a long one.
+priv fn text_of(bytes: u64) -> Vec<str> {
+    if bytes == 0 { return [word.clone() for word in SAYS] }
+    let piece: u64 = 16_384
+    let out: Vec<str> = []
+    let left = bytes
+    while left > 0 {
+        let n = std.num.min(left, piece)
+        out.push("x".repeat(n))
+        left -= n
+    }
+    out
+}
+
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    out.into_str_lossy()
+}
+
+/// One server-sent event with a name.
+priv fn event(name: str, data: str) -> str { "event: $name\ndata: $data\n\n" }
+
+priv fn data(json: str) -> str { "data: $json\n\n" }
+
+/// `,"usage":…` or nothing: an answer that hides its usage has no such field at all.
+priv fn usage_field(usage: str, told: bool) -> str { if told { ",\"usage\":$usage" } else { "" } }
+
+// Messages
+
+priv fn messages_events(a: Ask, text: Vec<str>, told: bool) -> Vec<str> {
+    let start = usage_field("""
+        {"input_tokens":1000,"cache_creation_input_tokens":300,"cache_read_input_tokens":5000,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":100},"output_tokens":1,"service_tier":"standard","inference_geo":"global"}
+        """, told)
+    let end = usage_field("""
+        {"input_tokens":1000,"cache_creation_input_tokens":300,"cache_read_input_tokens":5000,"output_tokens":50,"output_tokens_details":{"thinking_tokens":20}}
+        """, told)
+    let out = [
+        event("message_start", """
+            {"type":"message_start","message":{"id":"msg_${a.id}","type":"message","role":"assistant","model":${quoted(a.model)},"content":[],"stop_reason":null,"stop_sequence":null$start}}
+            """),
+        event("content_block_start", """
+            {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+            """),
+        event("ping", """
+            {"type":"ping"}
+            """),
+    ]
+    for piece in text {
+        out.push(event("content_block_delta", """
+            {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":${quoted(piece)}}}
+            """))
+    }
+    out.push(event("content_block_stop", """
+        {"type":"content_block_stop","index":0}
+        """))
+    out.push(event("message_delta", """
+        {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null}$end}
+        """))
+    out.push(event("message_stop", """
+        {"type":"message_stop"}
+        """))
+    out
+}
+
+priv fn messages_body(a: Ask, text: str, told: bool) -> str {
+    let usage = usage_field("""
+        {"input_tokens":1000,"cache_creation_input_tokens":300,"cache_read_input_tokens":5000,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":100},"output_tokens":50,"output_tokens_details":{"thinking_tokens":20},"service_tier":"standard","inference_geo":"global"}
+        """, told)
+    """
+    {"id":"msg_${a.id}","type":"message","role":"assistant","model":${quoted(a.model)},"content":[{"type":"text","text":${quoted(text)}}],"stop_reason":"end_turn","stop_sequence":null$usage}
+    """
+}
+
+// Responses
+
+priv const RESPONSES_USAGE: str = """
+    {"input_tokens":6300,"input_tokens_details":{"cached_tokens":5000,"cache_write_tokens":300,"cache_write_tokens_details":{"ttl_30m_tokens":200,"ttl_12h_tokens":100}},"output_tokens":50,"output_tokens_details":{"reasoning_tokens":20},"total_tokens":6350}
+    """
+
+/// What a `response` object says besides its status, as JSON.
+priv struct Contents { error: str = "null", output: str = "[]", usage: str = "null" }
+
+priv fn response(a: Ask, status: str, with: Contents = Contents {}) -> str {
+    """
+    {"id":"resp_${a.id}","object":"response","created_at":$CREATED,"status":"$status","error":${with.error},"incomplete_details":null,"model":${quoted(a.model)},"output":${with.output},"usage":${with.usage},"service_tier":"default"}
+    """
+}
+
+priv fn response_message(a: Ask, text: str) -> str {
+    """
+    {"type":"message","id":"msg_${a.id}","role":"assistant","status":"completed","content":[{"type":"output_text","text":${quoted(text)},"annotations":[]}]}
+    """
+}
+
+priv fn responses_events(a: Ask, text: Vec<str>, told: bool) -> Vec<str> {
+    let begun = response(a, "in_progress")
+    let place = """
+        "item_id":"msg_${a.id}","output_index":0,"content_index":0
+        """
+    let out: Vec<str> = []
+    let n: u64 = 0
+    out.push(numbered("response.created", mut n, """
+        "response":$begun
+        """))
+    out.push(numbered("response.in_progress", mut n, """
+        "response":$begun
+        """))
+    out.push(numbered("response.output_item.added", mut n, """
+        "output_index":0,"item":{"type":"message","id":"msg_${a.id}","role":"assistant","status":"in_progress","content":[]}
+        """))
+    out.push(numbered("response.content_part.added", mut n, """
+        $place,"part":{"type":"output_text","text":"","annotations":[]}
+        """))
+    for piece in text {
+        out.push(numbered("response.output_text.delta", mut n, """
+            $place,"delta":${quoted(piece)}
+            """))
+    }
+    let whole = std.text.join(text, "")
+    let item = response_message(a, whole)
+    out.push(numbered("response.output_text.done", mut n, """
+        $place,"text":${quoted(whole)}
+        """))
+    out.push(numbered("response.content_part.done", mut n, """
+        $place,"part":{"type":"output_text","text":${quoted(whole)},"annotations":[]}
+        """))
+    out.push(numbered("response.output_item.done", mut n, """
+        "output_index":0,"item":$item
+        """))
+    let end = response(a, "completed", output: "[$item]", usage: if told { RESPONSES_USAGE.clone() } else { "null" })
+    out.push(numbered("response.completed", mut n, """
+        "response":$end
+        """))
+    out
+}
+
+/// An event of Responses: each one carries its type and its number.
+priv fn numbered(kind: str, mut n: u64, fields: str) -> str {
+    let out = event(kind, """
+        {"type":"$kind","sequence_number":$n,$fields}
+        """)
+    n += 1
+    out
+}
+
+priv fn responses_body(a: Ask, text: str, told: bool) -> str {
+    response(a, "completed", output: "[${response_message(a, text)}]", usage: if told { RESPONSES_USAGE.clone() } else { "null" })
+}
+
+priv fn compact_body(a: Ask, told: bool) -> str {
+    let usage = usage_field(RESPONSES_USAGE, told)
+    """
+    {"id":"resp_${a.id}","object":"response.compaction","created_at":$CREATED,"output":[{"type":"compaction","id":"cmp_${a.id}","encrypted_content":"ZmFrZQ=="}]$usage}
+    """
+}
+
+// Chat Completions
+
+priv fn chat_usage(a: Ask) -> str {
+    let cost = if a.openrouter { ",\"cost\":$OPENROUTER_COST,\"is_byok\":false" } else { "" }
+    """
+    {"prompt_tokens":6300,"completion_tokens":50,"total_tokens":6350,"prompt_tokens_details":{"cached_tokens":5000,"cache_write_tokens":300,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":20,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}$cost}
+    """
+}
+
+priv fn chat_events(a: Ask, text: Vec<str>, told: bool) -> Vec<str> {
+    let tells = told && (a.include_usage || a.openrouter)
+    // A stream that will end with usage has the field in every chunk.
+    let none = if a.include_usage && told { ",\"usage\":null" } else { "" }
+    let out: Vec<str> = []
+    if a.openrouter { out.push(": OPENROUTER PROCESSING\n\n") }
+    let first = true
+    for piece in text {
+        let role = if first { "\"role\":\"assistant\"," } else { "" }
+        first = false
+        out.push(chat_chunk(a, """
+            [{"index":0,"delta":{$role"content":${quoted(piece)}},"finish_reason":null}]
+            """, none))
+    }
+    out.push(chat_chunk(a, """
+        [{"index":0,"delta":{},"finish_reason":"stop"}]
+        """, none))
+    if tells {
+        // OpenRouter repeats the last choice beside the usage, OpenAI sends none.
+        let choices = if a.openrouter { "[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]" } else { "[]" }
+        out.push(chat_chunk(a, choices, ",\"usage\":${chat_usage(a)}"))
+    }
+    out.push(data("[DONE]"))
+    out
+}
+
+priv fn chat_chunk(a: Ask, choices: str, usage: str) -> str {
+    data("""
+        {"id":"chatcmpl-${a.id}","object":"chat.completion.chunk","created":$CREATED,"model":${quoted(a.model)},"choices":$choices$usage}
+        """)
+}
+
+priv fn chat_body(a: Ask, text: str, told: bool) -> str {
+    let usage = usage_field(chat_usage(a), told)
+    """
+    {"id":"chatcmpl-${a.id}","object":"chat.completion","created":$CREATED,"model":${quoted(a.model)},"choices":[{"index":0,"message":{"role":"assistant","content":${quoted(text)},"refusal":null},"finish_reason":"stop"}]$usage}
+    """
+}
+
+// Embeddings and images
+
+priv const VECTOR: str = "[0.26726124,0.53452248,0.80178373]"
+/// The same three numbers as little-endian 32-bit floats.
+priv const VECTOR_BASE64: str = "\"d9aIPnfWCD+zQU0/\""
+
+priv fn embeddings_body(a: Ask, told: bool) -> str {
+    let vector = if a.base64 { VECTOR_BASE64 } else { VECTOR }
+    let rows = ["{\"object\":\"embedding\",\"index\":$i,\"embedding\":$vector}" for i in 0..a.inputs]
+    let usage = usage_field("{\"prompt_tokens\":1000,\"total_tokens\":1000}", told)
+    """
+    {"object":"list","data":[${std.text.join(rows, ",")}],"model":${quoted(a.model)}$usage}
+    """
+}
+
+/// One transparent pixel.
+priv const PICTURE: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+priv fn picture(bytes: u64) -> str { if bytes == 0 { PICTURE.clone() } else { "A".repeat(bytes / 4 * 4) } }
+
+priv fn image_usage(a: Ask, told: bool) -> str {
+    let seen = used(a.family).image_input
+    usage_field("""
+        {"total_tokens":${50 + seen + 1756},"input_tokens":${50 + seen},"output_tokens":1756,"input_tokens_details":{"text_tokens":50,"image_tokens":$seen},"output_tokens_details":{"image_tokens":1756,"text_tokens":0}}
+        """, told)
+}
+
+priv fn image_events(a: Ask, bytes: u64, told: bool) -> Vec<str> {
+    let kind = if a.family is .ImagesEdit { "image_edit" } else { "image_generation" }
+    [
+        event("$kind.partial_image", """
+            {"type":"$kind.partial_image","b64_json":"$PICTURE","partial_image_index":0,"created_at":$CREATED,"size":"1024x1024","quality":"high","background":"opaque","output_format":"png"}
+            """),
+        event("$kind.completed", """
+            {"type":"$kind.completed","b64_json":"${picture(bytes)}","created_at":$CREATED,"size":"1024x1024","quality":"high","background":"opaque","output_format":"png"${image_usage(a, told)}}
+            """),
+    ]
+}
+
+priv fn image_body(a: Ask, bytes: u64, told: bool) -> str {
+    """
+    {"created":$CREATED,"background":"opaque","data":[{"b64_json":"${picture(bytes)}"}],"output_format":"png","quality":"high","size":"1024x1024"${image_usage(a, told)}}
+    """
+}
+
+// Gemini
+
+/// One `GenerateContentResponse`. Google counts as it goes: `thoughts` and `said` are the numbers so far.
+priv fn gemini_part(a: Ask, text: str, last: bool, said: i64, told: bool) -> str {
+    let finish = if last { "\"finishReason\":\"STOP\"," } else { "" }
+    let usage = if told {
+        """
+        ,"usageMetadata":{"promptTokenCount":6000,"cachedContentTokenCount":5000,"candidatesTokenCount":$said,"thoughtsTokenCount":20,"totalTokenCount":${6020 + said},"serviceTier":"standard"}
+        """
+    } else { "" }
+    """
+    {"candidates":[{"content":{"role":"model","parts":[{"text":${quoted(text)}}]},$finish"index":0}]$usage,"modelVersion":${quoted(a.model)},"responseId":"${a.id}"}
+    """
+}
+
+priv fn gemini_events(a: Ask, text: Vec<str>, told: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..text.len() {
+        let last = i + 1 == text.len()
+        let part = gemini_part(a, text[i], last, if last { 30 } else { std.num.min(29, i.to_i64() + 1) }, told)
+        if a.sse {
+            out.push("data: $part\r\n\r\n")
+        } else {
+            let open = if i == 0 { "[" } else { "" }
+            let close = if last { "\n]\n" } else { "\n,\r\n" }
+            out.push("$open$part$close")
+        }
+    }
+    out
+}
+
+priv fn gemini_other(a: Ask) -> str {
+    match a.action {
+        "countTokens" => "{\"totalTokens\":1000,\"promptTokensDetails\":[{\"modality\":\"TEXT\",\"tokenCount\":1000}]}",
+        "batchEmbedContents" => "{\"embeddings\":[{\"values\":$VECTOR}]}",
+        _ => "{\"embedding\":{\"values\":$VECTOR}}",
+    }
+}
+
+// Errors
+
+/// In whose shape an error or a list of models is written.
+@derive(Copy)
+priv enum Tongue { Anthropic, OpenAi, Gemini }
+
+priv fn tongue(family: ix.core.Family) -> Tongue {
+    match family {
+        .Messages | .CountTokens => .Anthropic,
+        .Gemini | .GeminiOther => .Gemini,
+        .Responses | .Compact | .Chat | .Embeddings | .ImagesGenerate | .ImagesEdit | .Speech | .Transcribe | .Rerank | .Models => .OpenAi,
+    }
+}
+
+/// A refusal in the provider's own shape.
+priv fn error_body(t: Tongue, status: u16, message: str, id: str) -> str {
+    let words = quoted(message)
+    match t {
+        .Anthropic => {
+            let kind = match status {
+                401 => "authentication_error",
+                402 => "billing_error",
+                403 => "permission_error",
+                404 => "not_found_error",
+                413 => "request_too_large",
+                429 => "rate_limit_error",
+                504 => "timeout_error",
+                529 => "overloaded_error",
+                _ => if status < 500 { "invalid_request_error" } else { "api_error" },
+            }
+            """
+            {"type":"error","error":{"type":"$kind","message":$words},"request_id":"req_$id"}
+            """
+        },
+        .OpenAi => {
+            let (kind, code) = match status {
+                401 => ("invalid_request_error", "\"invalid_api_key\""),
+                403 => ("invalid_request_error", "\"unsupported_country_region_territory\""),
+                404 => ("invalid_request_error", "\"model_not_found\""),
+                429 => ("tokens", "\"rate_limit_exceeded\""),
+                _ => if status < 500 { ("invalid_request_error", "null") } else { ("server_error", "null") },
+            }
+            """
+            {"error":{"message":$words,"type":"$kind","param":null,"code":$code}}
+            """
+        },
+        .Gemini => {
+            let name = match status {
+                401 => "UNAUTHENTICATED",
+                403 => "PERMISSION_DENIED",
+                404 => "NOT_FOUND",
+                429 => "RESOURCE_EXHAUSTED",
+                500 => "INTERNAL",
+                504 => "DEADLINE_EXCEEDED",
+                _ => if status < 500 { "INVALID_ARGUMENT" } else { "UNAVAILABLE" },
+            }
+            """
+            {"error":{"code":$status,"message":$words,"status":"$name"}}
+            """
+        },
+    }
+}
+
+/// The last event of a stream that breaks down inside: an answer with status 200 and an error in it.
+priv fn error_event(a: Ask) -> str {
+    match a.family {
+        .Messages => event("error", """
+            {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+            """),
+        .Responses => {
+            let failed = response(a, "failed", error: "{\"code\":\"server_error\",\"message\":\"The model failed to generate a response.\"}")
+            let n: u64 = 4
+            numbered("response.failed", mut n, """
+                "response":$failed
+                """)
+        },
+        .Chat => if a.openrouter {
+            data("""
+                {"id":"chatcmpl-${a.id}","object":"chat.completion.chunk","created":$CREATED,"model":${quoted(a.model)},"error":{"code":502,"message":"Provider disconnected unexpectedly"},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}
+                """)
+        } else {
+            data(error_body(.OpenAi, 500, "The server had an error while processing your request.", a.id))
+        },
+        .Gemini => {
+            let body = error_body(.Gemini, 503, "The model is overloaded. Please try again later.", a.id)
+            // Without `alt=sse` the stream is one JSON array, and this ends it.
+            if a.sse { "data: $body\r\n\r\n" } else { "$body\n]\n" }
+        },
+        _ => event("error", """
+            {"type":"error","error":{"type":"server_error","code":"server_error","message":"The server had an error while processing your request.","param":null}}
+            """),
+    }
+}
+
+// Lists of models
+
+/// What a list of models names besides the tricks.
+priv const REAL: [str; 6] = ["claude-opus-5-6", "claude-haiku-5-5", "gpt-6.3", "text-embedding-3-small", "gpt-image-2.5-sunburst", "gemini-3.8-flash"]
+
+priv fn model_ids() -> Vec<str> {
+    let out = [id.clone() for id in REAL]
+    for trick in TRICKS { out.push(trick.model.clone()) }
+    out
+}
+
+priv fn model_entry(t: Tongue, id: str) -> str {
+    match t {
+        .Anthropic => """
+            {"type":"model","id":"$id","display_name":"$id","created_at":"2025-12-24T00:00:00Z"}
+            """,
+        .OpenAi => """
+            {"id":"$id","object":"model","created":$CREATED,"owned_by":"fake"}
+            """,
+        .Gemini => """
+            {"name":"models/$id","version":"1","displayName":"$id","inputTokenLimit":1048576,"outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens"]}
+            """,
+    }
+}
+
+priv fn model_list(t: Tongue) -> str {
+    let ids = model_ids()
+    let rows = std.text.join([model_entry(t, id) for id in ids], ",")
+    match t {
+        .Anthropic => """
+            {"data":[$rows],"has_more":false,"first_id":"${ids[0]}","last_id":"${ids[ids.len() - 1]}"}
+            """,
+        .OpenAi => """
+            {"object":"list","data":[$rows]}
+            """,
+        .Gemini => """
+            {"models":[$rows]}
+            """,
+    }
+}

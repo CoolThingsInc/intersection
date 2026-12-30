@@ -1,0 +1,107 @@
+/// A provider with no model behind it: the addresses, shapes and usage of the real ones, one port for all.
+/// The model's name in a request picks what happens. The same request always gets the same bytes.
+namespace ix.fake
+
+pub struct Trick {
+    /// An example of a name. Numbers in it can be any.
+    pub model: str
+    pub about: str
+}
+
+/// Every name that does something. `ix fake --help` prints this list.
+pub const TRICKS: [Trick; 11] = [
+    Trick { model: "fake-ok", about: "Answers at once, as does any name that does not begin with fake-" },
+    Trick { model: "fake-slow-200ms", about: "Waits this long before the answer and before each of its events" },
+    Trick { model: "fake-late-60s", about: "Says nothing for this long, then answers" },
+    Trick { model: "fake-silent-60s", about: "Sends one event, says nothing for this long, then goes on" },
+    Trick { model: "fake-status-429", about: "Refuses with this status, 400 to 599, the way its API does" },
+    Trick { model: "fake-cut-after-3", about: "Sends this many events and breaks the connection" },
+    Trick { model: "fake-hang-up", about: "Breaks the connection without an answer" },
+    Trick { model: "fake-error-event", about: "Begins a stream and reports an error inside it" },
+    Trick { model: "fake-no-usage", about: "Does not say what the answer used" },
+    Trick { model: "fake-big-20mb", about: "Sends an answer of about this size, up to 64mb" },
+    Trick { model: "fake-gzip", about: "Compresses the answer, asked or not" },
+]
+
+/// The list as text for a terminal.
+pub fn table() -> str {
+    let out = "The model in a request picks what happens. Numbers in these names can be any:\n"
+    for t in TRICKS {
+        out.push("  ")
+        std.text.push_pad_end(mut out, t.model, 26, std.text.Char(' '))
+        out.push("${t.about}\n")
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    Answer
+    Slow { ms: u64 }
+    Late { ms: u64 }
+    Silent { ms: u64 }
+    Refuse { status: u16 }
+    Cut { after: u64 }
+    HangUp
+    ErrorEvent
+    NoUsage
+    Big { bytes: u64 }
+    Gzip
+}
+
+/// What `model` asks for. `.None`: it begins with `fake-` but is not in the list.
+/// A name may carry its maker, as OpenRouter's do: `anthropic/fake-ok`.
+pub fn Act.of(model: str) -> Option<Act> {
+    let name = last_part(model)
+    if !name.starts_with("fake-") { return .Some(.Answer) }
+    match name {
+        "fake-ok" => return .Some(.Answer),
+        "fake-hang-up" => return .Some(.HangUp),
+        "fake-error-event" => return .Some(.ErrorEvent),
+        "fake-no-usage" => return .Some(.NoUsage),
+        "fake-gzip" => return .Some(.Gzip),
+        _ => (),
+    }
+    if after(name, "fake-slow-") is .Some(rest) { return .Some(.Slow { ms: milliseconds(rest)? }) }
+    if after(name, "fake-late-") is .Some(rest) { return .Some(.Late { ms: milliseconds(rest)? }) }
+    if after(name, "fake-silent-") is .Some(rest) { return .Some(.Silent { ms: milliseconds(rest)? }) }
+    if after(name, "fake-cut-after-") is .Some(rest) { return .Some(.Cut { after: number(rest, 0, 1, 1_000_000)? }) }
+    if after(name, "fake-big-") is .Some(rest) { return .Some(.Big { bytes: size(rest)? }) }
+    if after(name, "fake-status-") is .Some(rest) {
+        let status = number(rest, 0, 1, 599)?
+        return if status >= 400 { .Some(.Refuse { status: status.to_u16() }) } else { .None }
+    }
+    .None
+}
+
+/// What follows the last slash.
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts.pop() ?? ""
+}
+
+priv fn after(name: str, start: str) -> Option<view str> from { name } {
+    if name.starts_with(start) { .Some(name[start.len()..name.len()]) } else { .None }
+}
+
+/// `200ms`, `60s`, `15m`, up to an hour.
+priv fn milliseconds(text: str) -> Option<u64> {
+    if text.ends_with("ms") { return number(text, 2, 1, 3_600_000) }
+    if text.ends_with("s") { return number(text, 1, 1_000, 3_600_000) }
+    if text.ends_with("m") { return number(text, 1, 60_000, 3_600_000) }
+    .None
+}
+
+/// `500kb`, `20mb`, up to 64 MB.
+priv fn size(text: str) -> Option<u64> {
+    if text.ends_with("kb") { return number(text, 2, 1 << 10, 64 << 20) }
+    if text.ends_with("mb") { return number(text, 2, 1 << 20, 64 << 20) }
+    .None
+}
+
+/// The digits before a unit of `unit_len` letters, times `scale`, up to `most`.
+priv fn number(text: str, unit_len: u64, scale: u64, most: u64) -> Option<u64> {
+    let digits: view str = text[0..text.len() - unit_len]
+    let n = (try std.num.parse_u64(digits)).ok()?
+    if n <= most / scale { .Some(n * scale) } else { .None }
+}

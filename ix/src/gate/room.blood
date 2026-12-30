@@ -1,0 +1,90 @@
+namespace ix.gate
+
+/// Who is here and what they have brought. A place is given out when the head of a request is in: one that is
+/// counted after the upload keeps nobody out. Bytes count when they have arrived: whoever only announces them holds
+/// no memory.
+struct Room {
+    most: Size
+    bytes: u64
+    /// Requests to models, and everybody who visits the console.
+    running: u64
+    visits: Share
+    guests: Map<u64, Guest>
+    /// What each holder has.
+    shares: Map<str, Share>
+}
+
+priv struct Guest { holder: str, visits: bool, bytes: u64 }
+
+@derive(Copy)
+priv struct Share { places: u64 = 0, bytes: u64 = 0 }
+
+/// Who has taken the room that a request does not find.
+@derive(Copy, Eq)
+enum Full { Everybody, Holder }
+
+/// Nobody gets more than a part of the bytes, or one of them could lock out all others. All visitors together get a
+/// quarter, because nobody asks them for a key.
+priv const PART_OF_HOLDER: u64 = 4
+priv const PART_OF_VISITORS: u64 = 4
+priv const PART_OF_ADDRESS: u64 = 8
+
+fn Room.new(most: Size) -> Room {
+    Room { most, bytes: 0, running: 0, visits: Share {}, guests: Map.new(), shares: Map.new() }
+}
+
+/// Gives a request a place until [[Room.leave]]. `request`: its number at the HTTP server. `holder`: what [[holder_of]] says
+/// or, when it `visits` the console, the address it comes from.
+fn Room.enter(mut r: Room, request: u64, move holder: str, visits: bool) -> Option<Full> {
+    let share = r.shares.get_cloned(holder) ?? Share {}
+    let all = if visits { r.visits.places } else { r.running }
+    let (most, own) = if visits { (r.most.visits, r.most.of_address()) } else { (r.most.running, r.most.of_holder()) }
+    if share.places >= own { return .Some(.Holder) }
+    if all >= most { return .Some(.Everybody) }
+    let _ = r.guests.put(request, Guest { holder: holder.clone(), visits, bytes: 0 })
+    let _ = r.shares.put(move holder, Share { places: share.places + 1, bytes: share.bytes })
+    if visits { r.visits.places += 1 } else { r.running += 1 }
+    .None
+}
+
+/// `bytes` of the body of `request` are here now. `.None`: the rest may come.
+fn Room.grow(mut r: Room, request: u64, bytes: u64) -> Option<Full> {
+    let guest = r.guests.get_cloned(request)?
+    let share = r.shares.get_cloned(guest.holder)?
+    let more = bytes.saturating_sub(guest.bytes)
+    if more == 0 { return .None }
+    let room = r.most.bodies
+    let own = if guest.visits { room / PART_OF_VISITORS / PART_OF_ADDRESS } else { room / PART_OF_HOLDER }
+    // A single body may be larger than the part: with little memory the part is small.
+    if share.bytes > guest.bytes && share.bytes + more > own { return .Some(.Holder) }
+    if r.bytes + more > room || (guest.visits && r.visits.bytes + more > room / PART_OF_VISITORS) { return .Some(.Everybody) }
+    r.weigh(request, guest, bytes)
+    .None
+}
+
+/// The body has gone to the provider: only the place is still taken.
+fn Room.unload(mut r: Room, request: u64) {
+    if r.guests.get_cloned(request) is .Some(guest) && guest.bytes > 0 { r.weigh(request, guest, 0) }
+}
+
+priv fn Room.weigh(mut r: Room, request: u64, guest: Guest, bytes: u64) {
+    r.bytes = r.bytes.saturating_sub(guest.bytes) + bytes
+    if guest.visits { r.visits.bytes = r.visits.bytes.saturating_sub(guest.bytes) + bytes }
+    if r.shares.get_cloned(guest.holder) is .Some(share) {
+        let _ = r.shares.put(guest.holder.clone(), Share { places: share.places, bytes: share.bytes.saturating_sub(guest.bytes) + bytes })
+    }
+    let _ = r.guests.put(request, Guest { holder: guest.holder.clone(), visits: guest.visits, bytes })
+}
+
+/// The request is over, however it ended. For one without a place nothing happens.
+fn Room.leave(mut r: Room, request: u64) {
+    r.unload(request)
+    let guest = r.guests.remove(request) ?? return
+    if guest.visits { r.visits.places = r.visits.places.saturating_sub(1) } else { r.running = r.running.saturating_sub(1) }
+    let share = r.shares.get_cloned(guest.holder) ?? return
+    if share.places <= 1 {
+        let _ = r.shares.remove(guest.holder)
+        return
+    }
+    let _ = r.shares.put(guest.holder.clone(), Share { places: share.places - 1, bytes: share.bytes })
+}

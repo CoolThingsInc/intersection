@@ -1,0 +1,242 @@
+namespace ix.sim
+
+// The simulated network of `std` takes any amount of bytes at once. Real sockets do not, and most of
+// the hard cases live there: a client that stops reading, a provider that stops taking the upload.
+// These two layers give every connection of the gateway a limited room.
+
+/// One connection of the gateway, seen from its sending side.
+@derive(Copy)
+struct Link {
+    /// The gateway's descriptor while it is open.
+    fd: Option<i32> = .None
+    room: u64
+    sent: u64 = 0
+    /// What the other side has read.
+    taken: u64 = 0
+    /// The other side is still there.
+    held: bool = true
+}
+
+/// What the gateway asked the poller for, and whether we took the writable half away.
+@derive(Copy)
+struct Want { token: std.sys.Token, interest: std.sys.Interest, muted: bool = false }
+
+@derive(Copy)
+struct Retune { fd: i32, want: Want, mute: bool }
+
+struct Linkbook {
+    links: Vec<Link> = []
+    /// Connections one side has opened and the other has not seen yet, oldest first. Ours with the door that was called:
+    /// two calls of one moment, to a provider and to the console, are answered in any order.
+    to_gateway: Vec<u64> = []
+    to_door: Vec<(u64, u16)> = []
+    wants: Map<i32, Want>
+}
+
+shareable service Links {
+    /// A client has called the gateway.
+    fn calls(room: u64) -> u64
+    /// The gateway has accepted the oldest call.
+    fn accepted(fd: i32)
+    /// The gateway has called a provider or the console.
+    fn dials(fd: i32, port: u16)
+    /// Somebody has not yet accepted a call.
+    fn is_ringing() -> bool
+    /// The door at `port` has accepted its oldest call. `dead`: the gateway has already hung up.
+    fn answers(port: u16, dead: bool) -> u64
+    fn set_room(link: u64, room: u64)
+    fn took(link: u64, n: u64)
+    fn let_go(link: u64)
+    /// The gateway has not closed its end.
+    fn is_open(link: u64) -> bool
+    /// Nothing more fits until the other side reads.
+    fn is_full(link: u64) -> bool
+    /// Bytes the gateway has sent and the other side never read.
+    fn unread(link: u64) -> u64
+    fn sent(fd: i32, n: u64)
+    fn room_for(fd: i32) -> u64
+    fn closed(fd: i32)
+    fn wants(fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> bool
+    fn forgets(fd: i32)
+    fn retunes() -> Vec<Retune>
+}
+
+fn Linkbook.of(b: Linkbook, fd: i32) -> Option<u64> {
+    let i = b.links.len()
+    while i > 0 {
+        i -= 1
+        if b.links[i].fd is .Some(own) && own == fd { return .Some(i) }
+    }
+    .None
+}
+
+fn Linkbook.room_for(b: Linkbook, fd: i32) -> u64 {
+    let i = b.of(fd) ?? return std.u64.MAX
+    let l: view Link = b.links[i]
+    if l.held { l.room.saturating_sub(l.sent - l.taken) } else { std.u64.MAX }
+}
+
+fn open_links() -> std.sync.Mutex<Linkbook> { std.sync.Mutex.new(Linkbook { wants: Map.new() }) }
+
+fn close_links(move book: std.sync.Mutex<Linkbook>) { let _ = std.sync.Mutex.into_inner(move book) }
+
+layer Links.Counted(): Links {
+    let book: std.sync.Mutex<Linkbook> = open_links()
+    defer close_links(move book)
+
+    fn calls(room: u64) -> u64 {
+        std.sync.Mutex.with(book, { mut b =>
+            b.links.push(Link { room })
+            b.to_gateway.push(b.links.len() - 1)
+            b.links.len() - 1
+        })
+    }
+    fn accepted(fd: i32) {
+        std.sync.Mutex.with(book, { mut b => if (try b.to_gateway.remove(0)) is .Ok(i) { b.links[i].fd = .Some(fd) } })
+    }
+    fn dials(fd: i32, port: u16) {
+        std.sync.Mutex.with(book, { mut b =>
+            b.links.push(Link { room: 1_000_000, fd: .Some(fd) })
+            b.to_door.push((b.links.len() - 1, port))
+        })
+    }
+    fn is_ringing() -> bool { std.sync.Mutex.with(book, { b => b.to_door.any({ x => b.links[x.0].fd is .Some(_) }) }) }
+    fn answers(port: u16, dead: bool) -> u64 {
+        std.sync.Mutex.with(book, { mut b =>
+            let found: u64 = 0
+            while b.to_door.find_index({ x => x.1 == port }) is .Some(i) {
+                found = (b.to_door.remove(i) ?? break).0
+                // Given up before it got through, a call never arrives.
+                if b.links[found].fd is .Some(_) || b.links[found].sent > 0 || dead { break }
+            }
+            found
+        })
+    }
+    fn set_room(link: u64, room: u64) { std.sync.Mutex.with(book, { mut b => b.links[link].room = room }) }
+    fn took(link: u64, n: u64) { std.sync.Mutex.with(book, { mut b => b.links[link].taken += n }) }
+    fn is_full(link: u64) -> bool { std.sync.Mutex.with(book, { b => b.links[link].sent - b.links[link].taken >= b.links[link].room }) }
+    fn unread(link: u64) -> u64 { std.sync.Mutex.with(book, { b => b.links[link].sent.saturating_sub(b.links[link].taken) }) }
+    fn is_open(link: u64) -> bool { std.sync.Mutex.with(book, { b => b.links[link].fd is .Some(_) }) }
+    fn let_go(link: u64) { std.sync.Mutex.with(book, { mut b => b.links[link].held = false }) }
+    fn sent(fd: i32, n: u64) { std.sync.Mutex.with(book, { mut b => if b.of(fd) is .Some(i) { b.links[i].sent += n } }) }
+    fn room_for(fd: i32) -> u64 { std.sync.Mutex.with(book, { b => b.room_for(fd) }) }
+    fn closed(fd: i32) {
+        std.sync.Mutex.with(book, { mut b =>
+            if b.of(fd) is .Some(i) { b.links[i].fd = .None }
+            let _ = b.wants.remove(fd)
+        })
+    }
+    /// Answers whether the poller has forgotten `fd` on our word and needs it registered again.
+    fn wants(fd: i32, token: std.sys.Token, interest: std.sys.Interest) -> bool {
+        std.sync.Mutex.with(book, { mut b =>
+            let hidden = b.wants.get_cloned(fd) is .Some(w) && w.muted && !w.interest.contains(.Readable)
+            b.wants.insert(fd, Want { token, interest })
+            hidden
+        })
+    }
+    fn forgets(fd: i32) { std.sync.Mutex.with(book, { mut b => { let _ = b.wants.remove(fd) } }) }
+    fn retunes() -> Vec<Retune> {
+        std.sync.Mutex.with(book, { mut b =>
+            let out: Vec<Retune> = []
+            for fd in b.wants.keys() {
+                let want = b.wants.get_cloned(fd) ?? continue
+                let mute = want.interest.contains(.Writable) && b.room_for(fd) == 0
+                if mute != want.muted { out.push(Retune { fd, want, mute }) }
+            }
+            for r in out { b.wants.insert(r.fd, Want { token: r.want.token, interest: r.want.interest, muted: r.mute }) }
+            out
+        })
+    }
+}
+
+fn raw_of(fd: std.os.Fd) -> i32 { fd.borrow().raw_fd() }
+
+/// The gateway's sockets. Everything but the counting is the simulated network's work.
+layer NarrowNet: std.sys.Net needs { std.sys.Net, Links } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        Links.accepted(raw_of(fd))
+        fd
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        match std.sys.Net.connect_start(addr)? {
+            .Connected { fd } => {
+                Links.dials(raw_of(fd), addr.port())
+                .Connected { fd: move fd }
+            }
+            .InProgress { fd } => {
+                Links.dials(raw_of(fd), addr.port())
+                .InProgress { fd: move fd }
+            }
+        }
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let room = Links.room_for(raw_of(fd))
+        if room == 0 { fail std.sys.io_of(std.os.EAGAIN, "") }
+        let n = if tx.len() - from <= room {
+            std.sys.Net.send_from(fd, tx, from)?
+        } else {
+            std.sys.Net.send_from(fd, std.bytes.Bytes.from_vec(std.slice.to_vec(tx.view_of()[from..from + room])), 0)?
+        }
+        Links.sent(raw_of(fd), n)
+        n
+    }
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let room = Links.room_for(raw_of(fd))
+        if room == 0 { fail std.sys.io_of(std.os.EAGAIN, "") }
+        let first: [u8] = a[0..std.num.min(a.len(), room)]
+        let n = std.sys.Net.send_vectored2(fd, first, b[0..std.num.min(b.len(), room - first.len())])?
+        Links.sent(raw_of(fd), n)
+        n
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        Links.closed(raw_of(fd))
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+/// The reactor blocks in one place, `Poll.wait`. Letting everybody else move there makes the gateway and its world one
+/// loop that plays the same way every time. Only what would really wake the gateway wakes it: when the others move and
+/// nothing comes of it, it sleeps on. So a wake-up that got lost shows.
+layer StagedPoll: std.sys.Poll needs { std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, Stage, Links } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        let _ = Links.wants(fd, token, interest)
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if Links.wants(fd, token, interest) {
+            std.sys.Poll.register(mut p, fd, token, interest)?
+        } else {
+            std.sys.Poll.modify(mut p, fd, token, interest)?
+        }
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        Links.forgets(fd)
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let until: Option<u64> = if timeout_ns is .Some(t) { .Some(std.sys.Clock.now().saturating_add(t)) } else { .None }
+        loop {
+            Stage.turn()
+            for r in Links.retunes() {
+                let reads = r.want.interest.contains(.Readable)
+                if r.mute && reads {
+                    std.sys.Poll.modify(mut p, r.fd, r.want.token, std.sys.Interest.of(.Readable))?
+                } else if r.mute {
+                    std.sys.Poll.deregister(mut p, r.fd)?
+                } else if reads {
+                    std.sys.Poll.modify(mut p, r.fd, r.want.token, r.want.interest)?
+                } else {
+                    std.sys.Poll.register(mut p, r.fd, r.want.token, r.want.interest)?
+                }
+            }
+            let now = std.sys.Clock.now()
+            let next = until
+            for due in [Stage.next_due(), std.sim.NetCtrl.next_delivery_ns()] { if due is .Some(at) { next = sooner(next, at) } }
+            let n = std.sys.Poll.wait(mut p, mut out, if next is .Some(at) { .Some(at.saturating_sub(now)) } else { .None })?
+            if n > 0 || (until is .Some(at) && std.sys.Clock.now() >= at) { return n }
+        }
+    }
+    ..
+}

@@ -1,0 +1,209 @@
+/// Settings from the environment. Only what has to be known before the database opens, or what somebody who
+/// installs without hands needs; the rest is set in the console. A typo stops the start, it is never ignored.
+namespace ix.config
+
+@derive(Eq, Show)
+pub struct BadConfig { pub why: str }
+
+/// One variable. Its default is the one of `ix.core.Config`.
+pub struct Setting {
+    pub name: str
+    pub about: str
+    /// Only the image and tests set it: [[print]] tells of it when somebody has.
+    priv ours: bool = false
+    /// Its value is never printed.
+    priv secret: bool = false
+    priv may_be_empty: bool = false
+    priv field: Field
+}
+
+@derive(Copy)
+priv enum Field {
+    PublicUrl, Name, Listen, Data, SecretKeyFile, SecretsDir, TrustedProxies, CaFile, Proxy, NoProxy, OwnerEmail,
+    OidcIssuer, OidcClientId, OidcClientSecret, Provider, PricesUrl, Assets, AnyAddress
+}
+
+/// Every setting there is. Reading, printing and the documentation go by this list.
+pub const SETTINGS: [Setting; 18] = [
+    .{ name: "IX_PUBLIC_URL", field: .PublicUrl, about: "The address people use, for links and connection lines. Until it is set here or in the console, it is the one an owner first opens the console with" },
+    .{ name: "IX_NAME", field: .Name, about: "What this installation calls itself. The console can change it" },
+    .{ name: "IX_LISTEN", field: .Listen, about: "Port" },
+    .{ name: "IX_DATA", field: .Data, about: "Folder with everything that must survive: the database, backups, recorded requests" },
+    .{ name: "IX_SECRET_KEY_FILE", field: .SecretKeyFile, about: "File with the key that provider secrets are encrypted with. It is made on the first start. Keep a copy apart from the backups" },
+    .{ name: "IX_SECRETS_DIR", field: .SecretsDir, about: "A folder beside /run/secrets from which file:/PATH may read a secret" },
+    .{ name: "IX_TRUSTED_PROXIES", field: .TrustedProxies, about: "Networks of your proxies, separated by commas: only what comes from there may say who the client is" },
+    .{ name: "IX_CA_FILE", field: .CaFile, about: "PEM file with your own certificate authority, for providers inside your network" },
+    .{ name: "IX_PROXY", field: .Proxy, secret: true, about: "Proxy between this gateway and the internet, such as http://proxy.example.com:3128 or socks5://name:password@10.0.0.5:1080. Names without a dot and private addresses are called without it" },
+    .{ name: "IX_NO_PROXY", field: .NoProxy, about: "Who else is called without the proxy, separated by commas: example.com stands for everything below it too" },
+    .{ name: "IX_OWNER_EMAIL", field: .OwnerEmail, about: "Whoever first signs in through single sign-on with this email becomes the owner" },
+    .{ name: "IX_OIDC_ISSUER", field: .OidcIssuer, about: "Address of your OpenID Connect provider, to sign in without opening the console first" },
+    .{ name: "IX_OIDC_CLIENT_ID", field: .OidcClientId, about: "Client ID it gave to this installation" },
+    .{ name: "IX_OIDC_CLIENT_SECRET", field: .OidcClientSecret, secret: true, about: "Client secret it gave to this installation" },
+    .{ name: "IX_PROVIDER_…", field: .Provider, secret: true, about: "Key of a provider to begin with, such as IX_PROVIDER_OPENAI. Read on the first start only" },
+    .{ name: "IX_PRICES_URL", field: .PricesUrl, may_be_empty: true, about: "Where a newer price list is fetched every day. A company without internet names its own copy; empty fetches nothing" },
+    .{ name: "IX_ASSETS", field: .Assets, ours: true, about: "Folder of prices, presets, the documentation and the console" },
+    .{ name: "IX_ANY_ADDRESS", field: .AnyAddress, ours: true, about: "1 listens on every address, not only on this computer's own" },
+]
+
+/// The settings this process was started with.
+pub fn from_env() -> ix.core.Config needs { std.sys.Env } fails { BadConfig } {
+    let ours: Vec<(str, str)> = []
+    for e in std.sys.Env.vars_bytes() {
+        if !std.bytes.starts_with(e.key.view_of(), b"IX_") { continue }
+        let name = std.text.from_utf8_lossy(e.key.view_of())
+        let value = std.bytes.to_str(e.value.view_of()) catch { _ => fail BadConfig { why: "$name is not text" } }
+        ours.push((name, value))
+    }
+    load(ours)?
+}
+
+pub fn load(environment: Vec<(str, str)>) -> ix.core.Config fails { BadConfig } {
+    let c = ix.core.Config { public_url: "", secret_key_file: "" }
+    for (name, value) in environment {
+        if !name.starts_with("IX_") { continue }
+        let s = named(name) ?? fail BadConfig { why: "$name is not a setting" }
+        if value.is_empty() && !s.may_be_empty { fail BadConfig { why: "$name is empty" } }
+        s.read(name, value, mut c)?
+    }
+    if c.public_url.is_empty() { c.public_url = c.near_url() }
+    if c.secret_key_file.is_empty() { c.secret_key_file = usual_key_file(c) }
+    if "${c.secrets_dir}/".starts_with("${c.data}/") { fail BadConfig { why: "IX_SECRETS_DIR cannot be in IX_DATA: the gateway keeps its own secrets there" } }
+    let oidc = [!c.oidc_issuer.is_empty(), !c.oidc_client_id.is_empty(), !c.oidc_client_secret.is_empty()]
+    if oidc[0] != oidc[1] || oidc[1] != oidc[2] { fail BadConfig { why: "IX_OIDC_ISSUER, IX_OIDC_CLIENT_ID and IX_OIDC_CLIENT_SECRET work only together" } }
+    c
+}
+
+priv fn usual_key_file(c: ix.core.Config) -> str { "${c.data}/secret.key" }
+
+priv fn named(name: str) -> Option<Setting> {
+    for s in SETTINGS {
+        // One row stands for any number of variables.
+        let same = if s.field is .Provider { name.starts_with("IX_PROVIDER_") && name.len() > 12 } else { s.name == name }
+        if same { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// The settings as a JSON array, one to a line. Of a secret it says only that it is set.
+pub fn print(c: ix.core.Config) -> str {
+    let plain = ix.core.Config { public_url: c.near_url(), secret_key_file: usual_key_file(c) }
+    let rows: Vec<str> = []
+    for s in SETTINGS {
+        let (value, usual) = (s.show(c), s.show(plain))
+        if s.ours && value == usual { continue }
+        rows.push(std.json.encode(Row { name: s.name.clone(), value, default: usual, about: s.about.clone() }))
+    }
+    "[\n  ${std.text.join(rows, ",\n  ")}\n]"
+}
+
+@derive(std.Json)
+priv struct Row { name: str, value: str, default: str, about: str }
+
+priv fn Setting.read(s: Setting, name: str, value: str, mut c: ix.core.Config) fails { BadConfig } {
+    match s.field {
+        .PublicUrl => c.public_url = origin(name, value)?,
+        .Name => c.name = one_line(name, value)?,
+        .Listen => c.listen = port(name, value)?,
+        .Data => c.data = value.clone(),
+        .SecretKeyFile => c.secret_key_file = value.clone(),
+        .SecretsDir => {
+            if !value.starts_with("/") || value == "/" { fail BadConfig { why: "$name must be a folder like /mnt/secrets, not $value" } }
+            c.secrets_dir = one_line(name, value)?
+        },
+        .TrustedProxies => {
+            let _ = networks(value) catch { BadConfig { why } => fail BadConfig { why: "$name: $why" } }
+            c.trusted_proxies = value.clone()
+        },
+        .CaFile => c.ca_file = value.clone(),
+        .Proxy => {
+            // The value may hold a password, so it is not repeated.
+            let _ = ix.egress.proxy_in(value) catch { ix.egress.BadProxy { why } => fail BadConfig { why: "$name: $why" } }
+            c.proxy = value.clone()
+        },
+        .NoProxy => c.no_proxy = one_line(name, value)?,
+        .PricesUrl => c.prices_url = url(name, value)?,
+        .OwnerEmail => {
+            if !value.contains("@") { fail BadConfig { why: "$name must be an email address, not $value" } }
+            c.owner_email = one_line(name, value)?
+        },
+        .OidcIssuer => {
+            if !value.starts_with("https://") && !value.starts_with("http://") { fail BadConfig { why: "$name must be an address, not $value" } }
+            c.oidc_issuer = one_line(name, value)?
+        },
+        .OidcClientId => c.oidc_client_id = one_line(name, value)?,
+        .OidcClientSecret => c.oidc_client_secret = value.clone(),
+        .Provider => c.provider_secrets.push((preset_of(name), value.clone())),
+        .Assets => c.assets = value.clone(),
+        .AnyAddress => {
+            if value != "0" && value != "1" { fail BadConfig { why: "$name must be 0 or 1, not $value" } }
+            c.any_address = value == "1"
+        },
+    }
+}
+
+/// `IX_PROVIDER_OPENAI` begins with the preset `openai`. Whether there is one: `ix.manage.begin`.
+priv fn preset_of(name: str) -> str { std.text.ascii_lower_str(name[12..].clone()) }
+
+/// The value the way it is written in the environment.
+priv fn Setting.show(s: Setting, c: ix.core.Config) -> str {
+    let value = match s.field {
+        .PublicUrl => c.public_url.clone(),
+        .Name => c.name.clone(),
+        .Listen => "${c.listen}",
+        .Data => c.data.clone(),
+        .SecretKeyFile => c.secret_key_file.clone(),
+        .SecretsDir => c.secrets_dir.clone(),
+        .TrustedProxies => c.trusted_proxies.clone(),
+        .CaFile => c.ca_file.clone(),
+        .Proxy => c.proxy.clone(),
+        .NoProxy => c.no_proxy.clone(),
+        .PricesUrl => c.prices_url.clone(),
+        .OwnerEmail => c.owner_email.clone(),
+        .OidcIssuer => c.oidc_issuer.clone(),
+        .OidcClientId => c.oidc_client_id.clone(),
+        .OidcClientSecret => c.oidc_client_secret.clone(),
+        .Provider => std.text.join([p.0.clone() for p in c.provider_secrets], ","),
+        .Assets => c.assets.clone(),
+        .AnyAddress => if c.any_address { "1" } else { "0" },
+    }
+    if s.secret && !value.is_empty() { "set, not shown" } else { value }
+}
+
+/// The same rule as for the address in the console: it stands in scripts that people run.
+priv fn origin(name: str, value: str) -> str fails { BadConfig } {
+    if ix.store.is_address(value) { value.clone() } else { fail BadConfig { why: "$name must be an address like https://ix.example.com, without a slash at the end, not $value" } }
+}
+
+/// A file at an address, or nothing.
+priv fn url(name: str, value: str) -> str fails { BadConfig } {
+    let ok = value.is_empty() || value.starts_with("https://") || value.starts_with("http://")
+    if ok { one_line(name, value)? } else { fail BadConfig { why: "$name must be an address or empty, not $value" } }
+}
+
+/// These end up in links, in shell commands on a screen and in header fields.
+priv fn one_line(name: str, value: str) -> str fails { BadConfig } {
+    let bytes: [u8] = value
+    for b in bytes { if b < ' ' || b == 127 { fail BadConfig { why: "$name must be one line without control characters" } } }
+    if bytes.len() > 500 { fail BadConfig { why: "$name is longer than 500 bytes" } }
+    value.clone()
+}
+
+priv fn port(name: str, value: str) -> u16 fails { BadConfig } {
+    let n = std.num.parse_u64(value) ?? 0
+    if n >= 1 && n <= 65_535 { n.to_u16() } else { fail BadConfig { why: "$name must be a port, not $value" } }
+}
+
+/// `10.0.0.0/8, ::1`: an address alone means itself.
+pub fn networks(text: str) -> Vec<ix.core.Network> fails { BadConfig } {
+    let out: Vec<ix.core.Network> = []
+    for part in text.split(",") {
+        let one = std.text.trim(part)
+        let slash = one.find("/") ?? one.len()
+        let base = std.sys.IpAddr.parse(one[..slash]) catch { _ => fail BadConfig { why: "$one is not a network, write it like 10.0.0.0/8" } }
+        let most: u64 = if base is .V4(_) { 32 } else { 128 }
+        let bits = if slash == one.len() { most } else { std.num.parse_u64(one[slash + 1..]) ?? 999 }
+        if bits > most { fail BadConfig { why: "$one is not a network, write it like 10.0.0.0/8" } }
+        out.push(ix.core.Network { base, bits: bits.to_u8() })
+    }
+    out
+}

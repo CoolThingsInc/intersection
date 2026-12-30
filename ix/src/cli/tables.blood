@@ -1,0 +1,53 @@
+/// Only `ix start` brings a database up to a newer version, because it makes a copy first. Every other command that
+/// works with our tables finds out here whether it can, `ix serve` too. `ix backup` and `ix restore` take the file as it is, and
+/// `ix doctor` tells about the tables itself.
+namespace ix.cli
+
+/// Why a command stops before it has read or changed anything.
+@derive(Eq, Show)
+struct Unsuited { why: str }
+
+/// For a command that changes something. A newer version only adds, so an older program may go on writing.
+fn check_tables(config: ix.core.Config) needs { sql.Db, std.sys.Fs } fails { sql.Error, Unsuited } {
+    match ix.store.schema()? {
+        .Same | .Newer { .. } => (),
+        .Foreign => fail Unsuited { why: "The tables in ${database(config)} are not ours, or somebody has changed them. ix doctor says what to do." },
+        .Older { .. } => fail outdated(config),
+        .Empty => fail empty(config),
+    }
+}
+
+/// The same for one that sets up what may never have run: an empty file gets its tables.
+fn check_or_make_tables(config: ix.core.Config) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error, Unsuited } {
+    if ix.store.schema()? is .Empty { ix.store.migrate()? } else { check_tables(config)? }
+}
+
+/// For one that only looks. It tells a person when what they see may be incomplete, and why.
+fn check_to_read(command: str, config: ix.core.Config) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Unsuited } {
+    match ix.store.schema()? {
+        .Same => (),
+        .Newer { version } => std.sys.Stdio.eprintln("ix $command: a newer version wrote this database (tables $version). What it added is not shown; use the ix of that version to see everything."),
+        .Foreign => std.sys.Stdio.eprintln("ix $command: the tables in this database are not ours, or somebody has changed them. What follows may be wrong."),
+        // It may lack a column that we ask for.
+        .Older { .. } => fail outdated(config),
+        .Empty => fail empty(config),
+    }
+}
+
+/// Why the gateway must not bring the tables up to date: nobody has made the copy. `ix start` writes our version down
+/// after making it, so this meets only somebody who runs `ix serve` by hand. A file that cannot be read now is the
+/// scribe's business, which waits for it.
+fn copy_missing(config: ix.core.Config) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(database(config)) ?? false) || ix.backup.last_version(config.data) == ix.build.VERSION { return .None }
+    let older: Option<bool> = try { provide { ix.store.Look(database(config)) } { ix.store.schema()? is .Older { .. } } }
+    if older == .Some(true) { .Some(outdated(config).why) } else { .None }
+}
+
+priv fn outdated(config: ix.core.Config) -> Unsuited needs { std.sys.Fs } {
+    let last = ix.backup.last_version(config.data)
+    // After a start that has made its copy and then failed, our own version stands there.
+    let from = if last == "" || last == ix.build.VERSION { "an older version" } else { "version ${ix.words.clip(last, 40)}" }
+    Unsuited { why: "This database is from $from. Start Intersection ${ix.build.VERSION} once: it makes a backup and brings it up to date." }
+}
+
+priv fn empty(config: ix.core.Config) -> Unsuited { Unsuited { why: "The database ${database(config)} is empty. Start the gateway once: it makes the tables." } }

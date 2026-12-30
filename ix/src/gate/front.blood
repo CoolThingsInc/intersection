@@ -1,0 +1,328 @@
+namespace ix.gate
+
+/// Who calls and what for: all that can be known from the head of a request.
+struct Visit {
+    route: ix.wire.Route
+    caller: ix.desk.Caller
+}
+
+/// Whose share of the gateway a request to a model takes from. A person has one for all keys together, because members make
+/// as many keys as they like. The keys of a project come from admins, often one for each customer, and each has its own.
+fn holder_of(c: ix.desk.Caller) -> str { match c.owner.kind { .Person => c.owner.id.clone(), .Project => c.key.clone() } }
+
+/// Why a request goes no further, and what is known about it for the journal.
+struct Turned {
+    why: ix.refusal.Refusal
+    route: Option<ix.wire.Route> = .None
+    caller: Option<ix.desk.Caller> = .None
+}
+
+/// Path, then WebSocket, then identity: the first checks of a request, up to all that
+/// concern the key. Runs when the head is in, so that nobody uploads 60 MB to learn that the key is off,
+/// and again when the body is in: the key may have been switched off meanwhile.
+fn greet(req: http.Request, now_ms: i64) -> Result<Visit, Turned> needs { ix.desk.Desk } {
+    // A WebSocket is opened with GET on a path that is otherwise only posted to.
+    let socket = (req.header("upgrade") ?? "").eq_ignore_ascii_case("websocket")
+    let method = if socket { "POST" } else { http.method_name(req.head.method) }
+    let route = ix.wire.route_of(method, req) catch { why => return .Err(Turned { why }) }
+    if route.provider is .Some(id) && !ix.desk.Desk.has_provider(id) { return .Err(Turned { why: ix.wire.no_provider(route) }) }
+    if is_for_page(req) { return .Err(Turned { why: .PathNotFound { path: short(route.path), as_page: true }, route: .Some(route) }) }
+    if socket { return .Err(Turned { why: .WebsocketNotSupported, route: .Some(route) }) }
+    let shown = ix.wire.candidates(req)
+    match ix.desk.Desk.identify(shown, now_ms) {
+        .Ok(caller) => .Ok(Visit { route, caller }),
+        .Err(why) => .Err(Turned { why, route: .Some(route), caller: ix.desk.Desk.recognise(shown) }),
+    }
+}
+
+/// Whether a browser asks because it wants to show or run the answer itself, and not on behalf of a program in a
+/// page. The console lives at the same address, so what a provider says would act there in the person's name.
+priv fn is_for_page(req: http.Request) -> bool {
+    !(req.header("sec-fetch-dest") ?? "empty").eq_ignore_ascii_case("empty")
+        || (req.header("sec-fetch-mode") ?? "").eq_ignore_ascii_case("navigate")
+}
+
+/// The journal's first line about a request, as far as its head tells.
+fn describe(setup: Setup, req: http.Request, id: str, now_ms: i64) -> ix.core.Started needs { Peers } {
+    let from = origin_of(header_block(req), Peers.address(req.socket), setup.proxies)
+    ix.core.Started {
+        id: id.clone(), at_ms: now_ms, method: http.method_name(req.head.method), path: short(req.path()),
+        client: ix.wire.client_of(req.header("user-agent") ?? ""), ip: if from.ip is .Some(ip) { ip.text() } else { "" },
+        session: ix.wire.session_of(req), request_bytes: req.body_span.len.to_u64(), trace: short(req.header("traceparent") ?? ""),
+    }
+}
+
+fn note_route(mut s: ix.core.Started, route: ix.wire.Route) {
+    s.path = short(route.path)
+    s.family = route.family
+    s.provider = route.provider.clone() ?? ""
+    s.model = short(route.model.clone() ?? "")
+}
+
+fn note_caller(mut s: ix.core.Started, caller: ix.desk.Caller) {
+    s.key = caller.key.clone()
+    s.device = caller.device.clone()
+    match caller.owner.kind {
+        .Person => s.person = .Some(caller.owner.id.clone()),
+        .Project => s.project = .Some(caller.owner.id.clone()),
+    }
+}
+
+/// A refusal concerns the project as well: whoever looks at it there, or opens what is closed, has to find it.
+priv fn note_project(mut s: ix.core.Started, caller: ix.desk.Caller, ask: ix.desk.Ask) needs { ix.desk.Desk } {
+    if ix.desk.Desk.placed(caller, ask) is .Some(a) {
+        s.project = a.project.clone()
+        s.project_from = a.project_from
+    }
+}
+
+/// `asked`: the model as the client wrote it.
+priv fn note_target(mut s: ix.core.Started, to: ix.core.Target, asked: str) {
+    s.provider = to.provider.clone()
+    s.account = to.account.clone()
+    s.billing = to.billing
+    let model = to.model.clone() ?? asked
+    s.asked = if model == asked { "" } else { short(asked) }
+    s.model = short(model)
+}
+
+/// Tells the journal about a request that [[greet]] turned away and builds the answer for the client.
+fn turn_away(setup: Setup, req: http.Request, t: Turned, id: str, now_ms: i64, checked_us: u64) -> http.Response
+    needs { ix.desk.Desk, Peers }
+{
+    let started = describe(setup, req, id, now_ms)
+    if t.route is .Some(r) { note_route(mut started, r) }
+    if t.caller is .Some(c) { note_caller(mut started, c) }
+    refuse(move started, t.why, dialect_of(req), checked_us)
+}
+
+/// The caller chooses the path and the model, the journal chooses how much of them to keep.
+fn short(raw: [u8]) -> str {
+    std.text.from_utf8_lossy(raw[0..std.num.min(raw.len(), ix.desk.MOST_KEPT)])
+}
+
+/// Tells the journal about a refusal and builds the answer for the client.
+fn refuse(move started: ix.core.Started, why: ix.refusal.Refusal, dialect: ix.core.Dialect, checked_us: u64) -> http.Response
+    needs { ix.desk.Desk }
+{
+    let answer = why.answer(ix.desk.Desk.wording(), started.id, dialect, started.family)
+    let reason = why.reason()
+    let response = refusal_response(answer.clone(), reason, started.id, started.at_ms)
+    let finished = ix.core.Finished {
+        id: started.id.clone(), at_ms: started.at_ms, state: .Failed, reason: .Some(reason), details: why.details(),
+        http_status: answer.status, marks: ix.core.Marks { checked: checked_us, done: checked_us },
+    }
+    ix.desk.Desk.answer(move started, move finished)
+    response
+}
+
+fn dialect_of(req: http.Request) -> ix.core.Dialect { ix.wire.dialect_of(req) }
+
+/// Whether the body has come together with the head, as most do.
+fn is_whole(req: http.Request) -> bool {
+    // The blank line comes after the last field.
+    let head = req.head.headers.off.to_u64() + req.head.headers.len.to_u64() + 2
+    !req.head.chunked && req.head.content_length <= req.rx.len().saturating_sub(head)
+}
+
+/// Keeps what the journal will say if the rest of the body never comes.
+fn Flights.expect(mut f: Flights, request: u64, setup: Setup, req: http.Request, route: ix.wire.Route, caller: ix.desk.Caller, now_ms: i64) needs { Peers } {
+    let started = describe(setup, req, f.number(now_ms), now_ms)
+    note_route(mut started, route)
+    note_caller(mut started, caller)
+    let _ = f.arriving.put(request, started)
+}
+
+/// The client left in the middle of its upload, or was so slow that we ended it. It costs nobody money, but it held a
+/// place, and the owner shall see whose key does that.
+fn never_whole(move started: ix.core.Started, now_ms: i64) needs { ix.desk.Desk } {
+    let finished = ix.core.Finished { id: started.id.clone(), at_ms: now_ms, state: .Cancelled, reason: .Some(.ClientLeft), marks: ix.core.Marks {} }
+    ix.desk.Desk.answer(move started, move finished)
+}
+
+/// A request that may go to its provider.
+linear struct Departure {
+    flight: Flight
+    call: http.ClientRequest
+}
+
+/// `why`, unless the desk has found something that comes before it in the order of the checks: what somebody is told
+/// first should not depend on who finds it.
+fn in_order(move why: ix.refusal.Refusal, admitted: Result<ix.desk.Admission, ix.refusal.Refusal>) -> ix.refusal.Refusal {
+    if admitted is .Err(first) && first.reason() < why.reason() { first.clone() } else { why }
+}
+
+/// Everything between a complete request and its way to the provider: reads the body on the side, asks
+/// the desk, notes the request down and writes the head the provider will see. Otherwise the answer that
+/// ends it here.
+fn take_in(
+    setup: Setup, mut req: http.Request, meta: http.RequestMeta, id: str, now_ms: i64, t0_ns: u64,
+) -> Result<Departure, http.Response> needs { ix.desk.Desk, ix.egress.Ways, Peers, std.sys.Clock } {
+    let dialect = dialect_of(req)
+    let visit = match greet(req, now_ms) {
+        .Ok(v) => v,
+        .Err(t) => return .Err(turn_away(setup, req, t, id, now_ms, since_us(t0_ns))),
+    }
+    let Visit { route, caller } = visit
+    let started = describe(setup, req, id, now_ms)
+    note_route(mut started, route)
+    note_caller(mut started, caller)
+
+    let is_list = route.family is .Models
+    let body = if is_list { ix.wire.Body {} } else {
+        ix.wire.read_request(req, route)
+    }
+    let model: Option<str> = if route.model is .Some(_) { route.model.clone() } else { body.model.clone() }
+    let asked = model.clone() ?? ""
+    started.model = short(asked)
+    started.stream = body.stream || route.path.ends_with(":streamGenerateContent")
+    // Counting tokens is free at every provider, Gemini only spells it differently.
+    let costs_nothing = is_list || route.family is .CountTokens || route.path.ends_with(":countTokens")
+    let project_header = req.header("x-ix-project")
+    // On the common address one model of a list is looked up among the names we show, not at a provider.
+    let is_ours = is_list && route.provider is .None
+    let ask = ix.desk.Ask {
+        provider: route.provider.clone() ?? "", family: route.family, format: route.format.clone(), session: started.session.clone(),
+        // Trouble in the body counts also when the path has named the model: the body may name another one.
+        model: if is_ours || !body.trouble.is_empty() { .None } else { model.clone() },
+        trouble: body.trouble.clone(), others: body.others.clone(),
+        repository: if project_header is .None && req.header("x-codex-turn-metadata") is .Some(told) { ix.wire.repository_of(told) } else { .None },
+        project_header, costs_nothing,
+    }
+    let admitted = ix.desk.Desk.admit(caller, ask, now_ms)
+    if !body.later.is_empty() {
+        note_project(mut started, caller, ask)
+        return .Err(refuse(move started, in_order(.BackgroundUnsupported { field: body.later.clone() }, admitted), dialect, since_us(t0_ns)))
+    }
+    let admission = match admitted {
+        .Ok(a) => a,
+        .Err(why) => {
+            note_project(mut started, caller, ask)
+            return .Err(refuse(move started, why, dialect, since_us(t0_ns)))
+        },
+    }
+    started.project = admission.project.clone()
+    started.project_from = admission.project_from
+    started.pays_alone = admission.pays_alone
+    if is_ours { return .Err(own_list(move started, route, dialect, since_us(t0_ns))) }
+    let .Some(first) = admission.targets.get_view(0) else {
+        return .Err(refuse(move started, .ProviderNotConfigured { provider: ask.provider.clone() }, dialect, since_us(t0_ns)))
+    }
+    note_target(mut started, first, asked)
+    started.recorded = caller.recording
+    let checked_us = since_us(t0_ns)
+
+    // A list is cut down here, and only plain text can be.
+    let sieve: Option<ix.wire.Sieve> = if is_list && route.model is .None { ix.desk.Desk.sieve(caller.key, first.provider) } else { .None }
+    let cleaned: Vec<u8> = if body.as_json { ix.wire.call_it_json(header_block(req)) } else { [] }
+    let lines: [u8] = if body.as_json { cleaned } else { header_block(req) }
+    let headers = headers_for(lines, first, sieve is .Some(_), started) catch {
+        // The parser has checked every name and value, so this is a header it lets in and we cannot send.
+        _ => return .Err(refuse(move started, .ModelUnreadable { why: "a header has characters that cannot be sent on" }, dialect, checked_us)),
+    }
+    if caller.recording {
+        // The credential comes later, so no recording has one.
+        let line = "${started.method} ${route.target} HTTP/1.1"
+        ix.desk.Desk.tape(.Open { id: id.clone(), head: head_text(line, headers), body: req.body_bytes().to_vec() })
+    }
+    let name = Name { asked: asked.clone(), now: move asked, places: body.places.clone() }
+    let kept: Vec<u8> = if admission.targets.len() > 1 { lines.to_vec() } else { [] }
+    let marks = ix.core.Marks { checked: checked_us, sent: since_us(t0_ns) }
+    let input_bytes = body.text_bytes
+    let (characters, sound_bytes, sound_ms) = (body.characters, body.sound_bytes, body.sound_ms)
+    let ix.desk.Admission { targets, .. } = move admission
+    let flight = Flight {
+        conn: meta.conn_id, request: meta.request_id, started, caller, dialect, route, targets, method: req.head.method, lines: kept, name, names_others: !body.others.is_empty(), version: req.header("anthropic-version") ?? "", costs_nothing,
+        sieve, input_bytes, characters, sound_bytes, sound_ms, t0_ns, marks,
+    }
+    let opened: Option<http.ClientRequest> = if flight.sit() { flight.call(move headers) } else { .None }
+    // The next account gets the lines that have just passed for the first.
+    if opened is .None { opened = flight.skip(std.sys.Clock.now()) ?? .None }
+    let .Some(call) = move opened else {
+        let why = flight.nobody()
+        flight.stand()
+        let Flight { started: unserved, .. } = move flight
+        return .Err(refuse(move unserved, why, dialect, checked_us))
+    }
+    match flight.load(move call, take_body(mut req), std.sys.Clock.now()) {
+        .Ok(loaded) => .Ok(Departure { flight, call: loaded }),
+        .Err(why) => {
+            flight.stand()
+            let Flight { started: unserved, .. } = move flight
+            .Err(refuse(move unserved, why, dialect, checked_us))
+        },
+    }
+}
+
+/// The request as the account that has the flight gets it, still without its body. `headers` come from
+/// [[headers_for]]. `.None`: the account has no credential.
+fn Flight.call(f: Flight, move headers: http.ClientHeaders) -> Option<http.ClientRequest> needs { ix.egress.Ways } {
+    let to: view ix.core.Target = f.targets[f.at]
+    let target = if to.kind is .Vertex { ix.wire.vertex_target(to.prefix, f.way(), f.model(), f.started.stream) } else { ix.wire.upstream_target(to, f.way()) }
+    ix.egress.Ways.open(to.account, f.method, target, move headers, PATIENCE)
+}
+
+/// The account that has the flight has no credential, or its provider no place: moves on to the next one that has.
+fn Flight.skip(mut f: Flight, now_ns: u64) -> Option<http.ClientRequest>
+    needs { ix.egress.Ways, ix.desk.Desk, std.sys.Clock } fails { http.InvalidHeader, std.Malformed }
+{
+    loop {
+        let to: view ix.core.Target = f.targets[f.at]
+        let full = to.most_at_once > 0 && f.seat == ""
+        // A key for a short time may only be on its way.
+        if !full { ix.desk.Desk.account_failed(to.account, short(f.model()), f.started.family, if ix.egress.Ways.is_coming(to.account) { .Away } else { .Refused }, wall_ms()) }
+        let crowded = if full { to.provider.clone() } else { "" }
+        if !f.pass_over(0, if full { ix.core.Reason.ProviderBusy.code() } else { "no_credential" }, now_ns) { return .None }
+        // Its other accounts share the places.
+        while f.targets[f.at].provider == crowded {
+            if f.at + 1 >= f.targets.len() { return .None }
+            f.at += 1
+        }
+        let headers = headers_for(f.lines, f.targets[f.at], f.sieve is .Some(_), f.started)?
+        if !f.sit() { continue }
+        if f.call(move headers) is .Some(call) { return .Some(call) }
+    }
+}
+
+/// A call for the account that the flight has just moved on to, or for the next one that has a credential.
+fn Flight.reopen(mut f: Flight, now_ns: u64) -> Option<http.ClientRequest> needs { ix.egress.Ways, ix.desk.Desk, std.sys.Clock } {
+    // The same lines have already passed once.
+    let headers: Option<http.ClientHeaders> = try headers_for(f.lines, f.targets[f.at], f.sieve is .Some(_), f.started)
+    let opened: Option<http.ClientRequest> = if f.sit() && move headers is .Some(h) { f.call(move h) } else { .None }
+    if opened is .None { f.skip(now_ns) ?? .None } else { opened }
+}
+
+/// The list of models on the common address is ours: no provider knows all of them.
+priv fn own_list(move started: ix.core.Started, route: ix.wire.Route, dialect: ix.core.Dialect, checked_us: u64) -> http.Response
+    needs { ix.desk.Desk }
+{
+    let .Some(list) = ix.wire.render_models(ix.desk.Desk.list_for(started.key, started.at_ms), dialect, route) else {
+        let why = ix.refusal.Refusal.ModelNotFound { model: route.model.clone() ?? "", near: [] }
+        return refuse(move started, why, dialect, checked_us)
+    }
+    let finished = ix.core.Finished {
+        id: started.id.clone(), at_ms: started.at_ms, state: .Ok, http_status: 200,
+        marks: ix.core.Marks { checked: checked_us, done: checked_us }, response_bytes: list.len(),
+    }
+    let response = http.Response.text(200, std.text.from_utf8_lossy(list))
+    response.content_type = "application/json"
+    response.headers = "x-ix-request-id: ${started.id}\r\n"
+    ix.desk.Desk.answer(move started, move finished)
+    response
+}
+
+/// Never 0, which stands for «did not happen».
+priv fn since_us(t0_ns: u64) -> u64 needs { std.sys.Clock } {
+    std.num.max(1, std.sys.Clock.now().saturating_sub(t0_ns) / 1000)
+}
+
+/// Moves the body out of the connection's buffer: 64 MB are not copied once more.
+fn take_body(mut req: http.Request) -> Vec<u8> {
+    let from = req.body_span.off.to_u64()
+    let to = from + req.body_span.len.to_u64()
+    if from == to || to > req.rx.len() { return [] }
+    let rx = std.mem.replace(mut req.rx, std.bytes.Bytes.new())
+    rx.truncate(to)
+    rx.consume(from)
+    rx.into_vec()
+}

@@ -1,0 +1,99 @@
+namespace ix.telemetry
+
+/// A line of JSON per request on the standard output. Whoever reads it may be slow or gone, and nothing may
+/// wait for that: what does not fit is lost, and the next line that fits says how much.
+struct Log {
+    out: std.os.Fd
+    lost: u64 = 0
+}
+
+/// `fd` stays open when the log is closed: the standard output is not ours alone.
+fn Log.open(fd: i32) -> Log needs { std.sys.Net, std.sys.Stdio } {
+    let out = std.os.from_raw(fd)
+    // A terminal would keep the flag after we are gone, and there somebody is reading.
+    if !std.sys.Stdio.is_tty(fd) { std.sys.Net.set_nonblocking(out, true) ?? () }
+    Log { out: move out }
+}
+
+fn Log.close(move l: Log) {
+    let Log { out, .. } = move l
+    let _ = std.os.into_raw(move out)
+}
+
+/// `false`: the line is lost.
+fn Log.write(mut l: Log, line: str) -> bool needs { std.sys.Fs } {
+    // A pipe takes a line of up to 4 KB whole or not at all. A longer one, or another kind of reader, can
+    // leave half a line behind, and the first line break ends that.
+    let text = if l.lost > 0 { "\n{\"lost_lines\":${l.lost}}\n$line\n" } else { "$line\n" }
+    if (try std.sys.Fs.write_all(l.out, text)) is .Err(_) { l.lost += 1; return false }
+    l.lost = 0
+    true
+}
+
+/// What the line says. The words are those of `GET /api/requests`. No texts, no secrets, no addresses of people.
+@derive(std.Json)
+priv struct Line {
+    at: str
+    id: str
+    status: str
+    reason: Option<str>
+    http_status: Option<u16>
+    provider: Option<str>
+    model: Option<str>
+    key: Option<str>
+    person: Option<str>
+    project: Option<str>
+    client: Option<str>
+    duration_ms: f64
+    first_token_ms: Option<f64>
+    input: Option<i64>
+    cache_read: Option<i64>
+    cache_write: Option<i64>
+    output: Option<i64>
+    cost_usd: Option<f64>
+    billing: str
+    provider_request_id: Option<str>
+}
+
+fn line_of(s: ix.core.Started, f: ix.core.Finished) -> str {
+    let told: Option<ix.core.Tokens> = if f.bill is .Some(b) && b.usage is .Final | .Partial { .Some(b.tokens) } else { .None }
+    std.json.encode(Line {
+        at: std.time.format_rfc3339(std.time.Timestamp { ns: s.at_ms.saturating_mul(1_000_000) }),
+        id: s.id.clone(),
+        status: f.state.word(),
+        reason: f.reason.map({ move r => r.code() }),
+        http_status: if f.http_status == 0 { .None } else { .Some(f.http_status) },
+        provider: said(answered_by(s, f)),
+        model: said(model_of(s, f)),
+        key: said(s.key),
+        person: s.person.clone(),
+        project: s.project.clone(),
+        client: said(s.client),
+        duration_ms: ms(f.marks.done),
+        first_token_ms: if f.marks.first_token == 0 { .None } else { .Some(ms(f.marks.first_token)) },
+        input: told.map({ move t => t.input }),
+        cache_read: told.map({ move t => t.cache_read }),
+        cache_write: told.map({ move t => t.cache_write_short.saturating_add(t.cache_write_long) }),
+        output: told.map({ move t => t.output }),
+        cost_usd: if f.bill is .Some(b) && b.cost is .Some(cost) { .Some(dollars(cost)) } else { .None },
+        billing: billed_by(s, f).word(),
+        provider_request_id: said(f.provider_request_id),
+    })
+}
+
+/// The provider that answered in the end.
+fn answered_by(s: ix.core.Started, f: ix.core.Finished) -> str { if f.provider.is_empty() { s.provider.clone() } else { f.provider.clone() } }
+
+fn model_of(s: ix.core.Started, f: ix.core.Finished) -> str { if f.model.is_empty() { s.model.clone() } else { f.model.clone() } }
+
+/// How that provider is paid for: going on can lead from a subscription to an account with a bill.
+fn billed_by(s: ix.core.Started, f: ix.core.Finished) -> ix.core.Billing { f.billing ?? s.billing }
+
+fn dollars(pico: i64) -> f64 { pico.to_f64() / ix.core.PICO_PER_USD.to_f64() }
+
+priv fn ms(us: u64) -> f64 { us.to_f64() / 1000.0 }
+
+/// Names come from programs and can have any length. `.None` for an empty one.
+fn said(text: str) -> Option<str> {
+    if text.is_empty() { .None } else { .Some(text[..std.text.floor_char_boundary(text, 200)].clone()) }
+}

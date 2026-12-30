@@ -1,0 +1,36 @@
+namespace ix.egress
+
+@derive(sql.Row)
+priv struct Account {
+    id: str
+    kind: str
+    address: str
+    secret: Option<Vec<u8>>
+    source: str
+    provider: str
+    proxy: str
+    proxy_secret: Option<Vec<u8>>
+}
+
+/// Makes every place that the database names reachable. Nothing happens when nothing has changed, and it never
+/// takes longer than two seconds. The scribe calls it before new rules come into force, and every minute.
+pub fn refresh() needs { sql.Db, ix.vault.Vault, Egress, std.sys.Env, std.sys.Fs } fails { sql.Error, EgressError } {
+    let places: Vec<Destination> = []
+    for a in sql"""
+        SELECT account.id, provider.kind, provider.address, account.secret, account.source,
+            provider.id AS provider, provider.proxy, provider.proxy_secret
+        FROM account JOIN provider ON provider.id = account.provider
+        WHERE account.deleted_ms IS NULL AND account.enabled = 1 AND provider.deleted_ms IS NULL AND provider.enabled = 1
+        ORDER BY account.id
+        """.query_as<Account>()? {
+        // A kind that only a newer version knows.
+        let .Some(kind) = ix.core.Kind.from_word(a.kind) else { continue }
+        // Without its secret the account is no place: the gate goes on to the next one, and the console says why.
+        let value = ix.vault.open_secret("account:${a.id}", a.secret, a.source) catch { ix.vault.Sealed { .. } => continue }
+        // Nor without its proxy: going straight is not what its owner has said.
+        let proxy = own_proxy(a.provider, a.proxy, a.proxy_secret) catch { ix.vault.Sealed { .. } => continue }
+        places.push(Destination { id: a.id.clone(), address: a.address.clone(), value, kind: .Some(kind), proxy })
+    }
+    for d in ix.notify.destinations()? { places.push(d.clone()) }
+    Egress.apply(move places)?
+}

@@ -1,0 +1,9 @@
+namespace ix.start
+
+pub extern service Umask {
+    fn umask(refused: u32) -> u32 = "umask";
+}
+
+/// Every file this program or its children make from now on belongs to its user alone: the database holds what
+/// people wrote, and who they are.
+pub fn keep_private() needs { Umask } { let _ = Umask.umask(0o077) }

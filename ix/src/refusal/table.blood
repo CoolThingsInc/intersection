@@ -1,0 +1,145 @@
+namespace ix.refusal
+
+/// Every reason as a JSON list, for `ix reasons`, the documentation and the console. The texts are written by the
+/// code that answers requests, so the two cannot differ. Every row has `code`; `title`, a few words for a list; `group`, its chapter; `by`, whose
+/// words it is; `order`, its place among our checks, or 0; `http`, what the client sees, or 0 without an answer
+/// of its own; `text`, empty when the words are not ours.
+pub fn rows() -> str {
+    let out = std.bytes.Bytes.new()
+    let w = Wording { public_url: "https://gateway.example.com", calendar: ix.desk.Calendar.utc() }
+    out.push_byte('[')
+    for reason in ix.core.REASONS {
+        if out.len() > 1 { out.push_byte(',') }
+        let (group, by) = place_of(reason)
+        out.push_str("{\"code\":\"${reason.code()}\",\"title\":\"${title(reason)}\",\"group\":\"$group\",\"by\":\"$by\"")
+        out.push_str(",\"order\":${order_of(reason)},\"http\":${usual_status(reason)},\"text\":")
+        std.json.push_str(mut out, if example(reason) is .Some(r) { r.text(w, EXAMPLE_ID) } else { "" })
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn title(r: ix.core.Reason) -> str {
+    match r {
+        .PathNotFound => "Nothing is served at this address"
+        .WebsocketNotSupported => "WebSocket is not supported"
+        .KeyRequired => "The request came without a key"
+        .AmbiguousKey => "The request came with two different keys"
+        .KeyNotFound => "The key does not exist or was disconnected"
+        .KeyInactive => "The key is off"
+        .KeyExpired => "The key has expired"
+        .OwnerSuspended => "The person this key belongs to is suspended"
+        .OwnerBlocked => "The owner of this key is blocked"
+        .ProjectExpired => "The project has ended"
+        .ProjectNotFound => "The project does not exist or is closed"
+        .ProviderBlocked => "This provider is closed to the key"
+        .BodyTooLarge => "The request is too large"
+        .BackgroundUnsupported => "The request asks for work in the background"
+        .ModelUnreadable => "The request does not say which model it is for"
+        .ModelNotFound => "Nobody serves this model"
+        .ModelBlocked => "This model is closed to the key"
+        .ModelUnpriced => "The model has no price yet"
+        .BudgetExceeded => "The spending limit was reached"
+        .TokenLimited => "The token limit was reached"
+        .RateLimited => "The limit for a minute was reached"
+        .Busy => "The gateway is busy"
+        .ProviderNotConfigured => "The provider has no key"
+        .ProviderBusy => "The provider has no free place"
+        .FormatUnsupported => "The provider has nothing like it"
+        .ProviderUnreachable => "The provider did not answer"
+        .ProviderTimeout => "The provider did not answer in time"
+        .ProviderRejected => "The provider rejected the request"
+        .ProviderAuth => "The provider did not accept its key"
+        .ProviderLimit => "The provider was out of capacity"
+        .ProviderFailed => "The provider failed"
+        .StreamBroken => "The provider broke off its answer"
+        .ClientLeft => "The client closed the connection"
+        .Stopped => "Somebody stopped the request"
+        .Interrupted => "The gateway restarted during the request"
+    }
+}
+
+priv const EXAMPLE_ID: str = "ixr_01JFX4T2M7Q9Z6B3K8W5R1N0CD"
+/// 30 December 2026, 18:00 UTC.
+priv const EXAMPLE_MS: i64 = 1_798_653_600_000
+
+/// The chapter of the documentation, and who speaks: we, the provider, the network between, or whoever broke
+/// off a running answer.
+priv fn place_of(r: ix.core.Reason) -> (str, str) {
+    match r {
+        .KeyRequired | .AmbiguousKey | .KeyNotFound | .KeyInactive | .KeyExpired | .OwnerSuspended | .OwnerBlocked | .ProjectExpired => ("key", "gateway")
+        .PathNotFound | .WebsocketNotSupported | .ProjectNotFound | .ProviderBlocked | .BodyTooLarge | .BackgroundUnsupported
+            | .ModelUnreadable | .ModelNotFound | .ModelBlocked | .FormatUnsupported => ("access", "gateway")
+        .ModelUnpriced | .BudgetExceeded | .TokenLimited | .RateLimited | .Busy => ("limit", "gateway")
+        .ProviderNotConfigured | .ProviderBusy => ("provider", "gateway")
+        .ProviderUnreachable | .ProviderTimeout => ("provider", "network")
+        .ProviderRejected | .ProviderAuth | .ProviderLimit | .ProviderFailed => ("provider", "provider")
+        .StreamBroken | .Stopped | .Interrupted => ("broken", "stream")
+        .ClientLeft => ("broken", "client")
+    }
+}
+
+/// The place in the order of checks, from 1. The limits share theirs. 0 for what is not a check.
+priv fn order_of(r: ix.core.Reason) -> u64 {
+    let n: u64 = 0
+    for known in ix.core.REASONS {
+        if !(known is .TokenLimited | .RateLimited) { n += 1 }
+        if known == r { return n }
+        // The last check. What follows happens on the way to the provider.
+        if known is .RateLimited { break }
+    }
+    0
+}
+
+/// What the client sees. For a provider's own answer: the status it usually has.
+priv fn usual_status(r: ix.core.Reason) -> u16 {
+    match r {
+        .ProviderRejected => 400
+        .ProviderAuth => 401
+        .ProviderLimit => 429
+        .ProviderFailed => 502
+        _ => r.http()
+    }
+}
+
+/// A refusal of every kind that has a text of ours.
+priv fn example(r: ix.core.Reason) -> Option<Refusal> {
+    match r {
+        .PathNotFound => .Some(.PathNotFound { path: "/anthropic/messages", served: ["/anthropic/v1/messages"] })
+        .WebsocketNotSupported => .Some(.WebsocketNotSupported)
+        .KeyRequired => .Some(.KeyRequired)
+        .AmbiguousKey => .Some(.AmbiguousKey)
+        .KeyNotFound => .Some(.KeyNotFound { tail: "x7Qp" })
+        .KeyInactive => .Some(.KeyInactive { key: "Support bot" })
+        .KeyExpired => .Some(.KeyExpired { key: "Support bot", at_ms: EXAMPLE_MS })
+        .OwnerSuspended => .Some(.OwnerSuspended { person: "Alice", key: "Alice's laptop" })
+        .OwnerBlocked => .Some(.OwnerBlocked { owner: "Support" })
+        .ProjectExpired => .Some(.ProjectExpired { project: "Support", at_ms: EXAMPLE_MS })
+        .ProjectNotFound => .Some(.ProjectNotFound { value: "suport", key: .None })
+        .ProviderBlocked => .Some(.ProviderBlocked { whose: .Key { id: "key_01JFX3", name: "Support bot" }, provider: "anthropic", allowed: ["openai"] })
+        .BodyTooLarge => .Some(.BodyTooLarge { limit_mb: 64 })
+        .BackgroundUnsupported => .Some(.BackgroundUnsupported { field: "background" })
+        .ModelUnreadable => .Some(.ModelUnreadable { why: "the body names a model twice" })
+        .ModelNotFound => .Some(.ModelNotFound { model: "claude-opus-56", near: ["anthropic/claude-opus-5-6"] })
+        .ModelBlocked => .Some(.ModelBlocked {
+            whose: .Key { id: "key_01JFX3", name: "Support bot" }, model: "anthropic/claude-opus-5-6", allowed: ["anthropic/claude-haiku-*", "openai/gpt-6.3-mini", "gemini/*"],
+        })
+        .ModelUnpriced => .Some(.ModelUnpriced { model: "anthropic/claude-opus-5-6", limited: "Support bot" })
+        .BudgetExceeded => .Some(example_limit(.Money, 200 * ix.core.PICO_PER_USD, .Month, 1_798_761_600_000))
+        .TokenLimited => .Some(example_limit(.Tokens, 100_000, .Hour, 1_798_657_200_000))
+        .RateLimited => .Some(example_limit(.Requests, 60, .Minute, 1_798_653_660_000))
+        .Busy => .Some(.Busy)
+        .ProviderNotConfigured => .Some(.ProviderNotConfigured { provider: "anthropic" })
+        .ProviderBusy => .Some(.ProviderBusy { provider: "office-gpu", most: 4 })
+        .FormatUnsupported => .Some(.FormatUnsupported { provider: "openai", what: "stop_sequences" })
+        .ProviderUnreachable => .Some(.ProviderUnreachable { provider: "anthropic", why: "it refuses connections" })
+        .ProviderTimeout => .Some(.ProviderTimeout { provider: "anthropic", seconds: 900 })
+        // Ours only for a redirect and for a model list that cannot be cut down. Mostly it is the provider's own answer.
+        .ProviderFailed | .ProviderRejected | .ProviderAuth | .ProviderLimit | .StreamBroken | .ClientLeft | .Stopped | .Interrupted => .None
+    }
+}
+
+priv fn example_limit(unit: ix.core.Unit, amount: i64, period: ix.core.Period, resets_ms: i64) -> Refusal {
+    .LimitReached { scope: .Key, id: "key_01JFX3", name: "Support bot", unit, amount, used: amount, period, resets_ms }
+}

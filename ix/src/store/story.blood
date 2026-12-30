@@ -1,0 +1,205 @@
+/// What the commands for finding out ask beyond what the console reads. They look through [[Look]].
+namespace ix.store
+
+/// What a request's row still holds beside [[RequestRow]] and [[RequestDetailRow]].
+@derive(sql.Row, Eq, Show)
+pub struct RequestRestRow {
+    pub device: str
+    pub person: Option<str>
+    pub project_from: i64
+    pub instance: str
+    pub family: str
+    pub stream: bool
+    pub ip: str
+    pub session: str
+    pub request_bytes: i64
+    pub response_bytes: Option<i64>
+    pub served_model: Option<str>
+    pub stop_reason: Option<str>
+    /// What each model cost, when there was more than one: `ix.core.Bill.segments`.
+    pub segments: Option<str>
+    pub tier: Option<str>
+    pub zone: Option<str>
+    pub charge_cost: Option<i64>
+    pub charge_tokens: Option<i64>
+    pub unpriced_tools: Option<bool>
+}
+
+pub fn request_rest(id: str) -> RequestRestRow needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT device, person, project_from, instance, family, stream, ip, session, request_bytes, response_bytes, served_model, stop_reason,
+        segments, tier, zone, charge_cost, charge_tokens, unpriced_tools
+    FROM request WHERE id = $id
+    """.query_one<RequestRestRow>()?
+}
+
+/// The newest requests whose number begins like this, at most `most`: a number is long, and people copy a part.
+pub fn requests_beginning(start: str, most: i64) -> Vec<RequestRow> needs { sql.Db } fails { sql.Error } {
+    // `~` stands behind every letter and digit.
+    sql"SELECT ${sql.frag(LINE)} FROM request WHERE id >= $start AND id < ${"$start~"} ORDER BY id DESC LIMIT $most".query_as<RequestRow>()?
+}
+
+/// What a provider said about a request that failed.
+@derive(sql.Row, Eq, Show)
+pub struct SaidRow {
+    pub id: str
+    pub provider_error: str
+}
+
+/// The latest failed requests with the words of their provider, newest first.
+pub fn latest_said(most: i64) -> Vec<SaidRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<SaidRow> = []
+    let (first, end) = journal_span()?
+    let pieces = Pieces.cut(first, end, MANY)?
+    while pieces.next() is .Some((a, b)) {
+        let newer = sql"""
+            SELECT id, provider_error FROM request INDEXED BY request_failed
+            WHERE state = 2 AND started_ms >= $a AND started_ms < $b AND provider_error IS NOT NULL ORDER BY started_ms DESC LIMIT $most
+            """.query_as<SaidRow>() catch { e => { pieces.halve(e)?; continue } }
+        newer.append_move(move out)
+        newer.truncate(most.to_u64())
+        out = newer
+    }
+    out
+}
+
+/// The number of the request that arrived last, 0 when there is none. For `max(seq)` the engine reads the whole table.
+pub fn last_seq() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT seq FROM request ORDER BY seq DESC LIMIT 1".scalar_opt<i64>()? ?? 0 }
+
+/// Requests that arrived after `seq`, in order of arrival.
+pub fn requests_after(seq: i64, most: i64) -> Vec<RequestRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(LINE)} FROM request WHERE seq > $seq ORDER BY seq LIMIT $most".query_as<RequestRow>()?
+}
+
+pub fn request_at(seq: i64) -> Option<RequestRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(LINE)} FROM request WHERE seq = $seq".query_opt<RequestRow>()?
+}
+
+/// Everything that is running now, the oldest first.
+pub fn requests_running(most: i64) -> Vec<RequestRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(LINE)} FROM request INDEXED BY request_running WHERE state = 0 ORDER BY started_ms LIMIT $most".query_as<RequestRow>()?
+}
+
+/// Whose prices apply to one model of a provider.
+pub struct PriceSource {
+    /// `prices` of the provider.
+    pub list: str
+    pub custom: Option<ix.price.Custom>
+}
+
+@derive(sql.Row)
+priv struct ListRow { id: str, prices: str }
+
+@derive(sql.Row)
+priv struct CustomRow { same_as: Option<str>, rates: Option<str> }
+
+/// Also for a provider that is gone by now. `.None`: there never was such a one.
+pub fn price_source(provider: str, model: str) -> Option<PriceSource> needs { sql.Db } fails { sql.Error } {
+    let known: Vec<ix.core.Provider> = []
+    for p in sql"SELECT id, prices FROM provider".query_as<ListRow>()? {
+        known.push(ix.core.Provider { id: p.id.clone(), prices: p.prices.clone(), billing: .Billed, formats: [] })
+    }
+    let at = known.find_index({ p => p.id == provider }) ?? return .None
+    let own = sql"SELECT same_as, rates FROM price WHERE model = ${"$provider/$model"}".query_opt<CustomRow>()?
+    let custom: Option<ix.price.Custom> = if own is .Some(row) { ix.price.Custom.from_row(row.same_as, row.rates, known) } else { .None }
+    .Some(PriceSource { list: known[at].prices.clone(), custom })
+}
+
+/// A process that runs, or ran, on this database.
+@derive(sql.Row, Eq, Show)
+pub struct InstanceRow {
+    pub id: str
+    pub version: str
+    pub started_ms: i64
+    pub seen_ms: i64
+    pub draining: bool
+    /// When requests last had to wait because the disk was slower than the journal. 0: never.
+    pub behind_ms: i64
+}
+
+/// The one seen last comes first.
+pub fn instances() -> Vec<InstanceRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, version, started_ms, seen_ms, draining, behind_ms FROM instance ORDER BY seen_ms DESC, id".query_as<InstanceRow>()?
+}
+
+@derive(sql.Row)
+priv struct CountRow { id: str, n: i64 }
+
+/// How many answers each process still has to finish.
+pub fn running_by_instance() -> Map<str, i64> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, i64> = Map.new()
+    for r in sql"SELECT instance AS id, count(*) AS n FROM request INDEXED BY request_running WHERE state = 0 GROUP BY instance".query_as<CountRow>()? { out.insert(r.id.clone(), r.n) }
+    out
+}
+
+/// When the last request was accepted, 0 without one.
+pub fn newest_request_ms() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(started_ms), 0) FROM (SELECT started_ms FROM request ORDER BY seq DESC LIMIT 100)".scalar<i64>()?
+}
+
+pub fn sealed_secrets() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT (SELECT count(*) FROM account WHERE deleted_ms IS NULL AND secret IS NOT NULL)
+        + (SELECT count(*) FROM sign_in WHERE client_secret IS NOT NULL) + (SELECT count(*) FROM channel WHERE address IS NOT NULL)
+    """.scalar<i64>()?
+}
+
+/// A channel that did not take the last message.
+@derive(sql.Row, Eq, Show)
+pub struct SilentChannel {
+    pub name: str
+    pub why: str
+}
+
+pub fn silent_channels() -> Vec<SilentChannel> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, last_error AS why FROM channel WHERE enabled = 1 AND last_error IS NOT NULL ORDER BY created_ms".query_as<SilentChannel>()?
+}
+
+/// When the first person was made, 0 while there is nobody: about the age of the database.
+pub fn first_person_ms() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT coalesce(min(created_ms), 0) FROM person".scalar<i64>()? }
+
+/// Names of devices, disconnected ones too.
+pub fn device_name(id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT id, name FROM device WHERE id = $id".query_opt<NameRow>()?
+    .Some(found?.name.clone())
+}
+
+/// The device that was disconnected last among those whose secret ended like this.
+pub fn lost_device(tail: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT id, name FROM device WHERE tail = $tail AND deleted_ms IS NOT NULL ORDER BY deleted_ms DESC LIMIT 1".query_opt<NameRow>()?
+    .Some(found?.name.clone())
+}
+
+/// How the tables in the file stand to the ones this program knows.
+@derive(Copy, Eq, Show)
+pub enum Schema {
+    Same
+    /// `ix start` brings it up to date, after making a copy.
+    Older { version: i64 }
+    /// A newer gateway has written it. Columns are only ever added, so reading goes on working.
+    Newer { version: i64 }
+    /// Nobody has made tables in it yet.
+    Empty
+    /// These are not our tables, or somebody has changed them.
+    Foreign
+}
+
+@derive(sql.Row)
+priv struct AppliedRow { version: i64, checksum: str }
+
+pub fn schema() -> Schema needs { sql.Db } fails { sql.Error } {
+    let there = sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'".scalar<i64>()?
+    if there == 0 { return if sql"SELECT count(*) FROM sqlite_master".scalar<i64>()? == 0 { .Empty } else { .Foreign } }
+    let applied = sql"SELECT version, checksum FROM schema_migrations ORDER BY version".query_as<AppliedRow>()?
+    // The list of what was done is made first, and the tables a moment later.
+    if applied.is_empty() && sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name <> 'schema_migrations'".scalar<i64>()? == 0 { return .Empty }
+    let ours = migrations()
+    let newest: i64 = 0
+    for m in ours { newest = std.num.max(newest, m.version) }
+    let last: i64 = 0
+    for a in applied {
+        last = std.num.max(last, a.version)
+        for m in ours { if m.version == a.version && sql.Migration.checksum(m.up) != a.checksum { return .Foreign } }
+    }
+    if last == newest { .Same } else if last > newest { .Newer { version: last } } else { .Older { version: last } }
+}

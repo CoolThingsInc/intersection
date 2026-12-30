@@ -1,0 +1,337 @@
+namespace ix.desk
+
+priv const USD: i64 = ix.core.PICO_PER_USD
+priv const DAY: i64 = 86_400_000
+priv const HOUR: i64 = 3_600_000
+
+priv fn limit(unit: ix.core.Unit, amount: i64, period: ix.core.Period) -> ix.core.Limit { ix.core.Limit { unit, amount, period } }
+
+/// A limit of key `k`, as the scribe reads it at `now_ms`: `stored` is what the database says.
+priv fn gauge(l: ix.core.Limit, now_ms: i64, stored: i64) -> Gauge {
+    Gauge { scope: .Key, subject: "k", limit: l.clone(), window: plus_5().window(l.period, now_ms), stored }
+}
+
+priv fn spent(at_ms: i64, cost: i64, tokens: i64) -> Spent {
+    Spent { scope: .Key, subject: "k", hour_ms: plus_5().hour_start(at_ms), amount: Amount { cost, tokens } }
+}
+
+priv fn sums(rows: Vec<Spent>) -> Sums {
+    let out = Sums.new()
+    for r in rows { out.add(r) }
+    out
+}
+
+priv fn renew(mut l: Ledger, queued: Vec<Spent>, rows: Vec<Gauge>) {
+    let fresh = Gauges.of(rows)
+    l.renew(sums(queued), mut fresh)
+}
+
+priv fn ledger_with(rows: Vec<Gauge>) -> Ledger {
+    let l = Ledger.new()
+    renew(mut l, [], rows)
+    l
+}
+
+priv fn used_at(l: Ledger, now_ms: i64) -> Option<i64> { l.reached(plus_5(), .Key, "k", now_ms).map({ move r => r.used }) }
+
+test "a limit lets the last request through and refuses from the amount on" {
+    let now = ms("2026-12-24T10:20:00Z")
+    let l = ledger_with([gauge(limit(.Tokens, 100_000, .Hour), now, 99_999)])
+    assert l.reached(plus_5(), .Key, "k", now) is .None
+    l.charge(spent(now, 0, 5_000))
+    assert l.reached(plus_5(), .Key, "k", now) == .Some(Standing {
+        unit: .Tokens, amount: 100_000, used: 104_999, period: .Hour, resets_ms: ms("2026-12-24T11:00:00Z"),
+    })
+    let full = ledger_with([gauge(limit(.Tokens, 100_000, .Hour), now, 100_000)])
+    assert used_at(full, now) == .Some(100_000)
+}
+
+test "five requests at once all pass on the last cent, and all of them count" {
+    let now = ms("2026-12-24T10:20:00Z")
+    let l = ledger_with([gauge(limit(.Money, 5 * USD, .Month), now, 5 * USD - USD / 100)])
+    for _ in 0..5 { assert l.reached(plus_5(), .Key, "k", now) is .None }
+    for _ in 0..5 { l.charge(spent(now, 2 * USD, 0)) }
+    assert used_at(l, now) == .Some(15 * USD - USD / 100)
+}
+
+test "a month is closed on its 31st day and opens at midnight" {
+    let l = ledger_with([gauge(limit(.Money, USD, .Month), ms("2026-12-05T00:00:00Z"), USD)])
+    let last = ms("2026-12-31T18:59:59.999Z")
+    assert l.reached(plus_5(), .Key, "k", last) is .Some(r) && r.resets_ms == last + 1
+    assert l.reached(plus_5(), .Key, "k", last + 1) is .None
+}
+
+test "a request from before midnight counts for the day it was accepted in" {
+    let evening = ms("2026-12-24T18:59:00Z")
+    let night = ms("2026-12-24T19:01:00Z")
+    let day = limit(.Money, USD, .Day)
+    let l = ledger_with([gauge(day, evening, 0)])
+    l.charge(spent(evening, 3 * USD, 0))
+    assert used_at(l, evening) == .Some(3 * USD)
+    assert l.reached(plus_5(), .Key, "k", night) is .None
+    // It is written after midnight, when the scribe has looked at the new day already.
+    renew(mut l, [], [gauge(day, night, 0)])
+    l.settle(sums([spent(evening, 3 * USD, 0)]), sums([spent(evening, 3 * USD, 0)]))
+    assert l.reached(plus_5(), .Key, "k", night) is .None
+    l.charge(spent(night, USD, 0))
+    assert used_at(l, night) == .Some(USD)
+}
+
+test "a raised limit holds until its window ends and then falls back" {
+    let now = ms("2026-12-24T10:00:00Z")
+    let end = ms("2026-12-31T19:00:00Z")
+    let l = limit(.Money, 200 * USD, .Month)
+    l.raised_to = .Some(300 * USD)
+    l.raised_until_ms = end
+    let ledger = ledger_with([gauge(l, now, 250 * USD)])
+    assert ledger.reached(plus_5(), .Key, "k", now) is .None
+    ledger.charge(spent(now, 50 * USD, 0))
+    assert ledger.reached(plus_5(), .Key, "k", now) is .Some(r) && r.amount == 300 * USD
+    let january = ledger_with([gauge(l, end, 200 * USD)])
+    assert january.reached(plus_5(), .Key, "k", end) is .Some(r) && r.amount == 200 * USD
+    // Raising never lowers.
+    l.raised_to = .Some(100 * USD)
+    assert in_force(l, now) == 200 * USD
+}
+
+test "a changed amount leaves alone what was spent, written or not" {
+    let now = ms("2026-12-24T10:00:00Z")
+    let l = ledger_with([gauge(limit(.Money, 10 * USD, .Day), now, 4 * USD)])
+    l.charge(spent(now, 2 * USD, 0))
+    assert l.reached(plus_5(), .Key, "k", now) is .None
+    renew(mut l, [], [gauge(limit(.Money, 5 * USD, .Day), now, 4 * USD)])
+    assert used_at(l, now) == .Some(6 * USD)
+    renew(mut l, [], [gauge(limit(.Money, 7 * USD, .Day), now, 4 * USD)])
+    assert l.reached(plus_5(), .Key, "k", now) is .None
+}
+
+test "a limit that is set now counts what is still on its way to the disk" {
+    let now = ms("2026-12-24T10:00:00Z")
+    let l = Ledger.new()
+    l.charge(spent(now, 2 * USD, 0))
+    assert l.reached(plus_5(), .Key, "k", now) is .None
+    renew(mut l, [], [gauge(limit(.Money, USD, .Day), now, 0)])
+    assert used_at(l, now) == .Some(2 * USD)
+}
+
+test "money is named before tokens, whatever order the limits come in" {
+    let now = ms("2026-12-24T10:00:00Z")
+    let l = ledger_with([gauge(limit(.Tokens, 1, .Day), now, 5), gauge(limit(.Money, 1, .Month), now, 7)])
+    for _ in 0..100 { assert l.reached(plus_5(), .Key, "k", now) is .Some(r) && r.unit is .Money && r.used == 7 }
+}
+
+test "a record that the database had already does not count twice" {
+    let now = ms("2026-12-24T10:00:00Z")
+    let l = ledger_with([gauge(limit(.Money, 1, .Day), now, 5 * USD)])
+    l.charge(spent(now, USD, 0))
+    l.settle(sums([spent(now, USD, 0)]), Sums.new())
+    assert used_at(l, now) == .Some(5 * USD)
+    assert l.unwritten.rows().is_empty()
+}
+
+test "a request is charged in full to its key, its person and its project, by the hour it began" {
+    let at = ms("2026-12-24T10:59:59Z")
+    let s = ix.core.Started { id: "r", at_ms: at, key: "k", person: .Some("p"), project: .Some("j"), provider: "openai", model: "gpt", method: "POST", path: "/" }
+    let bill = ix.core.Bill {
+        usage: .Final, tokens: ix.core.Tokens {}, cost: .Some(1), charge_cost: 2 * USD, charge_tokens: 30, price_match: .Exact,
+    }
+    let f = ix.core.Finished { id: "r", at_ms: at + 5 * HOUR, state: .Ok, marks: ix.core.Marks {}, bill: .Some(bill.clone()) }
+    let hour_ms = ms("2026-12-24T10:00:00Z")
+    let amount = Amount { cost: 2 * USD, tokens: 30 }
+    assert charges(s, f, plus_5()) == [
+        Spent { scope: .Key, subject: "k", hour_ms, amount }, Spent { scope: .Key, subject: "k", hour_ms, amount, part: "openai/gpt" },
+        Spent { scope: .Person, subject: "p", hour_ms, amount }, Spent { scope: .Person, subject: "p", hour_ms, amount, part: "openai/gpt" },
+        Spent { scope: .Project, subject: "j", hour_ms, amount }, Spent { scope: .Project, subject: "j", hour_ms, amount, part: "openai/gpt" },
+        Spent { scope: .Project, subject: "j", hour_ms, amount, part: "@p" },
+    ]
+    assert charges(ix.core.Started { pays_alone: true, ..s.clone() }, f, plus_5()) == [
+        Spent { scope: .Project, subject: "j", hour_ms, amount }, Spent { scope: .Project, subject: "j", hour_ms, amount, part: "openai/gpt" },
+        Spent { scope: .Project, subject: "j", hour_ms, amount, part: "@p" },
+    ]
+    // Another target took over in the end.
+    assert charges(s, ix.core.Finished { provider: "azure", model: "gpt-b", ..f.clone() }, plus_5())[1].part == "azure/gpt-b"
+    // Absurd numbers from a provider stay inside the ledger's range.
+    bill.charge_cost = std.i64.MAX
+    bill.charge_tokens = std.i64.MIN
+    f.bill = .Some(bill)
+    s.person = .None
+    s.project = .None
+    let most = Amount { cost: MAX_CHARGE, tokens: 0 }
+    assert charges(s, f, plus_5()) == [Spent { scope: .Key, subject: "k", hour_ms, amount: most }, Spent { scope: .Key, subject: "k", hour_ms, amount: most, part: "openai/gpt" }]
+    f.bill = .None
+    assert charges(s, f, plus_5()).is_empty()
+}
+
+// The ledger against a list of everything that was ever charged.
+
+@derive(std.Draw, Copy, Show)
+priv enum Turn {
+    /// A request that was accepted up to 63 hours ago ends in this process or in the other one.
+    Ours { subject: u8, ago: u8, cost: u8 }
+    Theirs { subject: u8, ago: u8, cost: u8 }
+    /// The scribe writes everything that waits.
+    Write
+    /// The scribe reads the database without having written anything.
+    Read
+    Wait { hours: u8 }
+    /// Somebody changes the limit of an owner.
+    Set { subject: u8, period: u8, tokens: bool }
+}
+
+priv struct Paid { ours: bool, written: bool, seen: bool, row: Spent }
+
+priv const SUBJECTS: [str; 3] = ["alice", "support-bot", "a key with a name longer than 23 bytes"]
+priv const SCOPES: [ix.core.Scope; 3] = [.Person, .Project, .Key]
+priv const PERIODS: [ix.core.Period; 4] = [.Hour, .Day, .Week, .Month]
+
+priv struct History {
+    ledger: Ledger
+    paid: Vec<Paid> = []
+    limits: Vec<Gauge> = []
+    now_ms: i64
+}
+
+/// What the `spend` table would answer.
+priv fn History.read(mut h: History) -> Vec<Gauge> {
+    let gauges = h.limits.clone()
+    for g in mut gauges {
+        g.window = plus_5().window(g.limit.period, h.now_ms)
+        g.stored = 0
+        for p in h.paid {
+            if p.written && p.row.scope == g.scope && p.row.subject == g.subject && g.window.holds(p.row.hour_ms) {
+                g.stored += p.row.amount.of(g.limit.unit)
+            }
+        }
+    }
+    h.limits = gauges.clone()
+    for p in mut h.paid { p.seen = p.seen || p.written }
+    gauges
+}
+
+/// The scribe's way: after a commit the ledger moves the amounts by itself, unless a window has ended.
+priv fn History.write(mut h: History) {
+    let queued = Sums.new()
+    for p in mut h.paid {
+        if p.ours && !p.written {
+            queued.add(p.row)
+            p.written = true
+            p.seen = true
+        }
+    }
+    let ended = h.limits.find_index({ g => !g.window.holds(h.now_ms) }) is .Some(_)
+    if ended {
+        let rows = h.read()
+        renew(mut h.ledger, queued.rows(), rows)
+    } else {
+        h.ledger.settle(queued, queued)
+    }
+}
+
+priv fn History.agrees(h: History) -> bool {
+    for g in h.limits {
+        let w = plus_5().window(g.limit.period, h.now_ms)
+        let used: i64 = 0
+        for p in h.paid {
+            if (p.ours || p.seen) && p.row.scope == g.scope && p.row.subject == g.subject && w.holds(p.row.hour_ms) {
+                used += p.row.amount.of(g.limit.unit)
+            }
+        }
+        let want: Option<Standing> = if used >= g.limit.amount {
+            .Some(Standing { unit: g.limit.unit, amount: g.limit.amount, used, period: g.limit.period, resets_ms: w.end_ms })
+        } else {
+            .None
+        }
+        if h.ledger.reached(plus_5(), g.scope, g.subject, h.now_ms) != want { return false }
+    }
+    true
+}
+
+test "any history of the ledger agrees with a list of all charges" {
+    // Two days before the end of a month that ends in the middle of a week.
+    let start = ms("2026-12-30T01:30:00Z")
+    verify.property(.{ name: "ledger", seed: 24, trials: 3_000 }) { mut t =>
+        let turns = t.vec<Turn>(60) { mut t => t.draw<Turn>() }
+        let h = History { ledger: Ledger.new(), now_ms: start }
+        let fine = true
+        for turn in turns {
+            match turn {
+                .Ours { subject, ago, cost } | .Theirs { subject, ago, cost } => {
+                    let who = subject.to_u64() % 3
+                    let at = h.now_ms - (ago.to_i64() % 64) * HOUR
+                    let row = Spent {
+                        scope: SCOPES[who], subject: SUBJECTS[who].clone(), hour_ms: plus_5().hour_start(at),
+                        amount: Amount { cost: cost.to_i64(), tokens: cost.to_i64() * 3 },
+                    }
+                    let ours = turn is .Ours { .. }
+                    if ours { h.ledger.charge(row) }
+                    h.paid.push(Paid { ours, written: !ours, seen: false, row })
+                },
+                .Write => h.write(),
+                .Read => {
+                    let rows = h.read()
+                    renew(mut h.ledger, [], rows)
+                },
+                .Wait { hours } => h.now_ms += (hours.to_i64() % 40) * HOUR,
+                .Set { subject, period, tokens } => {
+                    let who = subject.to_u64() % 3
+                    let unit: ix.core.Unit = if tokens { .Tokens } else { .Money }
+                    let l = limit(unit, 100, PERIODS[period.to_u64() % 4])
+                    h.limits.retain { g => g.subject != SUBJECTS[who] }
+                    h.limits.push(Gauge { scope: SCOPES[who], subject: SUBJECTS[who].clone(), limit: l.clone(), window: plus_5().window(l.period, h.now_ms) })
+                    let rows = h.read()
+                    renew(mut h.ledger, [], rows)
+                },
+            }
+            fine = fine && h.agrees()
+        }
+        t.show("turns", turns)
+        fine
+    }
+}
+
+test "a minute counts what was let in, starts anew by the clock, and never touches the hours" {
+    let now = ms("2026-12-24T10:20:59Z")
+    let l = ledger_with([gauge(limit(.Requests, 3, .Minute), now, 0), gauge(limit(.Money, USD, .Day), now, 0)])
+    for _ in 0..3 {
+        assert used_at(l, now) is .None
+        l.beat(.Key, "k", 1, 0, now)
+    }
+    assert l.reached(plus_5(), .Key, "k", now) == .Some(Standing { unit: .Requests, amount: 3, used: 3, period: .Minute, resets_ms: ms("2026-12-24T10:21:00Z") })
+    // What the scribe reads or settles meanwhile neither loses the count nor adds to it.
+    renew(mut l, [], [gauge(limit(.Requests, 3, .Minute), now, 0)])
+    l.settle(Sums.new(), sums([spent(ms("2026-12-24T10:00:00Z"), USD, 9)]))
+    assert used_at(l, now) == .Some(3) && used_at(l, now + 1_000) is .None
+    // Somebody without such a limit is not remembered.
+    l.beat(.Person, "alice", 1, 0, now)
+    assert l.beats.len() == 1
+}
+
+test "requests that another process let in count too, but only in their own minute" {
+    let now = ms("2026-12-24T10:20:30Z")
+    let l = ledger_with([gauge(limit(.Requests, 5, .Minute), now, 4)])
+    assert used_at(l, now) is .None
+    l.beat(.Key, "k", 1, 0, now)
+    assert used_at(l, now) == .Some(5) && used_at(l, now + 30_000) is .None
+}
+
+test "a limit on some models counts them alone, and one for each person every person alone" {
+    let now = ms("2026-12-24T10:00:00Z")
+    let opus = ix.core.Limit { only: "*/claude-opus*", ..limit(.Money, 20 * USD, .Day) }
+    let l = ledger_with([gauge(limit(.Money, 100 * USD, .Day), now, 0), gauge(opus, now, 0), Gauge { by_person: [("ann", 4 * USD)], ..gauge(ix.core.Limit { each: .Amount, ..limit(.Money, 5 * USD, .Day) }, now, 0) }])
+    for (part, cost) in [("", 30i64), ("anthropic/claude-opus-5-6", 19), ("openai/gpt-6", 11), ("@ben", 5), ("@ann", 0)] {
+        l.charge(Spent { part: part.clone(), ..spent(now, cost * USD, 0) })
+    }
+    assert l.reached(plus_5(), .Key, "k", now) is .None
+    assert l.reached(plus_5(), .Key, "k", now, .Some("ann")) is .None && l.reached(plus_5(), .Key, "k", now, .Some("new")) is .None
+    assert l.reached(plus_5(), .Key, "k", now, .Some("ben")) is .Some(s) && s.each && s.used == 5 * USD
+    assert l.reached_by(plus_5(), .Key, "k", ["anthropic/claude-opus-5-6"], now) is .None
+    l.charge(Spent { part: "router/anthropic/claude-opus-5.6", ..spent(now, USD, 0) })
+    assert l.reached_by(plus_5(), .Key, "k", ["openai/gpt-6"], now) is .None
+    assert l.reached_by(plus_5(), .Key, "k", ["openai/gpt-6", "anthropic/claude-opus-5-6"], now) is .Some(s) && s.used == 20 * USD && s.only == "*/claude-opus*"
+    // Written down it counts the same, from the rows that went into the database.
+    let rows: Vec<Spent> = [Spent { part: "@ann", ..spent(now, USD, 0) }, Spent { part: "anthropic/claude-opus-5-6", ..spent(now, USD, 0) }]
+    for r in rows { l.charge(r) }
+    l.settle(sums(rows), sums(rows))
+    assert l.reached(plus_5(), .Key, "k", now, .Some("ann")) is .Some(s) && s.used == 5 * USD
+    assert l.state_of(plus_5(), .Key, "k", opus, now) is .Some(s) && s.used == 21 * USD
+}

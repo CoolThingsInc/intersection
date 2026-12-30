@@ -1,0 +1,402 @@
+namespace ix.gate
+
+/// A model list larger than this is not one.
+priv const MAX_LIST: u64 = 16 << 20
+
+/// Stands between the server and the connections to providers and sees every answer before the server
+/// does. Here a stream is cut, an account that did not work makes way for the next one, a provider that
+/// cannot be reached becomes our own refusal, and a model list waits until it has been cut down. `step` runs
+/// on every turn of the server's loop.
+layer Lane(flights: view std.sync.Mutex<Flights>, probes: view std.sync.Mutex<Probes>, cuts: view std.sync.Channel<ix.core.Cut>): http.PipeLane
+    needs { http.PipeLane, ix.desk.Desk, ix.egress.Ways, std.sys.Clock }
+{
+    fn enqueue(
+        reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move upstream: http.ClientRequest,
+        flight: http.FlightId, head_only: bool, minor: u8,
+    ) -> bool {
+        let has_to_wait = flights.with { mut t =>
+            t.note_client(conn, head_only, minor)
+            // Without a row it is for the console, and that writes nothing into the journal.
+            t.row(conn) is .Some(_) && (t.held.next_ns() is .Some(_) || ix.desk.Desk.is_behind())
+        }
+        if !has_to_wait { return http.PipeLane.enqueue(reactor_id, conn, meta, move upstream, flight, head_only, minor) }
+        ix.desk.Desk.had_to_wait(false, wall_ms())
+        let held = HeldCall { conn, meta, call: move upstream, flight, head_only, minor, since_ns: std.sys.Clock.now() }
+        flights.with { mut t => t.held.keep(move held) }
+        true
+    }
+
+    fn cancel(reactor_id: u64, conn: http.ConnId) {
+        flights.with { mut t => t.held.forget(conn) }
+        http.PipeLane.cancel(reactor_id, conn)
+    }
+
+    fn finish_conn(reactor_id: u64, mut poll: std.sys.Poller, conn: http.ConnId, abort: bool, now_ns: u64) {
+        flights.with { mut t => t.held.forget(conn) }
+        http.PipeLane.finish_conn(reactor_id, mut poll, conn, abort, now_ns)
+    }
+
+    fn step(
+        reactor_id: u64, mut poll: std.sys.Poller, ready: [std.sys.PollEvent], now_ns: u64, mut out: Vec<http.PipeAction>,
+        mut hungry: Vec<http.ConnId>,
+    ) -> bool {
+        let more = http.PipeLane.step(reactor_id, mut poll, ready, now_ns, mut out, mut hungry)
+        if out.len() > 0 {
+            let Reworked { done_with, again } = flights.with { mut t => t.rework(mut out, now_ns) }
+            for conn in done_with { http.PipeLane.finish_conn(reactor_id, mut poll, conn, true, now_ns) }
+            for r in move again {
+                let Retry { conn, upload } = move r
+                // Lets go of the account that did not work, so that the connection is free for the next.
+                http.PipeLane.finish_conn(reactor_id, mut poll, conn, true, now_ns)
+                let next = flights.with { mut t => t.call_again(conn, move upload, now_ns) }
+                let refusal: Option<ix.refusal.Refusal> = match move next {
+                    .Ok(n) => {
+                        let sent_on = http.PipeLane.enqueue(
+                            reactor_id, conn, n.meta, move n.call, http.FlightId.new(conn.raw()), n.head_only, n.minor,
+                        )
+                        if sent_on { .None } else { .Some(.Busy) }
+                    },
+                    .Err(why) => .Some(why),
+                }
+                if move refusal is .Some(why) { flights.with { mut t => t.answer(conn, why, "", mut out) } }
+                // The next account is called on the next turn, and that turn has to come at once.
+                more = true
+            }
+        }
+        for h in move flights.with({ mut t => t.whose_turn(now_ns, mut out) }) {
+            let HeldCall { conn, meta, call, flight, head_only, minor, .. } = move h
+            if !http.PipeLane.enqueue(reactor_id, conn, meta, move call, flight, head_only, minor) {
+                flights.with { mut t => t.answer(conn, .Busy, "", mut out) }
+            }
+            more = true
+        }
+        loop {
+            let what = match cuts.try_recv() {
+                .Ok(c) => c,
+                .Err(_) => break,
+            }
+            for conn in flights.with({ mut t => t.cut(what) }) {
+                http.PipeLane.finish_conn(reactor_id, mut poll, conn, true, now_ns)
+                out.push(.Abort { conn, at_once: true })
+            }
+        }
+        more
+    }
+
+    /// The provider's line can also break while the next piece is being asked for.
+    fn refill(reactor_id: u64, mut poll: std.sys.Poller, ready_conns: [http.ConnId], now_ns: u64, mut aborts: Vec<http.ConnId>) -> bool {
+        let known = aborts.len()
+        let more = http.PipeLane.refill(reactor_id, mut poll, ready_conns, now_ns, mut aborts)
+        if aborts.len() > known { flights.with { mut t => t.note_broken(aborts[known..]) } }
+        more
+    }
+
+    /// The server sleeps until something happens, and the next event of a probe is nothing that happens by itself.
+    fn next_deadline_ns(reactor_id: u64) -> Option<u64> {
+        let next = earlier(probes.with { p => p.next_ns() }, flights.with { t => t.held.next_ns() })
+        earlier(http.PipeLane.next_deadline_ns(reactor_id), next)
+    }
+    ..
+}
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else if a is .Some(_) { a } else { b }
+}
+
+/// How the client speaks, for an answer of our own.
+fn Flights.note_client(mut t: Flights, conn: http.ConnId, head_only: bool, minor: u8) {
+    if t.row(conn) is .Some(row) {
+        t.rows[row].head_only = head_only
+        t.rows[row].minor = minor
+    }
+}
+
+fn Flights.note_broken(mut t: Flights, conns: [http.ConnId]) {
+    for conn in conns { if t.row(conn) is .Some(row) { t.rows[row].broken = true } }
+}
+
+/// Marks the requests that have to stop and answers their connections.
+fn Flights.cut(mut t: Flights, what: ix.core.Cut) -> Vec<http.ConnId> needs { ix.desk.Desk } {
+    let out: Vec<http.ConnId> = []
+    for row in 0..t.rows.len() {
+        if t.rows[row].is_over() { continue }
+        let by: Option<str> = match what {
+            .Recheck => if ix.desk.Desk.may_continue(t.rows[row].caller, t.rows[row].started.project) { .None } else { .Some("") },
+            .Request { id, by } => if t.rows[row].started.id == id { .Some(by.clone()) } else { .None },
+        }
+        if by is .Some(_) {
+            t.rows[row].cut_by = by
+            t.held.forget(t.rows[row].conn)
+            out.push(t.rows[row].conn)
+        }
+    }
+    out
+}
+
+/// What becomes of an order that the connections to providers have for the server.
+priv enum Fate {
+    /// The server carries it out as it is.
+    Pass
+    /// It belongs to an answer whose place ours has taken.
+    Drop
+    /// The client gets this instead. `details` are for the journal; empty: it says the same.
+    Refuse { why: ix.refusal.Refusal, details: str }
+    /// It is a piece of a model list that has to be cut down first.
+    Keep
+    /// It is a piece of a provider's error. What it says decides who gets the request or the answer.
+    Weigh
+    /// The client hears nothing of it: the next account gets the request.
+    Again
+}
+
+/// Connections whose provider has nothing more to say.
+struct Reworked {
+    /// They got an answer of ours.
+    done_with: Vec<http.ConnId>
+    again: Vec<Retry>
+}
+
+/// A request for the next account, with its body.
+struct Retry {
+    conn: http.ConnId
+    upload: http.ClientBody
+}
+
+/// Whether nobody has to look at `order`. Almost every order passes here, so this stays cheap: a chunk
+/// costs one comparison unless somebody is waiting for a model list.
+priv fn Flights.is_plain(t: Flights, order: http.PipeAction) -> bool {
+    match order {
+        .OpenedHead { status, by_close, .. } => t.listing == 0 && !by_close && status < 300,
+        .Chunk { .. } => t.listing == 0 && t.weighing == 0,
+        .OpenFailed { .. } | .Abort { .. } => false,
+    }
+}
+
+/// Rewrites the server's orders where a provider's answer must not go out as it came.
+fn Flights.rework(mut t: Flights, mut out: Vec<http.PipeAction>, now_ns: u64) -> Reworked needs { ix.egress.Ways, ix.desk.Desk, std.sys.Clock } {
+    let r = Reworked { done_with: [], again: [] }
+    if out.all({ order => t.is_plain(order) }) { return r }
+    let orders = std.mem.replace<Vec<http.PipeAction>>(mut out, [])
+    for order in move orders {
+        let conn = conn_of(order)
+        // Without a row it is the console's answer, or the client has just left and the server drops the
+        // order itself.
+        let fate: Fate = if t.row(conn) is .Some(row) { t.rows[row].fate_of(order, now_ns) } else { .Pass }
+        match move fate {
+            .Pass => out.push(move order),
+            .Drop => (),
+            .Refuse { why, details } => {
+                t.answer(conn, why, details, mut out)
+                r.done_with.push(conn)
+            },
+            .Keep => if t.keep(move order, mut out) { r.done_with.push(conn) },
+            .Weigh => if t.weigh(move order, mut out, now_ns) is .Some(retry) { r.again.push(retry) },
+            .Again => match move order {
+                .OpenFailed { unsent: .Some(upload), .. } | .OpenedHead { sent: upload, .. } => r.again.push(Retry { conn, upload }),
+                _ => (),
+            },
+        }
+    }
+    r
+}
+
+priv fn conn_of(order: http.PipeAction) -> http.ConnId {
+    match order {
+        .OpenedHead { conn, .. } | .OpenFailed { conn, .. } | .Chunk { conn, .. } | .Abort { conn, .. } => conn,
+    }
+}
+
+/// Whether the provider wants us to ask somebody else. Its address in the console is wrong, or somebody stands in its
+/// place, and a client that follows takes its key along. 304 only says that the client has the answer already.
+priv fn is_elsewhere(status: u16) -> bool { status >= 300 && status < 400 && status != 304 }
+
+priv fn Flight.fate_of(mut f: Flight, order: http.PipeAction, now_ns: u64) -> Fate needs { ix.desk.Desk, std.sys.Clock } {
+    if f.stage is .Refused { .. } { return .Drop }
+    if f.stage is .Weighing { .. } { return .Weigh }
+    let listing = f.stage is .Listing { .. }
+    match order {
+        .OpenedHead { status, has_body, by_close, .. } => {
+            if status >= 400 { return .Weigh }
+            if is_elsewhere(status) {
+                ix.desk.Desk.account_failed(f.targets[f.at].account, short(f.model()), f.started.family, .Away, wall_ms())
+                if f.pass_over(status, "", now_ns) { return .Again }
+                let why = "it sent us to another address. Check its address in the console"
+                return .Refuse { why: .ProviderFailed { provider: f.provider(), why }, details: "" }
+            }
+            f.by_close = by_close
+            if f.sieve is .Some(_) && status == 200 && has_body { .Keep } else { .Pass }
+        },
+        .OpenFailed { err, unsent, .. } => {
+            // Once a byte is out, the provider may be counting already.
+            if unsent is .Some(_) {
+                ix.desk.Desk.account_failed(f.targets[f.at].account, short(f.model()), f.started.family, .Away, wall_ms())
+                if f.pass_over(0, barrier_of(err), now_ns) { return .Again }
+            }
+            .Refuse { why: no_answer(err, f.provider()), details: ix.egress.explain(err).1 }
+        },
+        .Chunk { .. } => if listing { .Keep } else { .Pass },
+        .Abort { .. } => {
+            // Nothing of a list went out yet, so the client can still be told why.
+            if listing { return .Refuse { why: bad_list(f.provider(), "it broke off"), details: "" } }
+            f.broken = true
+            .Pass
+        },
+    }
+}
+
+/// Takes in an error of the provider, piece by piece. As soon as enough of it is there to tell what it means,
+/// either the next account gets the request and the client hears nothing, or the client gets the error as it
+/// came.
+priv fn Flights.weigh(mut t: Flights, move piece: http.PipeAction, mut out: Vec<http.PipeAction>, now_ns: u64) -> Option<Retry>
+    needs { ix.egress.Ways, ix.desk.Desk, std.sys.Clock }
+{
+    let conn = conn_of(piece)
+    let row = t.row(conn)?
+    let stage = std.mem.replace<Stage>(mut t.rows[row].stage, .Waiting)
+    if piece is .OpenedHead { status, has_body, .. } {
+        if has_body && ix.providers.needs_words(status) {
+            t.rows[row].stage = .Weighing { head: move piece, words: std.bytes.Bytes.new() }
+            t.weighing += 1
+            return .None
+        }
+        return t.decide(row, move piece, b"", false, false, mut out, now_ns)
+    }
+    let .Weighing { head, words } = move stage else { return .None }
+    let broke = piece is .Abort { .. }
+    let ended = false
+    if move piece is .Chunk { chunk, done, .. } {
+        words.push_bytes(chunk)
+        ended = done
+    }
+    if !ended && !broke && words.len() < ix.providers.MOST_WORDS {
+        t.rows[row].stage = .Weighing { head, words }
+        return .None
+    }
+    t.weighing = t.weighing.saturating_sub(1)
+    t.decide(row, move head, words.view_of(), ended, broke, mut out, now_ns)
+}
+
+/// `head` and `words` are all that is there of an error. `ended`: nothing is missing. `broke`: nothing will
+/// follow.
+priv fn Flights.decide(
+    mut t: Flights, row: u64, move head: http.PipeAction, words: [u8], ended: bool, broke: bool, mut out: Vec<http.PipeAction>, now_ns: u64,
+) -> Option<Retry>
+    needs { ix.egress.Ways, ix.desk.Desk, std.sys.Clock }
+{
+    let conn = t.rows[row].conn
+    if t.rows[row].goes_on(head, words, now_ns) {
+        return if move head is .OpenedHead { sent, .. } { .Some(Retry { conn, upload: sent }) } else { .None }
+    }
+    if head is .OpenedHead { by_close, .. } { t.rows[row].by_close = by_close }
+    let minor = t.rows[row].minor
+    out.push(move head)
+    if ended || words.len() > 0 {
+        out.push(.Chunk { conn, meta: t.rows[row].meta(), flight: http.FlightId.new(0), chunk: words.to_vec(), done: ended, minor })
+    }
+    if broke {
+        t.rows[row].broken = true
+        out.push(.Abort { conn, at_once: false })
+    }
+    .None
+}
+
+/// Tells the desk what an error says about the account, and answers whether another one has the request now.
+priv fn Flight.goes_on(mut f: Flight, head: http.PipeAction, words: [u8], now_ns: u64) -> bool needs { ix.desk.Desk, ix.egress.Ways, std.sys.Clock } {
+    let .OpenedHead { status, headers, .. } = head else { return false }
+    let now_ms = wall_ms()
+    match ix.providers.verdict(f.targets[f.at].kind, status, { name => headers.get(name) }, words, now_ms) {
+        .Give => false,
+        .PassOn => f.pass_over(status, "", now_ns),
+        .Rest { trouble } => {
+            // Of several models nobody can tell which one is missing.
+            if !(trouble is .Missing && f.names_others) {
+                if trouble is .Refused { ix.egress.Ways.turned_away(f.targets[f.at].account) }
+                ix.desk.Desk.account_failed(f.targets[f.at].account, short(f.model()), f.started.family, trouble, now_ms)
+            }
+            f.pass_over(status, "", now_ns)
+        },
+    }
+}
+
+/// A call for the account that a flight has just moved on to, and how its client speaks.
+struct NextCall {
+    call: http.ClientRequest
+    meta: http.RequestMeta
+    head_only: bool
+    minor: u8
+}
+
+/// `upload`: the body as the last account got it. `.Err`: nobody is left who could be asked.
+fn Flights.call_again(mut t: Flights, conn: http.ConnId, move upload: http.ClientBody, now_ns: u64) -> Result<NextCall, ix.refusal.Refusal>
+    needs { ix.egress.Ways, ix.desk.Desk, std.sys.Clock }
+{
+    // The client has left meanwhile: nobody will hear this.
+    let row = t.row(conn) ?? return .Err(.Busy)
+    let .Some(call) = t.rows[row].reopen(now_ns) else { return .Err(t.rows[row].nobody()) }
+    if move upload is .Bytes { data } { call = t.rows[row].load(move call, move data, now_ns)? }
+    .Ok(NextCall { call, meta: t.rows[row].meta(), head_only: t.rows[row].head_only, minor: t.rows[row].minor })
+}
+
+priv fn bad_list(provider: str, why: str) -> ix.refusal.Refusal {
+    .ProviderFailed { provider: provider.clone(), why: "its model list could not be read: $why" }
+}
+
+/// Puts our own refusal in the place of the provider's answer. `details` are for the journal; empty: the
+/// refusal says it all.
+fn Flights.answer(mut t: Flights, conn: http.ConnId, why: ix.refusal.Refusal, details: str, mut out: Vec<http.PipeAction>) needs { ix.desk.Desk, std.sys.Clock } {
+    let .Some(row) = t.row(conn) else { return }
+    let id = t.rows[row].started.id.clone()
+    let answer = why.answer(ix.desk.Desk.wording(), id, t.rows[row].dialect, t.rows[row].started.family)
+    let body: [u8] = answer.body
+    t.rows[row].send(answer.status, refusal_headers(answer, why.reason(), id, wall_ms()), body.to_vec(), mut out)
+    t.rows[row].stage = .Refused { reason: why.reason(), details: if details.is_empty() { why.details() } else { details.clone() } }
+}
+
+/// A whole answer in one piece.
+priv fn Flight.send(f: Flight, status: u16, move headers: http.ClientHeaders, move body: Vec<u8>, mut out: Vec<http.PipeAction>) {
+    let meta = f.meta()
+    out.push(.OpenedHead {
+        conn: f.conn, meta, status, headers, head_only: f.head_only, minor: f.minor, has_body: true, by_close: false, sent: .Empty,
+    })
+    if !f.head_only {
+        out.push(.Chunk { conn: f.conn, meta, flight: http.FlightId.new(0), chunk: move body, done: true, minor: f.minor })
+    }
+}
+
+/// Takes in a piece of a model list. Once the list is whole, or cannot become one, the client gets its
+/// answer. Answers whether it did.
+priv fn Flights.keep(mut t: Flights, move piece: http.PipeAction, mut out: Vec<http.PipeAction>) -> bool needs { ix.desk.Desk, std.sys.Clock } {
+    let conn = conn_of(piece)
+    let .Some(row) = t.row(conn) else { return true }
+    let stage = std.mem.replace<Stage>(mut t.rows[row].stage, .Waiting)
+    match move piece {
+        .OpenedHead { status, headers, .. } => {
+            t.rows[row].stage = .Listing { status, headers, body: std.bytes.Bytes.new() }
+            false
+        },
+        .Chunk { chunk, done, .. } => {
+            let .Listing { status, headers, body } = move stage else { return false }
+            body.push_bytes(chunk)
+            if !done && body.len() <= MAX_LIST {
+                t.rows[row].stage = .Listing { status, headers, body }
+                return false
+            }
+            let provider = t.rows[row].provider()
+            let kept = try {
+                if !done { fail ix.wire.BadList { why: "it is larger than 16 MB" } }
+                ix.wire.filter_models(provider, t.rows[row].sieve.clone() ?? ix.wire.Sieve {}, body.view_of())?
+            } catch {
+                ix.wire.BadList { why } => {
+                    t.answer(conn, bad_list(provider, why), "", mut out)
+                    return true
+                },
+            }
+            // They describe the whole list.
+            headers.remove("etag")
+            headers.remove("last-modified")
+            t.rows[row].send(status, headers, kept, mut out)
+            true
+        },
+        .OpenFailed { .. } | .Abort { .. } => false,
+    }
+}

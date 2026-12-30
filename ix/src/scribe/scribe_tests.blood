@@ -1,0 +1,731 @@
+namespace ix.scribe
+
+priv const USD: i64 = ix.core.PICO_PER_USD
+/// 24 December 2026, 15:20 at UTC+5.
+priv const NOON: i64 = 1_798_107_600_000
+priv const DAY: i64 = 86_400_000
+
+/// Everything the scribe told others, in order.
+priv shareable service Heard {
+    fn hear(line: str)
+    fn take() -> Vec<str>
+}
+
+priv layer Heard.All: Heard, ix.gate.Streams, ix.telemetry.Telemetry, ix.notify.Notify {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn hear(line: str) { note(notes, line) }
+    fn take() -> Vec<str> { std.sync.Shared.with_mutex(notes, { mut v => std.mem.replace(mut v, []) }) }
+    fn cut(move what: ix.core.Cut) { note(notes, match what { .Recheck => "recheck", .Request { id, by } => "stop $id by $by" }) }
+    fn started(s: ix.core.Started) { note(notes, "started ${s.id}") }
+    fn finished(s: ix.core.Started, _f: ix.core.Finished) { note(notes, "finished ${s.id}") }
+    fn answered(s: ix.core.Started, _f: ix.core.Finished) { note(notes, "answered ${s.id}") }
+    fn left_out(state: ix.core.State, reason: Option<ix.core.Reason>, n: u64) { note(notes, "left out $n ${state.word()} ${if reason is .Some(r) { r.code() } else { "" }}") }
+    fn turned_away(s: ix.core.Started, _f: ix.core.Finished) { note(notes, "counted ${s.id}") }
+    fn stored(_waiting: u64, _commit_us: u64) {}
+    fn resting(provider: str, account: str, rests: bool) { note(notes, "$provider/$account ${if rests { "rests" } else { "works" }}") }
+    fn render() -> str { "" }
+    fn happened(e: ix.notify.Event, _now_ms: i64) { note(notes, "tell ${told(e)}") }
+}
+
+priv fn note(notes: std.sync.Shared<std.sync.Mutex<Vec<str>>>, line: str) {
+    std.sync.Shared.with_mutex(notes, { mut v => v.push(line.clone()) })
+}
+
+priv fn told(e: ix.notify.Event) -> str {
+    match e {
+        .LimitNear { who, used, .. } => "near ${who.name} ${used / USD}",
+        .LimitReached { who, used, .. } => "reached ${who.name} ${used / USD}",
+        .ProviderInTrouble { provider, failed, requests, reason } => "trouble $provider $failed/$requests ${reason.code()}",
+        .ProviderRecovered { provider } => "well $provider",
+        .AccountRefused { provider, name, .. } => "refused $provider/$name",
+        .AccountUnpaid { provider, name, .. } => "unpaid $provider/$name",
+        .KeyExpires { name, .. } => "expires $name",
+        .ProjectExpires { name, .. } => "ends $name",
+        .BackupFailed { .. } => "backup",
+        .DiskLow { free, .. } => "disk ${free >> 20}",
+    }
+}
+
+/// How many of the next commits are reported as failed although they have reached the disk.
+priv shareable service Lies {
+    fn next(n: u64)
+    fn take() -> bool
+}
+
+priv layer Lies.Counted: Lies {
+    let left: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn next(n: u64) { std.sync.Shared.with_mutex(left, { mut v => v = n }) }
+    fn take() -> bool { std.sync.Shared.with_mutex(left, { mut v => count_down(mut v) }) }
+}
+
+priv fn count_down(mut left: u64) -> bool {
+    if left == 0 { return false }
+    left -= 1
+    true
+}
+
+priv layer LyingCommits: sql.Db needs { sql.Db, Lies } {
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.commit(tx_id)?
+        if Lies.take() { fail sql.Error.Connection }
+    }
+    ..
+}
+
+/// So many of the next looks at the ways out fail, after the rules have been read and before they are in force.
+priv layer LostWays: sql.Db needs { sql.Db, Lies } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s.contains("FROM account JOIN provider") && Lies.take() { fail sql.Error.Connection }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    ..
+}
+
+/// Nobody gets to write before `until_ms` on the clock, each try takes a second, and the answer is `why`.
+priv layer Shut(until_ms: i64, why: sql.Error): sql.Db needs { sql.Db, std.sys.Clock } {
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if std.sys.Clock.wall().ns / 1_000_000 < until_ms {
+            std.sys.Clock.sleep(std.time.seconds(1))
+            fail why
+        }
+        sql.Db.begin(mode)?
+    }
+    ..
+}
+
+/// Ends nothing, only says so.
+priv layer Ending: std.sys.Process needs { std.sys.Process, Heard } {
+    fn exit(code: u8) { Heard.hear("exit $code") }
+    ..
+}
+
+/// Alice has a key with $5 a day.
+priv fn fill() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        INSERT INTO setting(name, value) VALUES('time_zone', '"Asia/Karachi"');
+        INSERT INTO person(id, name, email, role, created_ms) VALUES('alice', 'Alice', 'alice@example.com', 'owner', 1);
+        INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES('k1', 'Laptop', 1, 'alice', 1, 1);
+        INSERT INTO limits(scope, subject, unit, amount, period) VALUES(0, 'k1', 0, ${5 * USD}, 1);
+        """)?
+    sql.exec_script("""
+        INSERT INTO provider(id, name, kind, address, formats, billing, prices, enabled, position, created_ms) VALUES
+            ('openai', 'OpenAI', 'openai', 'https://api.openai.com', '["chat"]', 0, 'openai', 1, 1, 1);
+        INSERT INTO account(id, provider, name, secret, tail, enabled, created_ms) VALUES('a1', 'openai', 'Main', x'01', 'tail', 1, 1);
+        """)?
+    let _ = sql"INSERT INTO device(id, key, kind, name, sha256, tail, created_ms) VALUES('d1', 'k1', 0, 'Mac', ${ix.core.Digest.of("secret").to_bytes()}, 'cret', 1)".exec()?
+}
+
+priv fn scribe() -> Scribe {
+    Scribe {
+        sign: ix.store.Sign { instance: "one", started_ms: NOON }, config: ix.core.Config { data: "/nowhere", assets: "/nowhere" },
+        totals: ix.store.Totals.new("one"), calendar: ix.desk.Calendar.utc(), rounded_ms: NOON,
+    }
+}
+
+priv fn accepted(id: str, at_ms: i64) -> ix.core.Started {
+    ix.core.Started { id: id.clone(), at_ms, key: "k1", device: "d1", person: .Some("alice"), provider: "openai", account: "a1", family: .Chat, method: "POST", path: "/openai/v1/chat/completions", model: "gpt-old" }
+}
+
+priv fn ended(id: str, at_ms: i64, usd: i64) -> ix.core.Finished {
+    let bill = ix.core.Bill {
+        usage: .Final, tokens: ix.core.Tokens { input: 1 }, cost: .Some(usd * USD), charge_cost: usd * USD, charge_tokens: 1, price_match: .Exact,
+    }
+    ix.core.Finished { id: id.clone(), at_ms, state: .Ok, http_status: 200, marks: ix.core.Marks {}, bill: .Some(bill) }
+}
+
+/// The desk's answer to Alice at `now_ms`: what is used up, or `open`.
+priv fn answer(office: ix.desk.Office, now_ms: i64) -> str { answer_to(office, "secret", now_ms) }
+
+/// The same for whoever has this secret.
+priv fn answer_to(office: ix.desk.Office, whose: str, now_ms: i64) -> str {
+    provide { ix.desk.Desk.Live(office.share()) } {
+        let secret = ix.desk.Candidate { digest: ix.core.Digest.of(whose), tail: "cret", ours: true }
+        let caller = match ix.desk.Desk.identify([secret], now_ms) { .Ok(c) => c, .Err(why) => return why.reason().code() }
+        match ix.desk.Desk.admit(caller, ix.desk.Ask { provider: "openai", format: "chat", model: .Some("gpt-old") }, now_ms) {
+            .Ok(_) => "open",
+            .Err(.LimitReached { used, .. }) => "used ${used / USD}",
+            .Err(why) => why.reason().code(),
+        }
+    }
+}
+
+priv fn spend(office: ix.desk.Office, id: str, at_ms: i64, usd: i64) {
+    provide { ix.desk.Desk.Live(office.share()) } {
+        ix.desk.Desk.start(accepted(id, at_ms))
+        ix.desk.Desk.finish(accepted(id, at_ms), ended(id, at_ms, usd))
+    }
+}
+
+/// Whatever waits in the line, written.
+priv fn write_all(mut s: Scribe, office: ix.desk.Office)
+    needs {
+        sql.Db, sql.sqlite.Sqlite, ix.gate.Streams, ix.telemetry.Telemetry, ix.vault.Vault, ix.egress.Egress,
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+    }
+    fails { sql.Error }
+{
+    let batch: Vec<Op> = []
+    loop {
+        let _ = office.take(mut batch, PIECE, 0)
+        work(mut s, office, mut batch)?
+        if office.waiting() == 0 { return }
+    }
+}
+
+/// Real rows of the price list for one model.
+priv fn prices() -> ix.price.Book fails { ix.price.BadPrices } {
+    ix.price.Book.read(
+        "{\"source\":\"test\",\"fetched\":\"2026-12-23\",\"lists\":{\"openai\":[{\"model\":\"gpt-old\",\"in\":1,\"out\":2}]}}", "{\"lists\":{}}",
+    )?
+}
+
+test "a finished request counts at once, and exactly as much after it is written" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        let office = ix.desk.Office.new(prices()?)
+        defer office.release()
+        let s = scribe()
+        assert answer(office, NOON) == "key_not_found"
+        reread(mut s, office, NOON)?
+        assert s.calendar.zone == "Asia/Karachi" && answer(office, NOON) == "open"
+        spend(office, "r1", NOON, 4)
+        assert answer(office, NOON) == "open"
+        spend(office, "r2", NOON, 3)
+        assert answer(office, NOON) == "used 7"
+        write_all(mut s, office)?
+        assert answer(office, NOON) == "used 7"
+        assert Heard.take() == ["started r1", "finished r1", "started r2", "finished r2"]
+        settle(mut s, NOON)?
+        assert ix.store.spent_in(.Key, "k1", s.calendar.window(.Day, NOON))?.cost == 7 * USD
+        // Midnight: yesterday is over at once, also before the scribe has looked. What was accepted before it
+        // and ends after it is still yesterday's.
+        let midnight = s.calendar.window(.Day, NOON).end_ms
+        spend(office, "r3", midnight - 1, 1)
+        assert answer(office, midnight - 1) == "used 8" && answer(office, midnight) == "open"
+        std.sys.Clock.Test.advance(std.time.millis(midnight + 5_000 - NOON))
+        write_all(mut s, office)?
+        spend(office, "r4", midnight + 1, 5)
+        assert answer(office, midnight + 5_000) == "used 5"
+        write_all(mut s, office)?
+        assert answer(office, midnight + 5_000) == "used 5"
+    } }
+}
+
+test "the next process knows what the one before it was killed with" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        let before = ix.desk.Office.new(prices()?)
+        defer before.release()
+        let s = scribe()
+        begin(mut s, before, NOON)?
+        spend(before, "r1", NOON, 6)
+        write_all(mut s, before)?
+        // Killed here: the request is in the journal, and no sum has it yet.
+        assert ix.store.spent_in(.Key, "k1", s.calendar.window(.Day, NOON))?.cost == 0
+        let after = ix.desk.Office.new(prices()?)
+        defer after.release()
+        let next = Scribe { sign: ix.store.Sign { instance: "two", started_ms: NOON }, totals: ix.store.Totals.new("two"), ..scribe() }
+        begin(mut next, after, NOON + 300)?
+        assert answer(after, NOON + 300) == "used 6"
+        // It was not dead after all, and goes on with what it had in hand.
+        spend(before, "r2", NOON + 400, 1)
+        write_all(mut s, before)?
+        settle(mut s, NOON + 1_000)?
+        tick(mut next, after, NOON + 1_000)?
+        assert answer(before, NOON + 1_000) == "used 7" && answer(after, NOON + 1_000) == "used 7"
+    } }
+}
+
+test "within a second a process sees what another one has spent and changed" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        let office = ix.desk.Office.new(prices()?)
+        defer office.release()
+        let s = scribe()
+        reread(mut s, office, NOON)?
+        let two = ix.store.Totals.new("two")
+        ix.store.settle(mut two, ix.store.Sign { instance: "two", started_ms: NOON }, NOON, s.calendar)?
+        let _ = ix.store.write([.Finish { started: accepted("x1", NOON), finished: ended("x1", NOON, 6) }], "two", s.calendar)?
+        spend(office, "r1", NOON, 1)
+        assert answer(office, NOON) == "open"
+        tick(mut s, office, NOON + 1_000)?
+        assert answer(office, NOON) == "used 7"
+        write_all(mut s, office)?
+        tick(mut s, office, NOON + 2_000)?
+        assert answer(office, NOON) == "used 7"
+        let _ = Heard.take()
+
+        // The other one, or anybody with the console, changes a rule.
+        sql.exec_script("UPDATE limits SET amount = ${9 * USD}; UPDATE meta SET value = value + 1 WHERE name = 'revision'")?
+        tick(mut s, office, NOON + 3_000)?
+        assert answer(office, NOON) == "open" && Heard.take() == ["recheck"]
+        // The same money, counted by the hour now, and by another zone's day.
+        sql.exec_script("UPDATE limits SET amount = ${5 * USD}, period = 0; UPDATE meta SET value = value + 1 WHERE name = 'revision'")?
+        tick(mut s, office, NOON + 4_000)?
+        assert answer(office, NOON) == "used 7" && answer(office, NOON + 3_600_000) == "open"
+        // A stop reaches only the process that runs the request.
+        provide { ix.desk.Desk.Live(office.share()) } { ix.desk.Desk.start(accepted("r2", NOON)) }
+        write_all(mut s, office)?
+        let _ = ix.store.write([.Start { started: accepted("x2", NOON) }], "two", s.calendar)?
+        let _ = Heard.take()
+        sql.exec_script("INSERT INTO stop(request, actor, at_ms) VALUES('r2', 'alice', 1), ('x2', 'alice', 1)")?
+        tick(mut s, office, NOON + 5_000)?
+        assert Heard.take() == ["stop r2 by alice"]
+        assert sql"SELECT request FROM stop".query_as<Left>()? == [Left { request: "x2" }]
+    } }
+}
+
+test "rules that were read and did not come into force are read again in the next second" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown, Lies.Counted } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        provide { LostWays } {
+            let office = ix.desk.Office.new(prices()?)
+            defer office.release()
+            let s = scribe()
+            begin(mut s, office, NOON)?
+            let two = ix.store.Totals.new("two")
+            ix.store.settle(mut two, ix.store.Sign { instance: "two", started_ms: NOON }, NOON, s.calendar)?
+            spend(office, "r1", NOON, 2)
+            write_all(mut s, office)?
+            assert answer(office, NOON) == "open"
+            let _ = Heard.take()
+
+            // The other process lowers the limit, and one read fails half way.
+            sql.exec_script("UPDATE limits SET amount = ${USD}; UPDATE meta SET value = value + 1 WHERE name = 'revision'")?
+            Lies.next(1)
+            assert (try tick(mut s, office, NOON + 1_000)) is .Err(_)
+            assert answer(office, NOON) == "open" && Heard.take().is_empty()
+            tick(mut s, office, NOON + 2_000)?
+            assert answer(office, NOON) == "used 2" && Heard.take() == ["recheck"]
+            // Once is enough.
+            tick(mut s, office, NOON + 3_000)?
+            assert Heard.take().is_empty()
+
+            // The same when somebody waits for it, and a stop does not get lost either.
+            sql.exec_script("""
+                UPDATE key SET enabled = 0; UPDATE meta SET value = value + 1 WHERE name = 'revision';
+                INSERT INTO stop(request, actor, at_ms) VALUES('r2', 'alice', 1);
+                """)?
+            provide { ix.desk.Desk.Live(office.share()) } { ix.desk.Desk.start(accepted("r2", NOON)) }
+            write_all(mut s, office)?
+            let _ = Heard.take()
+            Lies.next(1)
+            let asked: Vec<Op> = [.Reread]
+            work(mut s, office, mut asked)?
+            assert answer(office, NOON) == "used 2" && Heard.take().is_empty()
+            tick(mut s, office, NOON + 4_000)?
+            assert answer(office, NOON) == "key_inactive" && Heard.take() == ["recheck", "stop r2 by alice"]
+
+            // A doubt about a commit stays one until the ledger has the sums.
+            s.in_doubt = true
+            Lies.next(1)
+            asked = [.Reread]
+            work(mut s, office, mut asked)?
+            assert s.in_doubt
+        }
+    } }
+}
+
+/// A request of Bob's, through one key or the other.
+priv fn spend_by(office: ix.desk.Office, key: str, id: str, usd: i64) {
+    provide { ix.desk.Desk.Live(office.share()) } {
+        let started = ix.core.Started { key: key.clone(), device: key.clone(), person: .Some("bob"), ..accepted(id, NOON) }
+        ix.desk.Desk.start(started.clone())
+        ix.desk.Desk.finish(started, ended(id, NOON, usd))
+    }
+}
+
+/// Changes something the way another process does, and lets the scribe notice.
+priv fn after(change: str, mut s: Scribe, office: ix.desk.Office, second: i64)
+    needs {
+        sql.Db, sql.sqlite.Sqlite, ix.gate.Streams, ix.telemetry.Telemetry, ix.notify.Notify, ix.vault.Vault, ix.egress.Egress,
+        ix.disk.Disk, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+    }
+    fails { sql.Error }
+{
+    sql.exec_script("$change; UPDATE meta SET value = value + 1 WHERE name = 'revision'")?
+    tick(mut s, office, NOON + second * 1_000)?
+}
+
+test "the settings give each member one limit for all their keys" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        sql.exec_script("""
+            DELETE FROM limits;
+            INSERT INTO setting(name, value) VALUES('member_limit_nusd', '10000000000');
+            INSERT INTO person(id, name, email, role, created_ms) VALUES('bob', 'Bob', 'bob@example.com', 'member', 1);
+            INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES('b1', 'Laptop', 1, 'bob', 1, 1), ('b2', 'Second', 1, 'bob', 1, 1);
+            """)?
+        for key in ["b1", "b2"] {
+            let _ = sql"INSERT INTO device(id, key, kind, name, sha256, tail, created_ms) VALUES($key, $key, 0, 'Mac', ${ix.core.Digest.of(key).to_bytes()}, 'cret', 1)".exec()?
+        }
+        let office = ix.desk.Office.new(prices()?)
+        defer office.release()
+        let s = scribe()
+        reread(mut s, office, NOON)?
+        spend_by(office, "b1", "r1", 6)
+        assert answer_to(office, "b1", NOON) == "open" && answer_to(office, "b2", NOON) == "open"
+        spend_by(office, "b2", "r2", 5)
+        for key in ["b1", "b2"] { assert answer_to(office, key, NOON) == "used 11" }
+        write_all(mut s, office)?
+        for key in ["b1", "b2"] { assert answer_to(office, key, NOON) == "used 11" }
+        // An owner has none.
+        spend(office, "r3", NOON, 20)
+        write_all(mut s, office)?
+        assert answer(office, NOON) == "open"
+
+        // One set by hand takes its place, a higher one too. One in tokens is another matter.
+        after("INSERT INTO limits(scope, subject, unit, amount, period) VALUES(1, 'bob', 0, ${20 * USD}, 3)", mut s, office, 1)?
+        assert answer_to(office, "b1", NOON) == "open"
+        after("DELETE FROM limits; INSERT INTO limits(scope, subject, unit, amount, period) VALUES(1, 'bob', 1, 1000000, 3)", mut s, office, 2)?
+        assert answer_to(office, "b1", NOON) == "used 11"
+        // Raised once, and only until then. After that the settings count, whatever they say by then.
+        let end = NOON + 60_000
+        after("INSERT INTO limits(scope, subject, unit, amount, period, raised_to, raised_until_ms, from_settings) VALUES(1, 'bob', 0, 1, 1, ${15 * USD}, $end, 1)", mut s, office, 3)?
+        assert answer_to(office, "b1", end - 1) == "open" && answer_to(office, "b1", end) == "used 11"
+        after("UPDATE setting SET value = '12000000000' WHERE name = 'member_limit_nusd'", mut s, office, 4)?
+        assert answer_to(office, "b1", end) == "open"
+        after("UPDATE setting SET value = '11000000000' WHERE name = 'member_limit_nusd'", mut s, office, 5)?
+        assert answer_to(office, "b1", end) == "used 11"
+
+        // Whoever becomes an admin has none, and gets it back with all that was spent meanwhile.
+        after("UPDATE person SET role = 'admin' WHERE id = 'bob'", mut s, office, 6)?
+        spend_by(office, "b1", "r4", 3)
+        assert answer_to(office, "b1", end) == "open"
+        after("UPDATE person SET role = 'member' WHERE id = 'bob'", mut s, office, 7)?
+        assert answer_to(office, "b2", end) == "used 14"
+        write_all(mut s, office)?
+        assert answer_to(office, "b2", end) == "used 14"
+        after("DELETE FROM setting WHERE name = 'member_limit_nusd'", mut s, office, 8)?
+        assert answer_to(office, "b2", end) == "open"
+    } }
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Left { request: str }
+
+test "a commit that is reported as failed and is on the disk counts once" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown, Lies.Counted } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        provide { LyingCommits } {
+            let office = ix.desk.Office.new(prices()?)
+            defer office.release()
+            let s = scribe()
+            reread(mut s, office, NOON)?
+            spend(office, "r1", NOON, 6)
+            Lies.next(2)
+            write_all(mut s, office)?
+            assert answer(office, NOON) == "used 6"
+            assert ix.store.spent_in(.Key, "k1", s.calendar.window(.Day, NOON))?.cost == 6 * USD
+            // Told once, although written three times.
+            assert Heard.take() == ["started r1", "finished r1"]
+            spend(office, "r2", NOON, 1)
+            write_all(mut s, office)?
+            assert answer(office, NOON) == "used 7"
+            // Ten seconds of it are too much.
+            spend(office, "r3", NOON, 1)
+            Lies.next(1_000)
+            assert (try write_all(mut s, office)) is .Err(_)
+        }
+    } }
+}
+
+test "the scribe bears another writer for longer than a broken disk" {
+    let cases: Vec<(i64, sql.Error, bool)> = [(8, .Connection, true), (13, .Connection, false), (28, .Busy, true), (33, .Busy, false)]
+    for (seconds, why, gets_through) in cases {
+        provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+            std.sys.Clock.Test.advance(std.time.millis(NOON))
+            fill()?
+            let office = ix.desk.Office.new(prices()?)
+            defer office.release()
+            let s = scribe()
+            reread(mut s, office, NOON)?
+            spend(office, "r1", NOON, 1)
+            let written = provide { Shut(NOON + seconds * 1000, why) } { (try write_all(mut s, office)).is_ok() }
+            assert written == gets_through
+            assert ix.store.spent_in(.Key, "k1", s.calendar.window(.Day, NOON))?.cost == (if gets_through { USD } else { 0 })
+        } }
+    }
+}
+
+/// `n` answers of ours to one key, or to nobody's from one address. Without a reason it was our list of models.
+priv fn answer_here(office: ix.desk.Office, key: str, from: u64, n: u64, at_ms: i64, reason: Option<ix.core.Reason> = .Some(.ModelBlocked), ip: str = "") {
+    provide { ix.desk.Desk.Live(office.share()) } {
+        for i in from..from + n {
+            let started = ix.core.Started { key: key.clone(), device: "", person: .None, provider: "", ip: ip.clone(), ..accepted("$key$i", at_ms) }
+            let state: ix.core.State = if reason is .None { .Ok } else { .Failed }
+            ix.desk.Desk.answer(started, ix.core.Finished { state, reason, bill: .None, ..ended("$key$i", at_ms, 0) })
+        }
+    }
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct Pile { key: str, reason: str, kept: i64, more: i64 }
+
+/// What the journal has of answers of ours.
+priv fn piles() -> Vec<Pile> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT key, coalesce(reason, '') AS reason, count(*) AS kept, sum(more) AS more FROM request WHERE provider = '' GROUP BY key, reason ORDER BY key, reason".query_as<Pile>()?
+}
+
+priv fn blocked(key: str, kept: i64, more: i64) -> Pile { Pile { key: key.clone(), reason: "model_blocked", kept, more } }
+
+test "sixty refusals of a key are kept in a minute, and the last one knows of the others" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        let office = ix.desk.Office.new(prices()?)
+        defer office.release()
+        let s = scribe()
+        for key in ["", "k1"] { answer_here(office, key, 0, 100, NOON) }
+        answer_here(office, "k2", 0, 60, NOON)
+        // A request that went to a provider is written down however many there are.
+        for i in 0..100u64 { spend(office, "r$i", NOON, 0) }
+        write_all(mut s, office)?
+        assert piles()? == [blocked("", 60, 40), blocked("k1", 60, 40), blocked("k2", 60, 0)]
+        assert sql"SELECT more FROM request WHERE id = 'k159'".scalar<i64>()? == 40
+        assert sql"SELECT count(*) FROM request WHERE state = 1".scalar<i64>()? == 100
+        // Everything is counted, and only what is kept goes into the log.
+        let heard = Heard.take()
+        assert heard.filter({ h => h.starts_with("answered ") }).len() == 180 && heard.filter({ h => h.starts_with("counted ") }).len() == 80
+
+        answer_here(office, "k1", 100, 5, NOON)
+        write_all(mut s, office)?
+        assert piles()?[1] == blocked("k1", 60, 45)
+        std.sys.Clock.Test.advance(std.time.millis(60_000))
+        answer_here(office, "k1", 200, 61, NOON + 60_000)
+        write_all(mut s, office)?
+        assert piles()?[1] == blocked("k1", 120, 46) && sql"SELECT more FROM request WHERE id = 'k1259'".scalar<i64>()? == 1
+    } }
+}
+
+test "one reason does not hide another, nor one stranger the next, and lists of models are no way around" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        let office = ix.desk.Office.new(prices()?)
+        defer office.release()
+        let s = scribe()
+        answer_here(office, "k1", 0, 100, NOON)
+        answer_here(office, "k1", 100, 2, NOON, .Some(.BudgetExceeded))
+        answer_here(office, "k1", 200, 70, NOON, .None)
+        answer_here(office, "", 0, 100, NOON, .Some(.KeyNotFound), "203.0.113.1")
+        answer_here(office, "", 100, 2, NOON, .Some(.KeyNotFound), "203.0.113.2")
+        write_all(mut s, office)?
+        let mine: Vec<Pile> = [
+            Pile { key: "k1", reason: "", kept: 60, more: 10 }, Pile { key: "k1", reason: "budget_exceeded", kept: 2, more: 0 }, blocked("k1", 60, 40),
+        ]
+        assert [p.clone() for p in piles()? if p.key == "k1"] == mine
+        assert piles()?[0] == Pile { key: "", reason: "key_not_found", kept: 62, more: 40 }
+        // Whoever has one address often has thousands. Together they get no more than their share, of memory too.
+        for i in 0..1_000u64 { answer_here(office, "", 1_000 + i, 1, NOON, .Some(.KeyNotFound), "2001:db8::$i") }
+        write_all(mut s, office)?
+        assert piles()?[0] == Pile { key: "", reason: "key_not_found", kept: STRANGERS.to_i64(), more: 40 }
+        assert s.turned.len() == 3 + 2 + STRANGERS - 62
+    } }
+}
+
+/// A disk of 10 GB with this many MB free.
+priv layer Shelf(free_mb: u64): ix.disk.Disk {
+    fn volume_of(_folder: str) -> Option<ix.disk.Volume> { .Some(ix.disk.Volume { kind: "ext4", free: free_mb << 20, size: 10 << 30 }) }
+}
+
+test "on a disk that is nearly full refusals are only counted, and owners hear of it" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, Shelf(499) } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        let office = ix.desk.Office.new(prices()?)
+        defer office.release()
+        let s = scribe()
+        reread(mut s, office, NOON)?
+        tick(mut s, office, NOON + 60_000)?
+        assert Heard.take() == ["tell disk 499"] && office.low_disk() is .Some(_)
+        answer_here(office, "k1", 0, 3, NOON)
+        spend(office, "r1", NOON, 6)
+        write_all(mut s, office)?
+        assert piles()?.is_empty() && answer(office, NOON) == "used 6"
+        assert Heard.take() == ["counted k10", "counted k11", "counted k12", "started r1", "finished r1"]
+        provide { Shelf(501) } { tick(mut s, office, NOON + 120_000)? }
+        assert office.low_disk() is .None
+        answer_here(office, "k1", 3, 3, NOON)
+        write_all(mut s, office)?
+        assert piles()? == [blocked("k1", 3, 0)]
+    } }
+}
+
+test "while the disk does not keep up, what cost nothing waits nowhere and is counted all the same" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        let office = ix.desk.Office.new(prices()?)
+        defer office.release()
+        let s = scribe()
+        reread(mut s, office, NOON)?
+        answer_here(office, "k1", 0, 1, NOON)
+        for i in 0..5_000u64 { spend(office, "r$i", NOON, 0) }
+        assert office.waiting() == 10_001
+        answer_here(office, "k1", 1, 3, NOON)
+        answer_here(office, "k1", 4, 1, NOON, .None)
+        spend(office, "last", NOON, 6)
+        assert office.waiting() == 10_003
+        write_all(mut s, office)?
+        assert piles()? == [blocked("k1", 1, 0)] && answer(office, NOON) == "used 6"
+        assert sql"SELECT count(*) FROM request WHERE state = 1".scalar<i64>()? == 5_001
+        let _ = Heard.take()
+        tick(mut s, office, NOON + 1_000)?
+        tick(mut s, office, NOON + 2_000)?
+        assert Heard.take() == ["left out 3 failed model_blocked", "left out 1 ok "]
+        answer_here(office, "k1", 5, 1, NOON)
+        assert office.waiting() == 1
+    } }
+}
+
+test "people hear what needs them, from the process that stays" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        std.sys.Clock.Test.advance(std.time.millis(NOON))
+        fill()?
+        sql.exec_script("""
+            INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms, expires_ms) VALUES
+                ('k2', 'Soon', 1, 'alice', 1, 1, ${NOON + 2 * DAY}), ('k3', 'Later', 1, 'alice', 1, 1, ${NOON + 4 * DAY}), ('k4', 'Off', 1, 'alice', 0, 1, ${NOON + DAY});
+            INSERT INTO project(id, name, open, blocked, created_ms, expires_ms) VALUES
+                ('p2', 'Pilot', 1, 0, 1, ${NOON + 2 * DAY}), ('p3', 'Long', 1, 0, 1, ${NOON + 4 * DAY}), ('p4', 'Shut', 1, 1, 1, ${NOON + DAY});
+            """)?
+        let office = ix.desk.Office.new(prices()?)
+        defer office.release()
+        let s = scribe()
+        reread(mut s, office, NOON)?
+        spend(office, "r1", NOON, 4)
+        provide { ix.desk.Desk.Live(office.share()) } {
+            for i in 0..6u64 {
+                let f = ix.core.Finished { state: .Failed, reason: .Some(.ProviderUnreachable), bill: .None, ..ended("f$i", NOON, 0) }
+                ix.desk.Desk.finish(accepted("f$i", NOON), f)
+            }
+            ix.desk.Desk.account_failed("a1", "gpt-4o", .Chat, .Refused, NOON)
+        }
+        write_all(mut s, office)?
+        let _ = Heard.take()
+        tick(mut s, office, NOON + 1_000)?
+        assert Heard.take() == ["openai/Main rests"]
+        tick(mut s, office, NOON + 60_000)?
+        assert std.text.join(Heard.take(), ", ")
+            == "tell near Laptop 4, tell refused openai/Main, tell expires Soon, tell ends Pilot, tell trouble openai 6/7 provider_unreachable"
+        // Once more in the next minute: `ix.notify` knows what it has told. The account has worked meanwhile.
+        spend(office, "r2", NOON, 1)
+        for i in 0..6u64 { spend(office, "g$i", NOON, 0) }
+        write_all(mut s, office)?
+        let _ = Heard.take()
+        tick(mut s, office, NOON + 120_000)?
+        assert std.text.join(Heard.take(), ", ") == "openai/Main works, tell reached Laptop 5, tell expires Soon, tell ends Pilot, tell well openai"
+        s.sign.leaving = true
+        // A busy model is no trouble of its account.
+        provide { ix.desk.Desk.Live(office.share()) } { ix.desk.Desk.account_failed("a1", "gpt-4o", .Chat, .Limited { retry_after_s: 600 }, NOON + 120_000) }
+        assert office.resting(NOON + 180_000).len() == 1
+        tick(mut s, office, NOON + 180_000)?
+        assert Heard.take().is_empty()
+        // Refused again, until somebody enters another credential.
+        provide { ix.desk.Desk.Live(office.share()) } { ix.desk.Desk.account_failed("a1", "gpt-4o", .Chat, .Refused, NOON + 180_000) }
+        tick(mut s, office, NOON + 181_000)?
+        sql.exec_script("UPDATE account SET secret = x'02'; UPDATE meta SET value = value + 1 WHERE name = 'revision'")?
+        tick(mut s, office, NOON + 182_000)?
+        tick(mut s, office, NOON + 183_000)?
+        assert std.text.join(Heard.take(), ", ") == "openai/Main rests, recheck, openai/Main works"
+    } }
+}
+
+test "a zone whose rules are gone does not stop the gateway" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, std.sys.Stdio.Capture, sql.sqlite.MemoryWith(migrations: ix.store.migrations()), Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        fill()?
+        let _ = sql"UPDATE setting SET value = '\"Mars/Base\"' WHERE name = 'time_zone'".exec()?
+        let office = ix.desk.Office.new(prices()?)
+        defer office.release()
+        let s = scribe()
+        reread(mut s, office, NOON)?
+        assert answer(office, NOON) == "open" && s.calendar.zone == "UTC"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Mars/Base")
+    } }
+}
+
+test "a database that does not open for ten seconds ends the process with one line" {
+    provide { std.sys.Host } { provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, Heard.All, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        provide { Ending } {
+            let office = ix.desk.Office.new(prices()?)
+            defer office.release()
+            run(office, ix.core.Config { data: "/dev/null/ix" })
+            assert Heard.take() == ["exit 1"]
+            assert !office.wait_open()
+            let said = std.sys.Stdio.Capture.stderr_text()?
+            assert said.starts_with("ix stops: the database /dev/null/ix/ix.db ") && said.find("\n")? == said.len() - 1
+            assert std.sys.Clock.Test.reading() >= 10_000_000_000 && std.sys.Clock.Test.reading() < 11_000_000_000
+            assert !said.contains("disk is full")
+            // Whoever asks for the rules now hears that nobody answers.
+            assert (try office.reread()) is .Err(_)
+        }
+        // With no room left, that is the reason, and it stands in the same line.
+        provide { Ending, Shelf(3) } {
+            let office = ix.desk.Office.new(prices()?)
+            defer office.release()
+            run(office, ix.core.Config { data: "/dev/null/ix" })
+            assert std.sys.Stdio.Capture.stderr_text()?.ends_with(" records unwritten. Its disk is full: 3.0 MB of 10 GB are free\n")
+        }
+    } }
+}
+
+/// The scribe on a thread of its own, as `serve` starts it.
+priv fn write_down(office: ix.desk.Office, data: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    provide { ix.gate.Streams.Nothing, ix.telemetry.Telemetry.Off, ix.notify.Notify.Nobody, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        run(office, ix.core.Config { data: data.clone(), assets: "/nowhere" })
+    }
+}
+
+/// The data plane's and the management's side of that. Answers what went wrong.
+priv fn work_beside(office: ix.desk.Office, path: str) -> str needs { std.sys.Host } fails { sql.Error } {
+    if !office.wait_open() { return "the scribe gave up" }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    if answer(office, now_ms) != "open" { return "closed at the start: ${answer(office, now_ms)}" }
+    for i in 0..400u64 { spend(office, "r$i", now_ms, 0) }
+    spend(office, "last", now_ms, 5)
+    if answer(office, now_ms) != "used 5" { return "not counted at once" }
+    provide { sql.sqlite.Open(path, ix.store.options()) } {
+        sql.exec_script("UPDATE key SET enabled = 0; UPDATE meta SET value = value + 1 WHERE name = 'revision'")?
+    }
+    provide { ix.desk.Reload.Live(office.share()) } { ix.desk.Reload.now()? }
+    if answer(office, now_ms) != "key_inactive" { return "the change does not count when `now` returns" }
+    ""
+}
+
+test "on threads of its own: a change counts when `now` returns, and the end loses nothing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let data: str = dir.path().clone()
+        let path = std.path.join(data, "ix.db")
+        provide { sql.sqlite.Open(path, ix.store.options()) } {
+            ix.store.migrate()?
+            fill()?
+        }
+        let office = ix.desk.Office.new(prices()?)
+        defer office.release()
+        let wrong = provide { std.tasks.PoolTasks, std.sys.Env.Snapshot } {
+            scope {
+                let writer = fork { write_down(office, data) }
+                let wrong = work_beside(office, path) catch { e => "$e" }
+                office.retire()
+                writer.join_ok()
+                wrong
+            }
+        }
+        assert wrong == ""
+        provide { sql.sqlite.Open(path, ix.store.options()) } {
+            assert sql"SELECT count(*) FROM request WHERE state = 1 AND response_bytes IS NOT NULL".scalar<i64>()? == 401
+            assert sql"SELECT sum(cost) FROM spend WHERE scope = 0".scalar<i64>()? == 5 * USD
+            assert sql"SELECT sum(requests) FROM day".scalar<i64>()? == 401
+            // It has signed off.
+            assert sql"SELECT count(*) FROM instance".scalar<i64>()? == 0
+        }
+    }
+}

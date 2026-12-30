@@ -1,0 +1,19 @@
+namespace ix.wire
+
+test "programs are known by one short word" {
+    for x in [
+        ("claude-cli/2.1.357", "claude-code"), ("codex_cli_rs/0.165.0", "codex"), ("codex-tui/0.165.0", "codex"), ("opencode/2.6.7", "opencode"),
+        ("omp/19.7.1", "omp"), ("OpenAI/Python", "openai-python"), ("AsyncOpenAI/Python 1.2", "openai-python"), ("Anthropic/Python 0.77.0", "anthropic-python"),
+        ("python-requests/2.32", "python-requests"), ("curl/8.7.1", "curl"), ("Mozilla/5.0", "mozilla"), ("", ""), ("/1.0", ""), ("Привет/1", ""),
+        ("a-name-that-somebody-made-up-to-fill-the-table/1", "a-name-that-somebody-made-up-to-"),
+    ] { assert program_of(x.0) == x.1 }
+}
+
+test "whatever a client calls itself, the word is short and plain" {
+    verify.property(.{ name: "program", seed: 3, trials: 2_000 }) { mut t =>
+        let word: [u8] = program_of(t.utf8(200))
+        let plain = word.len() <= 32
+        for c in word { plain = plain && (c == '-' || c == '_' || c == '.' || std.text.is_ascii_digit(c) || std.text.is_ascii_lower(c)) }
+        plain
+    }
+}

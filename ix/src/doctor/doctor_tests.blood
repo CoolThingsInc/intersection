@@ -1,0 +1,216 @@
+namespace ix.doctor
+
+/// 24 December 2026, 12:00 UTC.
+priv const NOON: i64 = 1_798_113_600_000
+
+/// The finding is of this level and names all of these. One that asks for something says what to do.
+priv fn finds(f: Finding, level: Level, words: Vec<str>) needs { std.test.Asserts } {
+    std.test.assert_eq("${f.check}: ${f.seen}", f.level, level)
+    for w in words { std.test.assert_eq("\"$w\" in: ${f.seen} ${f.fix}", f.seen.contains(w) || f.fix.contains(w), true) }
+    if level is .Soon | .Broken { assert f.fix.len() > 10 }
+    if level is .Fine { assert f.fix == "" }
+}
+
+test "a disk that loses data is named" {
+    for kind in ["ext4", "xfs", "btrfs", "zfs", "apfs"] { finds(judge_disk("/data", kind), .Fine, ["/data", kind.clone()]) }
+    finds(judge_disk("/data", ""), .Fine, ["as far as one can tell"])
+    for kind in ["nfs4", "cifs", "smbfs", "fuse.sshfs", "ceph"] { finds(judge_disk("/data", kind), .Broken, ["network drive", kind.clone()]) }
+    finds(judge_disk("/data", "overlay"), .Broken, ["inside the container", "-v intersection:/data"])
+    finds(judge_disk("/data", "tmpfs"), .Broken, ["memory"])
+    finds(judge_disk("/data", "virtiofs"), .Soon, ["virtiofs"])
+}
+
+test "the kind of a disk is that of the nearest mount" {
+    let mounts = """
+    742 700 0:123 / / rw,relatime - overlay overlay rw,lowerdir=/a
+    743 742 0:126 / /proc rw,nosuid - proc proc rw
+    760 742 254:1 /volumes/ix/_data /data rw,relatime master:1 - ext4 /dev/vda1 rw
+    761 760 0:55 / /data/backups rw - nfs4 server:/x rw
+    762 742 254:2 / /my\\040disk rw shared:1 - xfs /dev/vdb rw
+    a line that makes no sense
+    """
+    for (folder, kind) in [("/data", "ext4"), ("/data/captures", "ext4"), ("/data/backups", "nfs4"), ("/database", "overlay"), ("/my disk", "xfs")] {
+        std.test.assert_eq(folder, ix.disk.mounted_kind(mounts, folder), kind)
+    }
+    assert ix.disk.mounted_kind("", "/data") == ""
+}
+
+priv fn disk(free: u64) -> ix.disk.Volume { ix.disk.Volume { kind: "ext4", free, size: 100 * GB } }
+
+test "room is counted against the size of the database" {
+    finds(judge_space(disk(50 * GB), 3 * GB), .Fine, ["50 GB of 100 GB"])
+    // Two hourly copies fit no more.
+    finds(judge_space(disk(5 * GB), 3 * GB), .Broken, ["Make room"])
+    finds(judge_space(disk(10 * GB), 3 * GB), .Soon, ["10 GB"])
+    finds(judge_space(disk(GB), MB), .Soon, [])
+    finds(judge_space(disk(499 * MB), MB), .Soon, ["only counted"])
+    finds(judge_space(disk(100 * MB), MB), .Broken, ["stops", "only counted"])
+    finds(judge_space(disk(0), std.u64.MAX), .Broken, [])
+    finds(judge_data("/data", .Some("Permission denied"), 10001), .Broken, ["user 10001", "/data", "chown -R 10001"])
+}
+
+test "a database is judged by what stands in it" {
+    let newest: Option<str> = .Some("/data/backups/2026-12-24T11.db")
+    finds(judge_database("/data/ix.db", 5 * MB, .Whole, .Some(.Same), newest), .Fine, ["5.0 MB", "whole"])
+    finds(judge_database("/data/ix.db", 5 * MB, .Damaged { how: "Tree 5 page 7: btreeInitPage() returns error code 11" }, .None, newest), .Broken, ["damaged", "ix restore /data/backups/2026-12-24T11.db"])
+    finds(judge_database("/data/ix.db", 5 * MB, .Damaged { how: "x" }, .None, .None), .Broken, ["ix restore FILE"])
+    finds(judge_database("/data/ix.db", 5 * MB, .Whole, .Some(.Newer { version: 9 }), newest), .Fine, ["newer version (9)", "works on too"])
+    finds(judge_database("/data/ix.db", 5 * MB, .Whole, .Some(.Older { version: 1 }), newest), .Soon, ["older version"])
+    finds(judge_database("/data/ix.db", 5 * MB, .Whole, .Some(.Foreign), newest), .Broken, ["not ours"])
+    finds(judge_database("/data/ix.db", 5 * MB, .NotRead { why: "sqlite3 cannot be started" }, .Some(.Same), newest), .Unknown, ["sqlite3 cannot be started"])
+    finds(judge_database("/data/ix.db", 5 * MB, .NotRead { why: "it takes longer than two minutes" }, .Some(.Newer { version: 9 }), newest), .Unknown, ["newer version"])
+    // What is wrong for certain counts, even when the file was not read through.
+    finds(judge_database("/data/ix.db", 5 * MB, .NotRead { why: "it takes longer than two minutes" }, .Some(.Foreign), newest), .Broken, ["not ours"])
+}
+
+priv fn copy(name: str, age_ms: i64, whole: bool = true) -> ix.backup.Copy {
+    ix.backup.Copy { name: "2026-12-$name.db", at_ms: NOON - age_ms, bytes: 1, whole }
+}
+
+test "copies may be an hour old, and after a day there are none" {
+    finds(judge_backup([copy("24T11", 50 * 60_000), copy("24T10", 2 * HOUR_MS)], 1, NOON), .Fine, ["2026-12-24T11.db", "50 minutes ago"])
+    finds(judge_backup([copy("24T08", 4 * HOUR_MS)], 1, NOON), .Soon, ["4 hours ago"])
+    finds(judge_backup([copy("20T12", 4 * DAY_MS)], 1, NOON), .Broken, ["4 days ago", "ix backup"])
+    finds(judge_backup([], NOON - DAY_MS, NOON), .Broken, ["no copy"])
+    finds(judge_backup([], NOON - 60_000, NOON), .Fine, ["none yet"])
+    // A disk that is full cuts them short.
+    finds(judge_backup([copy("24T11", HOUR_MS, false), copy("24T10", 2 * HOUR_MS)], 1, NOON), .Soon, ["2026-12-24T11.db, is cut short", "2026-12-24T10.db"])
+    finds(judge_backup([copy("24T11", HOUR_MS, false), copy("20T10", 4 * DAY_MS)], 1, NOON), .Broken, ["4 days ago"])
+    finds(judge_backup([copy("24T11", HOUR_MS, false)], 1, NOON), .Broken, ["No copy", "is cut short"])
+}
+
+test "a key that is gone, wrong or open to others is told apart" {
+    finds(judge_key(path: "/data/secret.key", sealed: 3), .Fine, ["all 3 secrets"])
+    finds(judge_key(path: "/data/secret.key", there: false), .Fine, ["no /data/secret.key yet"])
+    finds(judge_key(path: "/data/secret.key", there: false, sealed: 1), .Broken, ["is gone", "1 secret in the database is"])
+    finds(judge_key(path: "/data/secret.key", trouble: .Some("The key file must hold 64 digits."), sealed: 3), .Broken, ["64 digits"])
+    finds(judge_key(path: "/data/secret.key", misfit: .Some("3 secrets were encrypted with another key. Put the old file back."), sealed: 3, open_to_others: true), .Broken, ["with another key.", "Put the old file back."])
+    finds(judge_key(path: "/data/secret.key", sealed: 3, open_to_others: true), .Soon, ["chmod 600"])
+    assert judge_privacy("/data", []) is .None
+    finds(judge_privacy("/data", ["ix.db", "backups"]) ?? return, .Soon, ["ix.db, backups in /data", "chmod -R go= /data"])
+}
+
+priv fn runs(id: str, started_ms: i64, seen_ms: i64, draining: bool = false) -> ix.store.InstanceRow {
+    ix.store.InstanceRow { id: id.clone(), version: "1.$id", started_ms, seen_ms, draining, behind_ms: 0 }
+}
+
+test "a port that is silent, taken or served for another database is told apart" {
+    let now = runs("4", NOON - HOUR_MS, NOON - 5_000)
+    let gone = runs("4", NOON - DAY_MS, NOON - 2 * HOUR_MS)
+    let probe = Heard.Events { gateway: "7", events: 5, took_ms: 801, flows: true }
+    let silence = Heard.Silence { why: "connect: Connection refused" }
+    let other = Heard.Other { status: 404, server: "nginx" }
+    finds(judge_port(8080, probe, [now.clone()], NOON), .Fine, ["version 1.4", "port 8080", "1 hour"])
+    finds(judge_port(8080, probe, [gone.clone()], NOON), .Broken, ["does not work with this database", "IX_DATA"])
+    finds(judge_port(8080, silence, [gone.clone()], NOON), .Broken, ["No gateway is running", "Connection refused", "2 hours ago"])
+    finds(judge_port(8080, silence, [], NOON), .Broken, ["No gateway is running"])
+    finds(judge_port(8080, silence, [now.clone()], NOON), .Broken, ["Nobody answers on port 8080", "5 seconds ago", "IX_LISTEN"])
+    finds(judge_port(8080, other, [gone.clone()], NOON), .Broken, ["another program", "nginx answers 404"])
+    finds(judge_port(8080, other, [now.clone()], NOON), .Unknown, ["nginx"])
+}
+
+test "an old version that does not end is noticed after two hours" {
+    let old = runs("4", NOON - DAY_MS, NOON - 1_000, true)
+    let running: Map<str, i64> = Map.new()
+    running.insert("4", 2)
+    assert judge_leavers([old.clone(), runs("5", NOON - HOUR_MS, NOON)], running, NOON) is .None && judge_leavers([old.clone()], running, NOON) is .None
+    let late = judge_leavers([old.clone(), runs("5", NOON - 3 * HOUR_MS, NOON)], running, NOON)
+    finds(late ?? fine("", ""), .Soon, ["Version 1.4 was replaced 3 hours ago", "2 answers"])
+}
+
+priv fn slow(behind_ms: i64) -> ix.store.InstanceRow { ix.store.InstanceRow { behind_ms, ..runs("4", NOON - 3 * DAY_MS, NOON) } }
+
+test "a disk that was slower than the journal is spoken of for a day" {
+    assert judge_journal([], NOON) is .None && judge_journal([slow(0)], NOON) is .None && judge_journal([slow(NOON - DAY_MS)], NOON) is .None
+    let found = judge_journal([slow(0), slow(NOON - 2 * HOUR_MS), slow(NOON - DAY_MS)], NOON)
+    finds(found ?? fine("", ""), .Soon, ["slower than the journal", "2 hours ago", "faster disk"])
+}
+
+test "the public address has to lead here, and answers have to flow through it" {
+    let address = "https://gw.example.com"
+    let here = Heard.Events { gateway: "7", events: 5, took_ms: 801, flows: true }
+    let well = judge_address(address, here, .Events { gateway: "7", events: 5, took_ms: 830, flows: true })
+    finds(well[0], .Fine, [address.clone()])
+    finds(well[1], .Fine, ["one by one", "830 ms"])
+    finds(judge_stream(address, 5, 813, false), .Broken, ["all at once, after 813 ms", "proxy_buffering off", "$address/docs/proxy"])
+    finds(judge_stream(address, 3, 430, true), .Broken, ["Only 3 of 5"])
+    finds(judge_address(address, here, .Events { gateway: "8", events: 5, took_ms: 801, flows: true })[0], .Broken, ["another gateway"])
+    finds(judge_address(address, here, .Other { status: 502, server: "" })[0], .Broken, ["it answers 502"])
+    finds(judge_address(address, here, .Other { status: 403, server: "" })[0], .Unknown, ["does not let this computer in"])
+    finds(judge_address(address, here, .Silence { why: "lookup: no such host" })[0], .Broken, ["no such host"])
+}
+
+priv fn tried(message: Option<str>, models: u64) -> ix.providers.Outcome {
+    ix.providers.Outcome { ok: message is .None, message: message.clone(), models, priced: 0, formats: [], paths: Map.new(), model: .None, ms: 90 }
+}
+
+test "an account's trouble says who suffers from it" {
+    let refused = tried(.Some("OpenAI does not accept this key."), 0)
+    finds(judge_account("OpenAI", "Main", refused, 0), .Broken, ["OpenAI, account Main", "does not accept this key", "Every request to OpenAI fails"])
+    finds(judge_account("OpenAI", "Main", refused, 1), .Broken, ["the other accounts of OpenAI"])
+    finds(judge_account("OpenAI", "Main", tried(.None, 1), 1), .Fine, ["1 model.", "90 ms"])
+    finds(judge_empty_provider("OpenAI"), .Broken, ["no account"])
+}
+
+priv const ISSUER: str = "https://id.example.com"
+
+priv fn says(status: u16, body: str) -> Finding {
+    judge_issuer("Okta", ISSUER, .Ok(ix.egress.Reply { status, headers: [], body: std.bytes.of_str(body) }))
+}
+
+test "a sign-in provider has to answer under its own name" {
+    finds(says(200, "{\"issuer\":\"https://id.example.com\",\"more\":1}"), .Fine, [ISSUER])
+    finds(says(200, "{\"issuer\":\"https://id.example.com/\"}"), .Fine, [])
+    finds(says(200, "{\"issuer\":\"https://login.example.com\"}"), .Broken, ["calls itself https://login.example.com"])
+    finds(says(404, "nothing"), .Broken, ["answers 404"])
+    finds(says(200, "<html>"), .Broken, ["not the description"])
+    finds(judge_issuer("Okta", ISSUER, .Err(.NoAnswer { cause: .Nobody, why: "connection refused" })), .Broken, ["does not answer", "connection refused"])
+}
+
+priv fn told(ahead_ms: i64) -> Finding { judge_clock(.Some(("Okta", ahead_ms)), NOON - 1_000, NOON) }
+
+test "the clock is measured against others, and against the last request" {
+    finds(told(900), .Fine, ["Okta"])
+    finds(told(-900), .Fine, [])
+    finds(told(8_000), .Soon, ["8.0 s behind"])
+    finds(told(-600_000), .Broken, ["10 min 0 s ahead of", "synchronisation"])
+    finds(judge_clock(.None, NOON + 3_600_000, NOON), .Broken, ["1 h 0 min after now"])
+    finds(judge_clock(.None, 0, NOON), .Unknown, [])
+    let headers: Vec<(str, str)> = [("server", "x"), ("Date", "Thu, 24 Dec 2026 12:00:10 GMT")]
+    assert ahead(headers, NOON) == .Some(10_000) && ahead([("date", "yesterday")], NOON) == .None && ahead([], NOON) == .None
+}
+
+priv fn list(old: bool, error: Option<str>, held: Vec<str>) -> ix.providers.PricesShown {
+    ix.providers.PricesShown { at: "2026-12-23", old, asked_at: .None, error: error.clone(), held: held.clone() }
+}
+
+test "prices are old, held back or costs are missing" {
+    let all = judge_prices(list(false, .None, []), true, [])
+    assert all.len() == 1
+    finds(all[0], .Fine, ["2026-12-23"])
+    finds(judge_prices(list(true, .None, []), true, [])[0], .Soon, ["more than a month old"])
+    finds(judge_prices(list(false, .Some("models.dev did not answer."), []), true, [])[0], .Soon, ["models.dev did not answer."])
+    finds(judge_prices(list(false, .None, ["openai/gpt-9: input from $$3 to $$0.10"]), true, [])[1], .Soon, ["gpt-9", "hard to believe"])
+    // Turned off, it does not promise to try again, nor tell of the last time it did.
+    let off = judge_prices(list(false, .Some("models.dev did not answer."), []), false, [])
+    finds(off[0], .Fine, ["2026-12-23", "turned off"])
+    assert off.len() == 1 && !off[0].seen.contains("did not answer")
+    finds(judge_prices(list(true, .None, []), false, [])[0], .Soon, ["more than a month old", "turned off", "Fetch new prices every day"])
+    let six = [("acme/m$i", i.to_i64() + 1) for i in 0..6]
+    finds(judge_prices(list(false, .None, []), true, six)[1], .Soon, ["acme/m0 (1)", "acme/m4 (5) and 1 more"])
+}
+
+test "an unknown request cost does not prove a missing model price" {
+    let all = judge_prices(list(false, .None, []), true, [("acme/model", 1)])
+    assert all.len() == 2
+    finds(all[1], .Soon, ["unknown cost", "acme/model (1)", "last week", "ix show", "usage", "only if"])
+}
+
+test "the status for scripts is that of the worst finding" {
+    let (a, b, c, d) = (fine("a", ""), soon("b", "", "x"), broken("c", "", "x"), unknown("d", ""))
+    let p = ix.look.Paper { width: 60 }
+    assert status_of([]) == 0 && status_of([a.clone(), d.clone()]) == 0 && status_of([a.clone(), b.clone()]) == 3 && status_of([c.clone(), b.clone()]) == 1
+    assert verdict([a.clone(), a.clone()], p) == "All 2 checks are fine." && verdict([a, b, c, d], p) == "Of 4 checks: 1 to repair, 1 to look at soon, 1 not looked\nat."
+    let wide = broken("disk", "/data is on a network drive (nfs4). A database there gets damaged sooner or later.", "Put the data folder on a disk of this computer.")
+    for l in wide.text(p).split("\n") { assert ix.look.columns(l) <= 60 }
+}

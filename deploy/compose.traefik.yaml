@@ -1,0 +1,68 @@
+# Intersection behind Traefik, with a certificate from Let's Encrypt.
+#   echo "DOMAIN=ix.example.com" > .env
+#   echo "EMAIL=you@example.com" >> .env
+#   docker compose -f compose.traefik.yaml up -d
+#
+# To upgrade without breaking an answer or refusing a request, run a new copy beside the old one:
+#   docker compose -f compose.traefik.yaml pull intersection
+#   old=$(docker compose -f compose.traefik.yaml ps -q intersection)
+#   docker compose -f compose.traefik.yaml up -d --wait --no-recreate --scale intersection=2 intersection
+#   sleep 10     # Traefik learns about the new copy within a few seconds
+#   docker kill --signal TERM $old
+#   docker wait $old && docker rm $old
+# The last line waits until the old copy has finished its answers, an hour at most. To go back, do the same
+# with the previous version in `image`.
+services:
+  traefik:
+    image: traefik:v3.8.3
+    restart: unless-stopped
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.websecure.address=:443
+      # Time to receive a whole request. A minute, the default, is short for a large one on a slow line.
+      - --entrypoints.websecure.transport.respondingtimeouts.readtimeout=10m
+      - --certificatesresolvers.le.acme.email=${EMAIL:?}
+      - --certificatesresolvers.le.acme.storage=/certificates/acme.json
+      - --certificatesresolvers.le.acme.tlschallenge=true
+    ports: ['80:80', '443:443']
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - certificates:/certificates
+  intersection:
+    image: ghcr.io/coolthingsinc/intersection:latest
+    restart: unless-stopped
+    environment:
+      IX_PUBLIC_URL: https://${DOMAIN:?}
+      # Only the proxy on this network may say who the client is.
+      IX_TRUSTED_PROXIES: 172.30.81.0/24
+    volumes: ['data:/data']
+    stop_grace_period: 1h
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    labels:
+      traefik.enable: 'true'
+      traefik.http.routers.intersection.rule: Host(`${DOMAIN}`)
+      traefik.http.routers.intersection.entrypoints: websecure
+      traefik.http.routers.intersection.tls.certresolver: le
+      # Browsers that have been here come back over HTTPS only. This holds for every port of the name: leave it out if
+      # something else on it speaks plain HTTP.
+      traefik.http.routers.intersection.middlewares: https-only
+      traefik.http.middlewares.https-only.headers.stsseconds: '31536000'
+      traefik.http.services.intersection.loadbalancer.server.port: '8080'
+      # A copy that is about to stop says so here, and Traefik leaves it alone within a second.
+      traefik.http.services.intersection.loadbalancer.healthcheck.path: /healthz
+      traefik.http.services.intersection.loadbalancer.healthcheck.interval: 1s
+      # There is only one copy most of the time. A slow answer on a busy computer must not take it away.
+      traefik.http.services.intersection.loadbalancer.healthcheck.timeout: 30s
+networks:
+  default:
+    ipam:
+      # Any free range does. If this one is taken, change it here and in IX_TRUSTED_PROXIES.
+      config: [{subnet: 172.30.81.0/24}]
+volumes:
+  data:
+  certificates:

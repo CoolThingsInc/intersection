@@ -1,0 +1,468 @@
+/// What a request costs at list price. The list itself: `config/prices.json`.
+namespace ix.price
+
+@derive(Eq, Show)
+pub struct BadPrices { pub why: str }
+
+/// The price list. Never changes: a newer one makes another book, see `Book.renew`.
+pub struct Book {
+    /// By the names that `prices` of a provider refers to.
+    priv lists: Map<str, List>
+    /// Rows that came with the gateway to correct its source. They stay on top of any newer list.
+    priv ours: Map<str, Vec<Row>>
+    /// Other words for makers that came with it.
+    priv spelled: Map<str, str>
+    /// What the same source says about models besides their price.
+    priv catalogue: Catalogue
+    /// When the prices were taken from their source.
+    pub fetched_ms: i64
+}
+
+/// What the owner of this installation says about the price of one model. It comes from the database and
+/// can change while the gateway runs, so it is not a part of the book.
+pub enum Custom {
+    /// The owner's own prices. They stand above every list.
+    Own(Vec<Rate>)
+    /// The same as `model` in the list `prices`, until this one has a price there.
+    SameAs { prices: str, model: str }
+}
+
+/// From a row of the table `price`: `same_as` is `provider/model`, `rates` is what `Custom.read` takes.
+/// `.None` when it says nothing any more, because that provider is gone.
+pub fn Custom.from_row(same_as: Option<str>, rates: Option<str>, providers: [ix.core.Provider]) -> Option<Custom> {
+    if rates is .Some(rows) { return (try Custom.read(rows)).ok() }
+    let twin = same_as?
+    let slash = std.text.find(twin, "/") ?? return .None
+    for p in providers {
+        if p.id == twin[0..slash] { return .Some(.SameAs { prices: p.prices.clone(), model: twin[slash + 1..].clone() }) }
+    }
+    .None
+}
+
+/// The owner's own prices from a JSON list of rows as in `prices.json`, where `model` may be left out.
+/// Two prices are enough: the cache then costs as much as input, and a picture as much as text.
+pub fn Custom.read(rows: [u8]) -> Custom fails { BadPrices } {
+    let rates: Vec<Rate> = []
+    for row in decode<Vec<Row>>("own prices", rows)? {
+        let rate = rate_of("own prices", row)?
+        rate.price = rate.price.filled()
+        if put(mut rates, rate) { fail BadPrices { why: "own prices: two rows with the same terms" } }
+    }
+    check("own prices", rates)?
+    .Own(rates)
+}
+
+/// Without a single price, for whoever has no list at hand.
+pub fn Book.none() -> Book { Book { lists: Map.new(), ours: Map.new(), spelled: Map.new(), catalogue: Catalogue.empty(), fetched_ms: 0 } }
+
+/// The owner's own prices the way a person reads them, for a million tokens: `$3 in, $15 out, $0.30 from cache`.
+/// `rows` is what [[Custom.read]] takes.
+pub fn own_words(rows: [u8]) -> str fails { BadPrices } {
+    let lines: Vec<str> = []
+    for r in decode<Vec<Row>>("own prices", rows)? {
+        let parts: Vec<str> = []
+        for (pico, what) in [(r.input, "in"), (r.out, "out"), (r.read, "from cache"), (r.short, "into cache")] {
+            if pico is .Some(p) { parts.push("${for_million(p)} $what") }
+        }
+        lines.push(std.text.join(parts, ", "))
+    }
+    std.text.join(lines, "; ")
+}
+
+/// The rows in `overrides` stand above those in `prices` with the same terms.
+pub fn Book.read(prices: [u8], overrides: [u8]) -> Book fails { BadPrices } {
+    let main = decode<File>("prices.json", prices)?
+    let extra = decode<File>("prices.override.json", overrides)?
+    // No prices, no date.
+    let fetched_ms = if main.lists.is_empty() { 0 } else { day("prices.json, `fetched`", main.fetched)? }
+    let lists = lists_of("prices.json", main.lists)?
+    lay_over(mut lists, extra.lists)?
+    add_aliases(mut lists, extra.aliases)?
+    let catalogue = catalogue_of(prices, main, extra.makers, lists, Catalogue.empty()) catch { std.json.Bad { at, .. } => fail misread("prices.json: ", at) }
+    Book { lists, ours: extra.lists, spelled: extra.makers, catalogue, fetched_ms }
+}
+
+/// A newer book, and what it left as it was.
+pub struct Renewed {
+    pub book: Book
+    /// Models whose new price is hard to believe, in words. They keep the old one.
+    pub held: Vec<str> = []
+}
+
+/// The book with a newer `prices.json` in it. Models that the newer list no longer has keep their last price. `came`: the
+/// book that came with the program. `.None`: it is not newer than ours. Fails when the list is broken or looks as if it were:
+/// it lost many models or many prices jumped.
+pub fn Book.renew(b: Book, newer: [u8], came: Book, now_ms: i64) -> Option<Renewed> fails { BadPrices } {
+    let file = decode<File>("", newer)?
+    let fetched_ms = day("the newer prices, `fetched`", file.fetched)?
+    if fetched_ms <= b.fetched_ms { return .None }
+    // A day from the future would keep out every list after it. One day of difference is a time zone.
+    if fetched_ms > now_ms + DAY_MS { fail BadPrices { why: "the prices are dated ${file.fetched}, which is still to come" } }
+    let fresh = lists_of("the newer prices", file.lists)?
+    let held = compare(b.lists, came.lists, mut fresh, b.ours, fetched_ms)?
+    let lists = merge(b.lists, fresh)
+    lay_over(mut lists, b.ours)?
+    let catalogue = catalogue_of(newer, file, b.spelled, lists, b.catalogue) catch { std.json.Bad { at, .. } => fail misread("", at) }
+    .Some(Renewed { book: Book { lists, ours: b.ours.clone(), spelled: b.spelled.clone(), catalogue, fetched_ms }, held })
+}
+
+/// Whether a request to `model` can be billed at `at_ms`. `to` says how the provider is paid, whose list applies
+/// (empty: none, only the owner's own prices count) and from which zone it serves.
+pub fn Book.knows(b: Book, to: ix.core.Target, model: str, custom: Option<Custom>, at_ms: i64) -> bool {
+    // OpenRouter names the price of any model in its answer, but an answer that was cut short has none, and
+    // then there would be nothing to count against a limit.
+    to.billing is .Free || b.usual_price(to.prices, model, custom, to.zone, at_ms) is .Some(_)
+}
+
+/// Where a price comes from, in the words of the console.
+@derive(Copy, Eq, Show)
+pub enum From {
+    List
+    /// Set by the owner of this installation.
+    Own
+    /// Of another model, until the list has one.
+    SameAs
+    /// The provider names it with every answer, and nobody knows it before.
+    Answer
+    Free
+}
+
+/// The price of a model for people: the standard tier and a short prompt, picodollars per token.
+@derive(Copy, Eq, Show)
+pub struct Shown {
+    pub input: Option<i64> = .None
+    pub output: Option<i64> = .None
+    pub cache_read: Option<i64> = .None
+    pub cache_write: Option<i64> = .None
+    /// For a minute of sound, and for a letter read aloud.
+    pub minute: Option<i64> = .None
+    pub character: Option<i64> = .None
+    pub from: From
+}
+
+/// `.None`: nobody has named a price.
+pub fn Book.shown(b: Book, p: ix.core.Provider, model: str, custom: Option<Custom>, at_ms: i64) -> Option<Shown> {
+    if p.billing is .Free { return .Some(Shown { input: .Some(0), output: .Some(0), from: .Free }) }
+    if b.usual_price(p.prices, model, custom, p.zone ?? "", at_ms) is .Some(found) {
+        let from: From = match found.how { .Own => .Own, .SameAs => .SameAs, _ => .List }
+        let price = found.price
+        return .Some(Shown { input: if price.input is .Some(_) { price.input } else { price.audio_input }, output: if price.output is .Some(_) { price.output } else { price.audio_output }, minute: price.minute, character: price.character, cache_read: price.cache_read, cache_write: price.write_short, from })
+    }
+    if p.prices == OPENROUTER { .Some(Shown { from: .Answer }) } else { .None }
+}
+
+priv fn Book.usual_price(b: Book, prices: str, model: str, custom: Option<Custom>, zone: str, at_ms: i64) -> Option<Found> {
+    b.main_price(prices, "", model, custom, Terms { tier: "standard", zone: zone.clone(), at_ms }, 0)
+}
+
+/// Everything a bill needs besides the reading.
+pub struct Facts {
+    pub asked_model: str
+    /// The owner's word on the price of `asked_model`.
+    pub custom: Option<Custom> = .None
+    /// `ix.wire.Body.text_bytes`.
+    pub input_bytes: u64 = 0
+    /// `ix.wire.Body.characters`, `sound_bytes` and `sound_ms`: what the provider may not say, and we know from the request.
+    pub characters: u64 = 0
+    pub sound_bytes: u64 = 0
+    pub sound_ms: Option<u64> = .None
+    pub started_ms: i64
+    /// The client left or we cut the answer: what is missing gets estimated.
+    pub cut_short: bool = false
+}
+
+/// `to`: where the answer came from in the end.
+pub fn Book.bill(b: Book, to: ix.core.Target, r: ix.usage.Reading, f: Facts) -> ix.core.Bill {
+    if r.state is .Absent && !r.failed && (r.complete || f.cut_short) && (f.characters > 0 || f.sound_bytes > 0) {
+        let zone = if r.zone.is_empty() { to.zone } else { r.zone }
+        let price = b.main_price(to.prices, r.model, f.asked_model, f.custom, Terms { tier: r.tier.clone(), zone: zone.clone(), at_ms: f.started_ms }, 0)
+        if known_to_us(f, price) is .Some((tokens, approx)) {
+            let told = ix.usage.Reading { state: .Final, parts: [ix.usage.Part { model: r.model.clone(), tokens }], approx, ..r.clone() }
+            return b.bill(to, told, Facts { characters: 0, sound_bytes: 0, ..f.clone() })
+        }
+    }
+    // Anthropic says in the answer where it was served from.
+    let zone = (if r.zone.is_empty() { to.zone } else { r.zone }).clone()
+    let bill = ix.core.Bill {
+        usage: r.state,
+        tokens: sum_of(r.parts),
+        cost: .Some(0),
+        charge_cost: 0,
+        charge_tokens: 0,
+        price_match: .Free,
+        tier: r.tier.clone(),
+        zone,
+    }
+    if r.state is .Nothing { return bill }
+
+    let terms = Terms { tier: r.tier.clone(), zone: bill.zone.clone(), at_ms: f.started_ms }
+    let main = b.main_price(to.prices, r.model, f.asked_model, f.custom, terms, prompt_of(bill.tokens))
+    let guess = unreported(r, f, bill.tokens, main)
+    let guessed = ix.core.Tokens.total(guess)
+    let has_guess = !(guess == ix.core.Tokens {})
+    bill.charge_tokens = ix.core.Tokens.total(bill.tokens).saturating_add(guessed)
+    bill.estimated = has_guess
+    if to.billing is .Free { return bill }
+
+    let total = Total {}
+    let shares: Vec<Share> = []
+    for part in r.parts {
+        let own = part.model.is_empty() || part.model == r.model
+        let prompt = prompt_of(part.tokens)
+        let found = if own {
+            b.main_price(to.prices, r.model, f.asked_model, f.custom, terms, prompt)
+        } else {
+            b.search(to.prices, part.model, terms, prompt)
+        }
+        let cost = total.add(part, found, main)
+        // Images do not name the model that drew them.
+        let name = if !own { part.model } else if r.model.is_empty() { f.asked_model } else { r.model }
+        add_share(mut shares, name, part.tokens, cost)
+    }
+    bill.saved = total.saved
+    let owners = main is .Some(found) && found.how is .Own
+    if to.billing is .Billed && r.provider_cost is .Some(cost) && !owners {
+        bill.cost = .Some(cost)
+        bill.charge_cost = cost
+        bill.price_match = .Provider
+        return bill
+    }
+    let extra = if main is .Some(found) { found.price.filled().cost(guess) ?? 0 } else { 0 }
+    bill.cost = if r.parts.is_empty() { .None } else { total.cost }
+    bill.charge_cost = std.num.min(total.charge.saturating_add(extra), MOST_CHARGE)
+    bill.estimated = bill.estimated || total.estimated
+    bill.approx = r.approx || total.approx || main is .Some(found) && b.hides_writes(r, f, found.price)
+    bill.unpriced_tools = r.unpriced_tools || total.unpriced_tools
+    bill.price_match = if total.cost is .None {
+        .Missing
+    } else if main is .Some(found) {
+        found.how
+    } else if r.parts.is_empty() {
+        .Missing
+    } else {
+        // Without a price, but the provider bills nothing of it either.
+        .Free
+    }
+    if shares.len() > 1 { bill.segments = segments_json(shares) }
+    bill
+}
+
+/// An answer of sound or subtitles has no room for a word about usage. What was read aloud we have counted, and a recording
+/// says how long it is. `.None`: the price is for tokens, and nobody knows how many there were. The second: close, not exact.
+priv fn known_to_us(f: Facts, price: Option<Found>) -> Option<(ix.core.Tokens, bool)> {
+    let by_token = price is .Some(p) && p.price.minute is .None && p.price.character is .None
+    if by_token { return .None }
+    if f.characters > 0 { return .Some((ix.core.Tokens { characters: f.characters.to_i64() }, false)) }
+    .Some((ix.core.Tokens { audio_ms: f.sound_ms?.to_i64() }, true))
+}
+
+/// Whether the cache may have cost more than the answer lets see.
+priv fn Book.hides_writes(b: Book, r: ix.usage.Reading, f: Facts, p: Prices) -> bool {
+    match r.cache_writes {
+        .Told => false,
+        .NoLifetime => p.write_short is .Some(short) && p.write_long is .Some(long) && short != long,
+        // Whoever offers his model in Responses himself names them there.
+        .Unsaid => p.write_short is .Some(_) && !b.catalogue.is_offered(if r.model.is_empty() { f.asked_model } else { r.model }, "responses"),
+    }
+}
+
+/// Names that say who made a model, `anthropic/claude-opus-5.6`. OpenRouter writes them so for everybody.
+pub fn Book.full_names(b: Book) -> Vec<str> { if b.lists.get_view(OPENROUTER) is .Some(list) { [m.clone() for m in list.models.keys_view()] } else { [] } }
+
+/// Whether models.dev has a provider of this name, with prices of ours or without. Programs have them all built in.
+pub fn Book.has_provider(b: Book, id: str) -> bool { b.catalogue.providers.contains(id) }
+
+/// Whether `prices` of a provider may say this: the name of a list, or [[MAKER]].
+pub fn Book.has_list(b: Book, prices: str) -> bool { prices == MAKER || b.lists.contains(prices) }
+
+/// Tells `f` of every model on every list, with what one token in and one out cost there now, in picodollars.
+pub fn Book.each_price(b: Book, at_ms: i64, f: |str, i64| -> ()) {
+    for list in b.lists.values_view() {
+        list.models.for_each { model, rates =>
+            if in_force(rates, "standard", "", at_ms, 0) is .Some(found) && found.price.output is .Some(out) { f(model, (found.price.input ?? 0).saturating_add(out)) }
+        }
+    }
+}
+
+/// A million dollars. Keeps a nonsensical bill from overflowing the sums it is added to.
+priv const MOST_CHARGE: i64 = 1_000_000 * ix.core.PICO_PER_USD
+priv const DAY_MS: i64 = 86_400_000
+
+/// The owner's own price, or that of the model that answered, or of the one that was asked for, or of the
+/// one that stands in for it.
+fn Book.main_price(
+    b: Book, prices: str, answered: str, asked: str, custom: Option<Custom>, terms: Terms, prompt: i64,
+) -> Option<Found> {
+    if custom is .Some(.Own(rates)) {
+        let found = choose(rates, Set.new(), Terms { zone: "", ..terms.clone() }, prompt)?
+        return .Some(Found { how: .Own, ..found })
+    }
+    if !answered.is_empty() {
+        if b.search(prices, answered, terms, prompt) is .Some(found) { return .Some(found) }
+    }
+    if b.search(prices, asked, terms, prompt) is .Some(found) {
+        return .Some(if answered.is_empty() { found } else { Found { how: .Asked, ..found } })
+    }
+    if custom is .Some(.SameAs { prices: others, model }) {
+        let found = b.search(others, model, terms, prompt)?
+        return .Some(Found { how: .SameAs, ..found })
+    }
+    .None
+}
+
+/// Looks a model up in the list that `prices` names, or in that of whoever made it.
+fn Book.search(b: Book, prices: str, name: str, terms: Terms, prompt: i64) -> Option<Found> {
+    if prices == MAKER {
+        let (list, model, how) = b.catalogue.at_maker(name)?
+        let own = b.lists.get_view(list)?
+        // The name as it came goes first: a model of one certain day may have a price of its own.
+        if own.find(name, terms, prompt) is .Some(found) { return .Some(found) }
+        if own.find(ix.wire.unprefixed(name), terms, prompt) is .Some(found) { return .Some(found) }
+        return .Some(Found { how: if how is .Exact { .Alias } else { how }, ..own.find(model, terms, prompt)? })
+    }
+    let list = b.lists.get_view(prices)?
+    if list.find(name, terms, prompt) is .Some(found) { return .Some(found) }
+    .Some(Found { how: .Suffix, ..list.find(b.catalogue.without_effort(prices, name)?, terms, prompt)? })
+}
+
+/// The sum over all parts of an answer.
+@derive(Copy)
+priv struct Total {
+    cost: Option<i64> = .Some(0)
+    saved: i64 = 0
+    charge: i64 = 0
+    estimated: bool = false
+    approx: bool = false
+    unpriced_tools: bool = false
+}
+
+/// Adds a part and answers what it cost. `asked` prices the unknown, for the limits only.
+priv fn Total.add(mut t: Total, part: ix.usage.Part, found: Option<Found>, asked: Option<Found>) -> Option<i64> {
+    if part.free { return .Some(0) }
+    if found is .Some(f) {
+        t.approx = t.approx || f.approx
+        if part.tokens.searches > 0 && f.price.search is .None { t.unpriced_tools = true }
+        if !f.wrong_tier {
+            if f.price.cost(part.tokens) is .Some(cost) {
+                t.saved = t.saved.saturating_add(f.price.saved(part.tokens) ?? 0)
+                t.charge = t.charge.saturating_add(cost)
+                t.cost = if t.cost is .Some(sum) { plus(sum, cost) } else { .None }
+                return .Some(cost)
+            }
+        }
+    }
+    t.cost = .None
+    let nearest = if found is .Some(_) { found } else { asked }
+    if nearest is .Some(f) {
+        t.estimated = true
+        t.charge = t.charge.saturating_add(f.price.filled().cost(part.tokens) ?? MOST_CHARGE)
+    }
+    .None
+}
+
+/// What the answer used without telling: four bytes of text per token.
+priv fn unreported(r: ix.usage.Reading, f: Facts, told: ix.core.Tokens, price: Option<Found>) -> ix.core.Tokens {
+    // An answer that the provider broke off is not at the caller's cost.
+    if r.failed || !(f.cut_short || r.complete) { return ix.core.Tokens {} }
+    let output = tokens_in(r.output_bytes)
+    match r.state {
+        .Final | .Nothing => ix.core.Tokens {},
+        .Partial => ix.core.Tokens { output: std.num.max(output - told.output, 0) },
+        .Absent => {
+            if f.sound_bytes > 0 { return unheard(f, price) }
+            let input = tokens_in(f.input_bytes)
+            // A voice needs some three tokens for two letters.
+            if f.characters > 0 { return ix.core.Tokens { input: (f.characters.to_i64() + 3) / 4, audio_output: f.characters.to_i64() * 3 / 2 } }
+            // A model that only draws. Its bytes say nothing about tokens.
+            if price is .Some(p) && p.price.output is .None && p.price.image_output is .Some(_) {
+                ix.core.Tokens { input, image_output: LARGEST_IMAGE }
+            } else {
+                ix.core.Tokens { input, output }
+            }
+        }
+    }
+}
+
+/// For the limits only. Speech that can still be understood takes four kilobytes a second and seldom less, so this is
+/// rather too long.
+priv fn unheard(f: Facts, price: Option<Found>) -> ix.core.Tokens {
+    let ms = (f.sound_ms ?? std.num.min(f.sound_bytes, 1 << 40) / 4).to_i64()
+    if price is .Some(p) && p.price.minute is .Some(_) { return ix.core.Tokens { audio_ms: ms } }
+    // Sixteen or seventeen tokens a second at OpenAI, and a few words of answer.
+    ix.core.Tokens { audio_input: ms * 17 / 1000, output: ms * 4 / 1000 }
+}
+
+/// The dearest image in the table of https://developers.openai.com/api/docs/guides/image-generation
+priv const LARGEST_IMAGE: i64 = 7_024
+
+/// Rounded up.
+priv fn tokens_in(bytes: u64) -> i64 { (std.num.min(bytes, 1 << 40).to_i64() + 3) / 4 }
+
+fn prompt_of(t: ix.core.Tokens) -> i64 {
+    ix.core.Tokens.total(ix.core.Tokens { output: 0, image_output: 0, audio_output: 0, ..t })
+}
+
+priv fn sum_of(parts: [ix.usage.Part]) -> ix.core.Tokens {
+    let sum = ix.core.Tokens {}
+    for part in parts { gather(mut sum, part.tokens) }
+    sum
+}
+
+priv fn gather(mut sum: ix.core.Tokens, t: ix.core.Tokens) {
+    sum.input = sum.input.saturating_add(t.input)
+    sum.cache_read = sum.cache_read.saturating_add(t.cache_read)
+    sum.cache_write_short = sum.cache_write_short.saturating_add(t.cache_write_short)
+    sum.cache_write_long = sum.cache_write_long.saturating_add(t.cache_write_long)
+    sum.output = sum.output.saturating_add(t.output)
+    sum.reasoning = sum.reasoning.saturating_add(t.reasoning)
+    sum.image_input = sum.image_input.saturating_add(t.image_input)
+    sum.image_output = sum.image_output.saturating_add(t.image_output)
+    sum.searches = sum.searches.saturating_add(t.searches)
+    sum.audio_input = sum.audio_input.saturating_add(t.audio_input)
+    sum.audio_output = sum.audio_output.saturating_add(t.audio_output)
+    sum.audio_ms = sum.audio_ms.saturating_add(t.audio_ms)
+    sum.characters = sum.characters.saturating_add(t.characters)
+}
+
+/// One model's share of an answer.
+priv struct Share {
+    model: str
+    tokens: ix.core.Tokens
+    cost: Option<i64>
+}
+
+/// Each model once, however many times it was called.
+priv fn add_share(mut shares: Vec<Share>, model: str, t: ix.core.Tokens, cost: Option<i64>) {
+    for i in 0..shares.len() {
+        if shares[i].model == model {
+            gather(mut shares[i].tokens, t)
+            shares[i].cost = if shares[i].cost is .Some(a) && cost is .Some(c) { plus(a, c) } else { Option.None }
+            return
+        }
+    }
+    shares.push(Share { model: model.clone(), tokens: t, cost })
+}
+
+/// `ix.core.Bill.segments`. Leaves out what is zero. `cost_pusd` is null when unknown.
+priv fn segments_json(shares: [Share]) -> str {
+    let out = "["
+    for i in 0..shares.len() {
+        if i > 0 { out.push(",") }
+        let t = shares[i].tokens
+        out.push("{\"model\":${std.json.encode(shares[i].model)}")
+        for (name, n) in [
+            ("input", t.input),
+            ("cache_read", t.cache_read),
+            ("cache_write_short", t.cache_write_short),
+            ("cache_write_long", t.cache_write_long),
+            ("output", t.output),
+            ("image_input", t.image_input),
+            ("image_output", t.image_output),
+        ] {
+            if n != 0 { out.push(",\"$name\":$n") }
+        }
+        out.push(",\"cost_pusd\":${std.json.encode(shares[i].cost)}}")
+    }
+    out.push("]")
+    out
+}

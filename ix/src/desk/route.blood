@@ -1,0 +1,303 @@
+/// Where a request goes: who can serve the model it names, through which account.
+namespace ix.desk
+
+/// A provider that can answer, and the model to ask it for.
+struct Way {
+    /// Its place in `Directory.providers`.
+    at: u64
+    model: str
+    /// The client wrote the model differently, so the gate has to write it into the request.
+    rewrite: bool = false
+    /// The provider does not speak the format of the request, and this is the one that it can be translated into.
+    through: Option<ix.core.Family> = .None
+    /// `AliasTarget.share`. 0: none.
+    share: u64 = 0
+}
+
+/// What the caller's model leads to.
+struct Ways {
+    /// Best first.
+    list: Vec<Way>
+    /// An alias: its owner has said who stands in for whom. Otherwise they are all the same model.
+    alias: bool = false
+}
+
+/// The place of a provider by its id.
+pub fn Directory.provider_at(d: Directory, id: str) -> Option<u64> { d.providers.find_index({ p => p.provider.id == id }) }
+
+pub fn Directory.account(d: Directory, id: str) -> Option<AccountEntry> {
+    for p in d.providers { for a in p.accounts { if a.id == id { return .Some(a.clone()) } } }
+    .None
+}
+
+/// Model lists and other calls without a body ask for no format.
+/// `model`: as the provider calls it, or nothing when nobody has read it yet.
+fn ProviderEntry.speaks(p: ProviderEntry, format: str, model: str) -> bool {
+    format.is_empty() || p.provider.formats.contains(format) && (!(p.provider.kind is .Vertex) || ix.wire.vertex_speaks(format, model))
+}
+
+/// How the provider can be asked: in the client's own format, in one that we translate into, or `.None`: not at all.
+fn ProviderEntry.reach(p: ProviderEntry, ask: Ask, model: str) -> Option<Option<ix.core.Family>> {
+    if p.speaks(ask.format, model) { return .Some(.None) }
+    for through in ix.translate.ways_from(ask.family) { if p.speaks(through.word(), model) { return .Some(.Some(through)) } }
+    .None
+}
+
+/// The provider in the path. The gate has asked before the body came. This answers what only
+/// the rules know: whether the provider speaks the format, and whether it is still there.
+fn Directory.refuses_path(d: Directory, ask: Ask) -> Option<ix.refusal.Refusal> {
+    let .Some(at) = d.provider_at(ask.provider) else { return .Some(.PathNotFound { path: "/${ask.provider}" }) }
+    if d.providers[at].reach(ask, "") is .Some(_) { .None } else { .Some(ix.wire.no_format(d.providers[at].provider, ask.family)) }
+}
+
+/// Everybody who can serve `model`, whether or not the key may use them. `.None`: nobody. Else there is at
+/// least one.
+fn Directory.ways(d: Directory, ask: Ask, model: str) -> Option<Ways> {
+    if !ask.provider.is_empty() {
+        let at = d.provider_at(ask.provider)?
+        return .Some(Ways { list: [Way { at, model: model.clone(), through: d.providers[at].reach(ask, model) ?? .None }] })
+    }
+    let out: Vec<Way> = []
+    if d.aliases.get_view(model) is .Some(targets) {
+        for t in targets.view_of() {
+            let at = d.provider_at(t.provider) ?? continue
+            let through = d.providers[at].reach(ask, t.model) ?? continue
+            out.push(Way { at, model: t.model.clone(), rewrite: t.model != model, through, share: std.num.max(t.share ?? 0, 0).to_u64() })
+        }
+        if !out.is_empty() { return .Some(Ways { list: out, alias: true }) }
+    }
+    // `openai/gpt-…`. The provider need not have it on its list: that can be hours old.
+    let slash = (try model.find("/")).ok() ?? model.len()
+    if slash + 1 < model.len() && d.provider_at(model[..slash]) is .Some(at) && d.providers[at].reach(ask, model[slash + 1..].clone()) is .Some(through) {
+        return .Some(Ways { list: [Way { at, model: model[slash + 1..].clone(), rewrite: true, through }] })
+    }
+    // Whoever speaks the client's format loses nothing, so nobody is translated for while there is one.
+    let known = d.same_model(model)
+    for w in known { if d.providers[w.at].speaks(ask.format, w.model) { out.push(w.clone()) } }
+    if out.is_empty() {
+        for w in known { if d.providers[w.at].reach(ask, w.model) is .Some(through) { out.push(Way { through, ..w.clone() }) } }
+    }
+    if out.is_empty() {
+        // `acme/…` with Acme switched off: what was meant for Acme is not for somebody else to read.
+        if slash < model.len() && d.off.any({ id => id == model[..slash] }) { return .None }
+        // Where only one provider speaks the format there is nothing to choose, and it knows best what it has.
+        for at in 0..d.providers.len() { if d.providers[at].speaks(ask.format, model) { out.push(Way { at, model: model.clone() }) } }
+        if out.len() != 1 { return .None }
+    }
+    .Some(Ways { list: out })
+}
+
+/// What the owner says about the price of a model.
+fn Directory.custom_price(d: Directory, provider: str, model: str) -> Option<ix.price.Custom> {
+    if d.prices.is_empty() { .None } else { d.prices.get_cloned("$provider/$model") }
+}
+
+/// What one provider has for a name.
+priv struct Near {
+    way: Way
+    /// 0: letter by letter what the client wrote.
+    distance: u64
+    /// Two of its models are equally near and not the same. Nobody guesses here.
+    unclear: bool = false
+}
+
+/// `other_day`: the client wants another day than the list has. Providers take it all the same.
+priv fn distance(s: ix.wire.Spelling, other_day: bool) -> u64 {
+    let steps: u64 = match s { .Same => 0, .Case => 2, .Version => 4, .Maker => 6 }
+    if other_day { steps + 1 } else { steps }
+}
+
+/// Everybody who has this model by the own list, however it is written there: the nearest spelling first, among equals
+/// in the owner's order.
+fn Directory.same_model(d: Directory, asked: str) -> Vec<Way> {
+    let known = d.listed.get_view(ix.wire.common_name(asked)) ?? return []
+    let day: str = asked[ix.price.dateless(asked)..].clone()
+    let best: Vec<Near> = []
+    for x in known[..] {
+        let spelling = ix.wire.spelling(asked, x.model) ?? continue
+        let rewrite = !(spelling is .Same)
+        let n = Near {
+            way: Way { at: x.at, model: if rewrite { ix.wire.as_listed(asked, x.model) } else { asked.clone() }, rewrite },
+            distance: distance(spelling, !day.is_empty() && !x.model.ends_with(day)),
+        }
+        let last = best.len().saturating_sub(1)
+        // The models of one provider stand together.
+        if best.is_empty() || best[last].way.at != x.at { best.push(n); continue }
+        if n.distance < best[last].distance { best[last] = n } else if n.distance == best[last].distance && n.way.model != best[last].way.model { best[last].unclear = true }
+    }
+    best.sort_by { a, b => a.distance.cmp(b.distance).then(a.way.at.cmp(b.way.at)) }
+    [n.way.clone() for n in best if !n.unclear]
+}
+
+/// Whether the account may have this request. With a list of its own everything that the request names has to be on it,
+/// and nothing may stay unsaid: it would spend money past the list.
+fn AccountEntry.takes(a: AccountEntry, ask: Ask, model: str) -> bool {
+    if a.models is .None { return true }
+    if ask.model is .None { return ask.is_list() }
+    a.may(model) && ask.others.all({ o => a.may(o) })
+}
+
+/// It asks for a list of models, so it names none, and that is no trouble.
+fn Ask.is_list(a: Ask) -> bool { a.model is .None && a.costs_nothing && a.trouble.is_empty() }
+
+/// Whether the provider in the path has an account for a request whose model nobody can read: with a list of its own an
+/// account has to know. One without any open account is told of later, in other words.
+fn Directory.takes_unread(d: Directory, b: Bounds, provider: str) -> bool {
+    let at = d.provider_at(provider) ?? return true
+    let p: view ProviderEntry = d.providers[at]
+    !b.has_account(p) || p.accounts.any({ a => a.models is .None && b.opens_account(p.provider.id, a.id) })
+}
+
+/// Whether the provider has an account for this, by the lists of the accounts alone. One without any account at all is told of later, in other words.
+fn Directory.is_offered(d: Directory, w: Way, ask: Ask) -> bool {
+    let p: view ProviderEntry = d.providers[w.at]
+    p.accounts.is_empty() || p.accounts.any({ a => a.takes(ask, w.model) })
+}
+
+/// What a refusal names when nobody there may have this: the model, or the model with the one beside it that is closed.
+fn Directory.not_offered(d: Directory, w: Way, ask: Ask) -> str {
+    let p: view ProviderEntry = d.providers[w.at]
+    if ask.others.is_empty() || !p.offers(w.model) { return w.model.clone() }
+    let other = ask.others.find({ o => !p.accounts.any({ a => a.may(w.model) && a.may(o) }) }) ?? ask.others[0].clone()
+    "${w.model} with $other"
+}
+
+/// Providers of one model, as far as each may stand in for the one before it. Whoever has begun where a request costs
+/// nothing, or is paid by the month, is never sent on to where it is billed: that needs an alias, and somebody who
+/// wants it.
+fn Directory.without_surprise(d: Directory, move ways: Vec<Way>, book: ix.price.Book, now_ms: i64) -> Vec<Way> {
+    if ways.len() < 2 { return ways }
+    let out: Vec<Way> = []
+    let spared = false
+    for w in ways {
+        let is_billed = d.is_billed(w, book, now_ms)
+        if is_billed && spared { continue }
+        spared = spared || !is_billed
+        out.push(w.clone())
+    }
+    out
+}
+
+/// Whether an answer costs money there. Google takes money and gives Gemma away. A price that nobody knows is one.
+priv fn Directory.is_billed(d: Directory, w: Way, book: ix.price.Book, now_ms: i64) -> bool {
+    let p: view ix.core.Provider = d.providers[w.at].provider
+    if !(p.billing is .Billed) { return false }
+    let .Some(price) = book.shown(p, w.model, d.custom_price(p.id, w.model), now_ms) else { return true }
+    (price.input ?? 1) > 0 || (price.output ?? 0) > 0
+}
+
+/// Up to three open names that somebody may have meant who wrote `asked`, the most alike first.
+/// People get marks, spaces and versions wrong, so only letters and digits count.
+fn Directory.near(d: Directory, b: Bounds, asked: str, format: str) -> Vec<str> {
+    let wanted = letters(asked)
+    let best: Vec<(u64, str)> = []
+    for name in d.aliases.keys_view() { if !d.open_targets(b, name).is_empty() { consider(mut best, wanted, name) } }
+    for p in d.providers {
+        for name in p.models { if p.speaks(format, name) && b.offers(p, name) { consider(mut best, wanted, name) } }
+    }
+    best.sort_by { a, b => b.0.cmp(a.0).then(a.1.len().cmp(b.1.len())).then(a.1.cmp(b.1)) }
+    let out: Vec<str> = []
+    for x in best { if out.len() < 3 && !out.contains(x.1) { out.push(x.1.clone()) } }
+    out
+}
+
+/// Percent of the longer name that has to agree.
+priv const ALIKE: u64 = 50
+
+priv fn consider(mut best: Vec<(u64, str)>, wanted: [u8], name: str) {
+    // Many providers put the maker in front, and few people write it.
+    let bare = if name.contains("/") { likeness(wanted, letters(ix.wire.bare_name(name))) } else { 0 }
+    let score = std.num.max(likeness(wanted, letters(name)), bare)
+    if score >= ALIKE { best.push((score, name.clone())) }
+}
+
+/// Longer names are cut: a client may write anything.
+priv const LONGEST_NAME: u64 = 100
+
+priv fn letters(name: str) -> Vec<u8> {
+    let raw: [u8] = name
+    let out: Vec<u8> = []
+    for c in raw {
+        if out.len() == LONGEST_NAME { break }
+        if std.text.is_ascii_alnum(c) { out.push(std.text.ascii_lower(c)) }
+    }
+    out
+}
+
+/// How much of the longer one both have in common at the beginning and at the end, in percent.
+priv fn likeness(a: [u8], b: [u8]) -> u64 {
+    let (short, long) = (std.num.min(a.len(), b.len()), std.num.max(a.len(), b.len()))
+    if short == 0 { return 0 }
+    let head: u64 = 0
+    while head < short && a[head] == b[head] { head += 1 }
+    let tail: u64 = 0
+    while head + tail < short && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    (head + tail) * 100 / long
+}
+
+/// The accounts to try, best first: way after way, inside a way as the conversation goes. Those that rest
+/// come after everybody else, the one that wakes first ahead: a provider that may be back is still better
+/// than a refusal of ours.
+fn targets_of(d: Directory, b: Bounds, rests: Rests, ways: Vec<Way>, ask: Ask, conversation: str, now_ms: i64) -> Vec<ix.core.Target> {
+    let ready: Vec<ix.core.Target> = []
+    let resting: Vec<(i64, ix.core.Target)> = []
+    let without: Vec<(i64, ix.core.Target)> = []
+    for w in in_shares(ways, if ask.session.is_empty() { "$conversation $now_ms" } else { conversation }) {
+        let p: view ProviderEntry = d.providers[w.at]
+        for i in turns(p.accounts, conversation) {
+            if !p.accounts[i].takes(ask, w.model) || !b.opens_account(p.provider.id, p.accounts[i].id) { continue }
+            let t = target(p.provider, p.accounts[i].id, w, ask.format)
+            match rests.condition(t.account, w.model, ask.family, now_ms) {
+                .Well => ready.push(t),
+                .Tired { until_ms } => resting.push((until_ms, t)),
+                .Without { until_ms } => without.push((until_ms, t)),
+            }
+        }
+    }
+    resting.sort_by { a, b => a.0.cmp(b.0) }
+    for r in move resting { ready.push(r.1.clone()) }
+    // Nobody has the model, as far as we know. The client hears it from one of them and not from all in turn.
+    if ready.is_empty() {
+        without.sort_by { a, b => a.0.cmp(b.0) }
+        if without.get_cloned(0) is .Some(first) { ready.push(first.1) }
+    }
+    ready
+}
+
+/// Those that share an alias come first, in the order that this conversation has drawn. Without a number of a conversation
+/// every request draws anew: a bot would otherwise stay with one of them for ever.
+fn in_shares(ways: Vec<Way>, conversation: str) -> Vec<Way> {
+    if !ways.any({ w => w.share > 0 }) { return ways.clone() }
+    let seed = std.crypto.siphash13(0, 0, conversation)
+    let drawn = [(lot(seed, ways[i].share, "${ways[i].at} ${ways[i].model}"), i) for i in 0..ways.len()]
+    // The reserves keep their order.
+    drawn.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+    [ways[d.1].clone() for d in drawn]
+}
+
+fn target(p: ix.core.Provider, account: str, w: Way, format: str) -> ix.core.Target {
+    let spoken: str = if w.through is .Some(f) { f.word() } else { format }
+    ix.core.Target {
+        provider: p.id.clone(), account: account.clone(), kind: p.kind, prefix: p.prefix.clone(), path: p.path(ix.wire.what_of(spoken)),
+        model: if w.rewrite { .Some(w.model.clone()) } else { .None },
+        billing: p.billing, prices: p.prices.clone(), zone: (p.zone ?? "").clone(), keeps_encoding: p.keeps_encoding, headers: p.headers.clone(), most_at_once: p.most_at_once, through: w.through,
+    }
+}
+
+/// In which order one conversation tries the accounts of a provider. Always the same for one conversation,
+/// and over many of them each account comes first as often as its share says. Another account more or less
+/// moves only the conversations it takes or leaves behind.
+priv fn turns(accounts: Vec<AccountEntry>, conversation: str) -> Vec<u64> {
+    if accounts.len() < 2 { return [i for i in 0..accounts.len()] }
+    let seed = std.crypto.siphash13(0, 0, conversation)
+    let drawn = [(lot(seed, accounts[i].weight, accounts[i].id), i) for i in 0..accounts.len()]
+    drawn.sort_by { a, b => a.0.cmp(b.0) }
+    [d.1 for d in drawn]
+}
+
+/// The smallest lot wins. An exponential draw divided by the share does exactly that in proportion.
+priv fn lot(seed: u64, weight: u64, id: str) -> f64 {
+    if weight == 0 { return std.f64.MAX }
+    let even = ((std.crypto.siphash13(seed, 0, id) >> 11).to_f64() + 0.5) / 9_007_199_254_740_992.0
+    -even.ln() / weight.to_f64()
+}

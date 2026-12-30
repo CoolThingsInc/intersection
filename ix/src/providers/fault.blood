@@ -1,0 +1,317 @@
+/// What a provider means by an error. One status says different things at different vendors: a wrong key is 401
+/// nearly everywhere, 400 at Google and xAI and 403 at NVIDIA, while 403 elsewhere is a prompt that a filter did
+/// not like. So the words decide, and what nobody here knows belongs to the client. Real answers, each with its source: `tests/vectors/provider-errors.json`.
+namespace ix.providers
+
+/// What an error answer is about.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// The request, its content, or something we do not know. Only the client can do anything about it.
+    Request
+    /// The provider does not have this model, or not for this account.
+    Missing
+    /// The account is well, only not for this request: the model is busy just now, nobody there can do what the request
+    /// wants of it, or it is larger than all that the account may send in a minute.
+    NotHere
+    /// The credential is wrong, withdrawn or may not call at all.
+    Key
+    /// No money is left, or a spend limit that somebody has set at the provider is reached.
+    Money
+    /// The provider does not serve the country that we call from.
+    Place
+    /// Too much in too short a time. `wait_s`: how long it asks us to stay away, 0 when it does not say.
+    Limit { wait_s: u64 }
+    /// Overloaded, or closed for a while.
+    Away { wait_s: u64 }
+}
+
+/// What the gate does with an error of a provider.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// The client gets the answer as it came.
+    Give
+    /// Another account may have the request. This one goes on with others.
+    PassOn
+    /// Another account may have the request, and this one rests, for this model or for all of them.
+    Rest { trouble: ix.desk.Trouble }
+}
+
+/// Nobody writes a longer error, and nobody has to read more of one.
+pub const MOST_WORDS: u64 = 8_192
+
+/// Whether the status says too little by itself, so that the start of the body has to be there first.
+pub fn needs_words(status: u16) -> bool { status == 400 || status == 403 || status == 404 || status == 429 }
+
+/// What follows from an error answer. `header` finds a field by its name in small letters. `body`: its first
+/// [[MOST_WORDS]] bytes at most, or nothing where [[needs_words]] says so.
+pub fn verdict(kind: ix.core.Kind, status: u16, header: |str| -> Option<str>, body: [u8], now_ms: i64) -> Verdict {
+    match fault_of(kind, status, header, body, now_ms) {
+        .Request => .Give,
+        .NotHere => .PassOn,
+        .Missing => .Rest { trouble: .Missing },
+        .Key | .Place => .Rest { trouble: .Refused },
+        .Money => .Rest { trouble: .Unpaid },
+        .Limit { wait_s } => .Rest { trouble: .Limited { retry_after_s: wait_s } },
+        .Away { wait_s } => .Rest { trouble: .Overloaded { retry_after_s: wait_s } },
+    }
+}
+
+/// What an answer with an error status is about. The parameters are those of [[verdict]].
+pub fn fault_of(kind: ix.core.Kind, status: u16, header: |str| -> Option<str>, body: [u8], now_ms: i64) -> Fault {
+    let w = Words.of(body)
+    // CLIProxyAPI chooses its words for programs by the status, whatever has happened. Under every 403 it writes two that
+    // contradict each other, and under every 404 that the model is missing. Then the sentence alone counts.
+    if status == 403 && w.is_marked(.Money) && w.is_marked(.Closed) { w.marks.clear() }
+    if status == 404 && w.says != "" && !w.says.contains("odel") { w.marks.retain({ m => m != "model_not_found" }) }
+    match status {
+        401 => if w.speaks_of(.Money) { .Money } else { .Key },
+        400 | 403 => {
+            if w.speaks_of(.Key) { .Key }
+            else if w.speaks_of(.Money) { .Money }
+            else if w.speaks_of(.Place) { .Place }
+            else if w.miss_the_model(status) { .Missing }
+            else if status == 403 && w.speaks_of(.Closed) { .NotHere }
+            else { .Request }
+        },
+        402 => {
+            // Running requests hold more than is left. That passes, and then the provider says when.
+            let wait_s = asked_wait(kind, header, w, now_ms)
+            if wait_s == 0 { .Money } else { .Limit { wait_s } }
+        },
+        // A path that does not exist has the same status, and says nothing about models. A sentence that speaks of one
+        // in words we do not know is worth another account, but nobody rests for it.
+        404 => if w.miss_the_model(status) { .Missing } else if w.speaks_of(.OnlyThis) || w.says.contains("odel") { .NotHere } else { .Request },
+        // NVIDIA, for a model whose time is over. Nobody says it for a while only.
+        410 => .Missing,
+        429 => {
+            // OpenRouter speaks for those behind it: the model is busy there, and its other models are not.
+            // It also says when a request is too large to ever pass.
+            let router = kind is .OpenRouter && (w.passed_on || header("x-should-retry") == .Some("false"))
+            if w.speaks_of(.Money) { .Money }
+            else if router || w.speaks_of(.OnlyThis) { .NotHere }
+            else { .Limit { wait_s: asked_wait(kind, header, w, now_ms) } }
+        },
+        503 | 529 => .Away { wait_s: asked_wait(kind, header, w, now_ms) },
+        _ => .Request,
+    }
+}
+
+/// What vendors tell apart by words.
+@derive(Copy, Eq)
+priv enum About {
+    Key
+    Money
+    Place
+    /// The model is not here, or not for this account.
+    NoModel
+    /// Something that the request wants is closed to this account.
+    Closed
+    /// Only this request has no luck: a limit that it has reached alone, or conditions that nobody meets.
+    OnlyThis
+}
+
+/// Written for programs, or a whole sentence that says nothing more.
+priv const MARKS: [(str, About); 28] = [
+    ("invalid_api_key", .Key), ("wrong_api_key", .Key), ("authentication_error", .Key), ("API_KEY_INVALID", .Key),
+    ("FREE_TIER_VERIFICATION_REQUIRED", .Key), ("Authorization failed", .Key), ("Not authenticated", .Key),
+    ("insufficient_quota", .Money), ("credit_balance_exhausted", .Money), ("organization_spend_limit_exceeded", .Money),
+    ("project_spend_limit_exceeded", .Money), ("api_key_spend_limit_exceeded", .Money), ("organization_usage_limit_exceeded", .Money),
+    ("enforced_spend_limit_reached", .Money), ("billing_error", .Money), ("openrouter_guardrail_budget", .Money),
+    ("openrouter_workspace_budget", .Money), ("openrouter_key_limit", .Money),
+    ("unsupported_country_region_territory", .Place), ("Request not allowed", .Place),
+    ("model_not_found", .NoModel), ("model_not_available", .NoModel), ("model_decommissioned", .NoModel), ("invalid_model", .NoModel),
+    ("DeploymentNotFound", .NoModel), ("model_permission_blocked_org", .NoModel), ("model_permission_blocked_project", .NoModel),
+    ("permission_error", .Closed),
+]
+
+/// How a sentence for people begins. What stands further on proves nothing: vendors repeat there what the client
+/// has written.
+priv const BEGINNINGS: [(str, About); 19] = [
+    ("api key not valid", .Key), ("please pass a valid api key", .Key), ("missing or invalid authorization header", .Key),
+    ("your api key was reported as leaked", .Key), ("your project has been denied access", .Key),
+    ("incorrect api key provided", .Key), ("invalid api key", .Key), ("this organization has been disabled", .Key),
+    ("your credit balance is too low", .Money), ("you have reached your specified api usage limits", .Money),
+    ("you have reached your specified workspace api usage limits", .Money),
+    ("user location is not supported", .Place),
+    ("model not exist", .NoModel),
+    // Amazon and Google, about a right that the caller lacks. Another model may be open to it.
+    ("user: arn:", .Closed), ("permission '", .Closed),
+    ("request too large", .OnlyThis), ("all credentials for model", .OnlyThis),
+    // OpenRouter, when the request's own conditions leave nobody: tools, privacy, an order of providers.
+    ("no endpoints found", .OnlyThis), ("no allowed providers", .OnlyThis),
+]
+
+/// How a sentence about a missing model begins at 404. At 400 the same words can find fault with the request:
+/// `model: Field required`.
+priv const NO_SUCH_MODEL: [str; 10] = [
+    "model: ", "the model ", "models/", "this model models/", "this model is unavailable for free", "model not found", "model '", "model \"",
+    "unable to access model", "function '",
+]
+
+/// The same behind the name, when the sentence begins with that.
+priv const BEHIND_ITS_NAME: [str; 2] = ["is not a valid model id", "is no longer available"]
+
+/// What an error says, wherever its vendor puts it.
+struct Words {
+    /// For programs: `code`, `type`, `status`, `reason` and the like.
+    marks: Vec<str> = []
+    /// For people. Empty when there is nothing that a person could read.
+    says: str = ""
+    /// `34.4s` from Google's `retryDelay`.
+    delay: str = ""
+    /// OpenRouter passes on what somebody behind it has answered.
+    passed_on: bool = false
+}
+
+fn Words.of(body: [u8]) -> Words {
+    let w = Words {}
+    let kept = body[..std.num.min(body.len(), MOST_WORDS)]
+    let whole = std.json.Value.parse_bytes(kept) catch {
+        std.json.Bad { .. } => {
+            let text = std.text.trim(std.text.from_utf8_lossy(kept))
+            if !text.starts_with("{") && !text.starts_with("[") {
+                // A page for a browser says nothing that we could repeat.
+                if !text.starts_with("<") { w.says = text }
+                return w
+            }
+            std.json.Value.parse_bytes(closed(kept)) catch { std.json.Bad { .. } => return w }
+        },
+    }
+    // Google's address for OpenAI's clients wraps the error into a list.
+    if whole.at_view(0) is .Some(first) { w.read(first) } else { w.read(whole) }
+    w
+}
+
+/// JSON that was cut off, closed behind the last thing that is whole. Some vendors repeat the request in the error,
+/// and then the words are at the beginning and the end is not here.
+priv fn closed(cut: [u8]) -> Vec<u8> {
+    // The brackets that are open, each by the byte that closes it.
+    let open: Vec<u8> = []
+    let whole: u64 = 0
+    // The last byte outside a string that was no space.
+    let before: u8 = 0
+    let at: u64 = 0
+    let out: Vec<u8> = []
+    while at < cut.len() {
+        let c = cut[at]
+        at += 1
+        if c == '"' {
+            let is_value = before == ':' || (!open.is_empty() && open[open.len() - 1] == ']')
+            let (end, is_whole) = string_end(cut, at)
+            if is_value { whole = end }
+            if !is_whole {
+                if is_value { out = cut[..end].to_vec(); out.push('"'); whole = 0 }
+                break
+            }
+            at = end
+        } else if c == '{' || c == '[' {
+            open.push(if c == '{' { '}' } else { ']' })
+            whole = at
+        } else if c == '}' || c == ']' {
+            let _ = open.pop() ?? c
+            whole = at
+        } else if c == ',' {
+            whole = at - 1
+        }
+        if !std.text.is_ascii_space(c) { before = c }
+    }
+    if out.is_empty() { out = cut[..whole].to_vec() }
+    for i in 0..open.len() { out.push(open[open.len() - 1 - i]) }
+    out
+}
+
+/// Behind the string whose text begins at `from`. When its end is missing: behind the last letter where it can be
+/// ended, and `false`.
+priv fn string_end(cut: [u8], from: u64) -> (u64, bool) {
+    let at = from
+    let last = from
+    while at < cut.len() {
+        let c = cut[at]
+        if c == '"' { return (at + 1, true) }
+        // `\n`, or `\u00e9`.
+        at += if c != '\\' { 1 } else if at + 1 < cut.len() && cut[at + 1] == 'u' { 6 } else { 2 }
+        if c < 0x80 && c != '\\' { last = at }
+    }
+    (last, false)
+}
+
+priv fn Words.read(mut w: Words, top: std.json.Value) {
+    if top.get_view("error") is .Some(inner) {
+        // xAI and Ollama write the sentence itself there.
+        if inner.as_str() is .Some(sentence) { w.says = sentence } else { w.read_level(inner) }
+    }
+    w.read_level(top)
+}
+
+/// One object of the answer. The first sentence stays.
+priv fn Words.read_level(mut w: Words, v: std.json.Value) {
+    for key in ["code", "type", "status"] { w.mark(v, key) }
+    for key in ["message", "Message", "detail", "title"] { if w.says == "" && string_at(v, key) is .Some(text) { w.says = text } }
+    if v.get_view("details") is .Some(details) {
+        w.mark(details, "error_code")
+        for i in 0..details.len() {
+            let .Some(one) = details.at_view(i) else { break }
+            w.mark(one, "reason")
+            if string_at(one, "retryDelay") is .Some(delay) { w.delay = delay }
+        }
+    }
+    if v.get_view("metadata") is .Some(more) {
+        w.mark(more, "limit_source")
+        w.passed_on = w.passed_on || string_at(more, "provider_name") is .Some(_)
+    }
+}
+
+priv fn Words.mark(mut w: Words, v: std.json.Value, key: str) { if string_at(v, key) is .Some(text) { w.marks.push(text) } }
+
+priv fn string_at(v: std.json.Value, key: str) -> Option<str> { v.get_view(key)?.as_str() }
+
+priv fn Words.is_marked(w: Words, what: About) -> bool { MARKS.any({ m => m.1 == what && w.marks.contains(m.0) }) }
+
+priv fn Words.speaks_of(w: Words, what: About) -> bool {
+    for m in MARKS { if m.1 == what && (w.marks.contains(m.0) || w.says == m.0) { return true } }
+    for b in BEGINNINGS { if b.1 == what && begins(w.says, b.0) { return true } }
+    false
+}
+
+/// Whether the model is what the provider does not have, or not for this account.
+priv fn Words.miss_the_model(w: Words, status: u16) -> bool {
+    if w.speaks_of(.NoModel) { return true }
+    let raw: [u8] = w.says
+    // No name of a model has a space.
+    if std.bytes.find_byte_opt(raw, ' ') is .Some(at) { for b in BEHIND_ITS_NAME { if begins(raw[at + 1..], b) { return true } } }
+    if status == 404 { for b in NO_SUCH_MODEL { if begins(raw, b) { return true } } }
+    false
+}
+
+/// `with` in small letters.
+priv fn begins(text: [u8], with: str) -> bool { text.len() >= with.len() && std.bytes.eq_ignore_ascii_case(text, 0, with.len(), with) }
+
+/// For how many seconds the provider asks us to stay away. 0: it does not say.
+priv fn asked_wait(kind: ix.core.Kind, header: |str| -> Option<str>, w: Words, now_ms: i64) -> u64 {
+    // OpenAI and Azure say the same twice, here more exactly.
+    if header("retry-after-ms") is .Some(text) {
+        let ms = std.num.parse_u64(text.trim()) ?? 0
+        if ms > 0 { return whole_seconds(ms) }
+    }
+    if header("retry-after") is .Some(text) {
+        let s = seconds_in(text)
+        if s > 0 { return s }
+        if http.parse_date(text.trim()) is .Some(at) { return until(at.ns / 1_000_000, now_ms) }
+    }
+    // OpenRouter, for its free models: the moment itself. `x-ratelimit-reset-…` of the others only says when a
+    // limit is whole again, and OpenAI asks not to wait for that.
+    if kind is .OpenRouter && header("x-ratelimit-reset") is .Some(text) {
+        return until(std.num.parse_i64(text.trim()) ?? 0, now_ms)
+    }
+    if w.delay.ends_with("s") { seconds_in(w.delay[..w.delay.len() - 1]) } else { 0 }
+}
+
+priv fn until(at_ms: i64, now_ms: i64) -> u64 { if at_ms > now_ms { whole_seconds((at_ms.saturating_sub(now_ms)).to_u64()) } else { 0 } }
+
+priv fn whole_seconds(ms: u64) -> u64 { ms / 1000 + (if ms % 1000 == 0 { 0 } else { 1 }) }
+
+/// `20` or `34.4`, rounded up. 0 for everything that is no time.
+priv fn seconds_in(text: str) -> u64 {
+    let s = std.num.parse_f64(text.trim()) ?? 0.0
+    if s > 0.0 && s < 1_000_000_000.0 { s.ceil().to_u64() } else { 0 }
+}

@@ -1,0 +1,69 @@
+/// Secrets that somebody else looks after: a variable of the container, or a file that a secret store has put
+/// there. We remember the place and read it whenever the secret is needed, so a new value needs no change here.
+///
+/// Whoever may name a place also says where the secret is sent, so our own secrets are out of reach: a file has to
+/// be in a folder that is meant for secrets, and a variable must not be one of ours.
+namespace ix.vault
+
+/// A key or a certificate fits; a mistaken path to something large does not fill the memory.
+priv const MOST_BYTES: u64 = 65_536
+
+/// Stands in the place of a source when a provider's address has led its key away: the key is erased, and nothing is
+/// sent until somebody enters it again. Not a place, so nobody can type it.
+pub const LOST: str = "lost"
+
+/// Whether this text names a place instead of being the secret. Only an owner may name one: what the server keeps
+/// in its variables and files is more than what the console was told.
+pub fn is_place(text: str) -> bool { text.starts_with("env:") || text.starts_with("file:/") }
+
+/// The secret behind `env:NAME` or `file:/PATH`, without the line end that editors leave.
+pub fn read_source(source: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Sealed } {
+    if source == LOST { fail Sealed { why: "It needs its key again: the address of its provider has changed." } }
+    if source.starts_with("env:") {
+        let name = source[4..].clone()
+        if name.starts_with("IX_") {
+            fail Sealed { why: "The variable $name belongs to the gateway itself. A secret can come from any variable whose name does not begin with IX_." }
+        }
+        let found = try { std.sys.Env.var_strict(name)? } catch { _ => fail Sealed { why: "The variable $name is not text." } }
+        let value = found ?? fail Sealed { why: "The variable $name is not set." }
+        if value.trim() == "" { fail Sealed { why: "The variable $name is empty." } }
+        return value.trim()
+    }
+    if !source.starts_with("file:/") { fail Sealed { why: "\"$source\" is neither env:NAME nor file:/run/secrets/NAME." } }
+    let path = source[5..].clone()
+    let real = permitted(path)?
+    let bytes = std.sys.Fs.read_regular_bounded(real, MOST_BYTES) catch { std.sys.IoError { kind, .. } => fail Sealed { why: "The file $path cannot be read: $kind." } }
+    let text = bytes.to_str() catch { _ => fail Sealed { why: "The file $path is not text." } }
+    if text.trim() == "" { fail Sealed { why: "The file $path is empty." } }
+    text.trim()
+}
+
+/// Where every container system puts secrets.
+priv const USUAL: str = "/run/secrets"
+
+/// The file that `path` leads to, links followed, if a secret may be read from there.
+priv fn permitted(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Sealed } {
+    let c = ix.config.from_env() catch { ix.config.BadConfig { why } => fail Sealed { why } }
+    let folders: Vec<str> = [USUAL.clone()]
+    if c.secrets_dir != "" { folders.push(c.secrets_dir.clone()) }
+    let refusal = "The file $path is not in a folder for secrets. They are read from below ${std.text.join(folders, " and ")}${if c.secrets_dir == "" { ", or from a folder that IX_SECRETS_DIR names" } else { "" }}."
+    let real = std.sys.Fs.resolve(path) catch {
+        // Whether some other file exists is nobody's business here.
+        std.sys.IoError { kind, .. } => fail Sealed { why: if folders.any({ f => is_below(path, f) }) { "The file $path cannot be read: $kind." } else { refusal } },
+    }
+    let ours = is_below(real, real_path(c.data)) || (c.secret_key_file != "" && real_path(c.secret_key_file) == real)
+    if ours || !folders.any({ f => is_below(real, real_path(f)) }) { fail Sealed { why: refusal } }
+    real
+}
+
+/// One that does not exist is what it says.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+priv fn is_below(path: str, folder: str) -> bool { path.starts_with(if folder.ends_with("/") { folder.clone() } else { "$folder/" }) }
+
+/// The secret of a row, wherever it is kept: `source` names the place, or else it lies here, sealed for `purpose`
+/// (`account:acc_…`). Empty when the row has none.
+pub fn open_secret(purpose: str, sealed: Option<Vec<u8>>, source: str) -> str needs { Vault, std.sys.Env, std.sys.Fs } fails { Sealed } {
+    if !source.is_empty() { return read_source(source)? }
+    if sealed is .Some(raw) { Vault.open(purpose, raw)? } else { "" }
+}

@@ -1,0 +1,136 @@
+namespace ix.egress
+
+/// Amazon Bedrock without a key of its own. Out of the keys of a role the gateway makes one that Bedrock takes like any other,
+/// as `aws-bedrock-token-generator` does: a signed address, wrapped up. Nothing is asked for that, and no request has to be signed.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Aws {
+    /// `aws`.
+    pub cloud: str
+    /// Empty: whatever this machine, task or pod has.
+    @std.Json(omit_empty: true)
+    pub access_key_id: str = ""
+    @std.Json(omit_empty: true)
+    pub secret_access_key: str = ""
+    @std.Json(omit_empty: true)
+    pub session_token: str = ""
+    /// A role to take on with these keys: `arn:aws:iam::123456789012:role/gateway`.
+    @std.Json(omit_empty: true)
+    pub role_arn: str = ""
+    @std.Json(omit_empty: true)
+    pub external_id: str = ""
+    /// Empty: the one in the address of the provider.
+    @std.Json(omit_empty: true)
+    pub r#region: str = ""
+}
+
+/// Keys of Amazon, for ever or until `until_ms`.
+@derive(Eq)
+struct AwsKeys {
+    id: str
+    secret: str
+    session: str = ""
+    until_ms: Option<i64> = .None
+}
+
+/// Bedrock takes none that lasts longer.
+priv const HALF_DAY_S: i64 = 43_200
+priv const NOTHING: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+fn Aws.flaw(a: Aws) -> Option<str> {
+    if a.cloud != "aws" { return .Some("The cloud is aws.") }
+    if a.access_key_id.is_empty() != a.secret_access_key.is_empty() { return .Some("An access key has two halves: access_key_id and secret_access_key.") }
+    if a.access_key_id.is_empty() && a.session_token != "" { return .Some("A session token belongs to an access key.") }
+    if a.role_arn != "" && !(a.role_arn.starts_with("arn:") && a.role_arn.contains(":role/")) { return .Some("A role is written like arn:aws:iam::123456789012:role/gateway.") }
+    if a.role_arn.is_empty() && a.external_id != "" { return .Some("An external ID belongs to a role.") }
+    if a.r#region != "" && !is_region(a.r#region) { return .Some("A region is written like eu-west-1.") }
+    for x in [a.access_key_id.clone(), a.secret_access_key.clone(), a.session_token.clone(), a.role_arn.clone(), a.external_id.clone()] {
+        if std.bytes.of_str(x).any({ b => b <= 32 || b >= 127 }) { return .Some("The keys have a space or a letter that no key has. Copy them once more.") }
+    }
+    .None
+}
+
+/// It goes into the names of hosts, so it has to look like one.
+priv fn is_region(text: str) -> bool {
+    text.contains("-") && text.len() <= 30 && !text.starts_with("-") && std.bytes.of_str(text).all({ b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' })
+}
+
+/// `eu-west-1` of `bedrock-runtime.eu-west-1.amazonaws.com`, or of an address inside a private network of Amazon.
+fn region_in(host: str) -> Option<str> {
+    let parts = host.split(".")
+    let at = parts.find_index({ p => p.starts_with("bedrock") })?
+    let name = parts.get_cloned(at + 1)?
+    if is_region(name) { .Some(name) } else { .None }
+}
+
+/// `20261227T080000Z`.
+fn aws_time(now_ms: i64) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: (now_ms / 1000).saturating_mul(1_000_000_000) })
+    text.replace("-", "").replace(":", "")
+}
+
+/// The key for Bedrock, good for `lasts_s`.
+fn bedrock_key(k: AwsKeys, area: str, lasts_s: i64, now_ms: i64) -> str {
+    let at = aws_time(now_ms)
+    let query = "Action=CallWithBearerToken&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=${in_query("${k.id}/${range_of(at, area, "bedrock")}")}&X-Amz-Date=$at&X-Amz-Expires=$lasts_s"
+    // In the alphabet, which the signature is made over.
+    let sorted = "$query${if k.session.is_empty() { "" } else { "&X-Amz-Security-Token=${in_query(k.session)}" }}&X-Amz-SignedHeaders=host"
+    let sent = "$query&X-Amz-SignedHeaders=host${if k.session.is_empty() { "" } else { "&X-Amz-Security-Token=${in_query(k.session)}" }}"
+    let signature = signed(k, "POST\n/\n$sorted\nhost:bedrock.amazonaws.com\n\nhost\n$NOTHING", at, area, "bedrock")
+    "bedrock-api-key-${std.enc.base64_str("bedrock.amazonaws.com/?$sent&X-Amz-Signature=$signature&Version=1", .Standard)}"
+}
+
+/// The fields that a form to `host` needs: STS.
+fn signed_form(k: AwsKeys, host: str, body: str, area: str, service_name: str, now_ms: i64) -> Vec<(str, str)> {
+    let at = aws_time(now_ms)
+    let kind = "application/x-www-form-urlencoded"
+    let (more, names): (str, str) = if k.session.is_empty() { ("", "") } else { ("x-amz-security-token:${k.session}\n", ";x-amz-security-token") }
+    let all = "content-type;host;x-amz-date$names"
+    let signature = signed(k, "POST\n/\n\ncontent-type:$kind\nhost:$host\nx-amz-date:$at\n$more\n$all\n${std.enc.hex_32(std.crypto.sha256(body))}", at, area, service_name)
+    let out: Vec<(str, str)> = [
+        ("content-type", kind.clone()), ("x-amz-date", at.clone()),
+        ("authorization", "AWS4-HMAC-SHA256 Credential=${k.id}/${range_of(at, area, service_name)}, SignedHeaders=$all, Signature=$signature"),
+    ]
+    if !k.session.is_empty() { out.push(("x-amz-security-token", k.session.clone())) }
+    out
+}
+
+priv fn in_query(value: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+priv fn range_of(at: str, area: str, service_name: str) -> str { "${at[..8]}/$area/$service_name/aws4_request" }
+
+priv fn signed(k: AwsKeys, request: str, at: str, area: str, service_name: str) -> str {
+    let text = "AWS4-HMAC-SHA256\n$at\n${range_of(at, area, service_name)}\n${std.enc.hex_32(std.crypto.sha256(request))}"
+    let day = hmac(std.bytes.of_str("AWS4${k.secret}"), at[..8])
+    let place = hmac(day, area)
+    let service_key = hmac(place, service_name)
+    std.enc.hex_32(hmac(hmac(service_key, "aws4_request"), text))
+}
+
+/// HMAC-SHA256, RFC 2104.
+fn hmac(key: [u8], text: [u8]) -> [u8; 32] {
+    let inner = std.bytes.Bytes.new()
+    let outer = std.bytes.Bytes.new()
+    let hashed = std.crypto.sha256(key)
+    let short: [u8] = if key.len() > 64 { hashed } else { key }
+    for i in 0..64 {
+        let b: u8 = if i < short.len() { short[i] } else { 0 }
+        inner.push_byte(b ^ 0x36)
+        outer.push_byte(b ^ 0x5c)
+    }
+    inner.push_bytes(text)
+    let first = std.crypto.sha256(inner.view_of())
+    outer.push_bytes(first)
+    std.crypto.sha256(outer.view_of())
+}
+
+/// What stands between `<name>` and `</name>` for the first time. STS speaks XML, and what we need of it has no marks inside.
+fn in_xml(text: str, name: str) -> str {
+    let from = (std.text.find(text, "<$name>") ?? return "") + name.len() + 2
+    let to = std.text.find(text[from..], "</$name>") ?? return ""
+    text[from..from + to].clone()
+}

@@ -1,0 +1,47 @@
+# The price list that gateways fetch once a day. It lives on the branch `prices`, so that main keeps only what people change.
+# A red run is how we hear of trouble: GitHub writes to whoever touched the schedule last. The list of yesterday stays then,
+# or, when single prices were held back, everything but these has gone out.
+name: prices
+on:
+  schedule:
+    # Not on the hour, when GitHub drops runs.
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+    inputs:
+      accept:
+        description: I have looked at the prices that were held back. Publish them too
+        type: boolean
+permissions:
+  contents: write
+concurrency:
+  group: prices
+jobs:
+  publish:
+    # A fork has nobody who fetches its list.
+    if: github.repository == 'CoolThingsInc/intersection'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LIST: repos/${{ github.repository }}/contents/prices.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends clang lld
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+      - run: |
+          gh api "$LIST?ref=prices" -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/last.json"
+      - run: mise run prices:publish -- "$RUNNER_TEMP/last.json" ${{ inputs.accept && '--accept' || '' }}
+      # Through the API, because GitHub signs what comes that way.
+      - run: |
+          [ -f out/prices/prices.json ] || exit 0
+          sha=$(gh api "$LIST?ref=prices" --jq .sha)
+          jq -n --rawfile list out/prices/prices.json --arg sha "$sha" \
+            '{branch: "prices", message: "Prices of \($list | fromjson.fetched)", sha: $sha, content: ($list | @base64)}' |
+            gh api -X PUT "$LIST" --input - --jq .commit.html_url
+      - run: |
+          [ -f out/prices/held.txt ] || exit 0
+          while IFS= read -r line; do echo "::error title=Price held back::$line"; done < out/prices/held.txt
+          echo 'Everything else is published. Is a price right after all? Run this workflow by hand and tick the box.'
+          exit 1

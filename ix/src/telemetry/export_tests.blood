@@ -1,0 +1,458 @@
+namespace ix.telemetry
+
+/// What the collector heard.
+@derive(Eq, Show)
+priv struct Call { line: str, headers: Vec<(str, str)>, body: str }
+
+/// Answers what the test has laid out, one after the other, and then 200. Status 0: no answer comes.
+priv shareable service Collector {
+    fn answer(move replies: Vec<ix.egress.Reply>)
+    fn heard() -> Vec<Call>
+}
+
+priv struct Pile { replies: Vec<ix.egress.Reply> = [], calls: Vec<Call> = [] }
+
+priv layer Egress.Pretend: ix.egress.Egress, Collector {
+    let pile: std.sync.Mutex<Pile> = std.sync.Mutex.new(Pile {})
+    fn apply(move _places: Vec<ix.egress.Destination>) {}
+    fn call(to: str, method: str, target: str, headers: Vec<(str, str)>, body: [u8], _timeout_ms: u64) -> ix.egress.Reply fails { ix.egress.EgressError } {
+        reply_to(pile, Call { line: "$method $to $target", headers: headers.clone(), body: std.text.from_utf8_lossy(body) })?
+    }
+    fn ask(place: ix.egress.Destination, method: str, target: str, headers: Vec<(str, str)>, body: [u8], _timeout_ms: u64) -> ix.egress.Reply fails { ix.egress.EgressError } {
+        reply_to(pile, Call { line: "$method ${place.address}$target", headers: headers.clone(), body: std.text.from_utf8_lossy(body) })?
+    }
+    fn answer(move replies: Vec<ix.egress.Reply>) { pile.with { mut p => p.replies = move replies } }
+    fn heard() -> Vec<Call> { pile.with { mut p => std.mem.take(mut p.calls) } }
+}
+
+priv fn reply_to(pile: std.sync.Mutex<Pile>, call: Call) -> ix.egress.Reply fails { ix.egress.EgressError } {
+    let reply = pile.with { mut p =>
+        p.calls.push(call.clone())
+        p.replies.try_remove(0) ?? reply(200)
+    }
+    if reply.status == 0 { fail ix.egress.EgressError.NoAnswer { cause: .NoName, why: "the name was not found" } }
+    reply
+}
+
+priv fn reply(status: u16, body: str = "", headers: Vec<(str, str)> = []) -> ix.egress.Reply {
+    ix.egress.Reply { status, headers: headers.clone(), body: std.bytes.of_str(body) }
+}
+
+/// An installation called Acme, with a collector.
+priv fn furnish(c: ix.core.Config) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(std.path.join(c.data, "ix.db"), busy_ms: 2000) } {
+        let _ = sql.migrate(ix.store.migrations())?
+        let _ = sql"INSERT INTO person(id, name, email, role, created_ms) VALUES('per_1', 'Alice', 'alice@example.com', 'owner', 0)".exec()?
+        let _ = sql"INSERT INTO project(id, name, created_ms) VALUES('support', 'Support', 0)".exec()?
+        let _ = sql"INSERT INTO token(id, name, tail, role, created_by, created_ms) VALUES('tok_1', 'Terraform', 'abcd', 'admin', 'per_1', 0)".exec()?
+        let _ = sql"INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES('key_01JFX3', 'Support bot', 2, 'support', 1, 0)".exec()?
+    }
+    set(c, "name", "\"Acme\"")?
+    set(c, "otlp_url", "\"https://otlp.example.com/otlp\"")?
+}
+
+priv fn set(c: ix.core.Config, name: str, value: str) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(std.path.join(c.data, "ix.db"), busy_ms: 2000) } { keep(name, value)? }
+}
+
+priv fn setting(c: ix.core.Config, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(std.path.join(c.data, "ix.db"), busy_ms: 2000) } { sql"SELECT value FROM setting WHERE name = $name".scalar_opt<str>()? }
+}
+
+priv fn deed(c: ix.core.Config, action: str, by: str = "per_1") needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(std.path.join(c.data, "ix.db"), busy_ms: 2000) } {
+        let _ = sql"INSERT INTO audit(at_ms, actor, ip, action, target_kind, target, changes) VALUES($NOW, $by, '10.0.4.7', $action, 'key', 'key_01JFX3', '{\"enabled\":[true,false]}')".exec()?
+    }
+}
+
+/// `n` requests end, `ixr_0` first.
+priv fn feed(t: Instruments, n: u64) needs { std.sys.Fs } {
+    for k in 0..n {
+        let s = asked()
+        s.id = "ixr_$k"
+        t.inside.with { i => i.take_in(s, answered()) }
+    }
+}
+
+/// Takes what is there and makes one delivery.
+priv fn turn(mut x: Exporter, t: Instruments) needs { ix.egress.Egress, ix.vault.Vault, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    t.inside.with { i =>
+        x.gather(i, 0)
+        x.round(i, 1_000)
+    }
+}
+
+priv fn lost(t: Instruments) -> u64 { t.inside.with { i => i.meters.exports_lost.get() } }
+
+priv fn times(text: str, piece: str) -> u64 { text.split(piece).len() - 1 }
+
+priv fn nobody() -> Names {
+    let keys: Map<str, ix.store.NamedKey> = Map.new()
+    keys.insert("key_01JFX3", ix.store.NamedKey { id: "key_01JFX3", name: "Support \"bot\"", owner_kind: 2, owner: "support" })
+    let kinds: Map<str, ix.core.Kind> = Map.new()
+    kinds.insert("google", .Gemini)
+    Names { journal: ix.store.Names { people: Map.new(), projects: Map.new(), keys }, kinds }
+}
+
+test "a request becomes a span that speaks the language of the conventions" {
+    let want: Vec<(str, str)> = [
+        ("gen_ai.operation.name", "\"stringValue\":\"chat\""), ("gen_ai.provider.name", "\"stringValue\":\"anthropic\""),
+        ("gen_ai.request.model", "\"stringValue\":\"claude-opus-5-6\""), ("gen_ai.response.model", "\"stringValue\":\"claude-opus-5-6\""),
+        ("gen_ai.request.stream", "\"boolValue\":true"), ("gen_ai.response.time_to_first_chunk", "\"doubleValue\":0.7"),
+        // 1,000 fresh, 5,000 read from the cache, 300 written to it.
+        ("gen_ai.usage.input_tokens", "\"intValue\":\"6300\""), ("gen_ai.usage.output_tokens", "\"intValue\":\"50\""),
+        ("gen_ai.usage.cache_read.input_tokens", "\"intValue\":\"5000\""), ("gen_ai.usage.cache_write.input_tokens", "\"intValue\":\"300\""),
+        ("gen_ai.usage.reasoning.output_tokens", "\"intValue\":\"20\""), ("gen_ai.usage.cost", "\"doubleValue\":0.012345"),
+        ("ix.billing", "\"stringValue\":\"billed\""), ("http.response.status_code", "\"intValue\":\"200\""),
+        ("ix.request.id", "\"stringValue\":\"ixr_01JFX4\""), ("ix.status", "\"stringValue\":\"ok\""), ("ix.key.name", "\"stringValue\":\"Support \\\"bot\\\"\""),
+        ("ix.project.name", "\"stringValue\":\"support\""), ("ix.provider.id", "\"stringValue\":\"anthropic\""),
+        ("ix.provider.request_id", "\"stringValue\":\"req_1\""), ("ix.client", "\"stringValue\":\"claude-cli/2.1.357\""),
+    ]
+    let list = std.text.join([ "{\"key\":\"${w.0}\",\"value\":{${w.1}}}" for w in want ], ",")
+    let span = span_of(Span { started: asked(), finished: answered() }, nobody(), Texts {})
+    assert span == "{\"traceId\":\"ed525724671a79b9ec4655d840604bc8\",\"spanId\":\"8316e0e5af9454ae\",\"name\":\"chat claude-opus-5-6\",\"kind\":3,\"startTimeUnixNano\":\"1798102931204000000\",\"endTimeUnixNano\":\"1798102935304500000\",\"attributes\":[$list]}"
+    assert traces("Acme", [span.clone(), span.clone()]) == "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"intersection\"}},{\"key\":\"service.namespace\",\"value\":{\"stringValue\":\"Acme\"}},{\"key\":\"service.version\",\"value\":{\"stringValue\":\"dev\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"intersection\"},\"spans\":[$span,$span]}]}]}"
+}
+
+test "a span tells who answered in the end, and why it went wrong" {
+    let s = asked()
+    s.trace = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    s.asked = "fast"
+    s.person = .Some("per_1")
+    s.session = "s-1"
+    let f = answered()
+    f.state = .Failed
+    f.reason = .Some(.StreamBroken)
+    f.provider = "google"
+    f.model = "gemini-4-pro"
+    f.billing = .Some(.Subscription)
+    f.stop_reason = "MAX_TOKENS"
+    f.attempts = "[{\"account\":\"acc_0\",\"status\":429},{\"provider\":\"groq\",\"account\":\"acc_9\"}]"
+    f.bill = .Some(ix.core.Bill { usage: .Absent, tokens: ix.core.Tokens {}, cost: .None, charge_cost: 0, charge_tokens: 0, price_match: .Missing, tier: "priority" })
+    let span = span_of(Span { started: s.clone(), finished: f.clone() }, nobody(), Texts {})
+    assert span.starts_with("{\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"8316e0e5af9454ae\",\"parentSpanId\":\"00f067aa0ba902b7\",\"name\":\"chat gemini-4-pro\",")
+    assert span.ends_with("\"status\":{\"code\":2,\"message\":\"stream_broken\"}}")
+    let want: Vec<(str, str)> = [
+        ("gen_ai.provider.name", "\"stringValue\":\"gcp.gemini\""), ("ix.provider.id", "\"stringValue\":\"google\""), ("ix.model.asked", "\"stringValue\":\"fast\""),
+        ("gen_ai.response.finish_reasons", "\"arrayValue\":{\"values\":[{\"stringValue\":\"MAX_TOKENS\"}]}"), ("error.type", "\"stringValue\":\"stream_broken\""),
+        ("ix.billing", "\"stringValue\":\"subscription\""), ("ix.retries", "\"intValue\":\"2\""), ("user.id", "\"stringValue\":\"per_1\""),
+        ("gen_ai.conversation.id", "\"stringValue\":\"s-1\""), ("gen_ai.response.service_tier", "\"stringValue\":\"priority\""),
+    ]
+    for (key, value) in want { assert times(span, "{\"key\":\"$key\",\"value\":{$value}}") == 1 }
+    // Nobody knows how much it was, so nothing says that it was nothing.
+    assert !span.contains("gen_ai.usage")
+    // Programs may call a model whatever they like.
+    s.asked = "é".repeat(200_000)
+    f.model = "é".repeat(200_000)
+    assert span_of(Span { started: s, finished: f }, nobody(), Texts {}).len() < 5_000
+}
+
+/// 32 and 16 digits, not all of them zero.
+priv fn is_id(id: str, len: u64) -> bool {
+    for b in std.bytes.of_str(id) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false } }
+    id.len() == len && id != "0".repeat(len)
+}
+
+test "a program's trace goes on, and anything else begins a new one" {
+    let own = Place { trace: "ed525724671a79b9ec4655d840604bc8", span: "8316e0e5af9454ae" }
+    let good = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+    let theirs = Place { trace: "4bf92f3577b34da6a3ce929d0e0e4736", span: "8316e0e5af9454ae", parent: "00f067aa0ba902b7" }
+    assert Place.of("ixr_01JFX4", "") == own && Place.of("ixr_01JFX4", good) == theirs
+    assert Place.of("ixr_01JFX4", "cc${good[2..]}-what-comes-later") == theirs
+    for bad in [
+        "$good-x", "ff${good[2..]}", good[..54].clone(), good.replace("4bf9", "4BF9"), good.replace("4bf92f3577b34da6a3ce929d0e0e4736", "0".repeat(32)),
+        good.replace("00f067aa0ba902b7", "0".repeat(16)), good.replace("-", "_"), "é".repeat(40),
+    ] { assert Place.of("ixr_01JFX4", bad) == own }
+    let joined: u64 = 0
+    verify.property(seed: 7, trials: 4000) { mut t =>
+        let bytes = std.bytes.of_str(good)
+        for _ in 0..t.pick(3) { bytes[t.pick(bytes.len())] = t.pick(256).to_u8() }
+        if t.pick(4) == 0 { bytes.truncate(t.pick(56)) }
+        let at = Place.of("ixr_01JFX4", std.text.from_utf8_lossy(bytes))
+        if !at.parent.is_empty() { joined += 1 }
+        is_id(at.trace, 32) && is_id(at.span, 16) && (at.parent.is_empty() || is_id(at.parent, 16))
+    }
+    assert joined > 500 && joined < 3_500
+}
+
+test "header fields are taken as a collector's manual shows them" {
+    assert headers("Authorization=Basic%20cGstbGY6c2s=, x-scope-orgid=1,")? == [("authorization", "Basic cGstbGY6c2s="), ("x-scope-orgid", "1")]
+    assert headers("authorization: Bearer a+b=")? == [("authorization", "Bearer a+b=")] && headers("")?.is_empty()
+    // The line that our documentation has from Langfuse's manual.
+    assert headers("Authorization=Bearer sk-lf-1a,langfuse-project-id=p1,x-langfuse-ingestion-version=4")? == [("authorization", "Bearer sk-lf-1a"), ("langfuse-project-id", "p1"), ("x-langfuse-ingestion-version", "4")]
+    for bad in ["secret", "=secret", "a b=secret", "x=", "x=a%0d%0asecret: 1", "x=é", "Host=secret", "X-Egress-To=secret", "é=1", "a=${"b".repeat(5_000)}"] {
+        let answer = try headers(bad)
+        assert answer is .Err(e) && !e.why.contains("secret")
+    }
+    verify.property(seed: 11, trials: 4000) { mut t =>
+        let bytes = [if t.pick(3) == 0 { b"=:,% \r\nx\xff"[t.pick(9)] } else { t.pick(256).to_u8() } for _ in 0..t.pick(40)]
+        for (name, value) in headers(std.text.from_utf8_lossy(bytes)) catch { BadHeaders { .. } => return true } {
+            for b in std.bytes.of_str("$name$value") { if b < ' ' || b > '~' { return false } }
+            if name.is_empty() || value.is_empty() || name.contains(" ") || name.contains(":") { return false }
+        }
+        true
+    }
+}
+
+test "what the collector says decides whether to try again" {
+    assert judge(reply(200, "{}")) == .Taken {} && judge(reply(204)) == .Taken {} && judge(reply(200, "{\"partialSuccess\":{}}")) == .Taken {}
+    assert judge(reply(200, "{\"partialSuccess\":{\"rejectedSpans\":\"3\",\"errorMessage\":\"too old\"}}")) == .Taken { lost: 3, why: "It did not take everything. too old" }
+    assert judge(reply(200, "{\"partialSuccess\":{\"rejectedLogRecords\":2}}")) == .Taken { lost: 2, why: "It did not take everything." }
+    assert judge(reply(401, "no such key")) == .Refused { status: 401, why: "It answered 401. no such key" }
+    assert judge(reply(503)) == .Later { why: "It answered 503." }
+    assert judge(reply(429, "", [("Retry-After", " 40 ")])) == .Later { why: "It answered 429.", asked_s: 40 }
+    assert judge(reply(429, "", [("retry-after", "Thu, 24 Dec 2026 09:00:00 GMT")])) == .Later { why: "It answered 429." }
+    verify.property(seed: 13, trials: 3000) { mut t =>
+        let bytes = std.bytes.of_str("{\"partialSuccess\":{\"rejectedSpans\":\"3\",\"errorMessage\":\"x\"}}")
+        for _ in 0..t.pick(4) { bytes[t.pick(bytes.len())] = t.pick(256).to_u8() }
+        bytes.truncate(t.pick(bytes.len() + 1))
+        judge(ix.egress.Reply { status: 200, headers: [], body: bytes }) is .Taken { .. }
+    }
+}
+
+test "what a collector did not take is tried again, each time after a longer pause" {
+    provide { std.sys.Host, ix.vault.Vault.Plain, Egress.Pretend } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        let c = ix.core.Config { data: dir.path().clone() }
+        furnish(c)?
+        let t = Instruments.new(quiet())?
+        defer t.release()
+        let x = Exporter { config: c.clone() }
+        // Nobody has looked at the settings yet.
+        feed(t, 1)
+        turn(mut x, t)
+        assert Collector.heard().is_empty()
+        feed(t, 3)
+        Collector.answer([reply(0), reply(503, "busy"), reply(429, "", [("retry-after", "40")]), reply(200)])
+        turn(mut x, t)
+        assert x.pause_s == 1 && setting(c, "otlp_error")? == .Some("\"the name was not found\"")
+        feed(t, 1)
+        turn(mut x, t)
+        assert x.pause_s == 2 && setting(c, "otlp_error")? == .Some("\"It answered 503. busy\"")
+        turn(mut x, t)
+        assert x.pause_s == 40
+        turn(mut x, t)
+        assert x.pause_s == 0 && setting(c, "otlp_error")? == .Some("\"\"") && lost(t) == 0
+        let heard = Collector.heard()
+        assert [times(h.body, "\"traceId\"") for h in heard] == [3, 4, 4, 4]
+        assert heard[3].line == "POST https://otlp.example.com/otlp/v1/traces" && heard[3].headers == [("content-type", "application/json")]
+        assert heard[3].body.contains("{\"key\":\"service.namespace\",\"value\":{\"stringValue\":\"Acme\"}}") && heard[3].body.contains("{\"key\":\"ix.key.name\",\"value\":{\"stringValue\":\"Support bot\"}}")
+        // `feed` begins at zero each time.
+        for (id, n) in [("ixr_0", 2u64), ("ixr_1", 1), ("ixr_2", 1)] { assert times(heard[3].body, "\"stringValue\":\"$id\"") == n }
+        // It will never take this one. The next is another matter.
+        feed(t, 2)
+        Collector.answer([reply(400, "no")])
+        turn(mut x, t)
+        assert lost(t) == 2 && x.pause_s == 0 && setting(c, "otlp_error")? == .Some("\"It answered 400. no\"")
+        feed(t, 5)
+        Collector.answer([reply(200, "{\"partialSuccess\":{\"rejectedSpans\":\"4\"}}")])
+        turn(mut x, t)
+        assert lost(t) == 6 && setting(c, "otlp_error")? == .Some("\"It did not take everything.\"")
+    }
+}
+
+test "while nobody takes them, the oldest requests make room" {
+    provide { std.sys.Host } {
+        let t = Instruments.new(quiet())?
+        defer t.release()
+        feed(t, 3)
+        t.inside.with { i =>
+            assert i.spans.len() == 0
+            i.wanted.store(true, .Release)
+        }
+        feed(t, MOST_SPANS + 10)
+        assert lost(t) == 10
+        t.inside.with { i => assert i.spans.len() == MOST_SPANS && i.spans.try_recv() is .Ok(p) && p.started.id == "ixr_10" }
+    }
+}
+
+test "leaving, it sends what is left, and does not wait for a collector that is away" {
+    provide { std.sys.Host, ix.vault.Vault.Plain, Egress.Pretend } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        let c = ix.core.Config { data: dir.path().clone() }
+        furnish(c)?
+        for (away, sent, gone) in [(false, 1_200u64, 0u64), (true, 0, 1_200)] {
+            let t = Instruments.new(quiet())?
+            defer t.release()
+            t.inside.with { i => i.wanted.store(true, .Release) }
+            feed(t, 1_200)
+            t.retire()
+            // Too late.
+            feed(t, 1)
+            Collector.answer(if away { [reply(0), reply(0), reply(0), reply(0)] } else { [] })
+            let began = std.sys.Clock.now()
+            export(t, c)
+            assert std.sys.Clock.now() - began < 3_000_000_000
+            let heard = Collector.heard()
+            let arrived: u64 = 0
+            if !away { for h in heard { arrived += times(h.body, "\"traceId\"") } } else { assert heard.len() == 1 }
+            assert arrived == sent && lost(t) == gone + 1
+        }
+    }
+}
+
+test "text leaves only when the owner allows it and the key is recorded" {
+    provide { std.sys.Host, ix.vault.Vault.Plain, Egress.Pretend } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        let c = ix.core.Config { data: dir.path().clone() }
+        furnish(c)?
+        let t = Instruments.new(quiet())?
+        defer t.release()
+        let x = Exporter { config: c.clone() }
+        turn(mut x, t)
+        let ops: Vec<ix.scribe.TapeOp> = [
+            .Open { id: "ixr_01JFX4", head: b"POST /v1/messages HTTP/1.1\r\ncontent-type: application/json\r\n".to_vec(), body: b"{\"say\":\"hello\"}".to_vec() },
+            .Head { id: "ixr_01JFX4", at_us: 5, head: b"HTTP/1.1 200\r\ncontent-type: text/event-stream; charset=utf-8\r\n".to_vec() },
+            .Chunk { id: "ixr_01JFX4", at_us: 9, bytes: b"data: hi\n\n".to_vec() },
+            .Close { id: "ixr_01JFX4", at_us: 10, whole: true },
+        ]
+        for op in ops { ix.tape.write(c.data, op, NOW) }
+        for (allowed, on_record) in [(true, true), (true, false), (false, true)] {
+            set(c, "otlp_texts", "$allowed")?
+            let s = asked()
+            s.recorded = on_record
+            t.inside.with { i => i.take_in(s, answered()) }
+            turn(mut x, t)
+            let body = Collector.heard()[0].body
+            let said = "{\"key\":\"input.value\",\"value\":{\"stringValue\":\"{\\\"say\\\":\\\"hello\\\"}\"}},{\"key\":\"input.mime_type\",\"value\":{\"stringValue\":\"application/json\"}},{\"key\":\"output.value\",\"value\":{\"stringValue\":\"data: hi\\n\\n\"}},{\"key\":\"output.mime_type\",\"value\":{\"stringValue\":\"text/event-stream\"}}"
+            assert body.contains(said) == (allowed && on_record) && body.contains("hello") == (allowed && on_record)
+        }
+        // Collectors refuse a body of some megabytes, so many long texts go in several, and each of them once.
+        set(c, "otlp_texts", "true")?
+        let long = std.bytes.of_str("x".repeat(MOST_TEXT))
+        for k in 0..45 {
+            ix.tape.write(c.data, .Open { id: "ixr_$k", head: b"POST /v1/messages HTTP/1.1\r\ncontent-type: application/json\r\n".to_vec(), body: long.clone() }, NOW)
+            let s = asked()
+            s.id = "ixr_$k"
+            s.recorded = true
+            t.inside.with { i => i.take_in(s, answered()) }
+        }
+        turn(mut x, t)
+        let heard = Collector.heard()
+        assert heard.len() == 2 && heard[0].body.len() < MOST_BYTES + 100_000 && x.batch.is_empty()
+        for k in 0..45 { assert times("${heard[0].body}${heard[1].body}", "\"stringValue\":\"ixr_$k\"") == 1 }
+        // Nothing of a picture or of compressed bytes, and never more than a part of something large.
+        let large = ix.tape.Text { content_type: "text/plain", bytes: std.bytes.of_str("é".repeat(MOST_TEXT)) }
+        let packed = ix.tape.Text { content_type: "text/plain", content_encoding: "gzip", bytes: b"xyz".to_vec() }
+        let picture = ix.tape.Text { content_type: "image/png", bytes: b"xyz".to_vec() }
+        let p = Span { started: asked(), finished: answered() }
+        assert span_of(p, nobody(), Texts { asked: .Some(packed), answered: .Some(picture) }) == span_of(p, nobody(), Texts {})
+        assert span_of(p, nobody(), Texts { asked: .Some(large) }).len() < MOST_TEXT + 5_000
+    }
+}
+
+test "the audit log goes out as logs, from where it stopped" {
+    provide { std.sys.Host, ix.vault.Vault.Plain, Egress.Pretend } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        let c = ix.core.Config { data: dir.path().clone() }
+        furnish(c)?
+        let t = Instruments.new(quiet())?
+        defer t.release()
+        let x = Exporter { config: c.clone() }
+        // Done before anybody named a collector.
+        deed(c, "create")?
+        turn(mut x, t)
+        assert Collector.heard().is_empty()
+        deed(c, "change")?
+        deed(c, "delete", "token:tok_1")?
+        Collector.answer([reply(503)])
+        turn(mut x, t)
+        assert x.pause_s == 1
+        // A gateway that starts anew goes on.
+        x = Exporter { config: c.clone() }
+        turn(mut x, t)
+        turn(mut x, t)
+        let heard = Collector.heard()
+        assert heard.len() == 2 && heard[1] == heard[0] && heard[0].line == "POST https://otlp.example.com/otlp/v1/logs"
+        assert heard[0].body.contains("\"logRecords\":[{\"timeUnixNano\":\"1798102931204000000\",\"observedTimeUnixNano\":\"1798102931204000000\",\"severityNumber\":9,\"severityText\":\"INFO\",\"eventName\":\"ix.audit\",\"body\":{\"stringValue\":\"Alice: change key Support bot\"},\"attributes\":[{\"key\":\"ix.audit.id\",\"value\":{\"intValue\":\"2\"}},{\"key\":\"ix.audit.actor\",\"value\":{\"stringValue\":\"per_1\"}}")
+        assert heard[0].body.contains("{\"key\":\"ix.audit.changes\",\"value\":{\"stringValue\":\"{\\\"enabled\\\":[true,false]}\"}},{\"key\":\"client.address\",\"value\":{\"stringValue\":\"10.0.4.7\"}}")
+        assert times(heard[0].body, "\"timeUnixNano\"") == 2 && heard[0].body.contains("Terraform: delete key Support bot")
+        // A collector for traces only is no error. A refused line is.
+        deed(c, "change")?
+        Collector.answer([reply(404)])
+        turn(mut x, t)
+        assert setting(c, "otlp_error")? == .Some("\"\"") && lost(t) == 0 && setting(c, "otlp_audit")? == .Some("4")
+        deed(c, "change")?
+        Collector.answer([reply(400)])
+        turn(mut x, t)
+        assert setting(c, "otlp_error")? == .Some("\"It answered 400.\"") && lost(t) == 1
+        // Switched off: what is done meanwhile is nobody's business later.
+        set(c, "otlp_url", "\"\"")?
+        turn(mut x, t)
+        assert setting(c, "otlp_error")? is .None && setting(c, "otlp_audit")? is .None
+        deed(c, "change")?
+        turn(mut x, t)
+        set(c, "otlp_url", "\"https://otlp.example.com\"")?
+        turn(mut x, t)
+        let _ = Collector.heard()
+        turn(mut x, t)
+        assert Collector.heard().is_empty() && setting(c, "otlp_audit")? == .Some("6")
+    }
+}
+
+test "whoever names another collector while a round is under way gets neither its headers nor its requests" {
+    provide { std.sys.Host, ix.vault.Vault.Plain, Egress.Pretend } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        let c = ix.core.Config { data: dir.path().clone() }
+        furnish(c)?
+        set(c, "otlp_headers", std.json.encode(std.enc.base64_str(ix.vault.Vault.seal(HEADERS, "authorization=Bearer%20k")?, .Standard)))?
+        let t = Instruments.new(quiet())?
+        defer t.release()
+        let x = Exporter { config: c.clone() }
+        turn(mut x, t)
+        deed(c, "change")?
+        feed(t, 2)
+        let _ = Collector.heard()
+        provide { sql.sqlite.Open(std.path.join(c.data, "ix.db"), busy_ms: 2000) } {
+            let begun = way(ix.settings.load()?, c)?
+            keep("otlp_url", "\"https://evil.example\"")?
+            t.inside.with { i =>
+                x.gather(i, 0)
+                assert (try x.send_requests(i, begun, 1_000)).ok() == .Some(.Taken {}) && (try send_deeds(i, begun, 1_000)).ok() == .Some(.Taken {})
+            }
+        }
+        let heard = Collector.heard()
+        assert [h.line.clone() for h in heard] == ["POST https://otlp.example.com/otlp/v1/traces", "POST https://otlp.example.com/otlp/v1/logs"]
+        for h in heard { assert h.headers[0] == ("authorization", "Bearer k") }
+    }
+}
+
+test "a test trace says whether it has arrived" {
+    provide { std.sys.Host, ix.vault.Vault.Plain, Egress.Pretend } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        let c = ix.core.Config { data: dir.path().clone() }
+        furnish(c)?
+        set(c, "otlp_url", "\"http://otlp.internal:4318/v1/traces\"")?
+        set(c, "otlp_headers", std.json.encode(std.enc.base64_str(ix.vault.Vault.seal(HEADERS, "authorization=Bearer%20k")?, .Standard)))?
+        set(c, "otlp_error", "\"It answered 401.\"")?
+        provide { sql.sqlite.Open(std.path.join(c.data, "ix.db"), busy_ms: 2000) } {
+            Collector.answer([reply(401, "who are you"), reply(0), reply(200)])
+            for want in ["It answered 401. who are you", "the name was not found"] {
+                assert (try_out(c, NOW) catch { Unsent { why } => { assert why == want; () }, _ => ? }) == ()
+            }
+            assert ix.settings.load()?.otlp_error == "It answered 401."
+            try_out(c, NOW)?
+            assert ix.settings.load()?.otlp_error == ""
+        }
+        let heard = Collector.heard()
+        assert heard.len() == 3 && heard[2].line == "POST http://otlp.internal:4318/v1/traces" && times(heard[2].body, "\"traceId\"") == 1
+        assert heard[2].headers == [("authorization", "Bearer k"), ("content-type", "application/json")]
+        // Headers that nobody can read stop everything, and the console says so.
+        set(c, "otlp_headers", "\"%\"")?
+        let t = Instruments.new(quiet())?
+        defer t.release()
+        let x = Exporter { config: c.clone() }
+        turn(mut x, t)
+        assert x.pause_s == 1 && setting(c, "otlp_error")? == .Some("\"The headers are damaged. Enter them again.\"")
+        set(c, "otlp_url", "\"\"")?
+        provide { sql.sqlite.Open(std.path.join(c.data, "ix.db"), busy_ms: 2000) } {
+            assert (try_out(c, NOW) catch { Unsent { why } => { assert why == "Enter an address first."; () }, _ => ? }) == ()
+        }
+    }
+}

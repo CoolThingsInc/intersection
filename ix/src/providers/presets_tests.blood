@@ -1,0 +1,113 @@
+namespace ix.providers
+
+/// The address of a call of ours at a vendor, the way Test and the gate find it.
+priv fn at(p: Preset, address: str, method: str, ours: str) -> str {
+    let a = Access { kind: ix.core.Kind.from_word(p.kind) ?? .Compatible, address: address.clone(), paths: p.paths.clone().into_entries() }
+    "${ix.core.split_address(address).0}${a.path(method, ours)}"
+}
+
+test "every preset leads to the addresses in its vendor's manual" {
+    // Preset, address where everybody has an own one, our call, theirs.
+    let rows: Vec<(str, str, str, str)> = [
+        ("anthropic", "", "/v1/messages", "https://api.anthropic.com/v1/messages"),
+        ("anthropic", "", "/v1/messages/count_tokens", "https://api.anthropic.com/v1/messages/count_tokens"),
+        ("openai", "", "/v1/responses", "https://api.openai.com/v1/responses"),
+        ("openai", "", "/v1/images/edits", "https://api.openai.com/v1/images/edits"),
+        ("gemini", "", "/v1beta/models/gemini-3.8-pro:generateContent", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-pro:generateContent"),
+        ("gemini", "", "/v1/chat/completions", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+        ("azure", "https://acme.openai.azure.com/openai/v1", "/v1/responses", "https://acme.openai.azure.com/openai/v1/responses"),
+        ("bedrock", "https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1", "/v1/chat/completions", "https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1/chat/completions"),
+        ("bedrock", "https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1", "/v1/messages", "https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic/v1/messages"),
+        ("vertex", "https://aiplatform.googleapis.com/v1/projects/acme/locations/global", "/v1/chat/completions", "https://aiplatform.googleapis.com/v1/projects/acme/locations/global/endpoints/openapi/chat/completions"),
+        ("vertex", "https://aiplatform.us.rep.googleapis.com/v1/projects/acme/locations/us", "/v1beta/models/gemini-3.5-flash:generateContent", "https://aiplatform.us.rep.googleapis.com/v1/projects/acme/locations/us/publishers/google/models/gemini-3.5-flash:generateContent"),
+        ("openrouter", "", "/v1/messages", "https://openrouter.ai/api/v1/messages"),
+        ("mistral", "", "/v1/responses", "https://api.mistral.ai/v1/responses"),
+        ("deepseek", "", "/v1/chat/completions", "https://api.deepseek.com/chat/completions"),
+        ("deepseek", "", "/v1/responses", "https://api.deepseek.com/responses"),
+        ("deepseek", "", "/v1/messages", "https://api.deepseek.com/anthropic/v1/messages"),
+        ("xai", "", "/v1/images/generations", "https://api.x.ai/v1/images/generations"),
+        ("groq", "", "/v1/responses", "https://api.groq.com/openai/v1/responses"),
+        ("together", "", "/v1/messages", "https://api.together.ai/v1/messages"),
+        ("fireworks", "", "/v1/chat/completions", "https://api.fireworks.ai/inference/v1/chat/completions"),
+        ("cerebras", "", "/v1/chat/completions", "https://api.cerebras.ai/v1/chat/completions"),
+        ("nvidia", "", "/v1/embeddings", "https://integrate.api.nvidia.com/v1/embeddings"),
+        ("opencode", "", "/v1/chat/completions", "https://opencode.ai/inference/go/openai/v1/chat/completions"),
+        ("opencode", "", "/v1/messages", "https://opencode.ai/inference/go/anthropic/v1/messages"),
+        ("cliproxy", "http://cliproxy:8317", "/v1/messages", "http://cliproxy:8317/v1/messages"),
+        ("ollama", "http://ollama:11434", "/v1/chat/completions", "http://ollama:11434/v1/chat/completions"),
+        ("vllm", "http://vllm:8000/v1", "/v1/messages", "http://vllm:8000/v1/messages"),
+        ("lmstudio", "http://localhost:1234/", "/v1/responses", "http://localhost:1234/v1/responses"),
+    ]
+    let lists: Vec<(str, str)> = [
+        ("anthropic", "https://api.anthropic.com/v1/models"), ("openrouter", "https://openrouter.ai/api/v1/models"),
+        ("deepseek", "https://api.deepseek.com/models"), ("groq", "https://api.groq.com/openai/v1/models"),
+        ("fireworks", "https://api.fireworks.ai/inference/v1/models"), ("opencode", "https://opencode.ai/inference/go/v1/models"),
+    ]
+    provide { std.sys.Host } {
+        let all = presets(".")?
+        for r in rows {
+            let .Some(i) = all.find_index({ p => p.id == r.0 }) else { assert false; continue }
+            std.test.assert_eq("${r.0} ${r.2}", at(all[i], if r.1.is_empty() { all[i].address.clone() } else { r.1.clone() }, "POST", r.2), r.3)
+        }
+        for r in lists {
+            let .Some(i) = all.find_index({ p => p.id == r.0 }) else { assert false; continue }
+            std.test.assert_eq("${r.0} models", at(all[i], all[i].address, "GET", "/v1/models"), r.1)
+        }
+        for p in all { std.test.assert_eq("an address of ${p.id} is checked", rows.any({ r => r.0 == p.id }), true) }
+    }
+}
+
+test "prices exist for every preset that costs money, and for the models we ask" {
+    provide { std.sys.Host } {
+        let book = ix.price.Book.read(std.sys.Fs.read("config/prices.json")?, std.sys.Fs.read("config/prices.override.json")?)?
+        let now = book.fetched_ms
+        for p in presets(".")? {
+            let billing = ix.core.Billing.from_word(p.billing) ?? .Billed
+            std.test.assert_eq(p.id, billing is .Free, p.prices is .None)
+            for model in p.ask {
+                let to = ix.core.Target { provider: p.id.clone(), account: "", kind: .Compatible, billing, prices: (p.prices ?? "").clone() }
+                // Amazon sells the same model under a second name.
+                let twin = "${p.id} $model" == "bedrock openai.gpt-oss-20b-1:0"
+                std.test.assert_eq("a price of ${p.id} $model", twin || book.knows(to, model, .None, now), true)
+            }
+        }
+    }
+}
+
+test "a vendor is known by its address, whatever its provider is called" {
+    provide { std.sys.Host } {
+        let all = presets(".")?
+        for (id, kind, address, vendor) in [
+            ("free-models", "compatible", "https://integrate.api.nvidia.com/v1", "nvidia"), ("nvidia", "compatible", "https://api.groq.com/openai", "groq"),
+            ("bedrock", "compatible", "https://bedrock-runtime.eu-west-1.amazonaws.com/openai/v1", "bedrock"), ("through-us", "opencode-go", "http://10.0.0.5:8317", "opencode"),
+        ] {
+            let want = (all.find({ p => p.id == vendor }) ?? continue).ask.clone()
+            std.test.assert_eq("$id at $address", (want.is_empty(), models_to_ask(all, id, kind, address)), (false, want.clone()))
+        }
+        assert models_to_ask(all, "gpu", "compatible", "http://gpu:8000").is_empty()
+    }
+}
+
+test "a preset that a provider would stumble over is not taken" {
+    let good = r#"{"id":"x","name":"X","kind":"compatible","address":"https://x.example.com","address_hint":null,"formats":["chat"],"paths":{},"billing":"billed","prices":null,"secret":"required","secret_hint":null,"keys_url":null,"ask":[],"docs":{}}"#
+    assert read_presets("[$good]")?.len() == 1
+    for (from, to) in [
+        ("\"compatible\"", "\"telepathy\""), ("\"id\":\"x\"", "\"id\":\"docs\""), ("https://x.example.com", ""), ("null,\"formats\"", "\"https://…\",\"formats\""),
+        ("\"billed\"", "\"barter\""), ("\"required\"", "\"yes\""), ("\"paths\":{}", "\"paths\":{\"chat\":\"/a b\"}"), ("\"paths\":{}", "\"paths\":{\"dreams\":\"/v1\"}"), ("}", ""),
+    ] {
+        let bad = good.replace(from, to)
+        std.test.assert_eq("refused: $bad", (try read_presets("[$bad]")) is .Err(_), true)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn header_length(kind: ix.core.Kind, path: [u8]) -> u64 { key_header(kind, path).0.len() }
+
+test "each vendor gets the key in its own header, and that costs nothing" {
+    let own: [u8] = "/v1beta/models/gemini-3.8-pro:generateContent"
+    let foreign: [u8] = "/v1beta/openai/chat/completions"
+    assert key_header(.Gemini, own) == ("x-goog-api-key", "") && key_header(.Gemini, foreign) == ("authorization", "Bearer ")
+    assert key_header(.Anthropic, "/v1/messages") == ("x-api-key", "") && key_header(.Azure, "/openai/v1/responses") == ("api-key", "")
+    for kind in [ix.core.Kind.OpenAi, .OpenRouter, .OpenCodeGo, .Compatible] { assert key_header(kind, "/openai/v1/x") == ("authorization", "Bearer ") }
+    assert header_length(.Gemini, foreign) == 13
+}

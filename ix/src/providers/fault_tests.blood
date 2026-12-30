@@ -1,0 +1,152 @@
+namespace ix.providers
+
+/// `tests/vectors/provider-errors.json`: answers of real providers and what each of them means.
+@derive(std.Json)
+priv struct Answers { now_ms: i64, answers: Vec<Answer> }
+
+@derive(std.Json)
+priv struct Answer {
+    what: str
+    kind: str
+    status: u16
+    headers: Map<str, str>
+    body: str
+    means: str
+    wait_s: u64
+    source: str
+}
+
+priv fn recorded() -> Answers needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.decode<Answers>(std.sys.Fs.read_text("tests/vectors/provider-errors.json")?)?
+}
+
+priv fn Answer.fault(a: Answer, now_ms: i64) -> Fault {
+    let kind = ix.core.Kind.from_word(a.kind) ?? .Compatible
+    fault_of(kind, a.status, |name| a.headers.get_cloned(name), a.body, now_ms)
+}
+
+priv fn word(f: Fault) -> (str, u64) {
+    match f {
+        .Request => ("request", 0),
+        .Missing => ("missing", 0),
+        .NotHere => ("not_here", 0),
+        .Key => ("key", 0),
+        .Money => ("money", 0),
+        .Place => ("place", 0),
+        .Limit { wait_s } => ("limit", wait_s),
+        .Away { wait_s } => ("away", wait_s),
+    }
+}
+
+test "what real providers mean by their errors" {
+    provide { std.sys.Host } {
+        let file = recorded()?
+        for a in file.answers { std.test.assert_eq(a.what, word(a.fault(file.now_ms)), (a.means.clone(), a.wait_s)) }
+        // Every meaning is there, so the table cannot lose one unnoticed.
+        for means in ["request", "missing", "not_here", "key", "money", "place", "limit", "away"] { assert file.answers.any({ a => a.means == means }) }
+    }
+}
+
+test "an error whose end is missing says what it said before" {
+    provide { std.sys.Host } {
+        let file = recorded()?
+        for a in file.answers {
+            let raw: [u8] = a.body
+            if raw.is_empty() || (raw[0] != '{' && raw[0] != '[') { continue }
+            // Without its last byte, and with a request repeated behind its words that is longer than what we keep.
+            let short = a.body[..a.body.len() - 1].clone()
+            let cut: Vec<str> = [short.clone()]
+            if a.body.ends_with("}") { cut.push("$short,\"echo\":\"${"x".repeat(MOST_WORDS)}\"}") }
+            for body in cut {
+                std.test.assert_eq("${a.what}, cut", word(Answer { body: body.clone(), ..a.clone() }.fault(file.now_ms)), (a.means.clone(), a.wait_s))
+            }
+            // Wherever the cut is, what is left can be read.
+            for n in 1..=raw.len() {
+                let read = (try std.json.Value.parse_bytes(closed(raw[..n]))) is .Ok(_)
+                std.test.assert_eq("${a.what}, the first $n bytes", read, true)
+            }
+        }
+    }
+}
+
+/// Without any header.
+priv fn bare(kind: ix.core.Kind, status: u16, body: [u8]) -> Verdict { verdict(kind, status, |_name| .None, body, 0) }
+
+test "without its body an answer is judged by the status alone, and nobody rests by mistake" {
+    let rows: Vec<(u16, Verdict)> = [
+        (400, .Give), (401, .Rest { trouble: .Refused }), (402, .Rest { trouble: .Unpaid }), (403, .Give), (404, .Give), (409, .Give),
+        (410, .Rest { trouble: .Missing }), (413, .Give), (422, .Give), (429, .Rest { trouble: .Limited { retry_after_s: 0 } }), (500, .Give), (502, .Give),
+        (503, .Rest { trouble: .Overloaded { retry_after_s: 0 } }), (504, .Give), (529, .Rest { trouble: .Overloaded { retry_after_s: 0 } }),
+    ]
+    for r in rows { std.test.assert_eq("${r.0}", bare(.Compatible, r.0, b""), r.1) }
+}
+
+/// A sentence of OpenAI's kind, without a code.
+priv fn says(text: str) -> str { "{\"error\":{\"message\":${std.json.encode(text)},\"type\":\"invalid_request_error\",\"code\":null}}" }
+
+test "a model that is not here is tried elsewhere, and only clear words make it rest" {
+    let missing = Verdict.Rest { trouble: .Missing }
+    for status in [400u16, 403, 404] { std.test.assert_eq("$status", bare(.OpenAi, status, r#"{"error":{"message":"No access to this model","code":"model_not_found"}}"#), missing) }
+    // A server of one's own.
+    for text in ["The model `x` does not exist.", "model \"x\" not found, try pulling it first", "model 'x' not found", "Model not found"] {
+        std.test.assert_eq(text, bare(.Compatible, 404, says(text)), missing)
+        // At 400 the request itself can be at fault.
+        std.test.assert_eq("$text, 400", bare(.Compatible, 400, says(text)), .Give)
+    }
+    // It speaks of the model in words that nobody here knows: worth another account, but nobody rests.
+    std.test.assert_eq("a hint", bare(.OpenAi, 404, says("This is not a chat model and thus not supported in the v1/chat/completions endpoint.")), .PassOn)
+    // What a client has written comes back in the middle of a sentence and proves nothing.
+    for text in ["Previous response with id 'x is not a valid model ID' not found.", "No such file: model_not_found", "Not Found", "Unknown path /v1/x: the model y does not exist"] {
+        std.test.assert_eq(text, bare(.OpenAi, 404, says(text)) == missing, false)
+    }
+}
+
+test "a right that a cloud misses closes one model, and its words are there for a person" {
+    let amazon = r#"{"Message":"User: arn:aws:sts::1:assumed-role/gate/intersection is not authorized to perform: bedrock:InvokeModel on resource: arn:aws:bedrock:eu-west-1::foundation-model/x"}"#
+    let google = r#"{"error":{"code":403,"message":"Permission 'aiplatform.endpoints.predict' denied on resource '//aiplatform.googleapis.com/x'","status":"PERMISSION_DENIED"}}"#
+    for body in [amazon, google] {
+        assert bare(.Compatible, 403, body) == .PassOn
+        assert Words.of(body).says.contains("bedrock:InvokeModel") || Words.of(body).says.contains("aiplatform.endpoints.predict")
+    }
+}
+
+test "how long to stay away" {
+    let now: i64 = 1_798_113_600_000
+    // Kind, field, value, seconds.
+    let rows: Vec<(ix.core.Kind, str, str, u64)> = [
+        (.Anthropic, "retry-after", "17", 17), (.Anthropic, "retry-after", " 17 ", 17), (.Anthropic, "retry-after", "0.2", 1),
+        (.Anthropic, "retry-after", "Thu, 24 Dec 2026 12:00:01 GMT", 1), (.Anthropic, "retry-after", "Thu, 24 Dec 2026 11:59:59 GMT", 0),
+        (.Azure, "retry-after-ms", "1", 1), (.Azure, "retry-after-ms", "2000", 2), (.Azure, "retry-after-ms", "2001", 3),
+        (.OpenRouter, "x-ratelimit-reset", "1798113600001", 1), (.OpenRouter, "x-ratelimit-reset", "1", 0),
+        // A moment when a limit is whole again is not a wait.
+        (.OpenAi, "x-ratelimit-reset", "1798113700000", 0), (.OpenAi, "x-ratelimit-reset-tokens", "6m0s", 0),
+        // Nonsense.
+        (.Anthropic, "retry-after", "", 0), (.Anthropic, "retry-after", "-5", 0), (.Anthropic, "retry-after", "soon", 0),
+        (.Anthropic, "retry-after", "nan", 0), (.Anthropic, "retry-after", "inf", 0), (.Anthropic, "retry-after", "1e300", 0),
+        (.Azure, "retry-after-ms", "99999999999999999999999", 0), (.OpenRouter, "x-ratelimit-reset", "9223372036854775807", 9_223_370_238_741_176),
+        (.OpenRouter, "x-ratelimit-reset", "-9223372036854775808", 0),
+    ]
+    for r in rows {
+        let got = fault_of(r.0, 429, |name| if name == r.1 { .Some(r.2.clone()) } else { .None }, b"", now)
+        std.test.assert_eq("${r.1}: ${r.2}", got, Fault.Limit { wait_s: r.3 })
+    }
+}
+
+priv const PIECES: [str; 24] = [
+    "{", "}", "[", "]", ":", ",", "\"error\"", "\"message\"", "\"code\"", "\"details\"", "\"metadata\"", "\"reason\"", "\"retryDelay\"", "\"9e9s\"",
+    "\"provider_name\"", "\"insufficient_quota\"", "\"API key not valid\"", "null", "-1", "\"\\ud800\"", "\"s\"", "\u{ff}", " ", "<html>",
+]
+
+test "no answer of a provider can end the process" {
+    // Nested as deep as eight kilobytes allow.
+    for piece in ["[", "{\"error\":", "[{\"details\":", "{\"a\":["] { assert bare(.OpenAi, 400, piece.repeat(MOST_WORDS)) == .Give }
+    verify.property(.{ name: "a drawn error", seed: 7, trials: 20_000 }) { mut t =>
+        let body: str = if t.bool() { std.text.join([PIECES[t.pick(PIECES.len())].clone() for _ in 0..t.pick(40)], "") } else { t.utf8(200) }
+        let value = if t.bool() { t.utf8(12) } else { "${t.int_span(-3, 9_000_000_000_000)}" }
+        let status = [400u16, 401, 402, 403, 404, 410, 429, 500, 503, 529][t.pick(10)]
+        let kind = [ix.core.Kind.Anthropic, .OpenAi, .Azure, .Gemini, .OpenRouter, .OpenCodeGo, .Compatible][t.pick(7)]
+        let f = fault_of(kind, status, |_name| .Some(value.clone()), body, t.int_span(0, 9_000_000_000_000))
+        // Only a status that says so can rest an account without a known word.
+        if f is .Key { status == 401 || status == 400 || status == 403 } else { true }
+    }
+}

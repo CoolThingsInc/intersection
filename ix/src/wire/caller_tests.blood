@@ -1,0 +1,209 @@
+namespace ix.wire
+
+priv const KEY: str = "sk-ix-0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+priv const OTHER: str = "sk-ix-ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlx7Qp"
+
+/// What `candidates` finds: the tail of each key of ours, `-` for somebody else's.
+priv fn tails(target: str, lines: str) -> str {
+    let out: Vec<str> = []
+    for c in candidates(asked(target, lines)) { out.push(if c.ours { c.tail.clone() } else { assert c.tail == ""; "-" }) }
+    std.text.join(out, " ")
+}
+
+test "a key is found wherever clients put it" {
+    for line in [
+        "Authorization: Bearer $KEY", "authorization: bearer $KEY", "AUTHORIZATION:BEARER   $KEY  ", "Authorization: Bearer\t$KEY",
+        "x-api-key: $KEY", "X-Goog-Api-Key: $KEY", "api-key: $KEY",
+    ] {
+        let found = candidates(asked("/relay/v1/messages", "Accept: */*\r\n$line\r\nUser-Agent: x\r\n"))
+        assert found.len() == 1 && found[0].digest == ix.core.Digest.of(KEY) && found[0].tail == "DEFG" && found[0].ours
+    }
+}
+
+test "one key in two places counts once, two keys count twice" {
+    assert tails("/relay/v1/messages", "Authorization: Bearer $KEY\r\nx-api-key: $KEY\r\n") == "DEFG"
+    assert tails("/relay/v1/messages", "Authorization: Bearer $KEY\r\nx-api-key: $OTHER\r\n") == "DEFG x7Qp"
+    // The second line of the same name is seen too.
+    assert tails("/relay/v1/messages", "x-api-key: $KEY\r\nx-api-key: $OTHER\r\nx-api-key: $KEY\r\n") == "DEFG x7Qp"
+}
+
+test "somebody else's credential leaves only its digest" {
+    assert tails("/relay/v1/messages", "Authorization: Bearer sk-ant-oat01-login-of-claude-ai\r\nx-api-key: $KEY\r\n") == "- DEFG"
+    assert tails("/relay/v1/messages", "x-api-key: my-own-password\r\n") == "-"
+}
+
+/// What a secret begins with decides nothing: whoever has one that the database knows gets in with it, and it ends here.
+test "a key whose secret looks like nothing of ours is accepted, and goes no further" {
+    for secret in ["x", "7", "Bearer", "sk-ant-made-up", "vk_made:up/0+=", "sk-", "sk-ix", "ключ", "long".repeat(300)] {
+        let rules = ix.desk.Rules.new()
+        rules.directory.people.insert("ann", ix.desk.OwnerEntry { id: "ann", name: "Ann" })
+        rules.directory.keys.insert("key", ix.desk.KeyEntry { id: "key", name: "Key", owner: ix.core.OwnerRef { kind: .Person, id: "ann" }, enabled: true })
+        rules.directory.devices.insert(ix.core.Digest.of(secret), ix.desk.DeviceEntry { id: "dev", key: "key" })
+        for name in ["Authorization", "x-api-key"] {
+            let line = "$name: ${if name == "Authorization" { "Bearer " } else { "" }}$secret\r\n"
+            let shown = candidates(asked("/relay/v1/messages", line))
+            assert rules.identify(shown, 1) is .Ok(c) && c.key == "key" && c.device == "dev"
+            assert goes_on(line).is_empty()
+        }
+        assert rules.identify(candidates(asked("/relay/v1/messages", "x-api-key: ${secret}0\r\n")), 1).err() == .Some(.KeyRequired)
+    }
+}
+
+test "what is no credential is not taken for one" {
+    for lines in [
+        "", "Accept: */*\r\n", "Authorization: Basic dXNlcjpwYXNz\r\n", "Authorization: Bearer\r\n", "Authorization: Bearer  \r\n",
+        "Authorization: $KEY\r\n", "x-api-key:\r\n", "x-api-key:  \r\n", "x-ix-project: $KEY\r\n", "x-api-keys: $KEY\r\n", "Bearer: $KEY\r\n",
+    ] { assert tails("/relay/v1/messages", lines) == "" }
+}
+
+test "an address carries a key only on Gemini's paths" {
+    let path = "/gemini/v1beta/models/gemini-3.8-flash:streamGenerateContent"
+    assert tails("$path?alt=sse&key=$KEY", "") == "DEFG"
+    assert tails("$path?%6bey=${KEY.replace("-", "%2D")}", "") == "DEFG"
+    assert tails("$path?key=$KEY&key=$OTHER", "x-goog-api-key: $KEY\r\n") == "DEFG x7Qp"
+    for query in ["?key=", "?key", "?keys=$KEY", "?auth_token=$KEY", "?alt=sse", "?", ""] { assert tails("$path$query", "") == "" }
+    assert tails("/relay/v1/messages?key=$KEY", "") == ""
+}
+
+/// The names of a request's fields that go on to the provider.
+priv fn goes_on(lines: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines.split("\r\n") {
+        let name = line.split(":")[0]
+        if name != "" && keeps_request_header(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+test "a real request of Claude Code" {
+    let req = asked("/relay/v1/messages?beta=true", CLAUDE_CODE)
+    let found = candidates(req)
+    assert found.len() == 1 && found[0].tail == "DEFG"
+    assert session_of(req) == "1761537b-4088-42c7-96f9-b86c4aa880ed"
+    assert client_of(req.header("user-agent") ?? "") == "claude-cli/2.1.357"
+    // Everything by which a provider knows a real Claude Code, and nothing of ours.
+    let names = goes_on(CLAUDE_CODE)
+    assert names.len() == 20 && !names.contains("Authorization") && !names.contains("x-api-key") && !names.contains("x-ix-project")
+    for name in ["User-Agent", "x-app", "anthropic-beta", "Accept-Encoding", "X-Stainless-Timeout", "X-Claude-Code-Session-Id"] { assert names.contains(name) }
+}
+
+test "programs and their versions" {
+    for row in [
+        ("claude-cli/2.1.357 (external, sdk-cli)", "claude-cli/2.1.357"),
+        ("codex_exec/0.165.0 (Mac OS 27.3.0; arm64) dumb (codex_exec; 0.165.0)", "codex_exec/0.165.0"),
+        ("Codex Desktop/0.165.0 (Mac OS 27.3.0; arm64)", "Codex Desktop/0.165.0"),
+        ("omp/19.7.1", "omp/19.7.1"), ("opencode/latest/2.6.7/cli", "opencode/latest/2.6.7/cli"),
+        ("OpenAI/JS 7.82.1", "OpenAI/JS 7.82.1"), ("AsyncAnthropic/Python 0.77.0", "AsyncAnthropic/Python 0.77.0"),
+        ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", "Mozilla/5.0"),
+        ("ai/7.1.19 ai-sdk/openai/3.0 runtime/node.js/24", "ai/7.1.19"), ("curl/8.9.1", "curl/8.9.1"),
+        ("got (https://github.com/sindresorhus/got)", "got"), ("node", "node"), ("my bot", "my"), ("", ""), ("  ", ""), ("/", "/"),
+    ] { assert client_of(row.0) == row.1 }
+    // Half a letter is never kept.
+    let long = client_of("bot/${"я".repeat(500)}")
+    assert long.len() <= MAX_LABEL && long.starts_with("bot/яяя") && long.ends_with("я")
+}
+
+test "every client's own session" {
+    assert session_of(asked("/relay/v1/responses", "session-id: 01a2a504-1f75-7c23\r\nthread-id: 01a2\r\n")) == "01a2a504-1f75-7c23"
+    assert session_of(asked("/relay/v1/responses", "session_id: old-codex\r\n")) == "old-codex"
+    assert session_of(asked("/relay/v1/messages", "x-opencode-session: ses_d5b0315e1ffe\r\nx-session-id: ses_x\r\n")) == "ses_d5b0315e1ffe"
+    assert session_of(asked("/relay/v1/messages", "x-session-id: 01a2\r\nX-Claude-Code-Session-Id: 1761\r\n")) == "1761"
+    assert session_of(asked("/relay/v1/messages", "x-session-affinity: ses_1\r\n")) == "ses_1"
+    // Not an identifier: the next one is asked, or none.
+    assert session_of(asked("/relay/v1/messages", "session-id: two words\r\nx-session-id: ok\r\n")) == "ok"
+    for lines in ["", "session-id:\r\n", "session-id: ${"a".repeat(MAX_LABEL + 1)}\r\n", "session-id: <b>\r\n"] {
+        assert session_of(asked("/relay/v1/messages", lines)) == ""
+    }
+}
+
+test "every spelling of a repository is one address" {
+    for text in [
+        "https://github.com/Acme/Support-Bot.git", "https://github.com/Acme/Support-Bot", "http://github.com:80/acme/Support-Bot/",
+        "git@github.com:Acme/Support-Bot.git", "github.com:Acme/Support-Bot", "ssh://git@github.com/Acme/Support-Bot.git",
+        "ssh://git@github.com:22/Acme/Support-Bot.git", "git://github.com/Acme/Support-Bot.git", "HTTPS://GITHUB.COM/ACME/SUPPORT-BOT",
+        "github.com/acme/support-bot", "https://github.com//Acme//Support-Bot.git/", " https://github.com/Acme/Support-Bot?x=1#readme ",
+        // A token in the address goes nowhere.
+        "https://alice:ghp_secret@github.com/Acme/Support-Bot.git", "https://ghp_secret@github.com/Acme/Support-Bot.git",
+    ] { assert remote(text) == .Some("github.com/acme/support-bot") }
+    assert remote("https://gitlab.com/group/sub/repo.git") == .Some("gitlab.com/group/sub/repo")
+    // One server, two ports, one repository.
+    assert remote("ssh://git@git.example.com:2222/team/repo") == remote("https://git.example.com:8443/team/repo.git")
+    assert remote("ssh://git@git.example.com:2222/team/repo") == .Some("git.example.com/team/repo")
+}
+
+test "what is no shared repository" {
+    for text in [
+        "", " ", "/", "/Users/me/repo.git", "../repo/x", "./a/b/c", "file:///srv/git/repo.git", "C:\\work\\repo", "github.com", "https://github.com",
+        "https://github.com/", "https://github.com/onlyowner", "https:///owner/repo", "git@github.com:", "git@work:owner/repo.git", "https://localhost/owner/repo",
+        "codecommit::us-east-1://repo", "https://github.com/../../etc", "https://github.com/a/..", "https://github.com/a/b c", "https://github.com/a/\u{ff}",
+        "https://.com/a/b", "https://github.com/a/${"b".repeat(300)}", "https://user:pa/ss@github.com/a/b", "https://user.name:pa/ss@github.com/a/b",
+        "://github.com/a/b",
+    ] { assert remote(text) == .None }
+}
+
+/// The value Codex 0.165.0 sent from a repository. Captured, identifiers replaced.
+priv const TURN: str = r#"{"installation_id":"4f6a32f0-1169-4637-9c4d-5f261689872c","session_id":"01a2a4fc-07cf","thread_id":"01a2a4fc-07cf","agent_name":"/root","turn_id":"01a2a4fc-0850","window_id":"01a2a4fc-07cf:0","window_number":0,"request_kind":"turn","history_initialization":"new","thread_source":"user","turn_trigger":"exec","sandbox":"seatbelt","sandbox_mode":"read-only","auto_review_enabled":false,"workspaces":{"/private/tmp/repo":{"associated_remote_urls":{"origin":"https://github.com/Acme/Support-Bot.git"},"latest_git_commit_hash":"1e73475a17fc7b0090880f3efe989210b30b832d","has_changes":true}},"turn_started_at_unix_ms":1798064841251,"model":"gpt-6.3"}"#
+
+test "Codex names its repository" {
+    assert repository_of(TURN) == .Some("github.com/acme/support-bot")
+    // `origin` wins over what stands before it. Without it the first usable one counts.
+    assert repository_of(r#"{"workspaces":{"/r":{"associated_remote_urls":{"fork":"git@github.com:me/x.git","origin":"git@github.com:us/x.git","zzz":"git@github.com:they/x.git"}}}}"#) == .Some("github.com/us/x")
+    assert repository_of(r#"{"workspaces":{"/r":{"associated_remote_urls":{"backup":"/srv/x.git","fork":"git@github.com:me/x.git"}}}}"#) == .Some("github.com/me/x")
+    assert repository_of(r#"{"workspaces":{"/a":{"has_changes":true},"/b":{"associated_remote_urls":{"origin":"https:\/\/github.com\/us\/x"}}}}"#) == .Some("github.com/us/x")
+}
+
+test "metadata without a repository" {
+    for text in [
+        "", "{}", "[]", "null", "{\"workspaces\":{}}", "{\"workspaces\":null}", "{\"workspaces\":[]}", "{\"workspaces\":{\"/r\":{}}}", "{\"workspaces\":{\"/r\":null}}",
+        "{\"workspaces\":{\"/r\":{\"associated_remote_urls\":{}}}}", "{\"workspaces\":{\"/r\":{\"associated_remote_urls\":{\"origin\":7}}}}",
+        "{\"workspaces\":{\"/r\":{\"associated_remote_urls\":{\"origin\":\"/srv/x.git\"}}}}", "{\"workspaces\":{\"/r\":{\"associated_remote",
+    ] { assert repository_of(text) == .None }
+}
+
+test "headers of strangers do no harm" {
+    let found = 0u64
+    let known = 0u64
+    let words = [
+        "Authorization", "x-api-key", "x-goog-api-key", "api-key", ":", ": ", "Bearer ", "bearer", "\r\n", "\n", "\r", " ", "\t", "sk-ix-",
+        KEY.clone(), "session-id: a1\r\n", "\r\nx-session-id: ", "\r\nx-api-key: ", "\u{ff}", "",
+    ]
+    for seed in 0..30_000u64 {
+        let t = std.tape.fresh(seed)
+        let lines = std.bytes.Bytes.new()
+        for _ in 0..t.pick(12) {
+            if t.pick(5) == 0 { lines.push_byte(t.pick(256).to_u8()) } else { lines.push_str(words[t.pick(words.len())]) }
+        }
+        let req = asked(["/relay/v1/messages", "/gemini/v1beta/models/m:x?key=%", "/gemini/v1beta?key=sk-ix-%zz&%6bey", ""][t.pick(4)], lines)
+        let c = candidates(req)
+        for i in 0..c.len() { for j in 0..i { assert c[i].digest != c[j].digest } }
+        if c.len() > 0 { found += 1 }
+        if session_of(req) != "" { known += 1 }
+        let text = std.text.from_utf8_lossy(lines)
+        assert client_of(text).len() <= MAX_LABEL
+        if remote(text) is .Some(address) { assert remote(address) == .Some(address.clone()) }
+    }
+    assert found > 1_000 && known > 100
+}
+
+test "no metadata and no address can break the reading" {
+    let whole: [u8] = TURN
+    let found = 0u64
+    let starts = ["https://", "ssh://git@", "git@", "http://", "", "https://x:y@", "https://x.y:p/w@"]
+    let hosts = ["github.com", "gitlab.com:8443", "a.b:22", "work", "é.com"]
+    let pieces = ["a", "B", "c-d", "e.git", "/", "/", "//", ":", "@", ".", "..", "?", "#", "%", " ", "\u{e9}"]
+    for seed in 0..30_000u64 {
+        let t = std.tape.fresh(seed)
+        let raw = whole.to_vec()
+        for _ in 0..t.pick(4) { std.bytes.set_byte(mut raw, t.pick(raw.len()), t.pick(256).to_u8()) }
+        if t.bool() { raw.truncate(t.pick(raw.len())) }
+        let _ = repository_of(raw)
+        let text = "${starts[t.pick(7)]}${hosts[t.pick(5)]}${["/", ":", "//"][t.pick(3)]}"
+        for _ in 0..t.pick(7) { text.push(pieces[t.pick(pieces.len())]) }
+        let address = remote(text) ?? continue
+        found += 1
+        // A normal form stays what it is, and holds nothing that could be a secret or an odd path.
+        assert remote(address) == .Some(address.clone())
+        assert !address.contains("@") && !address.contains("//") && !address.contains("?") && address == std.text.ascii_lower_str(address)
+    }
+    assert found > 500
+}

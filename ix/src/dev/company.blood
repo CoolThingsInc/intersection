@@ -1,0 +1,153 @@
+namespace ix.dev
+
+/// A key with its secret, which the database does not have: it only knows its print.
+@derive(std.Json, Eq, Show)
+pub struct Made {
+    pub id: str
+    pub name: str
+    pub secret: str
+    device: str
+    person: Option<str>
+    project: Option<str>
+}
+
+/// The company that `ix dev` makes up. Everything in it is there to show one thing.
+@derive(std.Json, Eq, Show)
+pub struct Company {
+    /// Alice's own: no limit, everything works.
+    pub fine: Made
+    /// Of the project Support, with nine tenths of its limit gone.
+    pub near: Made
+    /// Of the project Search, with nothing left.
+    pub empty: Made
+    /// Accounts by `provider/name`.
+    accounts: Map<str, str>
+}
+
+/// Alice's address. She owns the installation.
+pub const OWNER: str = "alice@example.com"
+/// The model that is always overloaded, so that the alias `fast` goes on to the next provider.
+pub const OVERLOADED: str = "gpt-6-luna"
+/// What the account Old sends. The provider does not know it any more.
+priv const REVOKED: str = "fake-old"
+const NEAR_LIMIT_USD: i64 = 5
+const EMPTY_LIMIT_USD: i64 = 2
+
+/// The fake provider as this company knows it: one account was turned away, one model is overloaded.
+pub layer FakeProvider: ix.fake.Answers {
+    fn answer(req: http.Request) -> Vec<ix.fake.Step> {
+        if "${req.header("authorization") ?? ""}${req.header("x-api-key") ?? ""}".contains(REVOKED) {
+            return ix.fake.refused(req, 401, "This API key has been revoked.")
+        }
+        if ix.fake.model_of(req) == OVERLOADED {
+            return ix.fake.refused(req, 529, "$OVERLOADED is overloaded. It always is, so that you can see what happens then.")
+        }
+        ix.fake.answer(req)
+    }
+}
+
+fn Company.old_account(c: Company) -> str { c.accounts.get_cloned("openai/Old") ?? "" }
+
+/// Fills the database of a new home, or finds what an earlier one has left there.
+pub fn found(h: Home, now_ms: i64) -> Company
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random } fails { sql.Error, Trouble }
+{
+    ix.store.migrate()?
+    let by = ix.store.Author { actor: "ix dev", now_ms }
+    try { set_up(h, by)? } catch {
+        ix.apply.BadFile { why } | ix.apply.NotApplied { why } => fail Trouble { why },
+        std.sys.IoError { path, kind } => fail Trouble { why: "cannot write $path: ${kind.message()}" },
+        std.os.Errno { .. } => fail Trouble { why: "the system gives no random numbers" },
+        _ => ?,
+    }
+    let kept = "${h.folder}/company.json"
+    let known = (try std.json.decode<Company>(std.sys.Fs.read_text(kept) ?? "")).ok()
+    let there = ix.store.names()?
+    let c = if known is .Some(c) && there.keys.contains(c.fine.id) && there.keys.contains(c.near.id) && there.keys.contains(c.empty.id) { c.clone() } else { hire(h, by)? }
+    // What Alice asks can be played again with `ix replay`.
+    let recording = ix.store.KeyChange { recording_until_ms: .Set { value: now_ms + 86_400_000 } }
+    try { sql.tx_write { mut tx => ix.store.change_key(mut tx, by, c.fine.id, .All, recording.clone())? }? } catch {
+        ix.store.Refused.Invalid { why } | ix.store.Refused.NotAllowed { why } | ix.store.Refused.NotFound { why }
+            | ix.store.Refused.NameTaken { why } | ix.store.Refused.InUse { why } => fail Trouble { why },
+        _ => ?,
+    }
+    std.sys.Fs.write_atomic(kept, std.json.encode_pretty(c)) catch { e => fail Trouble { why: "cannot write ${e.path}: ${e.kind.message()}" } }
+    c
+}
+
+/// The three keys, once the people and the projects are there.
+priv fn hire(h: Home, by: ix.store.Author) -> Company needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, Trouble } {
+    try {
+        let alice = ix.store.people(.All)?.find({ p => p.name == "Alice" })
+        let alice_id = if alice is .Some(p) { p.id.clone() } else { "" }
+        sql.tx_write { mut tx =>
+            Company {
+                fine: make_key(mut tx, by, "Alice's laptop", .Person { id: alice_id }, .None)?,
+                near: make_key(mut tx, by, "Support bot", .Project { id: "support" }, .Some(NEAR_LIMIT_USD))?,
+                empty: make_key(mut tx, by, "Search indexer", .Project { id: "search" }, .Some(EMPTY_LIMIT_USD))?,
+                accounts: accounts_by_name(tx)?,
+            }
+        }?
+    } catch {
+        ix.store.Refused.Invalid { why } | ix.store.Refused.NotAllowed { why } | ix.store.Refused.NotFound { why }
+            | ix.store.Refused.NameTaken { why } | ix.store.Refused.InUse { why } => fail Trouble { why },
+        std.os.Errno { .. } => fail Trouble { why: "the system gives no random numbers" },
+        _ => ?,
+    }
+}
+
+priv fn accounts_by_name(tx: sql.Tx) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    for a in ix.store.accounts(tx)? { out.insert("${a.provider}/${a.name}", a.id.clone()) }
+    out
+}
+
+priv fn make_key(mut tx: sql.Tx, by: ix.store.Author, name: str, owner: ix.store.NewOwner, limit_usd: Option<i64>) -> Made
+    needs { sql.Db, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno }
+{
+    let limits: Vec<ix.core.Limit> = if limit_usd is .Some(usd) {
+        [ix.core.Limit { unit: .Money, amount: usd * ix.core.PICO_PER_USD, period: .Day }]
+    } else { [] }
+    let id = ix.store.create_key(mut tx, by, name: name.clone(), owner: owner.clone(), limits: limits)?
+    let secret = ix.store.new_secret()?
+    let device = ix.store.add_device(mut tx, by, id, .All, if owner is .Person { .. } { "MacBook" } else { "server-1" }, secret)?
+    Made {
+        id, name: name.clone(), secret: secret.text.clone(), device,
+        person: if owner is .Person { id: who } { .Some(who.clone()) } else { .None },
+        project: if owner is .Project { id: which } { .Some(which.clone()) } else { .None },
+    }
+}
+
+/// People, projects, providers and the alias, through the same door as `ix apply`. Done again for a kept home,
+/// because its ports may be others now.
+priv fn set_up(h: Home, by: ix.store.Author)
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random }
+    fails { sql.Error, ix.apply.BadFile, ix.apply.NotApplied, std.sys.IoError, std.os.Errno }
+{
+    let secrets = h.secrets()
+    if !std.sys.Fs.exists(secrets)? { std.sys.Fs.create_dir_mode(secrets, 0o700)? }
+    for (name, secret) in [("anthropic", "fake-anthropic"), ("openai", "fake-openai"), ("openai-old", REVOKED)] {
+        std.sys.Fs.write_atomic("$secrets/$name", secret)?
+    }
+    let place = std.json.encode("http://127.0.0.1:${h.provider}")
+    let wanted = ix.apply.read("""
+        {
+          "settings": { "name": "Acme" },
+          "people": { "items": [
+            { "email": "$OWNER", "name": "Alice", "role": "owner" },
+            { "email": "bob@example.com", "name": "Bob", "role": "member" },
+            { "email": "carol@example.com", "name": "Carol", "role": "viewer" } ] },
+          "projects": { "items": [
+            { "id": "support", "name": "Support", "limits": [ { "usd": 50, "per": "week" } ] },
+            { "id": "search", "name": "Search", "limits": [ { "tokens": 20000000, "per": "day" } ] } ] },
+          "providers": { "items": [
+            { "id": "anthropic", "name": "Anthropic", "kind": "anthropic", "address": $place, "formats": ["messages", "chat"], "prices": "anthropic",
+              "accounts": [ { "name": "Main", "secret": ${std.json.encode("file:$secrets/anthropic")} } ] },
+            { "id": "openai", "name": "OpenAI", "kind": "openai", "address": $place, "formats": ["responses", "chat", "embeddings", "images"], "prices": "openai",
+              "accounts": [ { "name": "Main", "secret": ${std.json.encode("file:$secrets/openai")} },
+                            { "name": "Old", "secret": ${std.json.encode("file:$secrets/openai-old")} } ] } ] },
+          "aliases": { "items": [ { "name": "fast", "targets": ["openai/$OVERLOADED", "anthropic/claude-haiku-5-5"] } ] }
+        }
+        """)?
+    let _ = ix.apply.apply(by, wanted, h.assets, .None)?
+}

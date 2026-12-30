@@ -1,0 +1,171 @@
+namespace ix.store
+
+/// The stretch over which a provider is judged.
+pub const HEALTH_MS: i64 = 600_000
+
+@derive(sql.Row)
+priv struct Ending { provider: str, reason: Option<str>, requests: i64, first_ms: i64 }
+
+/// How a provider has been doing lately. Only requests that reached it, or should have: our own refusals say
+/// nothing about it, and a request that it rejected as wrong was the caller's.
+@derive(Eq, Show)
+pub struct Health {
+    pub provider: str
+    pub requests: i64 = 0
+    pub failed: i64 = 0
+    /// Why most of them failed.
+    pub reason: Option<ix.core.Reason> = .None
+    /// When the first of them was accepted. 0: none has failed.
+    pub since_ms: i64 = 0
+}
+
+/// Enough requests have failed, and more than half of all.
+pub fn Health.is_trouble(h: Health) -> bool { h.failed >= 5 && h.failed * 2 > h.requests }
+
+/// Every provider that was asked in the last ten minutes. The index has to be named, or the engine reads the
+/// whole table: 150 ms for a month of requests.
+pub fn provider_health(now_ms: i64) -> Vec<Health> needs { sql.Db } fails { sql.Error } {
+    let endings: Vec<Ending> = []
+    let pieces = Pieces.cut(now_ms - HEALTH_MS, now_ms + 1, MANY)?
+    while pieces.next() is .Some((a, b)) {
+        let rows = sql"""
+            SELECT provider, reason, count(*) AS requests, min(started_ms) AS first_ms FROM request INDEXED BY request_started
+            WHERE started_ms >= $a AND started_ms < $b AND state <> 0 AND provider <> '' GROUP BY provider, reason
+            """.query_as<Ending>() catch { e => { pieces.halve(e)?; continue } }
+        for e in rows {
+            // The older piece came first, and with it the first failure.
+            if endings.find_index({ x => x.provider == e.provider && x.reason == e.reason }) is .Some(i) {
+                endings[i].requests += e.requests
+            } else { endings.push(e.clone()) }
+        }
+    }
+    endings.sort_by_key(|e| (e.provider.clone(), e.reason.clone()))
+    judge(endings)
+}
+
+/// Whether the provider is to blame for how a request ended. `.None`: we refused it ourselves, which says nothing
+/// about the provider.
+priv fn blames(why: Option<ix.core.Reason>) -> Option<bool> {
+    let .Some(r) = why else { return .Some(false) }
+    if r.is_providers_fault() { return .Some(true) }
+    // A status of our own means that we refused.
+    if r.http() != 0 { .None } else { .Some(false) }
+}
+
+/// The half hours that the console shows, counted since 1970.
+pub const STEP_MS: i64 = 1_800_000
+
+@derive(sql.Row)
+priv struct StepEnding { provider: str, account: str, reason: Option<str>, step: i64, requests: i64, passed_over: i64, tried: Option<str> }
+
+/// A try as [[ix.core.Finished.attempts]] keeps it.
+@derive(std.Json)
+priv struct Tried { account: str = "" }
+
+/// Requests that one provider had last in one half hour, and how many of them failed by its fault. The same provider can
+/// have several of these for one half hour.
+@derive(Eq, Show)
+pub struct Stretch {
+    pub provider: str
+    pub step: i64
+    pub requests: i64
+    pub failed: i64
+}
+
+/// How often an account was asked, and how often in vain.
+@derive(Copy, Eq, Show)
+pub struct Tries {
+    pub asked: i64 = 0
+    pub failed: i64 = 0
+}
+
+/// What providers and their accounts have done in some half hours.
+pub struct ProviderDay {
+    /// Every request once, where it ended. Quiet half hours are left out.
+    pub stretches: Vec<Stretch>
+    /// By account, and here every try counts. It was in vain when the gate went on to another account, or would have if one
+    /// had been left. So a wrong key and a missing model count. A mistake in the request does not, and neither does what
+    /// the gate never tries again: an internal error, an answer that broke off.
+    pub accounts: Map<str, Tries>
+}
+
+priv fn ProviderDay.count(mut d: ProviderDay, account: str, asked: i64, failed: i64) {
+    let _ = d.accounts.update_or_insert(account.clone(), || Tries { asked, failed }, |mut t| {
+        t.asked += asked
+        t.failed += failed
+    })
+}
+
+/// All providers in the half hours `from_step..to_step`.
+pub fn provider_day(from_step: i64, to_step: i64) -> ProviderDay needs { sql.Db } fails { sql.Error } {
+    let out = ProviderDay { stretches: [], accounts: Map.new() }
+    // While a provider refuses everybody, each request has a list of tries that may be a kilobyte long, and all lists of a
+    // piece are in memory at once. The text of one list has those of 256 requests at most: the process keeps texts of
+    // megabytes, 1.5 GB after seven calls.
+    let pieces = Pieces.cut(from_step * STEP_MS, to_step * STEP_MS, MANY / 10)?
+    while pieces.next() is .Some((a, b)) {
+        let rows = sql"""
+            SELECT provider, account, reason, started_ms / 1800000 AS step, count(*) AS requests,
+                coalesce(sum(instr(details, $PASSED_OVER) > 0), 0) AS passed_over, '[' || group_concat(attempts) || ']' AS tried
+            FROM request INDEXED BY request_started
+            WHERE started_ms >= $a AND started_ms < $b AND state <> 0 AND provider <> ''
+            GROUP BY provider, account, reason, started_ms / 1800000, CASE WHEN attempts IS NULL THEN 0 ELSE seq / 256 END
+            """.query_as<StepEnding>() catch { e => { pieces.halve(e)?; continue } }
+        for r in rows {
+            let moved = std.json.decode<Vec<Vec<Tried>>>(r.tried ?? "[]") catch { std.json.Bad { .. } => [] }
+            for tries in moved { for t in tries { out.count(t.account, 1, 1) } }
+            match blames(if r.reason is .Some(code) { ix.core.Reason.from_code(code) } else { .None }) {
+                .Some(bad) => {
+                    out.count(r.account, r.requests, r.passed_over)
+                    out.stretches.push(Stretch { provider: r.provider.clone(), step: r.step, requests: r.requests, failed: if bad { r.requests } else { 0 } })
+                },
+                // Our own refusal: nobody was asked, unless the last account was passed over for want of a key.
+                .None => out.count(r.account, r.passed_over, r.passed_over),
+            }
+        }
+    }
+    out
+}
+
+priv fn judge(endings: [Ending]) -> Vec<Health> {
+    let out: Vec<Health> = []
+    let most: i64 = 0
+    for e in endings {
+        let why: Option<ix.core.Reason> = if e.reason is .Some(code) { ix.core.Reason.from_code(code) } else { .None }
+        let .Some(fault) = blames(why) else { continue }
+        if out.is_empty() || out[out.len() - 1].provider != e.provider {
+            out.push(Health { provider: e.provider.clone() })
+            most = 0
+        }
+        let i = out.len() - 1
+        out[i].requests += e.requests
+        if !fault { continue }
+        out[i].failed += e.requests
+        if out[i].since_ms == 0 || e.first_ms < out[i].since_ms { out[i].since_ms = e.first_ms }
+        if e.requests > most {
+            most = e.requests
+            out[i].reason = why
+        }
+    }
+    out
+}
+
+/// A key or a project that stops working soon.
+@derive(sql.Row, Eq, Show)
+pub struct Expiring { pub id: str, pub name: str, pub expires_ms: i64 }
+
+/// Keys that work now and will not after `until_ms`.
+pub fn expiring_keys(now_ms: i64, until_ms: i64) -> Vec<Expiring> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, name, expires_ms FROM key
+        WHERE deleted_ms IS NULL AND enabled = 1 AND expires_ms > $now_ms AND expires_ms <= $until_ms ORDER BY expires_ms, id
+        """.query_as<Expiring>()?
+}
+
+/// Projects that work now and will not after `until_ms`.
+pub fn expiring_projects(now_ms: i64, until_ms: i64) -> Vec<Expiring> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, name, expires_ms FROM project
+        WHERE deleted_ms IS NULL AND blocked = 0 AND expires_ms > $now_ms AND expires_ms <= $until_ms ORDER BY expires_ms, id
+        """.query_as<Expiring>()?
+}

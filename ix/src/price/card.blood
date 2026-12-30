@@ -1,0 +1,24 @@
+namespace ix.price
+
+/// What the catalogue knows about a model besides its price. `.None`: it does not say.
+@derive(Eq, Show)
+pub struct Card {
+    pub context_tokens: Option<i64> = .None
+    /// The longest answer.
+    pub output_tokens: Option<i64> = .None
+    /// What it reads and what it makes: any of `text`, `image`, `pdf`, `audio`, `video` or `embedding`.
+    pub reads: Option<Vec<str>> = .None
+    pub makes: Option<Vec<str>> = .None
+    pub reasons: Option<bool> = .None
+    /// Its levels of reasoning, the lowest first: `low`, `medium`, `high`. `.None` too when there are none to choose from.
+    pub effort: Option<Vec<str>> = .None
+    /// Whether it can use tools.
+    pub tools: Option<bool> = .None
+    /// Models that follow one another have it in common: `claude-opus`.
+    pub family: Option<str> = .None
+    /// The day it came out: `2026-12-21`. Of some only the month is known.
+    pub released: Option<str> = .None
+    /// What its maker calls it, `claude-haiku-5-5` for `anthropic/claude-haiku-5.5` at OpenRouter. Programs that have a
+    /// list of their own for this maker know this name only.
+    pub at_maker: Option<str> = .None
+}

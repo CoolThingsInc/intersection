@@ -1,0 +1,113 @@
+/// The data plane: takes a client's request, passes it to a provider byte for byte and tells the desk
+/// what became of it.
+///
+/// Everything here runs on one thread, so nothing here may wait: no disk, no database, no log line, no
+/// name lookup. One blocking call would stop every answer that is running.
+namespace ix.gate
+
+/// What the data plane needs to know. Read once at start and never changed.
+pub struct Setup {
+    /// Where the thread listens that serves the console, the API and the documentation: `127.0.0.1:8081`.
+    pub console: str
+    /// Networks whose word about a client's address is believed.
+    pub proxies: Vec<ix.core.Network>
+    pub size: Size
+}
+
+/// The largest body they may bring: a company's directory.
+pub const MAX_VISITOR_BODY: u64 = 8 << 20
+
+/// How long one of them may leave a megabyte of its answer unread. A place is only free when they have it all.
+priv const SLOW_VISITOR_MS: u64 = 60_000
+
+/// How long a provider may take to begin its answer, and to stay silent inside it.
+pub const PROMISED_S: u64 = 15 * 60
+
+/// For every call we make. A byte in the last promised second still passes. No limit for the whole answer.
+const PATIENCE: http.ClientTimeout = http.ClientTimeout {
+    // Who does not accept a connection in 10 seconds is down.
+    connect_ms: 10_000,
+    headers_ms: (PROMISED_S + 5) * 1000,
+    idle_ms: (PROMISED_S + 5) * 1000,
+    total_ms: 0,
+    // For our own console. `ix.egress.Ways` knows the limits of each provider.
+    keep_idle_ms: 30_000,
+    keep_age_ms: 240_000,
+}
+/// How long a client may take to read what was written to it.
+priv const SLOW_CLIENT_MS: u64 = 2 * 60_000
+
+/// The port of the data plane with all its limits. The caller binds it:
+/// `http.BoundServer.bind(ix.gate.listener(config, size, drain_ms))`.
+/// `drain_ms`: how long running answers may go on after `ServerHandle.shutdown`.
+pub fn listener(config: ix.core.Config, size: Size, drain_ms: u64) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: if config.any_address { http.ANY_ADDR } else { http.LOOPBACK },
+        port: config.listen,
+        config: http.Config {
+            max_body: MAX_BODY,
+            whole_body_at_once: true,
+            // How long a kept connection may wait for its next request.
+            idle_ms: 10 * 60_000,
+            // The longest pause in an upload, and the time it has: whoever sends 50 KB a second always has enough. A
+            // slower one would keep its place for hours.
+            read_progress_ms: 10_000,
+            body_slack_ms: 30_000,
+            body_ms_per_mib: 20_000,
+            write_ms: SLOW_CLIENT_MS,
+            // After a refusal the rest of the upload is read for this long: a client that is still
+            // sending would otherwise see a reset instead of the reason.
+            linger_ms: 5_000,
+            // Anybody can open a connection and say nothing.
+            first_head_ms: 10_000,
+            max_head: MAX_HEAD,
+            max_headers: MAX_HEADERS.to_u32(),
+        },
+        max_conns: size.connections,
+        drain_ms,
+    }
+}
+
+pub const MAX_BODY: u64 = 64 << 20
+/// The request line and all header lines together.
+priv const MAX_HEAD: u64 = 32_768
+priv const MAX_HEADERS: u64 = 64
+
+/// Runs the data plane on the calling thread until `ServerHandle.shutdown`, or until the ticker says
+/// stop, and then lets running answers finish. `cuts`: see [[Streams.Live]]. After `ServerHandle.set_ready(false)`
+/// everybody is still served, but every answer closes its connection; `/healthz` says that we are leaving after
+/// `Balancer.warn`.
+/// `http.HostLookup` and `ix.egress.Ways` must answer from memory.
+pub fn run(move srv: http.BoundServer, setup: Setup, cuts: std.sync.Channel<ix.core.Cut>, balancer: Balancer)
+    needs { ix.desk.Desk, ix.egress.Ways, http.HostLookup, Peers, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ossl.Native }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    let flights: std.sync.Mutex<Flights> = std.sync.Mutex.new(Flights.new(random_word(), setup.size))
+    let probes: std.sync.Mutex<Probes> = std.sync.Mutex.new(Probes.new(random_word()))
+    defer { let _ = probes.into_inner() }
+    // The server closes every connection before it returns. Should it give up with an error, the
+    // requests it leaves behind still reach the journal.
+    defer Vec.drain_with(flights.into_inner().into_rows()) { move f => finish(move f, .Shutdown) }
+    let pipe = http.PipeConfig {
+        // The console speaks plain HTTP on this computer, and so may a provider in the owner's network.
+        client: http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+            .with_max_idle_per_host(setup.size.kept())
+            .with_max_idle_total(setup.size.kept()),
+        // We count ourselves, so that whoever finds no place hears why. This one also counts connections
+        // that are being closed, and is never reached.
+        max_in_flight: 2 * (setup.size.running + setup.size.visits),
+    }
+    provide { http.SseHub.None, http.WorkerLane.None, http.PipeLane.Live(pipe) } {
+        provide { Lane(flights, probes, cuts), Gate(setup, flights, probes, balancer) } { srv.run()? }
+    }
+}
+
+/// Without randomness the numbers stay unique inside this process, and that is what they are for.
+priv fn random_word() -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) ?? return 0
+    let word: u64 = 0
+    for b in bytes { word = (word << 8) | b.to_u64() }
+    word
+}

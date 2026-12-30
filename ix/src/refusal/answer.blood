@@ -1,0 +1,161 @@
+namespace ix.refusal
+
+/// A refusal in the words of the API the caller speaks, so that its own error handling finds the text.
+pub fn Refusal.answer(r: Refusal, w: Wording, id: str, dialect: ix.core.Dialect, family: ix.core.Family) -> Answer {
+    let reason = r.reason()
+    let code = reason.code()
+    let text = r.text(w, id)
+    let status = r.http()
+    if dialect is .Codex && !reason.may_pass_later() && status != 426 {
+        // Codex repeats almost every refusal, a 503 thirty times in half a minute, and may lose its text. A 400 with
+        // this code it shows whole and at once. 426 is how it learns to go on without a WebSocket.
+        status = 400
+        code = "invalid_prompt"
+    } else if dialect is .ClaudeCode && (status == 404 || (status >= 500 && !reason.may_pass_later())) {
+        // To a 404 Claude Code says that the model may not exist, whatever we say, and it calls everything from 500 on
+        // temporary. A 403 it shows as it is.
+        status = 403
+    }
+    let (anthropic, openai, gemini) = words_for(status)
+    let out = std.bytes.Bytes.with_capacity(512)
+    match dialect {
+        .Anthropic | .ClaudeCode => {
+            out.push_str(r#"{"type":"error","error":{"type":""#)
+            out.push_str(anthropic)
+            out.push_str(r#"","message":"#)
+            std.json.push_str(mut out, text)
+            out.push_str(r#","details":{"error_code":""#)
+            out.push_str(code)
+            out.push_str(r#""}},"request_id":"#)
+            std.json.push_str(mut out, id)
+            out.push_byte('}')
+        }
+        .OpenAi | .Codex => {
+            out.push_str(r#"{"error":{"message":"#)
+            std.json.push_str(mut out, text)
+            out.push_str(r#","type":""#)
+            out.push_str(openai)
+            out.push_str(r#"","param":null,"code":""#)
+            out.push_str(code)
+            out.push_str(r#""}}"#)
+        }
+        .Gemini => {
+            out.push_str(r#"{"error":{"code":"#)
+            out.push_u64(status.to_u64())
+            out.push_str(r#","message":"#)
+            std.json.push_str(mut out, text)
+            out.push_str(r#","status":""#)
+            out.push_str(gemini)
+            out.push_str(r#"","details":[{"reason":""#)
+            out.push_str(code)
+            out.push_str(r#""}]}}"#)
+        }
+    }
+    // An image that came too late may have been paid for. Asking again buys a second one.
+    let is_image = family is .ImagesGenerate | .ImagesEdit
+    // Nobody knows when a place gets free. 0: in a second.
+    let again_ms: Option<i64> = if reason is .RateLimited && r is .LimitReached { resets_ms, .. } { .Some(resets_ms) } else if reason is .ProviderBusy { .Some(0) } else { .None }
+    Answer { status, body: out.into_str_lossy(), final_word: !reason.may_pass_later() || (status == 504 && is_image), again_ms }
+}
+
+/// What Anthropic, OpenAI and Gemini call a status.
+priv fn words_for(status: u16) -> (str, str, str) {
+    match status {
+        400 => ("invalid_request_error", "invalid_request_error", "INVALID_ARGUMENT")
+        401 => ("authentication_error", "invalid_request_error", "UNAUTHENTICATED")
+        402 => ("billing_error", "insufficient_quota", "FAILED_PRECONDITION")
+        403 => ("permission_error", "invalid_request_error", "PERMISSION_DENIED")
+        404 | 426 => ("not_found_error", "invalid_request_error", "NOT_FOUND")
+        413 => ("request_too_large", "invalid_request_error", "INVALID_ARGUMENT")
+        429 => ("rate_limit_error", "rate_limit_error", "RESOURCE_EXHAUSTED")
+        504 => ("timeout_error", "server_error", "DEADLINE_EXCEEDED")
+        _ => ("api_error", "server_error", "UNAVAILABLE")
+    }
+}
+
+/// What the journal and the console keep about a refusal, as `error` of a request: the limit
+/// that was reached, the value that was not accepted, the end of the unknown key or why the provider did not answer.
+pub fn Refusal.details(r: Refusal) -> str {
+    match r {
+        .LimitReached { scope, id, name, unit, amount, used, period, resets_ms, only, each } => {
+            let (word, scale) = (unit.word(), if unit is .Money { ix.core.PICO_PER_NANO } else { 1 })
+            let holder = match scope { .Key => "key", .Person => "person", .Project => "project" }
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_str(r#"{"limit":{"scope":""#)
+            out.push_str(holder)
+            out.push_str(r#"","id":"#)
+            std.json.push_str(mut out, id)
+            out.push_str(r#","name":"#)
+            std.json.push_str(mut out, name)
+            out.push_str(r#","unit":""#)
+            out.push_str(word)
+            out.push_str(r#"","amount":"#)
+            out.push_i64(amount / scale)
+            out.push_str(r#","used":"#)
+            out.push_i64(used / scale)
+            out.push_str(r#","period":""#)
+            out.push_str(period.word())
+            out.push_str(r#"","resets_at":""#)
+            out.push_str(std.time.format_rfc3339(std.time.Timestamp { ns: resets_ms.saturating_mul(1_000_000) }))
+            out.push_str("\"")
+            if only != "" {
+                out.push_str(r#","only":"#)
+                std.json.push_str(mut out, only)
+            }
+            if each { out.push_str(r#","each":true"#) }
+            out.push_str("}}")
+            out.into_str_lossy()
+        }
+        .PathNotFound { path, .. } => kept("value", path)
+        .ProjectNotFound { value, .. } => kept("value", value)
+        .ModelNotFound { model, .. } => kept("value", model)
+        .ModelNotOffered { provider, model } => {
+            // The same reason as for a name that nobody knows, so the journal has to tell them apart.
+            kept_all([("value", "$provider/$model"), ("why", "its accounts may not use it")])
+        }
+        .ProviderBlocked { whose, provider, .. } => whose.kept_with(provider)
+        .ModelBlocked { whose, model, .. } => whose.kept_with(model)
+        .ModelUnpriced { model, .. } => kept("value", model)
+        .BackgroundUnsupported { field } => kept("value", field)
+        .FormatUnsupported { what, .. } => kept("value", what)
+        // There is no name to show, so the reason stands in its place.
+        .ModelUnreadable { why } => kept("value", why)
+        .ProviderUnreachable { why, .. } | .ProviderFailed { why, .. } => kept("why", why)
+        // The others of `busy`. All of them have one name, and the journal has to tell them apart.
+        .KeyBusy => kept("why", "its key had a quarter of the gateway")
+        .PersonBusy => kept("why", "the keys of its person had a quarter of the gateway")
+        .JournalBehind => kept("why", "the disk could not keep up with the journal")
+        // Leads to a device that was disconnected.
+        .KeyNotFound { tail } => if tail == "" { "{}" } else { kept("tail", tail) }
+        .WebsocketNotSupported | .KeyRequired | .AmbiguousKey | .KeyInactive { .. } | .KeyExpired { .. } | .OwnerSuspended { .. }
+            | .OwnerBlocked { .. } | .ProjectExpired { .. } | .BodyTooLarge { .. } | .Busy | .ProviderNotConfigured { .. } | .ProviderBusy { .. }
+            | .ProviderTimeout { .. } => "{}"
+    }
+}
+
+/// `{"value":"openai","whose":{"kind":"person","id":"per_01JF8Q","name":"Alice"}}`
+priv fn Whose.kept_with(w: Whose, closed: str) -> str {
+    let (kind, id, name): (str, str, str) = match w {
+        .Key { id, name } => ("key", id.clone(), name.clone()),
+        .Person { id, name } => ("person", id.clone(), name.clone()),
+        .Settings => ("settings", "settings", "Members"),
+        .Project { id, name } => ("project", id.clone(), name.clone()),
+    }
+    let whose = kept_all([("kind", kind), ("id", id), ("name", name)])
+    let value = kept("value", closed)
+    "${value[..value.len() - 1]},\"whose\":$whose}"
+}
+
+/// Strangers choose these values and the journal keeps them, so there is an end to their length.
+priv fn kept(name: str, text: str) -> str { kept_all([(name.clone(), text.clone())]) }
+
+priv fn kept_all(fields: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    for f in fields {
+        out.push_str(if out.is_empty() { "{" } else { "," })
+        out.push_str("\"${f.0}\":")
+        std.json.push_str(mut out, ix.words.clip(f.1, 256))
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}

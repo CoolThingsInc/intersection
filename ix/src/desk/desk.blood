@@ -1,0 +1,275 @@
+/// The desk every request passes: who is calling, may they, and what they have spent.
+/// Everything here is answered from memory.
+namespace ix.desk
+
+/// One credential a request presented. A request can carry the same key in two headers.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub digest: ix.core.Digest
+    /// Last four characters, for the text of a refusal.
+    pub tail: str
+    /// Has a prefix of ours, so an unknown one is a dead key and not somebody else's token.
+    pub ours: bool
+}
+
+@derive(Eq, Show)
+pub struct Caller {
+    pub key: str
+    pub device: str
+    pub owner: ix.core.OwnerRef
+    /// Its requests and answers are being recorded.
+    pub recording: bool
+}
+
+/// What the caller wants, as far as rules care.
+@derive(Eq, Show)
+pub struct Ask {
+    /// The provider named in the path. Empty on the common address, where the model decides.
+    pub provider: str
+    pub family: ix.core.Family = .Models
+    /// The word in a provider's `formats` that opens this path: `messages`, `responses`. An alias goes only
+    /// to providers that speak it.
+    pub format: str = ""
+    /// Keeps a conversation on one account, because the provider's cache lives there.
+    pub session: str = ""
+    /// `.None` when the body names no usable model; `trouble` says why.
+    pub model: Option<str>
+    pub trouble: str = ""
+    /// Other models the body names: fallbacks, tools with their own model.
+    pub others: Vec<str> = []
+    pub project_header: Option<str> = .None
+    /// Remote address from Codex's metadata, normalised: `github.com/owner/repo`.
+    pub repository: Option<str> = .None
+    /// Model lists and token counting cost nothing and pass even when a limit is reached.
+    pub costs_nothing: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Admission {
+    pub project: Option<str>
+    pub project_from: ix.core.ProjectFrom
+    /// See [[OwnerEntry.pays_alone]].
+    pub pays_alone: bool = false
+    /// Where to go, best first. The next one is tried only while the client has received nothing and the
+    /// provider cannot have started working. Every one has passed the checks.
+    pub targets: Vec<ix.core.Target> = []
+}
+
+/// What an account answered instead of working. The desk rests it, or the model there, and prefers the others.
+/// What an answer means is up to `ix.providers.verdict`.
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// The credential is refused.
+    Refused
+    /// No money is left there, or a spend limit that somebody has set at the provider is reached.
+    Unpaid
+    /// Too many requests, with the time that the provider asked for. 0: it named none. It is about one model, the others
+    /// go on.
+    Limited { retry_after_s: u64 }
+    /// Too much load at the provider. It is about one model as well, and it passes sooner.
+    Overloaded { retry_after_s: u64 }
+    /// No connection.
+    Away
+    /// The provider does not have this model, or not for this account. It is about one model and one kind of call: a model
+    /// can chat and know nothing of embeddings.
+    Missing
+}
+
+/// Only a person can end it: by another credential or by paying.
+pub fn Trouble.needs_somebody(t: Trouble) -> bool {
+    match t { .Refused | .Unpaid => true, .Limited { .. } | .Overloaded { .. } | .Away | .Missing => false }
+}
+
+@derive(Eq, Show)
+pub struct KeyEntry {
+    pub id: str
+    pub name: str
+    pub owner: ix.core.OwnerRef
+    pub enabled: bool
+    pub expires_ms: Option<i64> = .None
+    pub access: ix.core.Access = ix.core.Access {}
+    pub recording_until_ms: i64 = 0
+    pub limits: Vec<ix.core.Limit> = []
+}
+
+@derive(Eq, Show)
+pub struct OwnerEntry {
+    pub id: str
+    pub name: str
+    pub blocked: bool = false
+    /// Only people: their sign-in provider or an admin has suspended them.
+    pub suspended: bool = false
+    pub limits: Vec<ix.core.Limit> = []
+    /// Holds for all its keys together, and a project's also for whatever counts for it.
+    pub access: ix.core.Access = ix.core.Access {}
+    /// Only people: nobody has set that rule for them, the settings give it to each member.
+    pub from_settings: bool = false
+    /// Only projects: when it ends, with all its keys.
+    pub expires_ms: Option<i64> = .None
+    /// Only projects: a request with a personal key counts for its limits, and not for those of the person and the key.
+    pub pays_alone: bool = false
+    /// Only projects: whose personal keys may name it. `.None`: everybody's.
+    pub members: Option<Vec<str>> = .None
+}
+
+@derive(Eq, Show)
+pub struct AccountEntry {
+    pub id: str
+    pub name: str
+    /// Share of conversations among the accounts of one provider. 0: only when the others do not work.
+    pub weight: u64 = 1
+    /// Changes when somebody enters another credential. The account gets a new chance then.
+    pub credential: ix.core.Digest
+    /// Patterns for [[ix.wire.serves]]: what it may be asked for. `.None`: everything.
+    pub models: Option<Vec<str>> = .None
+}
+
+pub fn AccountEntry.may(a: AccountEntry, model: str) -> bool { if a.models is .Some(patterns) { ix.wire.serves(patterns, model) } else { true } }
+
+@derive(Eq, Show)
+pub struct ProviderEntry {
+    pub provider: ix.core.Provider
+    /// Enabled ones.
+    pub accounts: Vec<AccountEntry> = []
+    /// What it serves by its own list, sorted. Empty until the list has been fetched.
+    pub models: Vec<str> = []
+    /// Whom it names there as the maker of a model, where that can be believed.
+    pub makers: Map<str, str> = Map.new()
+}
+
+/// Whether an account is there that may be asked for this model, for somebody whom no rule restricts.
+pub fn ProviderEntry.offers(p: ProviderEntry, model: str) -> bool { p.accounts.any({ a => a.may(model) }) }
+
+/// The lists of those of its accounts that are open. `.None`: one of them may be asked for everything.
+fn ProviderEntry.offered(p: ProviderEntry, b: Bounds) -> Option<Vec<Vec<str>>> {
+    let out: Vec<Vec<str>> = []
+    for a in p.accounts { if b.opens_account(p.provider.id, a.id) { out.push(a.models.clone()?) } }
+    .Some(out)
+}
+
+/// A model as it stands on a provider's list.
+@derive(Eq, Show)
+pub struct Listed {
+    /// The provider's place in [[Directory.providers]].
+    pub at: u64
+    pub model: str
+}
+
+/// One model that another name leads to.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct AliasTarget {
+    /// ID of the provider.
+    pub provider: str
+    /// As the provider calls it.
+    pub model: str
+    /// Its part of the conversations, next to the other parts: 80 and 20. Whoever has none stands in for the others, in the order
+    /// of the list.
+    @std.Json(omit_empty: true)
+    pub share: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct DeviceEntry {
+    pub id: str
+    pub key: str
+}
+
+/// Everything the checks need, read from the database in one go and replaced as a whole.
+pub struct Directory {
+    pub revision: i64 = 0
+    pub devices: Map<ix.core.Digest, DeviceEntry>
+    pub keys: Map<str, KeyEntry>
+    pub people: Map<str, OwnerEntry>
+    pub projects: Map<str, OwnerEntry>
+    /// Remote address to project.
+    pub repositories: Map<str, str>
+    /// What the owner says about the price of `provider/model`.
+    pub prices: Map<str, ix.price.Custom>
+    /// Enabled providers in the owner's order: on the common address the first that serves a model wins.
+    pub providers: Vec<ProviderEntry> = []
+    /// IDs of the providers that are switched off. Whoever names one does not mean another.
+    pub off: Vec<str> = []
+    pub aliases: Map<str, Vec<AliasTarget>>
+    /// Who has a model, in the owner's order, by the name that all its spellings share: [[ix.wire.common_name]].
+    pub listed: Map<str, Vec<Listed>>
+    pub calendar: Calendar
+    /// Where people reach this installation, for links.
+    pub public_url: str = ""
+}
+
+pub fn Directory.empty() -> Directory {
+    Directory {
+        devices: Map.new(), keys: Map.new(), people: Map.new(), projects: Map.new(), repositories: Map.new(),
+        prices: Map.new(), aliases: Map.new(), listed: Map.new(), calendar: Calendar.utc(),
+    }
+}
+
+/// Fills [[Directory.listed]]. To be called when all providers and their lists are there.
+pub fn Directory.index(mut d: Directory) {
+    d.listed = Map.new()
+    for at in 0..d.providers.len() {
+        for model in d.providers[at].models { d.listed.push_entry(ix.wire.common_name(model), Listed { at, model: model.clone() }) }
+    }
+}
+
+/// The data plane's only way to the rules, the ledger and the journal. No call waits.
+pub shareable service Desk {
+    fn identify(candidates: Vec<Candidate>, now_ms: i64) -> Result<Caller, ix.refusal.Refusal>
+    /// Whose secret this is, also when the key is off, expired or its owner blocked. Without it the
+    /// journal could not say whom such a refusal concerned.
+    fn recognise(_candidates: Vec<Candidate>) -> Option<Caller> { .None }
+    fn admit(caller: Caller, ask: Ask, now_ms: i64) -> Result<Admission, ix.refusal.Refusal>
+    /// For which project this request works, also when `admit` refuses it. `.None`: it names one that is not open to it.
+    fn placed(_caller: Caller, _ask: Ask) -> Option<Admission> { .None }
+    /// An account did not work for `model`, the name that the provider got. The next requests go elsewhere.
+    fn account_failed(_account: str, _model: str, _family: ix.core.Family, _trouble: Trouble, _now_ms: i64) {}
+    /// Takes one of the places that a provider has. `false`: all are taken.
+    fn enter(_provider: str, _most: u64) -> bool { true }
+    /// Gives it back.
+    fn leave(_provider: str) {}
+    /// Whether a provider with this id exists: an unknown path is refused before the body arrives.
+    fn has_provider(_id: str) -> bool { true }
+    /// Whether a running stream may go on after keys or owners changed.
+    fn may_continue(caller: Caller, project: Option<str>) -> bool
+    /// What this key may see of a provider's own list of models. `.None`: all of it, so the list goes out as it came.
+    fn sieve(key: str, provider: str) -> Option<ix.wire.Sieve>
+    /// Everything this key may name on the common address, with all that a program has to know of it.
+    fn list_for(_key: str, _now_ms: i64) -> Vec<OnList> { [] }
+    /// What an answer cost, by the price list that goes with `to`.
+    fn bill(_to: ix.core.Target, reading: ix.usage.Reading, _facts: ix.price.Facts) -> ix.core.Bill {
+        ix.core.Bill { usage: reading.state, tokens: ix.core.Tokens {}, cost: .None, charge_cost: 0, charge_tokens: 0, price_match: .Missing }
+    }
+    /// Where refusals send people, and by which clocks. Both can change while the process runs.
+    fn wording() -> ix.refusal.Wording { ix.refusal.Wording { public_url: "http://127.0.0.1:8080", calendar: Calendar.utc() } }
+    /// The disk is slower than the journal: whoever comes now waits until it has caught up.
+    fn is_behind() -> bool { false }
+    /// A request had to wait for that. `refused`: it has waited too long and was refused.
+    fn had_to_wait(_refused: bool, _now_ms: i64) {}
+    fn start(move s: ix.core.Started)
+    /// Charges the limits at once, in memory, and sends the record to the journal.
+    fn finish(s: ix.core.Started, move f: ix.core.Finished)
+    /// Answered here, for nothing: a refusal, or our own list of models.
+    fn answer(move s: ix.core.Started, move f: ix.core.Finished)
+    fn tape(move t: ix.scribe.TapeOp)
+}
+
+/// Lets everybody through and forgets everything. For tests of the data plane and for `ix fake`.
+pub layer Desk.Open(): Desk {
+    fn identify(candidates: Vec<Candidate>, _now_ms: i64) -> Result<Caller, ix.refusal.Refusal> {
+        if candidates.is_empty() { return .Err(.KeyRequired) }
+        .Ok(Caller { key: "key_open", device: "dev_open", owner: ix.core.OwnerRef { kind: .Project, id: "open" }, recording: false })
+    }
+    fn admit(_caller: Caller, ask: Ask, _now_ms: i64) -> Result<Admission, ix.refusal.Refusal> {
+        let kind: ix.core.Kind = if ask.family is .Messages { .Anthropic } else { .OpenAi }
+        .Ok(Admission {
+            project: .Some("open"), project_from: .Key,
+            targets: [ix.core.Target { provider: ask.provider.clone(), account: "acc_open", kind }],
+        })
+    }
+    fn may_continue(_caller: Caller, _project: Option<str>) -> bool { true }
+    fn sieve(_key: str, _provider: str) -> Option<ix.wire.Sieve> { .None }
+    fn start(move _s: ix.core.Started) {}
+    fn finish(_s: ix.core.Started, move _f: ix.core.Finished) {}
+    fn answer(move _s: ix.core.Started, move _f: ix.core.Finished) {}
+    fn tape(move _t: ix.scribe.TapeOp) {}
+}

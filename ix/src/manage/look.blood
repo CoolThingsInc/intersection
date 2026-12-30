@@ -1,0 +1,66 @@
+/// Calls that change nothing.
+namespace ix.manage
+
+/// Somebody who may not see everything gets their own keys, requests and usage, by a condition in the query.
+pub fn sight_of(actor: ix.access.Actor, all: ix.core.Permission) -> ix.store.Sight {
+    if actor.may(all) { .All } else { .Own { person: actor.person.clone() } }
+}
+
+pub fn look(a: About, h: Here, actor: ix.access.Actor, what: Look, req: http.Request) -> http.Response
+    needs { ix.desk.Rest, ix.telemetry.Telemetry, sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error, ix.store.Refused }
+{
+    let query = std.text.from_utf8_lossy(req.query())
+    let sight = sight_of(actor, .SeeAll)
+    let most = most_rows(req)
+    match what {
+        .State => http.Response.json(200, state(a, h, actor, sight)?),
+        .Keys => http.Response.json(200, key_page(h, sight, query, most)?),
+        .Key => http.Response.json(200, one_key(h, sight, segment(req, 0))?),
+        .Access => show_line(a, h, sight_of(actor, .ManageAll), segment(req, 0), segment(req, 1))?,
+        .Projects => http.Response.json(200, project_page(h, sight, query, most)?),
+        .Project => http.Response.json(200, one_project(h, sight, segment(req, 0))?),
+        .People => http.Response.json(200, person_page(h, query, most)?),
+        .Person => http.Response.json(200, one_person(h, segment(req, 0))?),
+        .Audit => http.Response.json(200, deed_page(h, query, most)?),
+        .Overview => http.Response.json(200, overview(a, h, actor, sight, query)?),
+        .Usage => http.Response.json(200, usage(h, sight, query)?),
+        .Requests => http.Response.json(200, page(h, sight, query, most)?),
+        .RequestGroups => http.Response.json(200, request_groups(h, sight, query, most)?),
+        .Request => {
+            let id = segment(req, 0)
+            http.Response.json(200, request(a, h, sight, id)? ?? fail no_request(id))
+        },
+        .Metrics => http.Response.text(200, ix.telemetry.Telemetry.render()).with_content_type("text/plain; version=0.0.4; charset=utf-8"),
+        .Text => recorded(a, actor, h, segment(req, 0), segment(req, 1), ix.access.address_of(req))?,
+    }
+}
+
+pub fn no_request(id: str) -> ix.store.Refused { ix.store.Refused.NotFound { why: "There is no request \"$id\". Requests are not kept for ever." } }
+
+/// How a recording can be compressed. Any other word is not passed on.
+priv const PACKED: [str; 5] = ["gzip", "x-gzip", "br", "zstd", "deflate"]
+
+/// One side of a recorded exchange, byte for byte, as the client or the provider sent it. Reading somebody's
+/// text leaves a line in the audit log.
+///
+/// Whoever wrote it also chose its type, and this is the address where an owner is signed in: as a page it would act
+/// with their rights. So it is always text to be saved, and the type is told beside it.
+priv fn recorded(a: About, actor: ix.access.Actor, h: Here, id: str, side: str, ip: str) -> http.Response
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error, ix.store.Refused }
+{
+    let r = ix.store.request(id, .All)? ?? fail no_request(id)
+    let found = match side {
+        "request" => ix.tape.read_request(a.config.data, r.id, r.started_ms),
+        "answer" => ix.tape.read_answer(a.config.data, r.id, r.started_ms),
+        _ => fail ix.store.Refused.NotFound { why: "A recording has two sides: request and answer." },
+    }
+    let text = found ?? fail ix.store.Refused.NotFound { why: "The text of ${r.id} is not here: it was not recorded, or it has been deleted since." }
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let by = ix.store.Author { actor: actor.label(), ip: ip.clone(), now_ms: h.now_ms }
+        ix.store.audit(mut tx, by, action: "read", kind: "request", target: r.id.clone())?
+    })?
+    let answer = http.Response.bytes(200, text.bytes.clone()).with_content_type("text/plain; charset=utf-8")
+        .with_header("content-disposition", "attachment; filename=\"${r.id}-$side.txt\"").with_header("x-ix-recorded-type", text.content_type)
+    if PACKED.any({ p => p == text.content_encoding }) { answer.with_header("content-encoding", text.content_encoding) } else { answer }
+}

@@ -1,0 +1,46 @@
+namespace ix.usage
+
+priv fn told(family: ix.core.Family, kind: str, body: str) -> Reading {
+    let o = Observer.new(family, 200, kind, "")
+    // In two pieces, cut in the middle.
+    let raw: [u8] = body
+    o.feed(raw[..raw.len() / 2])
+    o.feed(raw[raw.len() / 2..])
+    o.finish()
+}
+
+priv fn used(r: Reading) -> ix.core.Tokens { if r.parts.is_empty() { ix.core.Tokens {} } else { r.parts[0].tokens } }
+
+test "what is written down is billed by tokens or by the minute, as the answer says" {
+    let json = "application/json; charset=utf-8"
+    let tokens = told(.Transcribe, json, r#"{"text":"Hi","usage":{"type":"tokens","input_tokens":14,"input_token_details":{"text_tokens":4,"audio_tokens":10},"output_tokens":101,"total_tokens":115}}"#)
+    assert tokens.state is .Final && !tokens.approx && used(tokens) == ix.core.Tokens { input: 4, audio_input: 10, output: 101 }
+    assert used(told(.Transcribe, json, r#"{"text":"Hi","usage":{"type":"duration","seconds":9.25}}"#)) == ix.core.Tokens { audio_ms: 9_250 }
+    // The verbose form of Groq, whose segments have times too.
+    assert used(told(.Transcribe, json, r#"{"task":"transcribe","duration":3.32,"text":"Hi","segments":[{"start":0.0,"end":3.31,"tokens":[1,2]}],"x_groq":{"id":"a"}}"#)) == ix.core.Tokens { audio_ms: 3_320 }
+    assert used(told(.Transcribe, json, r#"{"model":"voxtral","text":"Hi","usage":{"prompt_audio_seconds":203,"prompt_tokens":4,"total_tokens":3264,"completion_tokens":635}}"#)) == ix.core.Tokens { audio_ms: 203_000 }
+    let silent = told(.Transcribe, json, r#"{"text":"Hi","x_groq":{"id":"a"}}"#)
+    assert silent.state is .Absent && silent.complete
+    let subtitles = told(.Transcribe, "text/plain", "1\n00:00:00,000 --> 00:00:03,000\nHi\n")
+    assert subtitles.state is .Absent && subtitles.complete && subtitles.output_bytes == 0
+    let stream = told(.Transcribe, "text/event-stream", "data: {\"type\":\"transcript.text.delta\",\"delta\":\"Hi\"}\n\ndata: {\"type\":\"transcript.text.done\",\"text\":\"Hi\",\"usage\":{\"type\":\"tokens\",\"input_tokens\":14,\"input_token_details\":{\"audio_tokens\":14},\"output_tokens\":2,\"total_tokens\":16}}\n\n")
+    assert stream.state is .Final && stream.complete && used(stream) == ix.core.Tokens { audio_input: 14, output: 2 }
+}
+
+test "sound says nothing, unless it comes in events" {
+    // A bracket at the beginning is chance.
+    for bytes in ["{\"usage\":{\"input_tokens\":5}}", "ID3 sound", "data: {}"] {
+        let r = told(.Speech, "audio/mpeg", bytes)
+        assert r.state is .Absent && r.complete && r.output_bytes == 0
+    }
+    let events = told(.Speech, "text/event-stream", "data: {\"type\":\"speech.audio.delta\",\"audio\":\"AAAA\"}\n\ndata: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":14,\"output_tokens\":101,\"total_tokens\":115}}\n\n")
+    assert events.complete && used(events) == ix.core.Tokens { input: 14, audio_output: 101 }
+}
+
+test "a reranker counts searches or tokens" {
+    let json = "application/json"
+    assert used(told(.Rerank, json, r#"{"id":"a","results":[{"index":3,"relevance_score":0.99}],"meta":{"api_version":{"version":"2"},"billed_units":{"search_units":2}}}"#)) == ix.core.Tokens { searches: 2 }
+    assert used(told(.Rerank, json, r#"{"id":"a","results":[],"meta":{"billed_units":{"input_tokens":192},"tokens":{"input_tokens":300}}}"#)) == ix.core.Tokens { input: 192 }
+    assert used(told(.Rerank, json, r#"{"object":"rerank","model":"m","results":[],"usage":{"prompt_tokens":1837,"completion_tokens":0,"total_tokens":1837}}"#)) == ix.core.Tokens { input: 1_837 }
+    assert used(told(.Rerank, json, r#"{"model":"m","results":[],"usage":{"total_tokens":56}}"#)) == ix.core.Tokens { input: 56 }
+}

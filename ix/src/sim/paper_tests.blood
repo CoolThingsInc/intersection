@@ -1,0 +1,412 @@
+namespace ix.sim
+
+// What goes over the wire: requests, answers, and an independent reading of both.
+
+/// Where all providers listen, told apart by `x-account`, which stands for the credential.
+const PROVIDERS: u16 = 9001
+/// Where the thread listens that serves the console.
+const CONSOLE: u16 = 9002
+
+/// Which provider a scene calls: by its key, so both are in use.
+fn provider_of(s: Scene) -> str { if s.key % 2 == 0 { "alpha" } else { "beta" } }
+
+fn prefix_of(s: Scene) -> str { if s.key % 2 == 0 { "" } else { "/api" } }
+
+fn account_of(scene: u64, n: u64) -> str { "acc_${scene}_$n" }
+
+/// Scene and number of an account.
+fn account_at(id: str) -> Option<(u64, u64)> {
+    let words = id.split("_")
+    if words.len() != 3 { return .None }
+    let scene = (try std.num.parse_u64(words[1])).ok() ?? return .None
+    let n = (try std.num.parse_u64(words[2])).ok() ?? return .None
+    .Some((scene, n))
+}
+
+/// The way to each account as the script has it.
+layer Paths(scenes: Vec<Scene>): ix.egress.Ways {
+    fn open(to: str, method: http.Method, target: str, move headers: http.ClientHeaders, patience: http.ClientTimeout) -> Option<http.ClientRequest> {
+        let (i, n) = account_at(to)?
+        let origin = match scenes[i].at(n).fate {
+            .Unreached { barrier: .NoCredential } => return .None,
+            .Unreached { barrier: .NoName } => "http://nowhere.example",
+            .Unreached { barrier: .NoDoor } => "http://127.0.0.1:1",
+            _ => "http://127.0.0.1:$PROVIDERS",
+        }
+        // Letters, digits and `_`, so it is a valid value.
+        headers.append("x-account", to) ?? ()
+        let call = http.ClientRequest.new(method, "$origin$target")
+        call.headers = headers
+        .Some(call.with_timeout(patience))
+    }
+}
+
+/// A price nobody else has.
+fn price_of(account: str) -> i64 { if account_at(account) is .Some((scene, n)) { (scene * 100 + n + 1).to_i64() } else { 0 } }
+
+/// The model as the client writes it, and as account `n` knows it. The names differ in length, so that
+/// every byte behind them moves.
+fn asked_model(s: Scene) -> str { if s.alias { "fast" } else if s.call is .Messages | .MessagesWhole { "claude-opus-4-5" } else { "gpt-5.4" } }
+
+fn model_at(s: Scene, n: u64) -> str {
+    if s.alias { ["claude-opus-4-5", "m", "vendor/claude-opus-4-5-20251101"][n % 3].clone() } else { asked_model(s) }
+}
+
+/// Where the desk sends a request, best first.
+fn targets_of(s: Scene, scene: u64) -> Vec<ix.core.Target> {
+    [ix.core.Target {
+        provider: provider_of(s), account: account_of(scene, n), kind: .Compatible, prefix: prefix_of(s),
+        model: if s.alias { .Some(model_at(s, n)) } else { .None }, billing: billing_of(n), keeps_encoding: s.key % 2 == 1,
+    } for n in 0..s.accounts()]
+}
+
+fn billing_of(n: u64) -> ix.core.Billing { if n % 2 == 1 { .Subscription } else { .Billed } }
+
+/// 43 letters after the prefix, as real secrets have.
+fn secret_of(key: u64) -> str { "sk-ix-Secret0000000000000000000000000000000000000${key % 10}" }
+
+/// Each request has an address of its own: the one mark that both a refusal and an accepted request keep.
+fn address_of(scene: u64) -> str { "10.0.0.$scene" }
+
+fn scene_at(address: str) -> Option<u64> {
+    let last = address.strip_prefix("10.0.0.") ?? return .None
+    (try std.num.parse_u64(last)).ok()
+}
+
+/// Letters that depend on their place, so that a byte moved is a byte changed.
+fn push_letters(mut out: std.bytes.Bytes, seed: u64, n: u64) {
+    let left = n
+    let i = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    while left > 0 {
+        i = i.wrapping_add(0x9e37_79b9_7f4a_7c15)
+        let x = (i ^ (i >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        x = x ^ (x >> 32)
+        for _ in 0..std.num.min(left, 8) {
+            out.push_byte((x % 26).to_u8() + 'a')
+            x = x >> 5
+        }
+        left = left.saturating_sub(8)
+    }
+}
+
+fn letters(seed: u64, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_letters(mut out, seed, n)
+    out.into_str_lossy()
+}
+
+fn path_of(s: Scene) -> str {
+    let native = match s.call {
+        .Messages | .MessagesWhole => "/v1/messages?beta=true",
+        .Chat => "/v1/chat/completions",
+        .Responses => "/v1/responses",
+        .Models => "/v1/models",
+        .Console => "/api/requests?before=ixr_1&note=a%20b",
+    }
+    if s.alias || s.call is .Console { native } else { "/${provider_of(s)}$native" }
+}
+
+/// The body a client sends, empty for a model list.
+fn question_of(s: Scene, scene: u64) -> str { question_to(s, scene, asked_model(s)) }
+
+/// The same body with another model in it, and not one byte more changed.
+fn question_to(s: Scene, scene: u64, model: str) -> str {
+    let text = letters(scene + 100, s.words)
+    let also = if s.second { ",\"models\":[\"another\"]" } else { "" }
+    match s.call {
+        .Messages => "{\"model\":\"$model\"$also,\"max_tokens\":1024,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"$text\"}]}",
+        .MessagesWhole => "{\"model\":\"$model\"$also,\"max_tokens\":1024,\"messages\":[{\"role\":\"user\",\"content\":\"$text\"}]}",
+        .Chat => "{\"messages\":[{\"role\":\"user\",\"content\":\"$text \\u00e9 é\"}],\"stream\":true,\"model\":\"$model\"$also}",
+        .Responses => "{\"model\":\"$model\"$also,\"stream\":true,\"input\":\"$text\"}",
+        .Console => "{\"note\":\"$text\"}",
+        .Models => "",
+    }
+}
+
+/// How a person and a program show the console who they are.
+const COOKIE: str = "ix=abc; theme=dark"
+const PASS: str = "Bearer a-token-of-the-api"
+
+/// The question by which a client finds out whether its connection still works.
+const ARE_YOU_THERE: str = "GET /healthz HTTP/1.1\r\nHost: llm.sim\r\n\r\n"
+
+/// Everything a client sends, as a reverse proxy passes it on.
+fn request_of(s: Scene, scene: u64) -> std.bytes.Bytes {
+    let body = question_of(s, scene)
+    let out = std.bytes.Bytes.new()
+    out.push_str(if s.call is .Models { "GET ${path_of(s)} HTTP/1.1\r\n" } else { "POST ${path_of(s)} HTTP/1.1\r\n" })
+    out.push_str("Host: llm.sim\r\n")
+    if s.call is .Console {
+        // The address is a lie.
+        out.push_str("Cookie: $COOKIE\r\nAuthorization: $PASS\r\nX-Ix-Client-Ip: 6.6.6.6\r\n")
+    } else {
+        out.push_str("X-Api-Key: ${secret_of(s.key)}\r\nUser-Agent: claude-cli/2.1.357 (external, cli)\r\n")
+    }
+    out.push_str("X-Forwarded-For: ${address_of(scene)}\r\nX-Real-Ip: ${address_of(scene)}\r\nX-Scene: $scene\r\nX-Session-Id: scene-$scene\r\nAccept-Encoding: gzip, br\r\n")
+    if !(s.call is .Models) {
+        out.push_str("Content-Type: application/json\r\n")
+        out.push_str(if s.unsized { "Transfer-Encoding: chunked\r\n" } else { "Content-Length: ${body.len()}\r\n" })
+        if s.asks_first { out.push_str("Expect: 100-continue\r\n") }
+    }
+    out.push_str("\r\n")
+    if s.unsized { push_chunks(mut out, body) } else { out.push_str(body) }
+    out
+}
+
+const USED: ix.core.Tokens = ix.core.Tokens {
+    input: 3, cache_read: 11_527, cache_write_short: 4_000, cache_write_long: 70, output: 503,
+}
+const USED_OPENAI: ix.core.Tokens = ix.core.Tokens { input: 400, cache_read: 600, output: 200, reasoning: 50 }
+
+const ANTHROPIC_START: str = "\"input_tokens\":3,\"cache_creation_input_tokens\":4070,\"cache_read_input_tokens\":11527,\"cache_creation\":{\"ephemeral_5m_input_tokens\":4000,\"ephemeral_1h_input_tokens\":70}"
+const LIMITED_MODELS: str = "{\"object\":\"list\",\"data\":[{\"id\":\"claude-opus-4-5\",\"object\":\"model\"},{\"id\":\"secret-model\",\"object\":\"model\"}]}"
+
+/// Real errors, from `tests/vectors/provider-errors.json`.
+fn saying(w: Word) -> str {
+    match w {
+        .BadRequest => "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"messages.0.content.0.text: Your credit balance is too low to access the Anthropic API.\"},\"request_id\":\"req_1\"}",
+        .Filter => "{\"error\":{\"code\":403,\"message\":\"Request blocked: prompt injection patterns detected\",\"metadata\":{\"patterns\":[\"ignore all previous instructions\"]}}}",
+        .NoSuchModel => "{\"error\":{\"message\":\"The model `x` does not exist or you do not have access to it.\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\"}}",
+        .Broken => "{\"error\":{\"message\":\"The server had an error while processing your request.\",\"type\":\"server_error\"}}",
+        .Gone => "{\"title\":\"Gone\",\"status\":410,\"detail\":\"The model 'x' has reached its end of life on 2026-11-24 and is no longer available\"}",
+        .Closed => "{\"type\":\"error\",\"error\":{\"type\":\"permission_error\",\"message\":\"Your API key does not have permission to use the specified resource.\"},\"request_id\":\"req_5\"}",
+        .WrongKey => "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"},\"request_id\":\"req_2\"}",
+        .OddKey => "{\"code\":\"invalid-argument\",\"error\":\"Incorrect API key provided. You can obtain an API key from https://console.x.ai.\"}",
+        .NoMoney => "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.\"},\"request_id\":\"req_3\"}",
+        .TooFast => "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"This request would exceed your rate limit.\"}}",
+        .Quiet | .Moved => "",
+        .Resting => "{\"error\":{\"message\":\"The model is temporarily overloaded.\",\"type\":\"service_unavailable_error\",\"param\":null,\"code\":\"server_is_overloaded\"}}",
+        .Overloaded => "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"},\"request_id\":\"req_4\"}",
+    }
+}
+
+/// A provider's cookie is nobody's business, the console's is.
+const NEW_COOKIE: str = "from=there; HttpOnly"
+
+/// The body of a provider's answer.
+fn words_of(s: Scene) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if s.fate is .Refuses { word } {
+        out.push_str(saying(word))
+        // Longer than anybody reads to find out what it means.
+        if s.event_bytes > 8_192 && out.len() > 0 {
+            out.truncate(out.len() - 1)
+            out.push_str(",\"pad\":\"")
+            push_letters(mut out, 3, s.event_bytes)
+            out.push_str("\"}")
+        }
+        return out
+    }
+    match s.call {
+        .Messages => {
+            out.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-5-20251101\",\"content\":[],\"stop_reason\":null,\"usage\":{$ANTHROPIC_START,\"output_tokens\":1}}}\n\n")
+            for i in 0..s.events {
+                out.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"")
+                push_letters(mut out, i, s.event_bytes)
+                out.push_str("\"}}\n\n")
+            }
+            if s.fate is .ErrorInside {
+                out.push_str("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n")
+                return out
+            }
+            out.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":503}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        }
+        .MessagesWhole => {
+            out.push_str("{\"id\":\"msg_01\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-5-20251101\",\"content\":[{\"type\":\"text\",\"text\":\"")
+            push_letters(mut out, 7, s.events * s.event_bytes)
+            out.push_str("\"}],\"stop_reason\":\"end_turn\",\"usage\":{$ANTHROPIC_START,\"output_tokens\":503}}")
+        }
+        .Chat => {
+            for i in 0..s.events {
+                out.push_str("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5.4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"")
+                push_letters(mut out, i, s.event_bytes)
+                out.push_str("\"},\"finish_reason\":null}]}\n\n")
+            }
+            if s.fate is .ErrorInside {
+                out.push_str("data: {\"error\":{\"message\":\"The server had an error\",\"type\":\"server_error\"}}\n\n")
+                return out
+            }
+            out.push_str("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5.4\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+            out.push_str("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-5.4\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":200,\"total_tokens\":1200,\"prompt_tokens_details\":{\"cached_tokens\":600},\"completion_tokens_details\":{\"reasoning_tokens\":50}}}\n\ndata: [DONE]\n\n")
+        }
+        .Responses => {
+            out.push_str("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\",\"usage\":null}}\n\n")
+            for i in 0..s.events {
+                out.push_str("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"")
+                push_letters(mut out, i, s.event_bytes)
+                out.push_str("\"}\n\n")
+            }
+            if s.fate is .ErrorInside {
+                out.push_str("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"The server had an error\"},\"usage\":null}}\n\n")
+                return out
+            }
+            out.push_str("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.4\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":600},\"output_tokens\":200,\"output_tokens_details\":{\"reasoning_tokens\":50},\"total_tokens\":1200}}}\n\n")
+        }
+        .Models => out.push_str(LIMITED_MODELS),
+        .Console => push_letters(mut out, 7, s.events * s.event_bytes),
+    }
+    out
+}
+
+/// How many bytes of the body say all there is to say: the model has stopped, or an error is told. What
+/// follows is a blank line, or, in Chat, the usage and `[DONE]`.
+fn point_of(s: Scene) -> u64 {
+    let words = words_of(s)
+    if s.call is .MessagesWhole | .Models | .Console || s.fate is .Refuses { .. } { return words.len() }
+    if s.call is .Chat && !(s.fate is .ErrorInside) {
+        let last = "\"finish_reason\":\"stop\"}]}"
+        return std.bytes.find(words, 0, words.len(), last) + last.len()
+    }
+    words.len() - 2
+}
+
+/// Where an error inside a 200 stream begins to be one: behind `"error":{`.
+fn error_at(s: Scene) -> u64 {
+    let (words, mark) = (words_of(s), "\"error\":{")
+    std.num.min(words.len(), std.bytes.find(words, 0, words.len(), mark) + mark.len())
+}
+
+/// The length of the chunk that starts at `at` of a body `length` long: a fixed mix of usual and awkward sizes.
+priv fn chunk_at(turn: u64, at: u64, length: u64) -> u64 { std.num.min(length - at, [700u64, 1, 16_384, 33][turn % 4]) }
+
+priv fn chunk_head(size: u64) -> str { "${std.text.fmt_hex_u64(size, 1)}\r\n" }
+
+fn push_chunks(mut out: std.bytes.Bytes, body: [u8]) {
+    let (at, turn) = (0u64, 0u64)
+    while at < body.len() {
+        let to = at + chunk_at(turn, at, body.len())
+        out.push_str(chunk_head(to - at))
+        out.push_bytes(body[at..to])
+        out.push_str("\r\n")
+        at = to
+        turn += 1
+    }
+    out.push_str("0\r\n\r\n")
+}
+
+/// How much of the wire has to pass until the first `words` bytes of the body are there.
+fn wire_of(s: Scene, words: u64) -> u64 {
+    let wire = answer_of(s)
+    let head = std.bytes.find(wire, 0, wire.len(), "\r\n\r\n") + 4
+    if !(s.framing is .Chunked) { return head + words }
+    let length = words_of(s).len()
+    let (at, turn, out) = (0u64, 0u64, head)
+    while at < words {
+        let size = chunk_at(turn, at, length)
+        out += chunk_head(size).len() + std.num.min(size, words - at) + (if at + size < words { 2u64 } else { 0 })
+        at += size
+        turn += 1
+    }
+    out
+}
+
+/// A provider's whole answer as it goes over the wire.
+fn answer_of(s: Scene) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if s.fate is .Garbage {
+        out.push_str("SSH-2.0-OpenSSH_9.9\r\n\r\n")
+        return out
+    }
+    if s.fate is .Early { .. } {
+        out.push_str("HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"too\":\"large\"}\n")
+        return out
+    }
+    let status = if s.fate is .Refuses { word } { word.status() } else { 200 }
+    let kind = if status == 200 && (s.call is .Messages | .Chat | .Responses) { "text/event-stream; charset=utf-8" } else { "application/json" }
+    out.push_str("HTTP/1.1 $status Whatever\r\nContent-Type: $kind\r\nSet-Cookie: $NEW_COOKIE\r\nX-Kept: yes\r\n")
+    if !(s.call is .Console) { out.push_str("Request-Id: req_sim\r\n") }
+    if s.fate is .Refuses { word: .Moved } { out.push_str("Location: https://elsewhere.example/v1/messages\r\n") }
+    if s.fate is .Refuses { word } && word.wait_s() > 0 { out.push_str("Retry-After: ${word.wait_s()}\r\n") }
+    // Whoever does not read the rest of a request cannot read the next one either, and says so.
+    if (s.says_close || s.cuts_in()) && !(s.framing is .Close) { out.push_str("Connection: close\r\n") }
+    let body = words_of(s)
+    match s.framing {
+        .Length => out.push_str("Content-Length: ${body.len()}\r\n\r\n")
+        .Close => out.push_str("Connection: close\r\n\r\n")
+        .Chunked => {
+            out.push_str("Transfer-Encoding: chunked\r\n\r\n")
+            push_chunks(mut out, body)
+            return out
+        }
+    }
+    out.push_bytes(body)
+    out
+}
+
+/// One HTTP/1.1 message as somebody on the wire sees it. Written apart from `pkg/http` on purpose.
+struct Message {
+    start: str
+    fields: Vec<(str, str)>
+    body: std.bytes.Bytes
+    /// It reached its end by its own framing.
+    whole: bool
+    /// The length of the head, for counting bytes of the body on the wire.
+    head: u64
+}
+
+/// The first value of a field, by its lowercase name.
+fn Message.field(m: Message, name: str) -> Option<str> {
+    for f in m.fields { if f.0 == name { return .Some(f.1.clone()) } }
+    .None
+}
+
+fn Message.status(m: Message) -> u16 {
+    let words = m.start.split(" ")
+    (std.num.parse_u64(words.get_cloned(1) ?? "") ?? 0).to_u16()
+}
+
+/// Reads the message at the start of `rx`; `.None` until its head is complete. `closed`: nothing more
+/// will come. Interim answers (`100 Continue`) are skipped.
+fn read_message(rx: [u8], closed: bool) -> Option<Message> {
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find(rx, from, rx.len(), "\r\n\r\n")
+        if end >= rx.len() { return .None }
+        let m = read_head(rx[from..end], end + 4)
+        if m.start.starts_with("HTTP/1.1 1") {
+            from = end + 4
+            continue
+        }
+        let rest: [u8] = rx[end + 4..]
+        if (m.field("transfer-encoding") ?? "").contains("chunked") {
+            m.whole = read_chunks(rest, mut m.body)
+        } else if m.field("content-length") is .Some(n) {
+            let want = std.num.parse_u64(n) ?? 0
+            m.body.push_bytes(rest[0..std.num.min(want, rest.len())])
+            m.whole = m.body.len() == want
+        } else if m.start.starts_with("HTTP/") {
+            m.body.push_bytes(rest)
+            m.whole = closed
+        } else {
+            m.whole = true
+        }
+        return .Some(m)
+    }
+}
+
+fn read_head(head: [u8], length: u64) -> Message {
+    let lines = std.text.from_utf8_lossy(head).split("\r\n")
+    let m = Message { start: lines[0].clone(), fields: [], body: std.bytes.Bytes.new(), whole: false, head: length }
+    for line in lines[1..] {
+        let colon = line.find(":") ?? continue
+        let value: str = line[colon + 1..].trim().clone()
+        let name: str = std.text.ascii_lower_str(line[0..colon].clone())
+        m.fields.push((move name, move value))
+    }
+    m
+}
+
+/// Takes the data out of the chunks that are there. Answers whether the last chunk was among them.
+fn read_chunks(d: [u8], mut out: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    loop {
+        let eol = std.bytes.find(d, at, d.len(), "\r\n")
+        if eol >= d.len() { return false }
+        let size = std.num.parse_u64_radix(std.text.from_utf8_lossy(d[at..eol]), 16) ?? return false
+        let from = eol + 2
+        if size == 0 { return from + 2 <= d.len() }
+        out.push_bytes(d[std.num.min(from, d.len())..std.num.min(from + size, d.len())])
+        at = from + size + 2
+        if at > d.len() { return false }
+    }
+}

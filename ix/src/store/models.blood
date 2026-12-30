@@ -1,0 +1,158 @@
+/// What providers serve, by their own lists, and what it takes to ask them. When and how to ask: `ix.providers`.
+namespace ix.store
+
+/// An account that can be called, with its provider.
+@derive(sql.Row)
+pub struct CallRow {
+    pub provider: str
+    /// The provider's name, for people.
+    pub name: str
+    pub kind: str
+    pub address: str
+    /// JSON list and JSON object.
+    pub formats: str
+    pub paths: str
+    pub billing: i64
+    pub prices: str
+    pub zone: str
+    pub account: str
+    /// Sealed for `account:ID`.
+    pub secret: Option<Vec<u8>>
+    /// `env:NAME` or `file:PATH`, when the secret is not here.
+    pub source: str
+    /// JSON list of patterns: what the account may be asked for. `.None`: every model.
+    pub models: Option<str>
+    /// When a model of this provider was last seen. 0: never.
+    pub seen_ms: i64
+    /// `ProviderRow.is_untested`.
+    pub untested: bool
+    /// `ProviderRow.headers`, `ProviderRow.proxy`.
+    pub headers: str
+    pub proxy: str
+    pub proxy_secret: Option<Vec<u8>>
+}
+
+/// Accounts that may be called for a list, or to be tried. `provider`: only its own, and then also those that are
+/// off, because a person tries them before switching them on. One without any account gives one row with an empty
+/// `account`.
+pub fn call_rows(provider: Option<str>) -> Vec<CallRow> needs { sql.Db } fails { sql.Error } {
+    let which = if provider is .Some(id) { sql"p.id = $id" } else { sql"p.enabled = 1 AND a.enabled = 1" }
+    sql"""
+        SELECT p.id AS provider, p.name, p.kind, p.address, p.formats, p.paths, p.billing, p.prices, p.zone,
+            coalesce(a.id, '') AS account, a.secret, coalesce(a.source, '') AS source, a.models,
+            coalesce((SELECT max(seen_ms) FROM provider_model m WHERE m.provider = p.id), 0) AS seen_ms, coalesce(p.found_ms = 0, 0) AS untested, p.headers, p.proxy, p.proxy_secret
+        FROM provider p LEFT JOIN account a ON a.provider = p.id AND a.deleted_ms IS NULL
+        WHERE p.deleted_ms IS NULL AND $which ORDER BY p.position, p.id, a.created_ms, a.id
+        """.query_as<CallRow>()?
+}
+
+@derive(sql.Row)
+priv struct ModelName { model: str }
+
+/// Takes in a list. What it lacks goes when it was last seen before `gone_ms`; 0: nothing goes. An empty list
+/// changes nothing, and neither does one from `address` when the provider has another by now: it is asked for seconds.
+/// `makers`: who has made a model, where the provider can be believed. The desk hears of it only when something has changed.
+pub fn put_models(mut tx: sql.Tx, provider: str, address: str, names: Vec<str>, makers: Map<str, str>, gone_ms: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if names.is_empty() { return }
+    if tx.scalar<i64>(sql"SELECT count(*) FROM provider WHERE id = $provider AND address = $address AND deleted_ms IS NULL")? == 0 { return }
+    let before = tx.scalar<i64>(sql"SELECT count(*) FROM provider_model WHERE provider = $provider")?
+    let was: Map<str, str> = Map.new()
+    for m in tx.query_as<LoadedPair>(sql"SELECT model AS name, maker AS value FROM provider_model WHERE provider = $provider")? { was.insert(m.name.clone(), m.value.clone()) }
+    let is_other = false
+    for n in names {
+        let maker = makers.get_cloned(n) ?? ""
+        is_other = is_other || (was.get_cloned(n) ?? maker) != maker
+        let _ = tx.exec(sql"""
+            INSERT INTO provider_model(provider, model, seen_ms, maker) VALUES($provider, $n, $now_ms, $maker)
+            ON CONFLICT(provider, model) DO UPDATE SET seen_ms = excluded.seen_ms, maker = excluded.maker
+            """)?
+    }
+    let came = tx.scalar<i64>(sql"SELECT count(*) FROM provider_model WHERE provider = $provider")? != before
+    let went = tx.exec(sql"DELETE FROM provider_model WHERE provider = $provider AND seen_ms < $gone_ms")? > 0
+    if came || went || is_other { bump(mut tx)? }
+}
+
+@derive(sql.Row)
+priv struct Move { id: str, day: i64 }
+
+/// The rows of `day` since `first_day`, and of a provider that leads to another server by now only whole days after it has
+/// moved. Days are counted by the clocks of the installation, and those can be a day ahead of UTC. Hardly any provider has
+/// moved lately, and looking that up for every row would take longer than reading them all.
+priv fn since(first_day: i64) -> sql.Query needs { sql.Db } fails { sql.Error } {
+    let out: Vec<sql.Query> = [sql"day >= $first_day"]
+    let moves = sql"SELECT id, moved_ms / 86400000 + 1 AS day FROM provider WHERE moved_ms / 86400000 + 1 >= $first_day".query_as<Move>()?
+    for m in moves { out.push(sql"NOT (provider = ${m.id} AND day <= ${m.day})") }
+    sql.and_all(out)
+}
+
+/// Models of `provider` that have answered since `first_day`. For those who have no list: Bedrock has none, and
+/// Azure's names what could be deployed instead of what is.
+pub fn models_in_use(provider: str, first_day: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT DISTINCT model FROM day WHERE provider = $provider AND ${since(first_day)?} AND model <> '' AND requests > failed ORDER BY model
+        """.query_as<ModelName>()?
+    [r.model.clone() for r in rows]
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct SeenModel {
+    pub provider: str
+    pub model: str
+    /// `.None`: on no list, but it has answered.
+    pub seen_ms: Option<i64>
+}
+
+/// Every model of every provider: those on its list, and those that have answered since `first_day`.
+pub fn seen_models(first_day: i64) -> Vec<SeenModel> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT provider, model, max(seen_ms) AS seen_ms FROM (
+            SELECT provider, model, seen_ms FROM provider_model
+            UNION ALL SELECT DISTINCT provider, model, NULL FROM day WHERE ${since(first_day)?} AND model <> '' AND requests > failed)
+        WHERE provider IN (SELECT id FROM provider WHERE deleted_ms IS NULL)
+        GROUP BY provider, model ORDER BY provider, model
+        """.query_as<SeenModel>()?
+}
+
+@derive(sql.Row)
+priv struct Begun { id: str, first_token: str }
+
+/// How long it takes until an answer begins, in milliseconds: the middle one since `first_day`, by `provider/model`.
+pub fn first_tokens(first_day: i64) -> Map<str, i64> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, i64> = Map.new()
+    let rows = sql"""
+        SELECT provider || '/' || model AS id, group_concat(first_token, ';') AS first_token FROM day
+        WHERE ${since(first_day)?} AND first_token <> '' GROUP BY provider, model
+        """.query_as<Begun>()?
+    for b in rows {
+        let steps = Steps.new()
+        steps.read(b.first_token)
+        if steps.spread(.Long) is .Some(found) { out.insert(b.id.clone(), found.0) }
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct Borrowed { model: str, same_as: str }
+
+/// Models that borrow a price, `acme/twin`, with the model they borrow it from, `openai/gpt-5.5`.
+pub fn borrowed_prices() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    for b in sql"SELECT model, same_as FROM price WHERE same_as IS NOT NULL".query_as<Borrowed>()? { out.insert(b.model.clone(), b.same_as.clone()) }
+    out
+}
+
+@derive(sql.Row)
+priv struct Worked { provider: str, model: str, tokens: i64 }
+
+/// How much each model has read and written since `first_day`, in tokens. By its provider and the name that all spellings
+/// of a model share: `openai/gpt-5-5`.
+pub fn work_of_models(first_day: i64) -> Map<str, i64> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, i64> = Map.new()
+    let rows = sql"SELECT provider, model, sum(tokens) AS tokens FROM day WHERE ${since(first_day)?} AND model <> '' GROUP BY provider, model".query_as<Worked>()?
+    for w in rows {
+        let id = "${w.provider}/${ix.wire.common_name(w.model)}"
+        let before = out.get_cloned(id) ?? 0
+        out.insert(id, before.saturating_add(w.tokens))
+    }
+    out
+}

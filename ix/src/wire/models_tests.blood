@@ -1,0 +1,154 @@
+namespace ix.wire
+
+test "a pattern covers the whole name, whatever the case" {
+    assert allows(["openai/gpt-*"], "openai", "gpt-6.3")
+    assert allows(["OpenAI/GPT-6.3"], "openai", "gpt-6.3")
+    assert allows(["*"], "relay", "claude-opus-5-6")
+    assert allows(["relay/claude-*", "openai/*"], "openai", "text-embedding-3-small")
+    assert allows(["openrouter/*/claude-*"], "openrouter", "anthropic/claude-opus-5.6")
+    // Another model at another price, although its name begins the same.
+    assert !allows(["openai/gpt-6.3"], "openai", "gpt-6.3-mini")
+    assert !allows(["openai/gpt-6.3"], "azure", "gpt-6.3")
+    assert allows_by(["fast"], "openai", "x", "fast") && allows_by(["Fast*"], "openai", "x", "fast-cheap") && !allows_by(["openrouter/*"], "openai", "x", "fast")
+}
+
+test "without a slash a pattern opens a model wherever it is, and with one only where it says" {
+    let free = "google/gemma-4-31b-it:free"
+    for p in ["*free", "*:free", "*gemma*", "gemma-4-31b-it:free", "google*", "openrouter*", "*"] { assert allows([p.clone()], "openrouter", free) }
+    for p in ["gemma", "gemma-4-31b-it", "free", ":free", "*:free/*", "google/*", "gemma*/x"] { assert !allows([p.clone()], "openrouter", free) }
+    // The price of the same model depends on who sells it, so a list for one provider stays with it.
+    assert !allows(["openai/*"], "openrouter", "openai/gpt-6.3") && !allows(["openai/gpt-6.3"], "openrouter", "openai/gpt-6.3")
+    assert allows(["*/gpt-6.3"], "openrouter", "openai/gpt-6.3") && allows(["gpt-6.3"], "openrouter", "openai/gpt-6.3") && allows(["gpt-6.3"], "openai", "gpt-6.3")
+    // As people write it.
+    for p in ["claude-opus-5-6", "claude-opus-5.6", "Claude-Opus-5*", "*opus*"] {
+        assert allows([p.clone()], "anthropic", "claude-opus-5-6") && allows([p.clone()], "openrouter", "anthropic/claude-opus-5.6")
+    }
+    assert !allows(["claude-opus-5-6"], "anthropic", "claude-opus-5-60") && !allows(["claude-opus-5"], "anthropic", "claude-opus-5-6")
+    assert !allows(["openrouter/anthropic/claude-opus-5-6"], "openrouter", "anthropic/claude-opus-5.6")
+    // Any day, or that one.
+    assert allows(["gpt-6.3"], "openai", "gpt-6.3-2026-05-01") && allows(["gpt-6.3-2026-05-01"], "openai", "gpt-6.3-2026-05-01")
+    assert !allows(["gpt-6.3-2026-05-01"], "openai", "gpt-6.3") && !allows(["gpt-6.3-2026-05-01"], "openai", "gpt-6.3-2026-06-01")
+}
+
+test "the list of an account knows the provider, and speaks of its own names" {
+    assert serves(["*:free"], "google/gemma-4-31b-it:free") && !serves(["*:free"], "google/gemma-4-31b-it")
+    assert serves(["google/*"], "google/gemma-4-31b-it") && !serves(["google/*"], "openai/gpt-oss-120b") && !serves(["openrouter/*"], "openai/gpt-oss-120b")
+    assert serves(["gpt-oss-120b"], "openai/gpt-oss-120b") && serves(["*"], "anything") && !serves([], "anything")
+}
+
+test "an empty list allows nothing" {
+    assert !allows([], "openai", "gpt-6.3")
+    assert !allows_provider([], "openai")
+}
+
+test "a provider is open when some model of it could pass" {
+    assert allows_provider(["openai/gpt-*"], "openai")
+    assert allows_provider(["OPENAI/gpt-6.3"], "openai")
+    assert allows_provider(["*"], "relay") && allows_provider(["*gpt*"], "nvidia-nim")
+    assert allows_provider(["open*"], "openai") && allows_provider(["open*"], "openrouter")
+    assert !allows_provider(["openai/gpt-*"], "openrouter")
+    // `openai/` names no model at all, and `openai` may be the name of one, here or elsewhere.
+    assert !allows_provider(["openai/"], "openai") && allows_provider(["openai"], "groq") && !allows_provider([""], "openai")
+    // One name begins like the other.
+    assert !allows_provider(["openai-eu/*"], "openai") && !allows_provider(["openai/*"], "openai-eu")
+}
+
+/// The definition, tried out from `i` and `j` on: `*` is nothing, or one character and `*` again.
+priv fn slow_match(p: [u8], i: u64, s: [u8], j: u64, loose: bool) -> bool {
+    if i == p.len() { return j == s.len() }
+    if p[i] == '*' { return slow_match(p, i + 1, s, j, loose) || (j < s.len() && slow_match(p, i, s, j + 1, loose)) }
+    if j == s.len() { return false }
+    let same = std.text.ascii_lower(p[i]) == std.text.ascii_lower(s[j]) || (loose && in_version(p, i) && in_version(s, j))
+    same && slow_match(p, i + 1, s, j + 1, loose)
+}
+
+/// The same question as `is_version_mark`, asked of the three characters as a text.
+priv fn in_version(s: [u8], i: u64) -> bool {
+    if i == 0 || i + 1 == s.len() { return false }
+    let three = std.text.from_utf8_lossy(s[i - 1..i + 2])
+    for a in 0..10u64 { for b in 0..10u64 { if three == "$a.$b" || three == "$a-$b" { return true } } }
+    false
+}
+
+/// Everything that a pattern may be held against, and whether a dot is a dash there.
+priv fn slow_allows(pattern: str, whole: str, model: str) -> bool {
+    if slow_match(pattern, 0, whole, 0, false) { return true }
+    if pattern == "" || pattern.contains("/") { return false }
+    let parts = model.split("/")
+    let bare = parts[parts.len() - 1].clone()
+    slow_match(pattern, 0, model, 0, false) || slow_match(pattern, 0, bare, 0, true) || slow_match(pattern, 0, bare.strip_suffix("-20261101") ?? bare, 0, true)
+}
+
+priv fn draw_word(mut t: std.Tape, letters: str, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most + 1) {
+        let i = t.pick(letters.len())
+        out.push(letters[i..i + 1])
+    }
+    out
+}
+
+test "patterns agree with the plain definition" {
+    let hits = 0u64
+    let open = 0u64
+    let loose = 0u64
+    for seed in 0..40_000u64 {
+        let t = std.tape.fresh(seed)
+        let pattern = draw_word(mut t, if t.bool() { "ab*/A" } else { "a1.-*" }, 7)
+        let provider = draw_word(mut t, "ab", 2)
+        let model = "${draw_word(mut t, if t.bool() { "abB/" } else { "a1.-/" }, 6)}${if t.pick(4) == 0 { "-20261101" } else { "" }}"
+        let want = slow_allows(pattern, "$provider/$model", model)
+        std.test.assert_eq("$pattern on $provider/$model", allows([pattern.clone()], provider, model), want)
+        std.test.assert_eq("$pattern on $model", serves([pattern.clone()], model), slow_allows(pattern, model, model))
+        if want { hits += 1 }
+        if want && !slow_match(pattern, 0, "$provider/$model", 0, false) && !slow_match(pattern, 0, model, 0, false) { loose += 1 }
+        // Whatever passes shows that its provider is open.
+        let reached = allows_provider([pattern.clone()], provider)
+        if want && model != "" { assert reached }
+        if reached { open += 1 }
+    }
+    assert hits > 1_000 && open > hits && loose > 150
+}
+
+test "an open provider really has a model that fits" {
+    let open = 0u64
+    for seed in 0..3_000u64 {
+        let t = std.tape.fresh(seed)
+        let pattern = draw_word(mut t, "ab*/", 6)
+        let provider = draw_word(mut t, "ab", 2)
+        // The shortest models of these letters, tried one by one.
+        let found = false
+        for a in ["a", "b", "/"] {
+            for b in ["", "a", "b", "/"] {
+                for c in ["", "a", "b", "/"] {
+                    for d in ["", "a", "b", "/"] {
+                        for e in ["", "a", "b", "/"] { found = found || allows([pattern.clone()], provider, "$a$b$c$d$e") }
+                    }
+                }
+            }
+        }
+        let said = allows_provider([pattern.clone()], provider)
+        assert said || !found
+        // Five letters are enough for whatever such a pattern leaves after `provider/`, or for a name of up to five.
+        assert found || !said || pattern.len() > (if pattern.contains("/") { provider.len() + 6 } else { 5 })
+        if found { open += 1 }
+    }
+    assert open > 300
+}
+
+test "a mark in front closes, whatever else opens, and alone it leaves the rest open" {
+    let except: Vec<str> = ["!*opus*", "!openai/*"]
+    for (provider, model, open) in [
+        ("anthropic", "claude-opus-5-6", false), ("openrouter", "anthropic/claude-opus-5.6", false), ("anthropic", "claude-next", true), ("openai", "gpt-6.3", false), ("openrouter", "openai/gpt-6.3", true),
+    ] { assert allows(except, provider, model) == open && serves(["!*opus*"], model) == !model.contains("opus") }
+    // The order does not matter.
+    let both: [Vec<str>; 2] = [["*claude*", "!*opus*"], ["!*opus*", "*claude*"]]
+    for list in both {
+        assert allows(list, "anthropic", "claude-haiku-5-5") && !allows(list, "anthropic", "claude-opus-5-6") && !allows(list, "openai", "gpt-6.3")
+    }
+    assert !allows(["!claude-opus-5-6"], "openrouter", "anthropic/claude-opus-5.6-20261101") && allows(["!claude-opus-5-6-20261101"], "anthropic", "claude-opus-5-6")
+    assert allows_provider(except, "anthropic") && !allows_provider(except, "openai") && !allows_provider(["!*"], "openai") && !allows_provider(["gpt*", "!OpenAI/*"], "openai") && allows_provider(["!*/gpt*"], "openai")
+    // An alias opens what it leads to, but not what is closed.
+    assert allows_by(["fast", "!*opus*"], "openai", "gpt-6.3", "fast") && !allows_by(["fast", "!*opus*"], "anthropic", "claude-opus-5-6", "fast")
+    assert is_except(except) && !is_except([]) && !is_except(["a", "!b"])
+}

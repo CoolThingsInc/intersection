@@ -1,0 +1,31 @@
+/// The real [[Access]]: sessions and tokens from the database.
+namespace ix.access
+
+pub layer Access.Live(c: view ix.core.Config): Access needs { sql.Db } {
+    fn who(req: http.Request, now_ms: i64) -> Option<Actor> fails { sql.Error } { actor_of(req, c, now_ms)? }
+    fn is_ours(req: http.Request) -> bool fails { sql.Error } { is_ours_at(req, c)? }
+}
+
+/// A token goes before the cookie: whoever sends one means it, and a wrong one must not turn into somebody else.
+priv fn actor_of(req: http.Request, c: ix.core.Config, now_ms: i64) -> Option<Actor> needs { sql.Db } fails { sql.Error } {
+    if req.header("authorization") is .Some(_) {
+        let t = token_of(req.bearer() ?? "", now_ms)? ?? return .None
+        let role = t.works_as() ?? return .None
+        return .Some(Actor { person: "", name: t.name.clone(), role, token: t.id.clone() })
+    }
+    let s = seat_of(req, c, now_ms)? ?? return .None
+    .Some(Actor { person: s.person.clone(), name: s.name.clone(), role: ix.core.Role.from_word(s.role) ?? return .None })
+}
+
+/// Browsers send the cookie along with whatever another site makes them send. A token is only where a program has
+/// put it.
+priv fn is_ours_at(req: http.Request, c: ix.core.Config) -> bool needs { sql.Db } fails { sql.Error } {
+    if req.header("authorization") is .Some(_) { return true }
+    is_from_us(req, home(c)?)
+}
+
+/// The address of this installation: the one an owner has set in the console, or the one it was started with.
+pub fn home(c: ix.core.Config) -> str needs { sql.Db } fails { sql.Error } {
+    let set = ix.settings.load()?.public_url
+    if set == "" { c.public_url.clone() } else { set }
+}

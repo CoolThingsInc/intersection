@@ -1,0 +1,40 @@
+namespace ix.gate
+
+/// The header fields every refusal carries.
+priv fn refusal_fields(answer: ix.refusal.Answer, reason: ix.core.Reason, id: str, now_ms: i64) -> Vec<(str, str)> {
+    let fields = [
+        ("x-ix-reason", reason.code()), ("x-ix-request-id", id.clone()),
+        // SDKs show this one in their errors.
+        ("x-request-id", id.clone()),
+        ("cache-control", "no-store"),
+    ]
+    if answer.final_word { fields.push(("x-should-retry", "false")) }
+    // Whole seconds, rounded up: whoever comes back a moment too early is refused once more.
+    if answer.again_ms is .Some(at_ms) { fields.push(("retry-after", "${std.num.max((at_ms - now_ms + 999) / 1000, 1)}")) }
+    fields
+}
+
+/// A refusal as the server sends it by itself.
+fn refusal_response(move answer: ix.refusal.Answer, reason: ix.core.Reason, id: str, now_ms: i64) -> http.Response {
+    let lines = ""
+    for f in refusal_fields(answer, reason, id, now_ms) {
+        lines.push(f.0)
+        lines.push(": ")
+        lines.push(f.1)
+        lines.push("\r\n")
+    }
+    let ix.refusal.Answer { status, body, .. } = move answer
+    let response = http.Response.text(status, move body)
+    response.content_type = "application/json"
+    response.headers = lines
+    response
+}
+
+/// A refusal in the place of a provider's answer.
+fn refusal_headers(answer: ix.refusal.Answer, reason: ix.core.Reason, id: str, now_ms: i64) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    // Names and values are ours, so none is invalid.
+    h.append("content-type", "application/json") ?? ()
+    for f in refusal_fields(answer, reason, id, now_ms) { h.append(f.0, f.1) ?? () }
+    h
+}

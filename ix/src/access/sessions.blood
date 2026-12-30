@@ -1,0 +1,183 @@
+/// Sessions of browsers. The cookie holds 32 random bytes, the database only their fingerprint.
+namespace ix.access
+
+pub const DAY_MS: i64 = 86_400_000
+/// A session ends after so long without a request, and after so long in any case.
+priv const IDLE_MS: i64 = 30 * DAY_MS
+priv const LIFE_MS: i64 = 90 * DAY_MS
+/// The last request of a session is written down no more often than this: looking at a page must not cost a write.
+priv const TOUCH_MS: i64 = 600_000
+
+/// How a session began when no sign-in provider was in it. Not words that a provider's ID could be.
+pub const BY_PASSWORD: str = ""
+pub const BY_LINK: str = "-link"
+
+/// Over HTTPS the browser itself guards a cookie whose name starts like this: neither a neighbouring subdomain nor a
+/// page without TLS can plant one.
+priv const GUARDED: str = "__Host-ix_session"
+priv const PLAIN: str = "ix_session"
+/// Characters of the secret in the cookie: 32 bytes in base64.
+priv const SECRET_CHARS: u64 = 43
+
+/// Who sits behind a session, read anew for every request.
+@derive(sql.Row, Eq, Show)
+pub struct Seat {
+    pub session: str
+    pub person: str
+    pub name: str
+    pub email: str
+    pub role: str
+    /// A sign-in provider, [[BY_PASSWORD]] or [[BY_LINK]].
+    pub origin: str
+    pub created_ms: i64
+    pub seen_ms: i64
+}
+
+/// The living session a request belongs to. Suspended and deleted people have none.
+pub fn seat_of(req: http.Request, c: ix.core.Config, now_ms: i64) -> Option<Seat> needs { sql.Db } fails { sql.Error } {
+    let secret = own_cookie(req, c, GUARDED, PLAIN)? ?? return .None
+    if secret.len() != SECRET_CHARS { return .None }
+    let digest = ix.core.Digest.of(secret).to_bytes()
+    let seat = sql"""
+        SELECT s.id AS session, p.id AS person, p.name, p.email, p.role, s.origin, s.created_ms, s.seen_ms
+        FROM session s JOIN person p ON p.id = s.person
+        WHERE s.sha256 = $digest AND s.expires_ms > $now_ms AND s.seen_ms > ${now_ms.saturating_sub(IDLE_MS)}
+            AND p.active = 1 AND p.deleted_ms IS NULL
+        """.query_opt<Seat>()?
+    if seat is .Some(s) && s.seen_ms <= now_ms.saturating_sub(TOUCH_MS) { touch(s, now_ms) }
+    seat
+}
+
+/// Notes that the session lives. Not worth failing a request for: the next one tries again.
+priv fn touch(s: Seat, now_ms: i64) needs { sql.Db } {
+    let noted: Option<()> = try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let _ = tx.exec(sql"UPDATE session SET seen_ms = $now_ms WHERE id = ${s.session}")?
+            let _ = tx.exec(sql"UPDATE person SET seen_ms = $now_ms WHERE id = ${s.person}")?
+        })?
+    }
+    noted ?? ()
+}
+
+/// Opens a session and returns what the cookie has to hold. Always a new secret: one that the browser had before
+/// signing in could be known to somebody else.
+pub fn open_session(mut tx: sql.Tx, by: ix.store.Author, person: str, origin: str, program: str) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let secret = std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad)
+    let id = ix.store.new_id("ses_", by.now_ms)?
+    let _ = tx.exec(sql"""
+        INSERT INTO session(sha256, id, person, origin, ip, program, created_ms, seen_ms, expires_ms)
+        VALUES(${ix.core.Digest.of(secret).to_bytes()}, $id, $person, $origin, ${by.ip}, $program, ${by.now_ms}, ${by.now_ms}, ${by.now_ms + LIFE_MS})
+        """)?
+    let _ = tx.exec(sql"UPDATE person SET seen_ms = ${by.now_ms} WHERE id = $person")?
+    // Those that ended by themselves are of no use to anybody.
+    let _ = drop_sessions(mut tx, person, sql"expires_ms <= ${by.now_ms} OR seen_ms <= ${by.now_ms - IDLE_MS}")?
+    secret
+}
+
+/// Lets somebody in: closes the session this browser had before, opens a new one and writes it down. Returns what the
+/// cookie has to hold.
+pub fn sign_in(mut tx: sql.Tx, by: ix.store.Author, person: str, origin: str, program: str, before: Option<Seat>) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    if before is .Some(s) { let _ = tx.exec(sql"DELETE FROM session WHERE id = ${s.session}")? }
+    let secret = open_session(mut tx, by, person, origin, program)?
+    let who = ix.store.Author { actor: person.clone(), ip: by.ip.clone(), now_ms: by.now_ms }
+    let d = ix.store.Diff.new()
+    let way = if origin == BY_PASSWORD { "password" } else if origin == BY_LINK { "link" } else { origin.clone() }
+    d.json("way", "null", std.json.encode(way))
+    ix.store.audit(mut tx, who, action: "sign_in", kind: "person", target: person.clone(), changes: d.done())?
+    secret
+}
+
+/// Failures that are nobody's, in one minute.
+priv const STRANGERS_A_MINUTE: i64 = 5
+
+/// Writes a failed sign-in down. `person` is empty when it is nobody here. Any stranger can fail as often as they
+/// like, and the log is kept for ever, so of those a few a minute have to do.
+pub fn note_failure(mut tx: sql.Tx, by: ix.store.Author, person: str, email: str, why: str) needs { sql.Db } fails { sql.Error } {
+    if person == "" {
+        let lately = tx.scalar<i64>(sql"""
+            SELECT count(*) FROM (SELECT action, target, at_ms FROM audit ORDER BY id DESC LIMIT 50)
+            WHERE action = 'sign_in_failed' AND target = '' AND at_ms > ${by.now_ms - 60_000}
+            """)?
+        if lately >= STRANGERS_A_MINUTE { return }
+    }
+    let d = ix.store.Diff.new()
+    if email != "" { d.json("email", "null", std.json.encode(email)) }
+    d.json("reason", "null", std.json.encode(why))
+    ix.store.audit(mut tx, by, action: "sign_in_failed", kind: "person", target: person.clone(), changes: d.done())?
+}
+
+/// The cookie for a session just opened.
+pub fn session_cookie(secret: str, secure: bool) -> str {
+    let life: Option<u64> = .Some((LIFE_MS / 1000).to_u64())
+    // Neither the names nor base64 hold a character that a cookie may not, so this is never empty.
+    http.Cookie.format(if secure { GUARDED } else { PLAIN }, secret, http.CookieOptions { secure, max_age: life }) ?? ""
+}
+
+/// Makes the browser forget both cookies.
+pub fn forget_cookies(move r: http.Response) -> http.Response {
+    r.with_added_header("set-cookie", "$GUARDED=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly")
+        .with_added_header("set-cookie", "$PLAIN=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly")
+}
+
+/// Ends one session of a person. `false`: they have none with this number.
+pub fn end_session(mut tx: sql.Tx, by: ix.store.Author, person: str, session: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !drop_sessions(mut tx, person, sql"id = $session")? { return false }
+    ix.store.audit(mut tx, by, action: "sign_out", kind: "person", target: person.clone())?
+    true
+}
+
+/// Ends every session of a person except `keep`.
+pub fn end_sessions(mut tx: sql.Tx, by: ix.store.Author, person: str, keep: str) needs { sql.Db } fails { sql.Error } {
+    if drop_sessions(mut tx, person, sql"id <> $keep")? {
+        ix.store.audit(mut tx, by, action: "sign_out", kind: "person", target: person.clone())?
+    }
+}
+
+/// Read first and deleted one by one: a `DELETE` with more than one condition reads the sessions of everybody. `false`:
+/// there was none.
+priv fn drop_sessions(mut tx: sql.Tx, person: str, which: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
+    let found = tx.query_as<Word>(sql"SELECT id AS text FROM session WHERE person = $person AND ($which)")?
+    for s in found { let _ = tx.exec(sql"DELETE FROM session WHERE id = ${s.text}")? }
+    !found.is_empty()
+}
+
+@derive(sql.Row)
+priv struct SessionRow { id: str, ip: str, program: str, created_ms: i64, seen_ms: i64 }
+
+/// A browser that is signed in.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct BrowserSession {
+    pub id: str
+    pub browser: str
+    pub system: str
+    pub address: str
+    pub created_at: str
+    pub last_seen_at: str
+    /// It is this one.
+    pub current: bool
+}
+
+pub fn sessions_of(person: str, current: str, now_ms: i64) -> Vec<BrowserSession> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, ip, program, created_ms, seen_ms FROM session
+        WHERE person = $person AND expires_ms > $now_ms AND seen_ms > ${now_ms - IDLE_MS} ORDER BY seen_ms DESC, id
+        """.query_as<SessionRow>()?
+    let out: Vec<BrowserSession> = []
+    for r in rows {
+        let (browser, system) = browser_of(r.program)
+        out.push(BrowserSession {
+            id: r.id.clone(), browser, system, address: r.ip.clone(), created_at: moment(r.created_ms), last_seen_at: moment(r.seen_ms),
+            current: r.id == current,
+        })
+    }
+    out
+}
+
+/// A moment as the API writes it.
+pub fn moment(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms.saturating_mul(1_000_000) }) }
+
+pub fn moment_opt(ms: Option<i64>) -> Option<str> { if ms is .Some(at) { .Some(moment(at)) } else { .None } }

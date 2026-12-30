@@ -1,0 +1,80 @@
+/// Vertex AI of Google Cloud. Everybody else takes the client's request as it is. There the address names the model of a
+/// request in Anthropic's format, and the body says the version.
+namespace ix.wire
+
+/// Of two versions only one has a name of its own there.
+priv const FIRST_VERSION: str = "vertex-2023-10-16"
+
+/// Claude answers in Anthropic's format alone, and everybody else in Google's or in OpenAI's. Only Anthropic publishes under
+/// this name there, so here the name can be believed.
+pub fn vertex_speaks(format: str, model: str) -> bool {
+    if model.is_empty() || format.is_empty() { return true }
+    if is_claude(model) { format == "messages" } else { format != "messages" }
+}
+
+priv fn is_claude(model: str) -> bool { model.starts_with("claude-") }
+
+/// The model as the body names it. In OpenAI's format Google wants its publisher in front.
+pub fn vertex_name(family: ix.core.Family, model: str) -> str { if family is .Chat && !model.contains("/") { "google/$model" } else { model.clone() } }
+
+/// `prefix`: `/v1/projects/NAME/locations/PLACE`.
+pub fn vertex_target(prefix: str, route: Route, model: str, stream: bool) -> str {
+    let whole: [u8] = route.target
+    let end = path_end(whole)
+    let out = std.bytes.Bytes.new()
+    out.push_str(prefix)
+    match route.family {
+        .Messages => {
+            out.push_str("/publishers/anthropic/models/")
+            push_segment(mut out, model)
+            out.push_str(if stream { ":streamRawPredict" } else { ":rawPredict" })
+        },
+        .CountTokens => out.push_str("/publishers/anthropic/models/count-tokens:rawPredict"),
+        .Gemini | .GeminiOther => {
+            out.push_str("/publishers/google/models/")
+            push_segment(mut out, model)
+            let colon = std.bytes.rfind_byte(whole[..end], ':') ?? end
+            out.push_bytes(whole[colon..])
+        },
+        .Chat => out.push_str("/endpoints/openapi/chat/completions"),
+        // Nothing else is open there: [[ix.core.Provider.formats]].
+        _ => out.push_bytes(whole),
+    }
+    out.into_str_lossy()
+}
+
+/// Without the rest of its segment the action would be gone, and some servers drop that behind a `;`. Their own library takes
+/// the same care.
+priv fn push_segment(mut out: std.bytes.Bytes, model: str) {
+    let name = std.bytes.Bytes.new()
+    push_name(mut name, model)
+    out.push_str(name.into_str_lossy().replace(";", "%3B"))
+}
+
+/// `version`: the client's `anthropic-version`. What the body says about it stays, and so does every other value, byte for byte.
+pub fn vertex_body(family: ix.core.Family, move body: Vec<u8>, version: str) -> Vec<u8> {
+    if !(family is .Messages | .CountTokens) { return body }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 48)
+    try {
+        let at = std.json.Cursor.new(body)
+        let named = false
+        out.push_byte('{')
+        while at.next_field()? is .Some(f) {
+            // The address has it.
+            if family is .Messages && f.key_eq("model") { continue }
+            named = named || f.key_eq("anthropic_version")
+            if out.len() > 1 { out.push_byte(',') }
+            out.push_byte('"')
+            out.push_bytes(f.key_raw)
+            out.push_str("\":")
+            out.push_bytes(f.value.raw()?)
+        }
+        if !named {
+            if out.len() > 1 { out.push_byte(',') }
+            out.push_str("\"anthropic_version\":")
+            std.json.push_str(mut out, if version.is_empty() || version == "2023-06-01" { FIRST_VERSION.clone() } else { version.clone() })
+        }
+        out.push_byte('}')
+    } catch { std.json.Bad { .. } => return body }
+    out.into_vec()
+}

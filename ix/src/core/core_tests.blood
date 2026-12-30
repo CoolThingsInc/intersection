@@ -1,0 +1,20 @@
+namespace ix.core
+
+test "every stored number leads back to the word it came from" {
+    for n in 0..10i64 {
+        assert Scope.from_number(n).map({ move x => x.number() }) == (if n < 3 { .Some(n) } else { .None })
+        assert OwnerKind.from_number(n).map({ move x => x.number() }) == (if n == 1 || n == 2 { .Some(n) } else { .None })
+        assert Unit.from_number(n).map({ move x => x.number() }) == (if n < 3 { .Some(n) } else { .None })
+        assert Period.from_number(n).map({ move x => x.number() }) == (if n < 5 { .Some(n) } else { .None })
+        assert Billing.from_number(n).map({ move x => x.number() }) == (if n < 3 { .Some(n) } else { .None })
+        assert State.from_number(n).map({ move x => x.number() }) == (if n < 5 { .Some(n) } else { .None })
+        assert UsageState.from_number(n).map({ move x => x.number() }) == (if n < 4 { .Some(n) } else { .None })
+        assert ProjectFrom.from_number(n).map({ move x => x.number() }) == (if n < 5 { .Some(n) } else { .None })
+    }
+}
+
+test "absurd token counts add up without a trap" {
+    let most = std.i64.MAX
+    assert Tokens { input: most, output: most, cache_read: 1 }.total() == most
+    assert Tokens { input: 1, cache_read: 2, cache_write_short: 3, cache_write_long: 4, output: 5, reasoning: 100, image_input: 6, image_output: 7, searches: 100 }.total() == 28
+}

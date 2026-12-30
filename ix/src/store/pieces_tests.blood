@@ -1,0 +1,180 @@
+namespace ix.store
+
+/// The engine in small. Where it would collect the rows of a named index first, it is refused as soon as there are more
+/// than `most`. Within two seconds there can be any number: nobody gets a million in so short a time.
+priv layer Crowded(most: i64): sql.Db needs { sql.Db } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if collected(tx, s, params)? > most { fail sql.Error.Internal }
+        sql.Db.run(tx, kind, s, params, stmt_id)?
+    }
+    ..
+}
+
+/// How many rows the engine collects for this query, 0 when it goes along the index: for a plain list, and for the first few
+/// where the index alone decides which rows fit. What is running now is never too much: each has a connection of its own.
+priv fn collected(tx: sql.TxScope, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let sorts = ["count(", "sum(", "max(", "min(", "GROUP BY", "ORDER BY"].any({ w => s.contains(w) })
+    let first_few = ["WHERE started_ms >= ? ORDER BY started_ms", "WHERE started_ms >= 0 ORDER BY started_ms"].any({ w => s.contains(w) })
+    let all = s.contains("INDEXED BY request_started") || s.contains("INDEXED BY request_failed")
+    if !sorts || first_few || !all { return 0 }
+    let (from, to) = (bound_to(s, params, "started_ms >= ?") ?? 0, bound_to(s, params, "started_ms < ?") ?? std.i64.MAX)
+    if to.saturating_sub(from) <= 2 * SHORTEST_MS { return 0 }
+    let state = if s.contains("request_failed") { " AND state = 2" } else { "" }
+    let .Rows { rows } = sql.Db.run(tx, .Query, "SELECT count(*) FROM request WHERE started_ms >= ? AND started_ms < ?$state", [.Int(from), .Int(to)], 0)? else { return 0 }
+    if rows.items[0].vals[0] is .Int(n) { n } else { 0 }
+}
+
+/// The value behind the question mark of `condition`.
+priv fn bound_to(s: str, params: [sql.Val], condition: str) -> Option<i64> {
+    let at = (try std.text.find(s, condition)).ok()?
+    let text: [u8] = s
+    let before: u64 = 0
+    for i in 0..at { if text[i] == '?' { before += 1 } }
+    if params[before] is .Int(n) { .Some(n) } else { .None }
+}
+
+test "pieces cover the whole stretch once and in order, however often one is refused" {
+    verify.property(.{ name: "cover", seed: 1, trials: 200 }) { mut t =>
+        // Two seconds apart at least, because shorter pieces are not cut.
+        let at: i64 = t.int_span(-10, 10) * 1_000
+        let all = [{ at += t.int_span(2_000, 90_000); at } for _ in 0..t.uint_span(0, 40)]
+        let (from, to, most) = (t.int_span(0, 100_000), t.int_span(0, 2_000_000), t.uint_span(1, 5))
+        let got: Vec<i64> = []
+        let pieces = Pieces.of(from, to)
+        while pieces.next() is .Some((a, b)) {
+            let some = [x for x in all if x >= a && x < b]
+            if some.len() > most {
+                if (try pieces.halve(.Internal)) is .Err(_) { return false }
+                continue
+            }
+            got.append_move(move some)
+        }
+        got == [x for x in all if x >= from && x < to]
+    }
+}
+
+test "a stretch is cut where the requests are" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        verify.property(.{ name: "cut", seed: 4, trials: 40 }) { mut t =>
+            try {
+                empty_tables()?
+                let at = NOON
+                let times = [{ at += t.int_span(0, 40_000); at } for _ in 0..t.uint_span(0, 40)]
+                // As they come, or by a clock that is set back all the time.
+                let in_order = t.uint_span(0, 3) > 0
+                if !in_order { times.reverse() }
+                let _ = put([ix.scribe.Op.Start { started: ix.core.Started { at_ms: times[i], ..accepted("r$i") } } for i in 0..times.len()])?
+                let (from, to) = (NOON + t.int_span(-50_000, 50_000), NOON + t.int_span(50_000, 900_000))
+                let (seen, count) = (from, 0u64)
+                let pieces = Pieces.cut(from, to, 3)?
+                while pieces.next() is .Some((a, b)) {
+                    if a != seen || b < a { return false }
+                    if in_order && b - a >= 4 * SHORTEST_MS && times.count({ x => x >= a && x < b }) > 3 { return false }
+                    seen = b
+                    count += 1
+                }
+                seen == to && count <= 200
+            } catch { e => {
+                t.show("refused", "$e")
+                false
+            } }
+        }
+    } }
+}
+
+test "what is broken says so after a few questions, and other errors at once" {
+    for (from, to) in [(0i64, 86_400_000i64), (NOON, NOON + 1), (std.i64.MIN, std.i64.MAX), (5, 0)] {
+        let asked: u64 = 0
+        let pieces = Pieces.of(from, to)
+        let said: Option<sql.Error> = .None
+        while pieces.next() is .Some(_) {
+            asked += 1
+            if (try pieces.halve(.Internal)) is .Err(e) { said = .Some(e); break }
+        }
+        assert said == .Some(.Internal) && asked <= 60
+    }
+    let pieces = Pieces.of(0, 86_400_000)
+    let _ = pieces.next()
+    assert (try pieces.halve(.Busy)) is .Err(.Busy)
+}
+
+/// Every question about a stretch of time that the store can answer, and its answers. What is a sum in pieces is added up.
+priv fn answers_to_all(device: str) -> str needs { sql.Db } fails { sql.Error } {
+    let (from, all) = (NOON - 100_000_000, Portion {})
+    let out: Vec<str> = []
+    out.push("health ${provider_health(NOON)?}")
+    let day = provider_day(from / STEP_MS, NOON / STEP_MS + 1)?
+    let strip: Map<str, (i64, i64)> = Map.new()
+    for s in day.stretches { let _ = strip.update_or_insert("${s.provider} ${s.step}", || (s.requests, s.failed), |mut x| x = (x.0 + s.requests, x.1 + s.failed)) }
+    out.push("strip ${sorted(["$k $v" for (k, v) in strip.entries()])}")
+    out.push("accounts ${sorted(["$k $v" for (k, v) in day.accounts.entries()])}")
+    let sums: Map<i64, Vec<i64>> = Map.new()
+    for r in request_sums(from, NOON, all, .All)? {
+        let row: Vec<i64> = [r.requests, r.failed, r.unpriced, r.cost, r.input, r.cache_read, r.cache_write, r.output]
+        let _ = sums.update_or_insert(r.billing, || row.clone(), |mut x| for i in 0..row.len() { x[i] = x[i].saturating_add(row[i]) })
+    }
+    out.push("sums ${sorted(["$k $v" for (k, v) in sums.entries()])}")
+    out.push("hours ${sorted(["$h" for h in hours(from, NOON, all, .All)?])}")
+    for f in [
+        JournalFilter { state: .Some(.Failed) }, JournalFilter { state: .Some(.Failed), limit: 3 }, JournalFilter { state: .Some(.Failed), limit: 2, after: .Some((0i64, 9i64)) },
+        JournalFilter { state: .Some(.Failed), from_ms: .Some(NOON - 50_000_000), to_ms: .Some(NOON - 9_000_000) },
+        JournalFilter { state: .Some(.Failed), back: false, limit: 3 }, JournalFilter { by: .Cost, limit: 4 }, JournalFilter { by: .Cost, back: false, limit: 4 },
+        JournalFilter { by: .Duration, limit: 4 }, JournalFilter { by: .Duration, back: false, limit: 4, state: .Some(.Failed) },
+    ] { out.push("journal ${[r.id.clone() for r in journal(f, .All)?]}") }
+    for by in [GroupBy.Session, GroupBy.Key, GroupBy.Project, GroupBy.Person, GroupBy.Model, GroupBy.Provider, GroupBy.Client, GroupBy.Result] {
+        out.push("groups ${sorted(["$g" for g in request_groups(by, JournalFilter {}, .All)?])}")
+    }
+    out.push("said ${[s.id.clone() for s in latest_said(4)?]}")
+    let m = MachineRow { id: device.clone(), key: "k", tools: "[]", setup: .None }
+    out.push("latest ${last_ended(m, NOON)?.map({ move r => r.id })} ${last_sent_ms(m, NOON)?}")
+    std.text.join(out, "\n")
+}
+
+priv fn sorted(move lines: Vec<str>) -> str {
+    lines.sort()
+    std.text.join(lines, ", ")
+}
+
+/// Some requests, many of them in the last hour and the others in the day before.
+priv fn any_day(mut t: std.Tape) -> Vec<ix.scribe.Op> {
+    let ops: Vec<ix.scribe.Op> = []
+    for n in 0..t.uint_span(1, 40) {
+        let ago = if t.bool() { t.int_span(0, 3_700_000) } else { t.int_span(0, 100_000_000) }
+        let provider = if t.bool() { "openai" } else { "anthropic" }
+        let started = ix.core.Started { at_ms: NOON - ago, device: "dev", provider, account: "acc", ..any_request(mut t, "r$n") }
+        let reason: Option<ix.core.Reason> = if t.bool() { .Some(.ProviderLimit) } else { .Some(.StreamBroken) }
+        // Within what a provider can make us believe: a sum does not break there.
+        let finished = ix.core.Finished {
+            passed_over: t.bool(), bill: .Some(bill(t.int_span(0, 5) * USD, t.int_span(1, 100_000_000))), ..any_end(mut t, started.id)
+        }
+        if finished.state is .Failed { finished.reason = reason }
+        ops.push(.Finish { started, finished })
+    }
+    ops
+}
+
+/// The answers to every question, asked at once and asked of an engine that refuses. Empty: they are the same.
+priv fn difference(ops: Vec<ix.scribe.Op>) -> str needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error } {
+    empty_tables()?
+    let _ = put(ops)?
+    let whole = answers_to_all("dev")?
+    let cut = provide { Crowded(3) } { answers_to_all("dev")? }
+    if whole == cut { "" } else { "whole:\n$whole\nin pieces:\n$cut" }
+}
+
+test "a journal too large for one question gives the same answers in pieces" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        verify.property(.{ name: "too large", seed: 3, trials: 40 }) { mut t =>
+            let said = try { difference(any_day(mut t))? } catch { e => "refused: $e" }
+            t.show("said", said)
+            said.is_empty()
+        }
+        // It does refuse.
+        empty_tables()?
+        for n in 0i64..4 { let _ = put([.Start { started: ix.core.Started { at_ms: NOON + n * 1_000, ..accepted("r$n") } }])? }
+        provide { Crowded(3) } {
+            assert (try sql"SELECT count(*) FROM request INDEXED BY request_started".scalar<i64>()) is .Err(.Internal)
+            assert (try sql"SELECT max(nth) FROM request INDEXED BY request_started WHERE started_ms >= $NOON AND key = 'k'".scalar<Option<i64>>()) is .Err(.Internal)
+        }
+    } }
+}

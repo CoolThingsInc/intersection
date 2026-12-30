@@ -1,0 +1,193 @@
+[tools]
+"github:anomalyco/blood" = "0.0.20"
+# Wire tests and the speed bench.
+go = "1.27.5"
+# Documentation, price list, small tools.
+bun = "1.5.0"
+
+[tasks.openssl]
+description = "Fetch the packages of Blood and put the static OpenSSL we link against in its place. Everything that builds or tests needs both once"
+run = ["blood pkg fetch", "tools/openssl"]
+
+[tasks.build]
+description = "Build ./out/ix for this machine"
+depends = ["openssl"]
+run = "mkdir -p out && blood build --release -o out/ix ix.main"
+
+[tasks.prices]
+description = "Fetch prices from models.dev into config/prices.json"
+run = "bun tools/prices.ts"
+
+[tasks."prices:publish"]
+description = "Make the list that gateways fetch every day in ./out/prices, for .github/workflows/prices.yml. `-- LAST` is the list of last time"
+run = [
+  "blood pkg fetch",
+  "mkdir -p out && blood build --dev -o out/ix-prices prices.main",
+  "bun tools/publish-prices.ts",
+]
+
+[tasks.check]
+description = "Everything fast: types, lints, tests and a release build"
+depends = ["openssl"]
+run = [
+  "blood check",
+  # Dependencies are linted too, so only our own files are named.
+  "blood lint $(find ix/src -name '*.blood')",
+  "blood test",
+  "mise run guides",
+  "mise run build",
+]
+
+[tasks.guides]
+description = "Links, commands and sizes of the guides for agents"
+run = "bun test ./tests/guides"
+
+[tasks.wire]
+description = "The gateway on real sockets against a scripted provider. `-- -long` adds what takes minutes, after `tests/wire/build --release`, `go test -measure -run TestMeasure -v` in tests/wire prints numbers"
+depends = ["openssl"]
+run = ["tests/wire/build", "cd tests/wire && go test -count=1 -timeout 30m ."]
+
+[tasks.tls]
+description = "The way to providers over real TLS, and random damage to our C layer. `-- -long` adds what takes minutes. tests/tls/linux runs the same inside a Linux, with a name server of its own"
+depends = ["openssl"]
+run = ["tests/tls/build", "tests/tls/fuzz 1 5000", "cd tests/tls && go test -count=1 -timeout 30m ."]
+
+[tasks.silence]
+description = "Providers that say nothing for up to 15 minutes, over HTTP and TLS. It only waits, so it runs beside other suites"
+depends = ["openssl"]
+run = [
+  "tests/wire/build && tests/tls/build",
+  # Copies, because the other suites build theirs again.
+  "cp out/ix-wire out/ix-silence && cp out/way out/way-silence",
+  """
+  (cd tests/tls && go test -count=1 -timeout 30m -beside -way ../../out/way-silence -long -run TestLong .) & tls=$!
+  (cd tests/wire && go test -count=1 -timeout 30m -beside -ix ../../out/ix-silence -long -run TestSilence .) && wait $tls
+  """,
+]
+
+[tasks.crash]
+description = "Kill the writing half of the gateway 500 times, alone and beside a second version, and look for lost records"
+depends = ["openssl"]
+run = [
+  "mkdir -p out && blood build --release -o out/ix-crash crash.main",
+  "bun tests/crash/crash.ts one",
+  "bun tests/crash/crash.ts two",
+]
+
+[tasks.ways]
+description = "Change providers, accounts and secrets of the real gateway under load, kill it, and look where every request went"
+depends = ["build"]
+run = "bun tests/crash/ways.ts"
+
+[tasks.memory]
+description = "Send the real gateway 120,000 requests and see that its memory stays where it is"
+depends = ["build"]
+run = "bun tests/crash/memory.ts"
+
+[tasks.crowd]
+description = "Put ten thousand keys, people and changes into the real gateway under load, and look who keeps others from writing"
+depends = ["build"]
+run = "bun tests/crash/crowd.ts"
+
+[tasks.console]
+description = "The console next to a made-up gateway, on http://localhost:5173"
+dir = "console"
+run = ["bun install --frozen-lockfile", "bun dev/server.ts"]
+
+[tasks.console-check]
+description = "Types, tests and the build of the console"
+dir = "console"
+run = ["bun install --frozen-lockfile", "bun run check", "bun test", "bun run build"]
+
+[tasks.flows]
+description = "Everything that people come to the console for, in a browser against the real gateway, on a computer and on a phone. macOS brings the browser along, elsewhere it needs a Chrome"
+depends = ["build", "console-check"]
+run = "bun test ./tests/flows"
+
+[tasks.sim]
+description = "Play the gateway against 300 made-up runs"
+depends = ["openssl"]
+run = "blood test ix/src/sim/gate_tests.blood --release --seeds 300"
+
+[tasks.sim-long]
+description = "Play it against 5000 new ones; a failure names its seed"
+depends = ["openssl"]
+run = "blood test ix/src/sim/gate_tests.blood --release --seeds $(date +%s):5000"
+
+[tasks.check-all]
+description = "Everything a release needs. Takes a quarter of an hour, which is how long the longest silence has to last, and the first time fetches the real clients"
+# Before the lanes, or each would make it.
+depends = ["openssl"]
+run = [{ tasks = ["silence", "check-rest"] }]
+
+[tasks.check-rest]
+description = "What check-all runs beside the silence"
+hide = true
+run = [
+  "mise run check",
+  "mise run console-check",
+  { tasks = ["check-load", "check-programs"] },
+]
+
+[tasks.check-load]
+description = "One after the other, because these load the computer. `mise run ways` and the like would build out/ix again under the feet of check-programs"
+hide = true
+run = [
+  "mise run sim",
+  "mise run crash",
+  "bun tests/crash/ways.ts",
+  "bun tests/crash/memory.ts",
+  "bun tests/crash/crowd.ts",
+  "mise run wire -- -long -skip TestSilence",
+  "mise run tls",
+]
+
+[tasks.check-programs]
+description = "The gateway beside real programs. They mostly wait"
+hide = true
+run = "bun test ./tests/start ./tests/debug ./tests/connect ./tests/clients ./tests/deploy/careful.test.ts"
+
+[tasks.facts]
+description = "Build ./out/ix-facts: the program only to be asked what it can do, so the quick build is enough"
+depends = ["openssl"]
+run = "mkdir -p out && blood build --dev -o out/ix-facts ix.main"
+hide = true
+
+[tasks.docs]
+description = "Check the documentation and write the site to ./out/docs. `-- --release` also refuses whatever a draft may lack"
+depends = ["facts"]
+run = [
+  "cd tools/docs && bun install --frozen-lockfile && bun test",
+  "cd tools/docs && bun engine/build.ts",
+]
+
+[tasks."docs:fill"]
+description = "Refresh the generated blocks inside docs/ and the list of pages that say the same in both languages"
+depends = ["facts"]
+run = "cd tools/docs && bun install --frozen-lockfile && bun engine/build.ts --fill"
+
+[tasks."docs:same"]
+description = "Say that a page needs no translation after a change: mise run docs:same limits errors/busy"
+run = "cd tools/docs && bun install --frozen-lockfile && bun engine/build.ts --same"
+
+[tasks.screens]
+description = "Take the pictures of the README and the documentation again, from the made-up company. `-- keys cover` takes some of them. Needs a Chrome"
+run = "cd console && bun install --frozen-lockfile && bun ../tools/screens.ts"
+
+[tasks.docs-public]
+description = "Write the documentation as a site of its own to ./out/docs-public. DOCS_ORIGIN is its address, DOCS_BASE a folder on it"
+depends = ["facts"]
+run = "cd tools/docs && bun install --frozen-lockfile && bun engine/build.ts --public"
+
+[tasks.deploy-test]
+description = "Install, upgrade and restore what `mise run release try` made, with real Docker. IX_ARCHIVE names another archive"
+run = [
+  "docker load -i out/release/0.0.0-try/intersection-0.0.0-try-image.tar",
+  "docker tag intersection:0.0.0-try ghcr.io/coolthingsinc/intersection:latest",
+  "bun test ./tests/deploy/docker.test.ts ./tests/deploy/proxy.test.ts ./tests/deploy/systemd.test.ts",
+]
+
+[tasks.release]
+description = "Build everything that is published for a version: mise run release 1.2.3, or try"
+tools = { crane = "0.22.1", helm = "4.3.3", zig = "0.17.1" }
+run = "ops/release"

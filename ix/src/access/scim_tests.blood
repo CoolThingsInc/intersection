@@ -1,0 +1,466 @@
+/// The directory of a company at work: the requests of Okta and Microsoft Entra one after the other, and what they do
+/// to people here.
+namespace ix.access
+
+priv fn scim_token() -> str needs { sql.Db, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno } { (token("Directory", .None, .None)?).1 }
+
+priv fn scim(s: http.TestServer, secret: str, method: http.Method, path: str, body: str) -> http.TestRes needs { http.Exchange } {
+    let r = http.TestReq.new(method, "/scim/v2$path").bearer(secret)
+    s.call(if body == "" { r } else { r.header("content-type", "application/scim+json").body_text(body) })
+}
+
+/// The ID in the answer to a creation.
+priv fn made_id(r: http.TestRes) -> str fails { std.Malformed } {
+    let text = r.body_text()?
+    let from = (text.find("\"id\":\"") ?? return "") + 6
+    text[from..text.find_from("\"", from) ?? text.len()].clone()
+}
+
+/// Okta: finds nobody, makes a person, changes them, suspends them.
+priv fn okta_people(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    let secret = scim_token()?
+    turn_page()?
+    let first = scim(s, secret, .Get, "/Users?startIndex=1&count=2", "")
+    if first.status != 200 { same(told(first)?, "") }
+    same(first.content_type() ?? "", "application/scim+json")
+    assert first.body_text()?.starts_with("{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:ListResponse\"],\"totalResults\":4,\"startIndex\":1,\"itemsPerPage\":2,\"Resources\":[{")
+    assert scim(s, secret, .Get, "/Users?filter=userName%20eq%20%22test.user%40okta.local%22&startIndex=1&count=100", "").body_text()? == "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:ListResponse\"],\"totalResults\":0,\"startIndex\":1,\"itemsPerPage\":0,\"Resources\":[]}"
+
+    let made = scim(s, secret, .Post, "/Users", "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"userName\":\"test.user@okta.local\",\"name\":{\"givenName\":\"Test\",\"familyName\":\"User\"},\"emails\":[{\"primary\":true,\"value\":\"test.user@okta.local\",\"type\":\"work\"}],\"displayName\":\"Test User\",\"locale\":\"en-US\",\"externalId\":\"00ujl29u0le5T6Aj10h7\",\"groups\":[],\"password\":\"1mz050nq\",\"active\":true}")
+    let id = made_id(made)?
+    let whole = "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"id\":\"$id\",\"externalId\":\"00ujl29u0le5T6Aj10h7\",\"userName\":\"test.user@okta.local\",\"name\":{\"formatted\":\"Test User\",\"givenName\":\"Test\",\"familyName\":\"User\"},\"displayName\":\"Test User\",\"emails\":[{\"value\":\"test.user@okta.local\",\"type\":\"work\",\"primary\":true}],\"active\":true,\"groups\":[],\"meta\":{\"resourceType\":\"User\",\"created\":\"2026-12-24T09:02:11.204Z\",\"location\":\"https://gw.example.com/scim/v2/Users/$id\"}}"
+    assert told(made)? == "201 $whole" && made.header("location") is .Some(at) && at == "https://gw.example.com/scim/v2/Users/$id"
+    same(told(scim(s, secret, .Get, "/Users/$id", ""))?, "200 $whole")
+    // Their password is not one that anybody could sign in with.
+    assert sql"SELECT count(*) FROM person WHERE id = $id AND password IS NULL AND origin = 'scim' AND role = 'member'".scalar<i64>()? == 1
+    let again = scim(s, secret, .Post, "/Users", "{\"userName\":\"TEST.USER@okta.local\",\"active\":true}")
+    same(told(again)?, "409 {\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:Error\"],\"status\":\"409\",\"scimType\":\"uniqueness\",\"detail\":\"Somebody here already has the address test.user@okta.local.\"}")
+
+    let put = scim(s, secret, .Put, "/Users/$id", "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"id\":\"$id\",\"userName\":\"test.user@okta.local\",\"name\":{\"givenName\":\"Another\",\"middleName\":\"\",\"familyName\":\"User\"},\"emails\":[{\"primary\":true,\"value\":\"test.user@okta.local\",\"type\":\"work\",\"display\":\"test.user@okta.local\"}],\"active\":true,\"groups\":[],\"meta\":{\"resourceType\":\"User\"}}")
+    assert put.status == 200 && put.body_text()?.contains("\"displayName\":\"Another User\"")
+
+    // The person comes through the provider: known by the address, without anybody's help.
+    let b = browser()
+    assert come(mut b, s, Guest { sub: "00u9", email: "test.user@okta.local" }) == "/#keys" && whoami(mut b, s)? == "test.user@okta.local"
+    let revision = sql"SELECT value FROM meta WHERE name = 'revision'".scalar<i64>()?
+    let off = scim(s, secret, .Patch, "/Users/$id", "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":[{\"op\":\"replace\",\"value\":{\"active\":false}}]}")
+    assert off.status == 200 && off.body_text()?.contains("\"active\":false")
+    assert whoami(mut b, s)? == "" && come(mut b, s, Guest { sub: "00u9", email: "test.user@okta.local" }) == "/#sign-in?error=suspended"
+    // The data plane reads the rules anew: their keys are dead from now on.
+    assert sql"SELECT value FROM meta WHERE name = 'revision'".scalar<i64>()? > revision
+    // Suspended people are still there for the directory.
+    assert scim(s, secret, .Get, "/Users/$id", "").status == 200
+    let log = deeds()?
+    assert log[0].starts_with("sign_in:scim create $id ") && log.any({ d => d == "sign_in:scim change $id {\"active\":[true,false]}" })
+}
+
+/// Microsoft Entra: people with a number, words with capitals, and the way it says false.
+priv fn entra_people(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    rule("okta", "8aa1a0c0-c4c3-4bc0-b4a5-2ef676900159", "admin", "")?
+    let secret = scim_token()?
+    assert scim(s, secret, .Get, "/Users?filter=userName%20eq%20%22non-existent%20user%22", "").body_text()?.contains("\"totalResults\":0")
+    let made = scim(s, secret, .Post, "/Users", "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\",\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User\"],\"externalId\":\"0a21f0f2\",\"userName\":\"Test_User_00aa\",\"active\":true,\"emails\":[{\"primary\":true,\"type\":\"work\",\"value\":\"Test_User_11bb@testuser.com\"}],\"meta\":{\"resourceType\":\"User\"},\"name\":{\"formatted\":\"givenName familyName\",\"familyName\":\"familyName\",\"givenName\":\"givenName\"},\"roles\":[]}")
+    let id = made_id(made)?
+    assert made.status == 201 && made.body_text()?.contains("\"userName\":\"Test_User_00aa\"") && made.body_text()?.contains("\"displayName\":\"givenName familyName\"")
+    for filter in ["userName eq \"test_user_00AA\"", "externalId eq \"0a21f0f2\"", "emails[type eq \"work\"].value eq \"Test_User_11bb@testuser.com\"", "id eq \"$id\" and active eq true"] {
+        let query: str = ""
+        std.url.encode_component(mut query, filter)
+        assert scim(s, secret, .Get, "/Users?filter=$query", "").body_text()?.contains("\"totalResults\":1")
+    }
+    assert scim(s, secret, .Get, "/Users?filter=userName%20eq%20%22Test_User_00aa%22%20and%20active%20eq%20false", "").body_text()?.contains("\"totalResults\":0")
+
+    let group = scim(s, secret, .Post, "/Groups", "{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:Group\",\"http://schemas.microsoft.com/2006/11/ResourceManagement/ADSCIM/2.0/Group\"],\"externalId\":\"8aa1a0c0-c4c3-4bc0-b4a5-2ef676900159\",\"displayName\":\"Gateway admins\",\"meta\":{\"resourceType\":\"Group\"}}")
+    let gid = made_id(group)?
+    assert group.status == 201 && group.body_text()?.contains("\"displayName\":\"Gateway admins\",\"members\":[]")
+    assert scim(s, secret, .Post, "/Groups", "{\"displayName\":\"gateway ADMINS\"}").status == 409
+    // Without the members, as it asks: neither for one group nor in a list.
+    for path in ["/Groups/$gid?excludedAttributes=members", "/Groups?excludedAttributes=members&filter=displayName%20eq%20%22Gateway%20admins%22"] {
+        let text = scim(s, secret, .Get, path, "").body_text()?
+        assert text.contains("Gateway admins") && !text.contains("members")
+    }
+    let add = scim(s, secret, .Patch, "/Groups/$gid", "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":[{\"op\":\"Add\",\"path\":\"members\",\"value\":[{\"$$ref\":null,\"value\":\"$id\"},{\"value\":\"nobody\"}]}]}")
+    assert add.status == 204 && add.body_text()? == ""
+    // The rule names the group by its number, as Entra writes it into tokens.
+    same(standing(id)?, "admin okta/8aa1a0c0-c4c3-4bc0-b4a5-2ef676900159 ")
+    let holds = "/Groups?filter=id%20eq%20%22$gid%22%20and%20members%20eq%20%22$id%22&attributes=id"
+    assert scim(s, secret, .Get, holds, "").body_text()?.contains("\"totalResults\":1")
+    assert scim(s, secret, .Patch, "/Groups/$gid", "{\"Operations\":[{\"op\":\"Remove\",\"path\":\"members\",\"value\":[{\"$$ref\":null,\"value\":\"$id\"}]}]}").status == 204
+    assert standing(id)? == "member / " && scim(s, secret, .Get, holds, "").body_text()?.contains("\"totalResults\":0")
+
+    assert scim(s, secret, .Patch, "/Users/$id", "{\"Operations\":[{\"op\":\"Replace\",\"path\":\"active\",\"value\":\"False\"}]}").status == 200
+    assert sql"SELECT active FROM person WHERE id = $id".scalar<i64>()? == 0
+    assert scim(s, secret, .Delete, "/Groups/$gid", "").status == 204 && scim(s, secret, .Get, "/Groups/$gid", "").status == 404
+    assert scim(s, secret, .Delete, "/Users/$id", "").status == 204 && scim(s, secret, .Get, "/Users/$id", "").status == 404
+    assert scim(s, secret, .Delete, "/Users/$id", "").status == 404
+}
+
+/// People who were here first are taken over by their address, and others keep theirs.
+priv fn taken_over(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    let secret = scim_token()?
+    // Okta asks by the userName first and finds Bob, although the directory has never named him.
+    let found = scim(s, secret, .Get, "/Users?filter=userName%20eq%20%22Bob%40example.com%22", "").body_text()?
+    assert found.contains("\"totalResults\":1") && found.contains("\"id\":\"per_bob\"")
+    // Entra has another userName for Ann and makes her: it is still Ann, with her role.
+    let ann = scim(s, secret, .Post, "/Users", "{\"userName\":\"ann.smith\",\"displayName\":\"Ann Smith\",\"emails\":[{\"value\":\"Ann@example.com\"}],\"externalId\":\"7\"}")
+    assert ann.status == 201 && made_id(ann)? == "per_ann" && sql"SELECT name || ' ' || role || ' ' || origin FROM person WHERE id = 'per_ann'".scalar<str>()? == "Ann Smith admin scim"
+    // Neither an address nor a name can be taken away from somebody else.
+    for body in ["{\"userName\":\"ann.smith\",\"emails\":[{\"value\":\"x@example.com\"}]}", "{\"userName\":\"other\",\"emails\":[{\"value\":\"ann@example.com\"}]}", "{\"userName\":\"vic@example.com\",\"emails\":[{\"value\":\"x@example.com\"}]}"] {
+        assert scim(s, secret, .Post, "/Users", body).status == 409
+    }
+    assert scim(s, secret, .Patch, "/Users/per_bob", "{\"Operations\":[{\"op\":\"replace\",\"path\":\"userName\",\"value\":\"ANN.SMITH\"}]}").status == 409
+    assert scim(s, secret, .Patch, "/Users/per_bob", "{\"Operations\":[{\"op\":\"replace\",\"path\":\"emails\",\"value\":\"vic@example.com\"}]}").status == 409
+    assert scim(s, secret, .Post, "/Users", "{\"userName\":\"no address\"}").body_text()?.contains("no address needs an e-mail address: people sign in by it.")
+    assert scim(s, secret, .Post, "/Users", "{\"displayName\":\"Nameless\"}").status == 400 && scim(s, secret, .Post, "/Users", "[]").status == 400
+}
+
+/// One change of a person as Okta sends it.
+priv fn patched(field: str) -> str { "{\"Operations\":[{\"op\":\"replace\",\"value\":{$field}}]}" }
+
+/// A key of one's own, made while nobody else had a word in it.
+priv fn own_key(person: str, name: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno } {
+    let k = ix.store.NewKey { name: name.clone(), owner: .Person { id: person.clone() }, limits: [] }
+    sql.tx_write(|mut tx: sql.Tx| ix.store.create_key(mut tx, author_of(person), k)?)?
+}
+
+/// The names of all keys that work.
+priv fn keys_on() -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join(words(sql"SELECT name AS text FROM key WHERE enabled = 1 AND deleted_ms IS NULL ORDER BY name".query_as<Word>()?), ", ")
+}
+
+/// Ann the admin writes an invitation for somebody who is about to come, and accepts it herself. Then the directory
+/// brings the real one, in any way it likes, and makes them an owner.
+priv fn impostor(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    for way in ["POST", "PUT", "PATCH", "only a group"] {
+        acme()?
+        // The owner comes by the link of `ix login` alone. So nobody could sign in as an owner except with Ann's
+        // password, and that is no reason to spare it: Carla was no owner before.
+        let _ = sql"UPDATE person SET password = NULL WHERE id = 'per_alice'".exec()?
+        rule("okta", "Board", "owner", "")?
+        let secret = scim_token()?
+        let (_, code) = invited("per_ann", "carla@example.com", .Viewer)?
+        let ann = browser()
+        assert send(mut ann, s, .Post, "/api/invites/accept", "{\"code\":\"$code\",\"name\":\"Carla\",\"password\":\"$GOOD\"}").status == 201
+        let id = sql"SELECT id FROM person WHERE email = 'carla@example.com'".scalar<str>()?
+        // Ann makes keys as Carla. Their secrets are on her own computer.
+        let (key, quiet, _) = (own_key(id, "Laptop")?, own_key(id, "Quiet")?, own_key("per_bob", "Bot")?)
+        let _ = sql"UPDATE key SET enabled = 0 WHERE id = $quiet".exec()?
+        turn_page()?
+        let carla = "{\"userName\":\"carla@example.com\",\"displayName\":\"Carla\",\"active\":true}"
+        match way {
+            "POST" => { assert scim(s, secret, .Post, "/Users", carla).status == 201 },
+            "PUT" => { assert scim(s, secret, .Put, "/Users/$id", carla).status == 200 },
+            "PATCH" => { assert scim(s, secret, .Patch, "/Users/$id", patched("\"active\":true")).status == 200 },
+            _ => (),
+        }
+        if way != "only a group" { same(whoami(mut ann, s)?, "") }
+        assert scim(s, secret, .Post, "/Groups", "{\"displayName\":\"Board\",\"members\":[{\"value\":\"$id\"}]}").status == 201
+        same(standing(id)?, "owner okta/Board ")
+        // The role is there, and what Ann has kept opens nothing.
+        same(whoami(mut ann, s)?, "")
+        same(refused(visit(s, .Post, "/api/session", "{\"email\":\"carla@example.com\",\"password\":\"$GOOD\"}")), "401 unauthorized")
+        assert deeds()?.any({ d => d == "sign_in:scim change $id {\"origin\":[\"\",\"scim\"],\"password\":[true,false]}" })
+        assert keys_on()? == "Bot" && [d.clone() for d in deeds()? if d.contains("enabled")] == ["sign_in:scim change $key {\"enabled\":[true,false]}"]
+        // The real one comes through the provider and needs nobody's help.
+        same(ends(s, Guest { sub: "carla", name: "Carla", email: "carla@example.com", groups: ["Board"] })?, "/#keys as carla@example.com")
+        // She looks at the keys and switches one on again. That is hers now, whatever else the directory says about her.
+        sql.tx_write(|mut tx: sql.Tx| ix.store.change_key(mut tx, author_of(id), key, .Own { person: id.clone() }, ix.store.KeyChange { enabled: .Some(true) })?)?
+        assert scim(s, secret, .Patch, "/Users/$id", patched("\"displayName\":\"Carla B\"")).status == 200 && keys_on()? == "Bot, Laptop"
+    }
+}
+
+/// A company that signs in through Okta already connects its directory. Nobody there has ever had a password, so nobody
+/// else has had their accounts, and everybody goes on working.
+priv fn company_moves_in(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    let secret = scim_token()?
+    for name in ["bea", "cem"] { same(ends(s, Guest { sub: name.clone(), email: "$name@example.com" })?, "/#keys as $name@example.com") }
+    let (bea, cem) = (sql"SELECT id FROM person WHERE email = 'bea@example.com'".scalar<str>()?, sql"SELECT id FROM person WHERE email = 'cem@example.com'".scalar<str>()?)
+    let _ = own_key(bea, "Of Bea")?
+    let _ = own_key(cem, "Of Cem")?
+    assert scim(s, secret, .Post, "/Users", "{\"userName\":\"bea@example.com\",\"displayName\":\"Bea\"}").status == 201
+    assert scim(s, secret, .Post, "/Groups", "{\"displayName\":\"Everybody\",\"members\":[{\"value\":\"$cem\"}]}").status == 201
+    assert sql"SELECT count(*) FROM person WHERE origin = 'scim'".scalar<i64>()? == 2 && keys_on()? == "Of Bea, Of Cem"
+}
+
+/// Whom we have suspended, the directory does not let in again: also not the owner who has made its token and was sent
+/// away. What it has done itself, it may undo.
+priv fn suspended_here(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    let _ = sql"UPDATE person SET role = 'owner' WHERE id = 'per_ann'".exec()?
+    let secret = scim_token()?
+    let _ = sql"UPDATE token SET created_by = 'per_ann'".exec()?
+    set_active("per_ann", false)?
+    let whole = "{\"userName\":\"ann@example.com\",\"displayName\":\"Ann again\",\"active\":true}"
+    let refusal = "403 {\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:Error\"],\"status\":\"403\",\"detail\":\"Ann was suspended here and not by the directory. An owner or an admin can lift that in the console.\"}"
+    same(told(scim(s, secret, .Patch, "/Users/per_ann", patched("\"active\":true")))?, refusal)
+    same(told(scim(s, secret, .Put, "/Users/per_ann", whole))?, refusal)
+    same(told(scim(s, secret, .Post, "/Users", whole))?, refusal)
+    // Nothing of a refused change is done, and she stays an owner who cannot come in.
+    assert sql"SELECT name || active || role || origin FROM person WHERE id = 'per_ann'".scalar<str>()? == "Ann0owner"
+    // The directory may still say everything else about her. Where it says nothing about this, nothing is lifted.
+    assert scim(s, secret, .Patch, "/Users/per_ann", patched("\"displayName\":\"Ann B\"")).status == 200
+    assert scim(s, secret, .Put, "/Users/per_ann", "{\"userName\":\"ann@example.com\",\"displayName\":\"Ann C\"}").status == 200
+    assert sql"SELECT name || active FROM person WHERE id = 'per_ann'".scalar<str>()? == "Ann C0"
+
+    let (off, on) = (patched("\"active\":false"), patched("\"active\":true"))
+    for blocked in [true, false] {
+        assert scim(s, secret, .Patch, "/Users/per_bob", off).status == 200 && sql"SELECT active FROM person WHERE id = 'per_bob'".scalar<i64>()? == 0
+        // Alice changes something else about him. That does not make it hers.
+        sql.tx_write(|mut tx: sql.Tx| ix.store.change_person(mut tx, author_of("per_alice"), "per_bob", ix.store.PersonChange { blocked: .Some(blocked) }, true)?)?
+        assert scim(s, secret, .Patch, "/Users/per_bob", on).status == 200 && sql"SELECT active FROM person WHERE id = 'per_bob'".scalar<i64>()? == 1
+    }
+    // Alice lifts what the directory has done, and suspends him herself. Now it is hers, also when the directory joins in.
+    assert scim(s, secret, .Patch, "/Users/per_bob", off).status == 200
+    set_active("per_bob", true)?
+    set_active("per_bob", false)?
+    assert scim(s, secret, .Patch, "/Users/per_bob", off).status == 200 && scim(s, secret, .Patch, "/Users/per_bob", on).status == 403
+    set_active("per_bob", true)?
+    assert scim(s, secret, .Patch, "/Users/per_bob", on).status == 200
+}
+
+/// What Alice does in the console.
+priv fn set_active(person: str, on: bool) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error, ix.store.Refused } {
+    sql.tx_write(|mut tx: sql.Tx| ix.store.change_person(mut tx, author_of("per_alice"), person, ix.store.PersonChange { active: .Some(on) }, true)?)?
+}
+
+/// Whoever holds the token of the directory gives an owner an address of their own, to come in with it.
+priv fn addresses_of_those_who_decide(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    let secret = scim_token()?
+    let _ = sql"UPDATE person SET role = 'owner' WHERE id = 'per_vic'".exec()?
+    let theirs = "mallory@example.com"
+    for (id, name, role) in [("per_alice", "Alice", "owner"), ("per_ann", "Ann", "admin"), ("per_vic", "Vic", "owner")] {
+        for (method, body) in [
+            (http.Method.Patch, "{\"Operations\":[{\"op\":\"replace\",\"path\":\"emails[type eq \\\"work\\\"].value\",\"value\":\"$theirs\"}]}"),
+            (.Patch, patched("\"displayName\":\"X\",\"emails\":[{\"value\":\"$theirs\",\"primary\":true}]")),
+            (.Put, "{\"userName\":\"$theirs\",\"displayName\":\"X\",\"emails\":[{\"value\":\"$theirs\",\"type\":\"work\"}]}"),
+        ] {
+            let r = scim(s, secret, method, "/Users/$id", body)
+            assert r.status == 403 && r.body_text()?.contains("\"detail\":\"$name is an $role here, and whoever has their address can sign in as them. So the directory cannot change it.")
+        }
+        assert sql"SELECT name || ' ' || email || ' ' || origin FROM person WHERE id = $id".scalar<str>()? == "$name ${std.text.lower(name)}@example.com "
+        // The rest it may say. A `userName` is only what the directory calls them: nobody signs in with it.
+        assert scim(s, secret, .Put, "/Users/$id", "{\"userName\":\"x-$theirs\",\"displayName\":\"$name B\"}").status == 200
+        assert sql"SELECT email FROM person WHERE id = $id".scalar<str>()? == "${std.text.lower(name)}@example.com"
+        assert scim(s, secret, .Put, "/Users/$id", "{\"userName\":\"${std.text.lower(name)}@example.com\",\"displayName\":\"$name C\"}").status == 200
+    }
+    same(ends(s, Guest { sub: "mallory", email: theirs.clone() })?, "/#keys as $theirs")
+    // A member can be given a new one, and signs in with it from then on.
+    assert scim(s, secret, .Patch, "/Users/per_bob", patched("\"emails\":[{\"value\":\"robert@example.com\",\"primary\":true}]")).status == 200
+    same(ends(s, Guest { sub: "bob", email: "robert@example.com" })?, "/#keys as robert@example.com")
+    assert sql"SELECT count(*) FROM identity WHERE person = 'per_bob'".scalar<i64>()? == 1
+}
+
+/// A directory that is connected before the sign-in does not shut out the only owner: her password stays until there is
+/// another way in for her.
+priv fn owner_before_sign_in(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_alice", GOOD)?
+    let secret = scim_token()?
+    let alice = signed_in(s, "alice@example.com", GOOD)
+    assert scim(s, secret, .Patch, "/Users/per_alice", patched("\"displayName\":\"Alice One\"")).status == 200
+    assert whoami(mut alice, s)? == "alice@example.com" && who_enters(s, "alice@example.com", GOOD)? == "alice@example.com"
+    let guest = Guest { sub: "a", name: "Alice", email: "alice@example.com" }
+    same(connects(mut alice, s, guest), "/#me")
+    assert scim(s, secret, .Patch, "/Users/per_alice", patched("\"displayName\":\"Alice Two\"")).status == 200
+    assert whoami(mut alice, s)? == "" && who_enters(s, "alice@example.com", GOOD)? == "" && ends(s, guest)? == "/#keys as alice@example.com"
+    assert sql"SELECT name || ' ' || role || ' ' || origin FROM person WHERE id = 'per_alice'".scalar<str>()? == "Alice Two owner scim"
+}
+
+/// The last owner stays, whatever the directory says.
+priv fn last_owner_stays(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    let secret = scim_token()?
+    let off = scim(s, secret, .Patch, "/Users/per_alice", "{\"Operations\":[{\"op\":\"replace\",\"value\":{\"active\":false,\"displayName\":\"Gone\"}}]}")
+    same(told(off)?, "403 {\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:Error\"],\"status\":\"403\",\"detail\":\"Alice is the last owner. Make somebody else an owner first.\"}")
+    assert scim(s, secret, .Delete, "/Users/per_alice", "").status == 403
+    // Nothing of a refused change is done.
+    assert sql"SELECT name || active FROM person WHERE id = 'per_alice'".scalar<str>()? == "Alice1"
+    let _ = sql"UPDATE person SET role = 'owner' WHERE id = 'per_ann'".exec()?
+    assert scim(s, secret, .Delete, "/Users/per_alice", "").status == 204
+}
+
+/// Somebody deleted leaves their history and nothing that opens a door.
+priv fn somebody_deleted(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_bob", GOOD)?
+    let secret = scim_token()?
+    let own = ix.store.new_secret()?
+    let by = author_of("per_bob")
+    let key = sql.tx_write(|mut tx: sql.Tx| -> str {
+        let id = ix.store.create_key(mut tx, by, ix.store.NewKey { name: "Laptop", owner: .Person { id: "per_bob" }, limits: [] })?
+        let _ = ix.store.add_device(mut tx, by, id, .All, "Mac", own)?
+        id
+    })?
+    let _ = sql"INSERT INTO project_member(project, person) VALUES('support', 'per_bob')".exec()?
+    let (link, _) = offer_link(author_of("server"), "bob@example.com")?
+    let b = signed_in(s, "bob@example.com", GOOD)
+    assert scim(s, secret, .Delete, "/Users/per_bob", "").status == 204
+    assert whoami(mut b, s)? == "" && spent(link, NOW)? == "refused"
+    same(refused(visit(s, .Post, "/api/session", "{\"email\":\"bob@example.com\",\"password\":\"$GOOD\"}")), "401 unauthorized")
+    assert sql"SELECT count(*) FROM key WHERE id = $key AND deleted_ms IS NOT NULL".scalar<i64>()? == 1
+    assert sql"SELECT count(*) FROM device WHERE sha256 IS NOT NULL".scalar<i64>()? == 0
+    assert sql"SELECT (SELECT count(*) FROM project_member) + (SELECT count(*) FROM session) + (SELECT count(*) FROM one_time)".scalar<i64>()? == 0
+    assert sql"SELECT name FROM person WHERE id = 'per_bob' AND deleted_ms IS NOT NULL".scalar<str>()? == "Bob"
+    // The address is free for the next Bob, who is somebody else.
+    let next = scim(s, secret, .Post, "/Users", "{\"userName\":\"bob@example.com\"}")
+    assert next.status == 201 && made_id(next)? != "per_bob"
+}
+
+/// Groups of the directory carry their rules along when they are filled, renamed and removed.
+priv fn directory_groups_move(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    rule("okta", "Leads", "admin", "")?
+    rule("okta", "Support", "", "support")?
+    let secret = scim_token()?
+    let gid = made_id(scim(s, secret, .Post, "/Groups", "{\"displayName\":\"Leads\",\"members\":[{\"value\":\"per_bob\"},{\"value\":\"per_bob\"},{\"value\":\"per_vic\"}]}"))?
+    assert standing("per_bob")? == "admin okta/Leads " && standing("per_vic")? == "admin okta/Leads "
+    // Okta's custom applications send the whole group each time.
+    let put = scim(s, secret, .Put, "/Groups/$gid", "{\"displayName\":\"Leads\",\"members\":[{\"value\":\"per_bob\",\"display\":\"Bob\"}]}")
+    assert put.status == 200 && put.body_text()?.contains("\"members\":[{\"value\":\"per_bob\",\"display\":\"Bob\"}]")
+    assert standing("per_bob")? == "admin okta/Leads " && standing("per_vic")? == "member / "
+    assert scim(s, secret, .Get, "/Users/per_bob", "").body_text()?.contains("\"groups\":[{\"value\":\"$gid\",\"display\":\"Leads\"}]")
+    assert scim(s, secret, .Patch, "/Groups/$gid", "{\"Operations\":[{\"op\":\"replace\",\"value\":{\"id\":\"$gid\",\"displayName\":\"Support\"}}]}").status == 204
+    same(standing("per_bob")?, "member / support")
+    let other = made_id(scim(s, secret, .Post, "/Groups", "{\"displayName\":\"Others\"}"))?
+    assert scim(s, secret, .Patch, "/Groups/$other", "{\"Operations\":[{\"op\":\"replace\",\"path\":\"displayName\",\"value\":\"support\"}]}").status == 409
+    assert scim(s, secret, .Delete, "/Groups/$gid", "").status == 204 && standing("per_bob")? == "member / "
+    assert deeds()?.any({ d => d == "sign_in:scim change $gid {\"members\":[2,1]}" })
+}
+
+/// A directory can send a whole company as one group. When the call is answered everybody has their role, not only
+/// those whom its first piece has reached, and whoever has come in under somebody's address before is out.
+priv fn whole_company(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    rule("okta", "Everybody", "admin", "")?
+    crowd(1_100, "", "")?
+    let last = numbered(1_099)
+    give_password(last, GOOD)?
+    let mallory = signed_in(s, "$last@example.com", GOOD)
+    let secret = scim_token()?
+    let everybody = std.text.join(["{\"value\":\"${numbered(i)}\"}" for i in 0..1_100], ",")
+    let gid = made_id(scim(s, secret, .Post, "/Groups", "{\"displayName\":\"Everybody\",\"members\":[$everybody]}"))?
+    assert crowd_with("admin")? == 1_100 && waiting()? == 0
+    same(whoami(mut mallory, s)?, "")
+    assert sql"SELECT count(*) FROM person WHERE id LIKE 'per_c%' AND (password IS NOT NULL OR origin <> 'scim')".scalar<i64>()? == 0
+
+    // A group that no rule knows concerns nobody any more.
+    turn_page()?
+    assert scim(s, secret, .Post, "/Groups", "{\"displayName\":\"Newsletter\",\"members\":[$everybody]}").status == 201 && deeds()?.len() == 1
+    let half = std.text.join(["{\"value\":\"${numbered(i)}\"}" for i in 0..550], ",")
+    assert scim(s, secret, .Put, "/Groups/$gid", "{\"displayName\":\"Everybody\",\"members\":[$half]}").status == 200
+    assert crowd_with("admin")? == 550 && crowd_with("member")? == 550
+    assert deeds()?.any({ d => d == "sign_in:scim change $gid {\"members\":[1100,550]}" })
+    assert scim(s, secret, .Delete, "/Groups/$gid", "").status == 204 && crowd_with("member")? == 1_100
+}
+
+/// Lists come in pages and always in the same order.
+priv fn pages(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    let secret = scim_token()?
+    let cases: Vec<(str, i64, str)> = [
+        ("", 1, "per_alice per_ann per_bob per_vic"), ("?startIndex=2&count=2", 2, "per_ann per_bob"), ("?startIndex=4&count=100", 4, "per_vic"), ("?startIndex=9", 9, ""),
+        ("?count=0", 1, ""), ("?startIndex=0&count=1", 1, "per_alice"), ("?startIndex=-5&count=1", 1, "per_alice"), ("?startIndex=x&count=1", 1, "per_alice"),
+        ("?startIndex=99999999999999999999&count=-3", 1, ""), ("?count=9223372036854775807&startIndex=9223372036854775807", 1_000_000_000, ""),
+    ]
+    for (query, start, rows) in cases {
+        let text = scim(s, secret, .Get, "/Users$query", "").body_text()?
+        let ids: Vec<str> = []
+        for p in ["per_alice", "per_ann", "per_bob", "per_vic"] { if text.contains("\"id\":\"$p\"") { ids.push(p.clone()) } }
+        assert std.text.join(ids, " ") == rows && text.contains("\"totalResults\":4,\"startIndex\":$start,\"itemsPerPage\":${ids.len()},")
+    }
+}
+
+/// Without its token the directory is shut, and every error has the shape that directories show.
+priv fn shut_directory(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    let secret = scim_token()?
+    let (_, owner) = token("Script", .Some(.Owner), .None)?
+    assert s.call(http.TestReq.get("/scim/v2/Users")).status == 401
+    for wrong in ["ixa_wrong", owner, "sk-ix-1"] {
+        let r = scim(s, wrong, .Get, "/Users", "")
+        assert told(r)? == "401 {\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:Error\"],\"status\":\"401\",\"detail\":\"Send a SCIM token of this installation as a bearer token.\"}" && r.header("www-authenticate") is .Some("Bearer")
+    }
+    for (method, path, status) in [
+        (http.Method.Get, "/Users/nobody", 404u16), (http.Method.Get, "/Nothing", 404), (http.Method.Get, "/Users/a/b", 404), (http.Method.Get, "/Me", 404),
+        (http.Method.Post, "/Users/per_bob", 405), (http.Method.Delete, "/Users", 405), (http.Method.Post, "/Bulk", 404), (http.Method.Get, "/Users?filter=userName%20sw%20%22a%22", 400),
+        (http.Method.Get, "/Users?filter=title%20eq%20%22a%22", 400), (http.Method.Get, "/Users/%ff", 404), (http.Method.Patch, "/Users/nobody", 404),
+    ] {
+        let r = scim(s, secret, method, path, if method == .Patch || method == .Post { "{\"Operations\":[]}" } else { "" })
+        assert r.status == status && r.body_text()?.starts_with("{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:Error\"],\"status\":\"$status\"")
+    }
+    for path in ["/ServiceProviderConfig", "/ResourceTypes", "/ResourceTypes/User", "/Schemas", "/Schemas/urn:ietf:params:scim:schemas:core:2.0:Group"] {
+        let r = scim(s, secret, .Get, path, "")
+        assert r.status == 200 && r.content_type() is .Some("application/scim+json") && std.json.Value.parse(r.body_text()?)?.is_object()
+    }
+}
+
+/// One root for all of them: with layers of its own each would have the whole server compiled again.
+test "the directory of a company decides who works here" {
+    let (c, key) = (setup_config(), test_key())
+    provide { std.sys.Host, sql.sqlite.Memory, ix.desk.Reload.Nothing, ix.vault.Vault.Live(key), Okta } {
+        let _ = sql.migrate(ix.store.migrations())?
+        provide { Access.Live(c) } { provide { Front } {
+            let s = http.TestServer.new()?
+            okta_people(s)?
+            entra_people(s)?
+            taken_over(s)?
+            impostor(s)?
+            company_moves_in(s)?
+            suspended_here(s)?
+            addresses_of_those_who_decide(s)?
+            owner_before_sign_in(s)?
+            last_owner_stays(s)?
+            somebody_deleted(s)?
+            directory_groups_move(s)?
+            whole_company(s)?
+            pages(s)?
+            shut_directory(s)?
+        } }
+    }
+}

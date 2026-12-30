@@ -1,0 +1,42 @@
+<svg class="ixd" xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 360 392" role="img" aria-labelledby="request-path-t">
+<title id="request-path-t">A request goes from Claude Code through Intersection to the provider and back</title>
+<style>
+.ixd{--d-ink:var(--color-ink,#1f1e1b);--d-muted:var(--color-muted,#69665f);--d-line:var(--color-outline,#dcd8d0);--d-wash:var(--color-wash,#f5f3ef);--d-canvas:var(--color-canvas,#fff);--d-accent:var(--color-road,#0e6a80);--d-soft:var(--color-road-soft,#e5f1f4);--d-danger:var(--color-danger,#b52b2b);--d-ds:var(--color-danger-soft,#fdf1ef);--d-pos:var(--color-positive,#1d7f55);font:400 13px 'Onest Variable',system-ui,sans-serif}
+@media (prefers-color-scheme:dark){.ixd{--d-ink:var(--color-ink,#f2f0ec);--d-muted:var(--color-muted,#aeaaa2);--d-line:var(--color-outline,#403d38);--d-wash:var(--color-wash,#252320);--d-canvas:var(--color-canvas,#1b1a18);--d-accent:var(--color-road,#84cbdb);--d-soft:var(--color-road-soft,#1c3036);--d-danger:var(--color-danger,#ff9a92);--d-ds:var(--color-danger-soft,#35201e);--d-pos:var(--color-positive,#6fcf9f)}}
+.ixd text{fill:var(--d-ink)} .ixd .m{fill:var(--d-muted)} .ixd .s{font-size:12px} .ixd .b{font-weight:610}
+.ixd .dt{fill:var(--d-danger)} .ixd .at{fill:var(--d-accent)}
+.ixd .box{fill:var(--d-canvas);stroke:var(--d-line)} .ixd .wash{fill:var(--d-wash)} .ixd .soft{fill:var(--d-soft)} .ixd .bad{fill:var(--d-ds);stroke:var(--d-danger)}
+.ixd .l{fill:none;stroke:var(--d-muted);stroke-width:1.5} .ixd .a{fill:none;stroke:var(--d-accent);stroke-width:1.5} .ixd .d{fill:none;stroke:var(--d-danger);stroke-width:1.5}
+.ixd .fa{fill:var(--d-accent)} .ixd .fd{fill:var(--d-danger)} .ixd .fm{fill:var(--d-muted)} .ixd .track{fill:var(--d-line)}
+</style>
+<rect x="8" y="8" width="344" height="44" rx="8" class="box"/>
+<text x="24" y="35" class="b">Claude Code on Alice's laptop</text>
+<path d="M48 52V104" class="l"/>
+<polygon points="44,101 52,101 48,108" class="fm"/>
+<text x="60" y="76" class="m s">key, project support,</text>
+<text x="60" y="92" class="m s">model claude-opus-5-6</text>
+<rect x="8" y="108" width="344" height="176" rx="8" class="box"/>
+<text x="24" y="132" class="b">Intersection</text>
+<rect x="24" y="144" width="264" height="28" rx="4" class="wash"/>
+<text x="32" y="162" class="m s">1</text>
+<text x="48" y="162" class="s">The key and its owner are active</text>
+<rect x="24" y="176" width="264" height="28" rx="4" class="wash"/>
+<text x="32" y="194" class="m s">2</text>
+<text x="48" y="194" class="s">The project exists, the model is allowed</text>
+<rect x="24" y="208" width="264" height="28" rx="4" class="wash"/>
+<text x="32" y="226" class="m s">3</text>
+<text x="48" y="226" class="s">All three limits have room</text>
+<rect x="24" y="248" width="264" height="28" rx="4" class="soft"/>
+<text x="32" y="266" class="s at">$0.05 → Alice laptop, Alice, Support</text>
+<path d="M48 284V336" class="l"/>
+<polygon points="44,333 52,333 48,340" class="fm"/>
+<text x="60" y="308" class="m s">the same request,</text>
+<text x="60" y="324" class="m s">your provider key</text>
+<rect x="8" y="340" width="344" height="44" rx="8" class="box"/>
+<text x="24" y="367" class="b">Provider: anthropic</text>
+<path d="M320 340V56" class="a"/>
+<polygon points="316,59 324,59 320,52" class="fa"/>
+<text x="308" y="308" class="at s" text-anchor="end">the answer, as the</text>
+<text x="308" y="324" class="at s" text-anchor="end">model writes it</text>
+<text x="308" y="84" class="at s" text-anchor="end">answer</text>
+</svg>

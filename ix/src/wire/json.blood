@@ -1,0 +1,489 @@
+/// Reads what a JSON body says at the few places rules and money care about, in one pass and 64 bytes at a
+/// time: it runs on the thread that serves every stream, and a body can be 64 MB.
+///
+/// The structure is checked in full, so no parser can see other keys at the top than we did. What stands
+/// inside strings is the provider's business: a bad escape there cannot move a key, and the provider
+/// explains it better than we could.
+///
+/// Vendors find a new place for a second model every few months: one that steps in, one that judges, one that draws.
+/// A list of places would be out of date in silence. So a key that sounds like a model counts everywhere, except in
+/// what people put into a request as their own.
+namespace ix.wire
+
+/// Deeper bodies are refused. Schemas of tools stay far below.
+priv const MAX_NESTING: u64 = 128
+/// A longer name of a model is no name.
+priv const MAX_NAME: u64 = 256
+/// A batch repeats its model in every entry. Google takes a tenth of this.
+priv const MAX_MENTIONS: u64 = 1024
+/// A string that begins with this many base64 characters is an image or a file, not text.
+priv const FILE_MIN: u64 = 512
+
+/// What a body says, before anybody judges it.
+@derive(Eq, Show)
+priv struct Found {
+    /// The body is whole: one JSON object, or a form with its end.
+    whole: bool = false
+    /// Where reading stopped, if it is not.
+    stopped_at: u64 = 0
+    /// How many times the top level names a model.
+    models: u64 = 0
+    model: Option<str> = .None
+    /// Where its value stands: with the quotes in JSON, without anything around it in a form.
+    from: u64 = 0
+    to: u64 = 0
+    /// Every other name, one by one.
+    others: Vec<Mention> = []
+    /// Some model, here or deeper, is not a plain name.
+    odd_name: bool = false
+    /// A key where a model could stand has escapes or unusual signs, which parsers may read differently.
+    odd_key: bool = false
+    /// The top level has a key like `Model`. Programs in Go and C# take it for `model`.
+    other_case: bool = false
+    crowded: bool = false
+    stream: bool = false
+    /// `background` or `deferred` when that is what the body asks for: the provider goes on after its answer.
+    later: str = ""
+    /// The same, asked for with a text. Of a picture `background` says what is behind it.
+    later_in_words: str = ""
+    /// Bytes of images and files.
+    file_bytes: u64 = 0
+    /// How long the first recording lasts.
+    sound_ms: Option<u64> = .None
+}
+
+/// The name of a model below the top level, and where it stands, quotes included.
+@derive(Eq, Show)
+priv struct Mention {
+    name: str
+    from: u64
+    to: u64
+}
+
+/// Notes a `model` at the top level. `.None`: it is there, but it is not a plain name.
+priv fn note_model(mut f: Found, name: Option<str>, from: u64, to: u64) {
+    if name is .None { f.odd_name = true }
+    f.models += 1
+    f.model = name.clone()
+    f.from = from
+    f.to = to
+}
+
+/// Notes a model that the body names somewhere else.
+priv fn note_other(mut f: Found, name: Option<str>, from: u64, to: u64) {
+    let .Some(text) = name else { f.odd_name = true; return }
+    if f.others.len() == MAX_MENTIONS { f.crowded = true } else { f.others.push(Mention { name: text.clone(), from, to }) }
+}
+
+/// What the grammar allows next.
+@derive(Copy, Eq)
+priv enum Due { Value, ItemOrEnd, KeyOrEnd, Key, Colon, CommaOrEnd, Nothing }
+
+/// What a key says about its value.
+@derive(Copy, Eq)
+priv enum Spot {
+    /// Nothing. Names may stand further inside.
+    Other
+    /// The model of the request.
+    Model
+    /// Models that may be called besides: one name or a list of them.
+    Names
+    /// The same, and `default` is no name.
+    Fallbacks
+    /// Somebody's own data. Nothing in there calls a model.
+    Data
+    Stream
+    /// OpenAI's and xAI's way to go on after the answer.
+    Background
+    Deferred
+}
+
+/// Where the reader stands.
+priv struct Walk {
+    due: Due = .Value
+    depth: u64 = 0
+    /// The innermost container is an object.
+    object: bool = false
+    /// The containers around it, one bit each, an object is 1. The first 64 levels, then the rest.
+    outer: u64 = 0
+    outer_deep: u64 = 0
+    /// What the last key said.
+    spot: Spot = .Other
+    /// How many of the containers around us may name models. Below them lies somebody's own data.
+    way: u64 = 0
+    /// Which of them are lists of names, one bit for each depth.
+    lists: [u64; 3] = [0; 3]
+    /// The depth of the list of names we are right in, or 0.
+    names_at: u64 = 0
+    found: Found = Found {}
+}
+
+@overflow(wrap)
+priv fn read_json(body: [u8]) -> Found {
+    let walk = Walk {}
+    let n = body.len()
+    // The last block, filled up with spaces.
+    let tail: [u8; 64] = [' '; 64]
+    let i: u64 = 0
+    // 1 when the next block begins with an escaped byte.
+    let carry: u64 = 0
+    // All ones while a string goes on into the next block.
+    let inside: u64 = 0
+    // Blocks in a row with neither a quote nor a backslash.
+    let quiet: u64 = 0
+    let opened: u64 = 0
+    let scalar_goes_on: u64 = 0
+    while i < n {
+        if n - i < 64 { for j in 0..n - i { tail[j] = body[i + j] } }
+        let block: [u8] = if n - i >= 64 { body[i..i + 64] } else { tail }
+        let slashes = std.bytes.mask64(block, 0, '\\')
+        let quotes = std.bytes.mask64(block, 0, '"') & ~escaped_bytes(slashes, mut carry)
+        if inside != 0 && quotes == 0 {
+            // Nothing here but the inside of a string.
+            quiet = if slashes == 0 { quiet + 1 } else { 0 }
+            i += 64
+            // The body may break off right here.
+            if quiet == 4 && i < n {
+                // An image, a file or a very long line. Look for its end in larger steps.
+                quiet = 0
+                i += (std.json.find_escape(body, i) - i) & ~63
+            }
+            continue
+        }
+        quiet = 0
+        // Every string from its opening quote up to, not including, the closing one.
+        let text = quotes.prefix_xor() ^ inside
+        if inside != 0 {
+            let end = i + quotes.trailing_zeros()
+            if end - opened > FILE_MIN && is_file(body[opened + 1..end]) { walk.found.file_bytes += end - opened - 1 }
+        }
+        inside = 0 - (text >> 63)
+        if inside != 0 { opened = i + 63 - quotes.leading_zeros() }
+
+        let signs = signs64(block) & ~text
+        let rest = ~(text | signs | quotes)
+        let scalars: u64 = if rest == 0 { 0 } else { rest & ~std.bytes.mask64_4(block, 0, ' ', '\n', '\r', '\t') }
+        let starts = scalars & ~((scalars << 1) | scalar_goes_on)
+        scalar_goes_on = scalars >> 63
+        let tokens = signs | starts | (quotes & text)
+        while tokens != 0 {
+            let p = i + tokens.trailing_zeros()
+            tokens = tokens.clear_lowest()
+            if !walk.step(body, p) {
+                walk.found.stopped_at = p
+                return walk.found
+            }
+        }
+        i += 64
+    }
+    walk.found.whole = walk.due is .Nothing && inside == 0
+    walk.found.stopped_at = n
+    walk.found
+}
+
+/// Takes the token that begins at `p`: a bracket, a sign, a string or a scalar. False when it may not stand there.
+@inline(always) @overflow(wrap)
+priv fn Walk.step(mut w: Walk, body: [u8], p: u64) -> bool {
+    match body[p] {
+        '"' => {
+            if w.due is .Key | .KeyOrEnd {
+                w.due = .Colon
+                if w.depth == w.way { w.read_key(body, p) }
+                return true
+            }
+            if !(w.due is .Value | .ItemOrEnd) || w.depth == 0 { return false }
+            if !(w.spot is .Other) || w.depth == w.names_at { w.read_name(body, p) }
+            w.due = .CommaOrEnd
+            true
+        }
+        ':' => {
+            let fits = w.due is .Colon
+            w.due = .Value
+            fits
+        }
+        ',' => {
+            let fits = w.due is .CommaOrEnd
+            w.due = if w.object { .Key } else { .Value }
+            fits
+        }
+        '{' => w.open(true)
+        '[' => w.open(false)
+        '}' => w.object && w.due is .CommaOrEnd | .KeyOrEnd && w.close()
+        ']' => !w.object && w.due is .CommaOrEnd | .ItemOrEnd && w.close()
+        _ => {
+            if !(w.due is .Value | .ItemOrEnd) || w.depth == 0 || !is_scalar(body, p) { return false }
+            if !(w.spot is .Other) { w.read_scalar(body[p]) }
+            w.due = .CommaOrEnd
+            true
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Walk.open(mut w: Walk, object: bool) -> bool {
+    // The body itself has to be an object.
+    if !(w.due is .Value | .ItemOrEnd) || w.depth == MAX_NESTING || (w.depth == 0 && !object) { return false }
+    if w.depth == w.way { w.enter(object) }
+    let bit: u64 = if w.object { 1 } else { 0 }
+    if w.depth < 64 { w.outer = (w.outer << 1) | bit } else { w.outer_deep = (w.outer_deep << 1) | bit }
+    w.depth += 1
+    w.object = object
+    w.due = if object { .KeyOrEnd } else { .ItemOrEnd }
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn Walk.close(mut w: Walk) -> bool {
+    if w.depth == w.way {
+        w.way -= 1
+        w.names_at = if w.holds_names(w.way) { w.way } else { 0 }
+    }
+    w.depth -= 1
+    if w.depth < 64 {
+        w.object = w.outer & 1 == 1
+        w.outer = w.outer >> 1
+    } else {
+        w.object = w.outer_deep & 1 == 1
+        w.outer_deep = w.outer_deep >> 1
+    }
+    w.due = if w.depth == 0 { .Nothing } else { .CommaOrEnd }
+    true
+}
+
+/// Goes one step further, unless the container that begins is somebody's own data. `w.depth` is still the depth around it.
+@inline(never) @overflow(wrap)
+priv fn Walk.enter(mut w: Walk, object: bool) {
+    let spot = w.spot
+    w.spot = .Other
+    if spot is .Model { note_model(mut w.found, .None, 0, 0) }
+    if spot is .Background | .Deferred { w.found.later = field_of(spot) }
+    if spot is .Model | .Data { return }
+    // LiteLLM takes `"fallbacks": [{"cheap": ["spare", "another"]}]` as well.
+    let in_entry = w.object && w.holds_names(w.way - 1)
+    w.way += 1
+    let has_names = !object && (in_entry || spot is .Names | .Fallbacks)
+    let bit: u64 = 1 << (w.way & 63)
+    let word = w.way >> 6
+    w.lists[word] = if has_names { w.lists[word] | bit } else { w.lists[word] & ~bit }
+    w.names_at = if has_names { w.way } else { 0 }
+}
+
+@inline
+priv fn Walk.holds_names(w: Walk, depth: u64) -> bool { (w.lists[depth >> 6] >> (depth & 63)) & 1 == 1 }
+
+@inline(never)
+priv fn Walk.read_key(mut w: Walk, body: [u8], quote: u64) {
+    let end = std.bytes.find_byte2(body, quote + 1, body.len(), '"', '\\')
+    if end < body.len() && body[end] == '\\' {
+        // Not every parser may read it so, but what it plainly means counts in any case.
+        w.found.odd_key = true
+        let close = name_end(body, quote)
+        w.heed(if close == 0 { "" } else { text_at(body, quote, close) ?? "" })
+        return
+    }
+    let key = body[quote + 1..end]
+    if !is_plain_key(key) { w.found.odd_key = true }
+    w.heed(key)
+}
+
+/// Notes what a key says about the value behind it.
+@inline
+priv fn Walk.heed(mut w: Walk, key: [u8]) {
+    w.spot = meaning(key)
+    if w.depth > 1 { return }
+    if is(key, "stream") { w.spot = .Stream }
+    if is(key, "background") { w.spot = .Background }
+    if is(key, "deferred") { w.spot = .Deferred }
+    // Another case is read like the right one: too many names do no harm. Only of the model at the top there can be but
+    // one, and which of the two counts depends on the parser.
+    if is(key, "model") { if std.bytes.eq(key, "model") { w.spot = .Model } else { w.found.other_case = true } }
+}
+
+/// Letters, digits and signs that every parser reads alike. Go takes `ſ` for `s`, C ends a text at a zero byte.
+/// Behind so many bytes no parser can mean one of our words any more.
+priv fn is_plain_key(key: [u8]) -> bool {
+    for c in key[..std.num.min(key.len(), 64)] { if c <= ' ' || c > '~' { return false } }
+    true
+}
+
+/// What a key says wherever it stands. Nearly every key says nothing, and its last letter is enough to see that.
+@inline(never)
+priv fn meaning(key: [u8]) -> Spot {
+    let n = key.len()
+    if n < "model".len() { return .Other }
+    // The conversation, notes, schemas and examples are data: a `model` in there is a word of whoever wrote them.
+    match key[n - 1] | 0x20 {
+        'l' => if names_model(key, n) { .Names } else { .Other }
+        's' => if names_model(key, n - 1) { .Names } else if ends(key, "fallbacks") { .Fallbacks }
+            else if is(key, "messages") || is(key, "contents") || is(key, "documents") { .Data }
+            else if is(key, "properties") || is(key, "examples") || is(key, "input_examples") { .Data }
+            else { .Other }
+        'e' => if ends(key, "_name") && names_model(key, n - "_name".len()) { .Names } else if is(key, "trace") { .Data } else { .Other }
+        'a' => if is(key, "input_schema") || is(key, "metadata") || is(key, "client_metadata") { .Data } else { .Other }
+        't' => if is(key, "input") || is(key, "prompt") { .Data } else { .Other }
+        'm' => if is(key, "system") { .Data } else { .Other }
+        _ => .Other
+    }
+}
+
+/// `model` or `judge_model` in the first `n` bytes. A key that only narrows somebody's choice calls no model.
+@overflow(wrap)
+priv fn names_model(key: [u8], n: u64) -> bool {
+    let word = "model".len()
+    if n < word || !std.bytes.eq_ignore_ascii_case(key, n - word, n, "model") { return false }
+    (n == word || key[n - word - 1] == '_') && !begins(key, "allowed_") && !begins(key, "excluded_")
+}
+
+/// A string where a model may be named.
+@inline(never)
+priv fn Walk.read_name(mut w: Walk, body: [u8], quote: u64) {
+    let spot = w.spot
+    w.spot = .Other
+    if spot is .Background | .Deferred { w.found.later_in_words = field_of(spot) }
+    if spot is .Data | .Stream | .Background | .Deferred { return }
+    let end = name_end(body, quote)
+    let name: Option<str> = if end == 0 { .None } else { name_in(body, quote, end) }
+    if spot is .Model { note_model(mut w.found, name, quote, end) }
+    // With `default` Anthropic chooses among its own, and says no name.
+    else if !(spot is .Fallbacks && name == .Some("default")) { note_other(mut w.found, name, quote, end) }
+}
+
+/// A number or a word behind a key that says something. `null` is the same as no key at all, and only a text can name a
+/// second model.
+@inline(never)
+priv fn Walk.read_scalar(mut w: Walk, first: u8) {
+    if w.spot is .Stream && first == 't' { w.found.stream = true }
+    // Nobody tells us what else a provider takes for true, `1` for one. Only `false` and `null` surely ask for nothing.
+    if w.spot is .Background | .Deferred && first != 'f' && first != 'n' { w.found.later = field_of(w.spot) }
+    if w.spot is .Model && first != 'n' { note_model(mut w.found, .None, 0, 0) }
+    w.spot = .Other
+}
+
+priv fn field_of(spot: Spot) -> str { if spot is .Deferred { "deferred" } else { "background" } }
+
+/// The bytes that follow a backslash which is not itself escaped. `carry` says so about the first byte of
+/// this block and is set for the next one.
+@inline(always) @overflow(wrap)
+priv fn escaped_bytes(slashes: u64, mut carry: u64) -> u64 {
+    let odd_bits: u64 = 0xaaaa_aaaa_aaaa_aaaa
+    let start = slashes & ~carry
+    let series = (((start << 1) | odd_bits) - start) ^ odd_bits
+    let escaped = series ^ (slashes | carry)
+    carry = (series & slashes) >> 63
+    escaped
+}
+
+/// Where a block holds `{ } [ ] : ,`, one bit per byte.
+@inline(always) @overflow(wrap)
+priv fn signs64(block: [u8]) -> u64 { signs32(block, 0) | (signs32(block, 32) << 32) }
+
+/// `{` and `[` differ in one bit, and so do `}` and `]`: one comparison finds each pair.
+@inline(always)
+priv fn signs32(block: [u8], at: u64) -> u64 {
+    let v = std.simd.u8x32.load(block, at)
+    let braces = v | std.simd.u8x32.splat(0x20)
+    ((braces == '{') | (braces == '}') | (v == ':') | (v == ',')).bitmask().to_u64()
+}
+
+/// Whether a whole number, `true`, `false` or `null` stands at `p` and ends where a scalar may end.
+@inline(never) @overflow(wrap)
+priv fn is_scalar(body: [u8], p: u64) -> bool {
+    let end = match body[p] {
+        't' => word_end(body, p, "true"),
+        'f' => word_end(body, p, "false"),
+        'n' => word_end(body, p, "null"),
+        _ => number_end(body, p),
+    }
+    if end == body.len() { return true }
+    end != 0 && match body[end] { ',' | '}' | ']' | ' ' | '\n' | '\r' | '\t' => true, _ => false }
+}
+
+/// 0 when it is another word.
+@inline @overflow(wrap)
+priv fn word_end(body: [u8], p: u64, word: str) -> u64 {
+    if body.len() - p >= word.len() && std.bytes.eq(body[p..p + word.len()], word) { p + word.len() } else { 0 }
+}
+
+/// 0 when it is not a number of RFC 8259.
+@inline @overflow(wrap)
+priv fn number_end(body: [u8], p: u64) -> u64 {
+    let n = body.len()
+    let i = p
+    if body[i] == '-' { i += 1 }
+    if i < n && body[i] == '0' {
+        i += 1
+    } else {
+        let end = digits_end(body, i)
+        if end == i { return 0 }
+        i = end
+    }
+    if i < n && body[i] == '.' {
+        let end = digits_end(body, i + 1)
+        if end == i + 1 { return 0 }
+        i = end
+    }
+    if i < n && (body[i] == 'e' || body[i] == 'E') {
+        i += 1
+        if i < n && (body[i] == '+' || body[i] == '-') { i += 1 }
+        let end = digits_end(body, i)
+        if end == i { return 0 }
+        i = end
+    }
+    i
+}
+
+@inline @overflow(wrap)
+priv fn digits_end(body: [u8], from: u64) -> u64 {
+    let i = from
+    while i < body.len() && body[i] >= '0' && body[i] <= '9' { i += 1 }
+    i
+}
+
+/// Behind the closing quote of the string that opens at `quote`. 0 when it is too long to be a name.
+@overflow(wrap)
+priv fn name_end(body: [u8], quote: u64) -> u64 {
+    // Even a name of nothing but `\uXXXX` ends before that.
+    let limit = std.num.min(body.len(), quote + 2 + 6 * MAX_NAME)
+    let at = quote + 1
+    while at < limit {
+        at = std.bytes.find_byte2(body, at, limit, '"', '\\')
+        if at < limit && body[at] == '"' { return at + 1 }
+        at += 2
+    }
+    0
+}
+
+priv fn name_in(body: [u8], quote: u64, end: u64) -> Option<str> {
+    let raw = body[quote + 1..end - 1]
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') == raw.len() { return plain_name(raw) }
+    plain_name(text_at(body, quote, end)?)
+}
+
+/// The string between two quotes with its escapes read.
+priv fn text_at(body: [u8], quote: u64, end: u64) -> Option<str> {
+    let at = quote
+    (try std.json.get_str(body[..end], mut at)).ok()
+}
+
+/// Text that a person could read as a name: not empty, not endless, nothing unprintable and no quotes.
+priv fn plain_name(raw: [u8]) -> Option<str> {
+    if raw.len() == 0 || raw.len() > MAX_NAME { return .None }
+    for c in raw { if c < ' ' || c == 0x7f || c == '"' || c == '\\' { return .None } }
+    (try std.bytes.to_str(raw)).ok()
+}
+
+/// Whether a long string is an image or a file: base64, bare or as `data:…;base64,…`.
+@inline(never)
+priv fn is_file(text: [u8]) -> bool {
+    let from: u64 = if std.bytes.starts_with(text, "data:") { std.bytes.find_byte(text, 0, text.len(), ',') + 1 } else { 0 }
+    if text.len() < FILE_MIN || from > text.len() - FILE_MIN { return false }
+    for c in text[from..from + FILE_MIN] {
+        let ok = match c {
+            // Some encoders write `\/` for every slash, others `\n` after every 76 characters.
+            '+' | '/' | '-' | '_' | '=' | '\\' => true,
+            _ => std.text.is_ascii_alnum(c),
+        }
+        if !ok { return false }
+    }
+    true
+}

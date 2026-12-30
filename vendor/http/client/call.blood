@@ -1,0 +1,72 @@
+/// The seam that `@derive(http.Api)` calls a client through, [[Call]].
+namespace http
+
+/// Non-shareable HTTP transport seam mirroring [[Client]]'s three streaming operations (omitting [[Client.execute_all]]).
+///
+/// Providers stamp every returned [[BodyHandle]] with their own [[BodyMintCap]] obtained from
+/// [[next_client_issuer]] and verify issuer/slot/generation on `read_body` and `close_body`.
+pub service Call {
+    /// Sends `req` and returns the response head plus its must-consume [[BodyHandle]].
+    fn open(req: ClientRequest) -> OpenedResponse fails { ClientError };
+    /// Reads up to `max_bytes` from `handle`'s response body without consuming `handle`.
+    fn read_body(mut handle: BodyHandle, max_bytes: u64) -> ClientBodyChunk fails { ClientError };
+    /// Consumes `handle` and releases its underlying provider slot or connection.
+    fn close_body(move handle: BodyHandle) fails { ClientError };
+}
+
+/// Consumes `handle` in cleanup (`defer` / `errdefer`), discarding any secondary close error
+/// so cleanup never masks an earlier failure.
+pub fn Call.close_body_quiet(move handle: BodyHandle) needs { Call } {
+    Call.close_body(move handle) ?? ()
+}
+
+/// Sends `req`, buffers the entire response body up to `req.max_response_bytes`, and always
+/// closes the underlying [[BodyHandle]] on normal return or failure.
+///
+/// Fails with `ClientError.Response` (`ResponseError.BodyTooLarge`) if the response body
+/// exceeds `req.max_response_bytes`.
+pub fn Call.execute(req: ClientRequest) -> ClientResponse needs { Call } fails { ClientError } {
+    let opened: OpenedResponse = Call.open(req)?
+    let (status, headers, body): (u16, ClientHeaders, BodyHandle) = OpenedResponse.into_parts(move opened)
+    defer Call.close_body_quiet(move body)
+    let limit: u64 = req.max_response_bytes
+    let out: Vec<u8> = []
+    errdefer std.crypto.Wipe.wipe_in_place(mut out)
+    loop {
+        let have: u64 = out.len()
+        let rem: u64 = limit - have
+        // Request at most one byte past `rem` (clamped to `CLIENT_READ_CHUNK_BYTES`,
+        // saturating at `std.u64.MAX`) so overflow is detected without unbounded buffering
+        // and an exact-size body still observes EOF or an extra byte.
+        let probe: u64 = if rem == std.u64.MAX { std.u64.MAX } else { rem + 1u64 }
+        let ask: u64 = if probe < CLIENT_READ_CHUNK_BYTES { probe } else { CLIENT_READ_CHUNK_BYTES }
+        let chunk: ClientBodyChunk = Call.read_body(mut body, ask)?
+        let ClientBodyChunk { data, done } = move chunk
+        defer std.crypto.Wipe.wipe_in_place(mut data)
+        let n: u64 = data.len()
+        if n > rem {
+            let seen: u64 = if n > std.u64.MAX - have { std.u64.MAX } else { have + n }
+            fail ClientError.Response {
+                method: req.method,
+                url: req.url.clone(),
+                status,
+                headers: move headers,
+                body: [],
+                kind: ResponseError.BodyTooLarge { seen, max: limit },
+            }
+        }
+        if n > 0u64 {
+            out.push_bytes(data.view_of())
+        }
+        if done {
+            break
+        }
+    }
+    ClientResponse {
+        status,
+        headers,
+        body: move out,
+        method: req.method,
+        url: req.url.clone(),
+    }
+}

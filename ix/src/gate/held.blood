@@ -1,0 +1,77 @@
+namespace ix.gate
+
+/// Requests that wait until the journal has caught up with the disk, first come, first served. Each of them has a
+/// place, so there are never more than places. A disk that is slow for a moment makes answers later and refuses nobody.
+struct Held {
+    turn: std.VecDeque<http.ConnId>
+    calls: Map<u64, HeldCall>
+    /// When to look again. Nothing else wakes the thread: the scribe does not know who waits for it.
+    look_ns: u64 = 0
+}
+
+/// All that the server said when it wanted to send a request on.
+struct HeldCall {
+    conn: http.ConnId
+    meta: http.RequestMeta
+    call: http.ClientRequest
+    flight: http.FlightId
+    head_only: bool
+    minor: u8
+    since_ns: u64
+}
+
+/// Whoever has waited this long hears that the disk does not keep up. It is far less than programs wait for us.
+priv const HELD_NS: u64 = 5_000_000_000
+/// The scribe writes a few hundred records in this time.
+priv const LOOK_NS: u64 = 5_000_000
+
+fn Held.new() -> Held { Held { turn: std.VecDeque.new(), calls: Map.new() } }
+
+fn Held.keep(mut h: Held, move call: HeldCall) {
+    h.look_ns = call.since_ns + LOOK_NS
+    h.turn.push_back(call.conn)
+    let _ = h.calls.put(call.conn.raw(), move call)
+}
+
+/// Its client has left, or somebody has stopped it.
+fn Held.forget(mut h: Held, conn: http.ConnId) { if h.calls.len() > 0 { let _ = h.calls.remove(conn.raw()) } }
+
+/// When the thread has to be awake. `.None`: nobody waits.
+fn Held.next_ns(h: Held) -> Option<u64> { if h.calls.is_empty() { .None } else { .Some(h.look_ns) } }
+
+/// Since when the first in the line waits. Those who have left are passed over.
+priv fn Held.first(mut h: Held) -> Option<u64> {
+    loop {
+        let raw = match h.turn.front() { .Some(conn) => conn.raw(), .None => return .None }
+        if h.calls.get_view(raw) is .Some(call) { return .Some(call.since_ns) }
+        let _ = h.turn.pop_front()
+    }
+}
+
+/// Who may go to the provider now. Whoever has waited too long gets an answer in `out` instead.
+fn Flights.whose_turn(mut t: Flights, now_ns: u64, mut out: Vec<http.PipeAction>) -> Vec<HeldCall> needs { ix.desk.Desk, std.sys.Clock } {
+    let go: Vec<HeldCall> = []
+    if t.held.calls.is_empty() { return go }
+    let behind = ix.desk.Desk.is_behind()
+    while t.held.first() is .Some(since_ns) {
+        if behind && now_ns.saturating_sub(since_ns) < HELD_NS { break }
+        let conn = t.held.turn.pop_front() ?? break
+        let call = t.held.calls.remove(conn.raw()) ?? continue
+        if behind {
+            ix.desk.Desk.had_to_wait(true, wall_ms())
+            t.answer(conn, .JournalBehind, "", mut out)
+        } else {
+            if t.row(conn) is .Some(row) { t.rows[row].marks.sent = t.rows[row].at_us(now_ns) }
+            go.push(move call)
+        }
+    }
+    t.held.look_ns = now_ns + LOOK_NS
+    go
+}
+
+/// What to say when there is no place, or no room for a body. With a slow disk places are taken because everybody
+/// waits for it, and then that is the reason.
+fn no_room(full: Full, caller: ix.desk.Caller) -> ix.refusal.Refusal needs { ix.desk.Desk } {
+    if ix.desk.Desk.is_behind() { return .JournalBehind }
+    match full { .Everybody => .Busy, .Holder => match caller.owner.kind { .Person => .PersonBusy, .Project => .KeyBusy } }
+}

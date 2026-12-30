@@ -1,0 +1,18 @@
+namespace ix.cli
+
+pub fn config() -> u8 needs { std.sys.Host } {
+    let .Some(c) = settings("config") else { return 2 }
+    print(ix.config.print(c))
+    0
+}
+
+/// The settings a command works by. Wrong ones have been told of when there are none.
+fn settings(command: str) -> Option<ix.core.Config> needs { std.sys.Env, std.sys.Stdio } {
+    match (try ix.config.from_env()) {
+        .Ok(c) => .Some(c),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("ix $command: ${e.why}")
+            .None
+        },
+    }
+}

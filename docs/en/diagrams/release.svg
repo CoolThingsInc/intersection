@@ -1,0 +1,31 @@
+<svg class="ixd" xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 360 268" role="img" aria-labelledby="release-t">
+<title id="release-t">The old version finishes its answers while the new one takes new requests</title>
+<style>
+.ixd{--d-ink:var(--color-ink,#1f1e1b);--d-muted:var(--color-muted,#69665f);--d-line:var(--color-outline,#dcd8d0);--d-wash:var(--color-wash,#f5f3ef);--d-canvas:var(--color-canvas,#fff);--d-accent:var(--color-road,#0e6a80);--d-soft:var(--color-road-soft,#e5f1f4);--d-danger:var(--color-danger,#b52b2b);--d-ds:var(--color-danger-soft,#fdf1ef);--d-pos:var(--color-positive,#1d7f55);font:400 13px 'Onest Variable',system-ui,sans-serif}
+@media (prefers-color-scheme:dark){.ixd{--d-ink:var(--color-ink,#f2f0ec);--d-muted:var(--color-muted,#aeaaa2);--d-line:var(--color-outline,#403d38);--d-wash:var(--color-wash,#252320);--d-canvas:var(--color-canvas,#1b1a18);--d-accent:var(--color-road,#84cbdb);--d-soft:var(--color-road-soft,#1c3036);--d-danger:var(--color-danger,#ff9a92);--d-ds:var(--color-danger-soft,#35201e);--d-pos:var(--color-positive,#6fcf9f)}}
+.ixd text{fill:var(--d-ink)} .ixd .m{fill:var(--d-muted)} .ixd .s{font-size:12px} .ixd .b{font-weight:610}
+.ixd .dt{fill:var(--d-danger)} .ixd .at{fill:var(--d-accent)}
+.ixd .box{fill:var(--d-canvas);stroke:var(--d-line)} .ixd .wash{fill:var(--d-wash)} .ixd .soft{fill:var(--d-soft)} .ixd .bad{fill:var(--d-ds);stroke:var(--d-danger)}
+.ixd .l{fill:none;stroke:var(--d-muted);stroke-width:1.5} .ixd .a{fill:none;stroke:var(--d-accent);stroke-width:1.5} .ixd .d{fill:none;stroke:var(--d-danger);stroke-width:1.5}
+.ixd .fa{fill:var(--d-accent)} .ixd .fd{fill:var(--d-danger)} .ixd .fm{fill:var(--d-muted)} .ixd .track{fill:var(--d-line)}
+</style>
+<text x="8" y="20" class="b">Old version</text>
+<rect x="8" y="32" width="264" height="72" rx="4" class="wash"/>
+<text x="8" y="140" class="b">New version</text>
+<rect x="72" y="152" width="280" height="72" rx="4" class="wash"/>
+<rect x="16" y="40" width="96" height="24" rx="4" class="soft"/>
+<text x="24" y="56" class="s">answer 1</text>
+<rect x="80" y="72" width="184" height="24" rx="4" class="soft"/>
+<text x="88" y="88" class="s">answer 2</text>
+<text x="84" y="176" class="s m">check</text>
+<rect x="168" y="160" width="88" height="24" rx="4" class="soft"/>
+<text x="176" y="176" class="s">answer 3</text>
+<rect x="208" y="192" width="136" height="24" rx="4" class="soft"/>
+<text x="216" y="208" class="s">answer 4</text>
+<path d="M160 24V232" class="a" stroke-dasharray="4 4"/>
+<text x="168" y="20" class="s at">new requests go here ↓</text>
+<text x="280" y="72" class="s m">stopped</text>
+<path d="M8 240H348" class="l"/>
+<polygon points="345,236 345,244 352,240" class="fm"/>
+<text x="8" y="260" class="m s">time</text>
+</svg>

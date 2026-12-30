@@ -1,0 +1,131 @@
+namespace ix.desk
+
+/// A stretch of time in Unix milliseconds: from `start_ms` up to, not including, `end_ms`.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub start_ms: i64
+    pub end_ms: i64
+}
+
+pub fn Window.holds(w: Window, at_ms: i64) -> bool { w.start_ms <= at_ms && at_ms < w.end_ms }
+
+priv const HOUR_MS: i64 = 3_600_000
+priv const DAY_MS: i64 = 86_400_000
+
+/// Where the hours, days, weeks and months of this installation begin. It follows the clocks on the wall of
+/// one time zone, so a day can have 23 or 25 hours, and nothing ever has to be reset.
+///
+/// A day begins when those clocks first show its date or a later one. That settles the odd cases: a midnight
+/// that is skipped, one that comes twice, a date that a country left out.
+pub struct Calendar {
+    /// The name it was made from: `Europe/Berlin`.
+    pub zone: str
+    priv rules: time.TimeZone
+}
+
+@derive(Eq, Show)
+pub struct UnknownZone { pub zone: str }
+
+pub fn Calendar.utc() -> Calendar { Calendar { zone: "UTC", rules: time.TimeZone.utc() } }
+
+/// Reads the rules of a zone from `ASSETS/zoneinfo`, which comes with the gateway, or else from the system.
+pub fn Calendar.load(assets: str, zone: str) -> Calendar needs { std.sys.Fs } fails { UnknownZone } {
+    if zone == "UTC" { return Calendar.utc() }
+    let own = (try time.load_from_dir(std.path.join(assets, "zoneinfo"), zone)).ok()
+    let rules = own ?? (try time.load_system(zone)).ok() ?? fail UnknownZone { zone: zone.clone() }
+    Calendar { zone: zone.clone(), rules }
+}
+
+priv const MINUTE_MS: i64 = 60_000
+
+/// The window of `period` that holds `now_ms`. Weeks start on Monday.
+pub fn Calendar.window(c: Calendar, period: ix.core.Period, now_ms: i64) -> Window {
+    if period is .Minute { return minute_of(now_ms) }
+    if period is .Hour { return c.hour(now_ms) }
+    let day = c.day_number(now_ms)
+    let (first, next) = match period {
+        // Day 0 of the epoch was a Thursday.
+        .Week => {
+            let monday = day - floor_mod(day + 3, 7)
+            (monday, monday + 7)
+        },
+        .Month => {
+            let first = first_of_month(day)
+            (first, first_of_month(first + 31))
+        },
+        .Minute | .Hour | .Day => (day, day + 1),
+    }
+    Window { start_ms: c.start_of(first), end_ms: c.start_of(next) }
+}
+
+/// Clocks everywhere show the same minute.
+fn minute_of(now_ms: i64) -> Window {
+    let start_ms = floor_div(std.num.clamp(now_ms, -FAR_MS, FAR_MS), MINUTE_MS) * MINUTE_MS
+    Window { start_ms, end_ms: start_ms + MINUTE_MS }
+}
+
+/// The day that holds `now_ms`, counted from 1 January 1970, as `std.time.days_from_civil` counts a date.
+pub fn Calendar.day_number(c: Calendar, now_ms: i64) -> i64 {
+    let day = floor_div(now_ms.saturating_add(c.offset_ms(now_ms)), DAY_MS)
+    // Clocks that went back over midnight show yesterday's date once more. The new day has begun all the same.
+    if now_ms >= c.start_of(day + 1) { day + 1 } else { day }
+}
+
+/// From the first moment of a day to that of the next. Empty for a date that never was.
+pub fn Calendar.day(c: Calendar, number: i64) -> Window { Window { start_ms: c.start_of(number), end_ms: c.start_of(number.saturating_add(1)) } }
+
+/// Start of the hour that holds `at_ms`. Spending is stored by such hours: every day is a sum of whole ones,
+/// also where the clocks are half an hour off.
+pub fn Calendar.hour_start(c: Calendar, at_ms: i64) -> i64 { c.hour(at_ms).start_ms }
+
+/// How far the clocks are ahead of UTC at that moment.
+pub fn Calendar.offset_ms(c: Calendar, at_ms: i64) -> i64 { c.rules.offset_at(floor_div(at_ms, 1000)).offset_secs.to_i64() * 1000 }
+
+/// Some 27,000 years. What a request names may be further away, and must not overflow.
+priv const FAR_DAYS: i64 = 10_000_000
+priv const FAR_MS: i64 = FAR_DAYS * DAY_MS
+
+priv fn Calendar.start_of(c: Calendar, day: i64) -> i64 {
+    let midnight = std.num.clamp(day, -FAR_DAYS, FAR_DAYS) * DAY_MS
+    match c.rules.resolve_local(midnight / 1000) {
+        .Unique(z) => midnight - z.offset_secs.to_i64() * 1000,
+        .Ambiguous { earlier, .. } => midnight - earlier.offset_secs.to_i64() * 1000,
+        // No clock showed this midnight: they jumped over it.
+        .Gap { before, after, .. } => c.jump(midnight - after.offset_secs.to_i64() * 1000 - 1000, midnight - before.offset_secs.to_i64() * 1000),
+    }
+}
+
+priv fn Calendar.hour(c: Calendar, moment_ms: i64) -> Window {
+    let at_ms = std.num.clamp(moment_ms, -FAR_MS, FAR_MS)
+    let offset = c.offset_ms(at_ms)
+    let from = floor_div(at_ms + offset, HOUR_MS) * HOUR_MS - offset
+    let to = from + HOUR_MS
+    // Clocks that jump by half an hour, or at half past, cut the hour in two.
+    Window {
+        start_ms: if c.offset_ms(from) == offset { from } else { c.jump(from, at_ms) },
+        end_ms: if c.offset_ms(to - 1) == offset { to } else { c.jump(at_ms, to) },
+    }
+}
+
+/// The first moment, to the second, at which the clocks stand to UTC as they do at `after_ms`. At `before_ms`
+/// they stood differently.
+fn Calendar.jump(c: Calendar, before_ms: i64, after_ms: i64) -> i64 {
+    let offset = c.offset_ms(after_ms)
+    let before = floor_div(before_ms, 1000)
+    let after = floor_div(after_ms, 1000)
+    while after - before > 1 {
+        let middle = before + (after - before) / 2
+        if c.offset_ms(middle * 1000) == offset { after = middle } else { before = middle }
+    }
+    after * 1000
+}
+
+priv fn first_of_month(day: i64) -> i64 { day + 1 - std.time.civil_from_days(day).day.to_i64() }
+
+/// Rounds down, also below zero, where `/` rounds towards it.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+priv fn floor_mod(a: i64, b: i64) -> i64 { a - floor_div(a, b) * b }

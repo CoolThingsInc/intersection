@@ -1,0 +1,258 @@
+/// Copies of the database, and putting one back. The copying is done by the real `sqlite3`, which also
+/// checks the result: copying the file while the gateway writes damages about one copy in ten.
+///
+/// Copies live in `DATA/backups` and are named by their hour in UTC: `2026-12-24T11.db`. The one made
+/// before a new version touches the database is called `2026-12-24T11-before-1.3.0.db`.
+namespace ix.backup
+
+priv const HOUR_MS: i64 = 3_600_000
+priv const DAY_MS: i64 = 24 * HOUR_MS
+priv const HOURLY_MS: i64 = DAY_MS
+priv const DAILY_MS: i64 = 30 * DAY_MS
+
+@derive(Eq, Show)
+pub struct Trouble { pub why: str }
+
+/// The programs and folders a copy needs.
+pub struct Place {
+    pub data: str
+    /// Full path of `sqlite3`, or its name to look it up.
+    pub sqlite: str
+}
+
+fn Place.database(p: Place) -> str { "${p.data}/ix.db" }
+fn Place.folder(p: Place) -> str { "${p.data}/backups" }
+
+/// Makes a checked copy at `to`. Whatever is there stays until the new copy has passed.
+pub fn copy(p: Place, to: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    // Asked for a file that is not there, `sqlite3` would make an empty one.
+    if !(std.sys.Fs.exists(p.database()) ?? false) { fail Trouble { why: "there is no database at ${p.database()} yet" } }
+    if to.contains("'") { fail Trouble { why: "the path must not contain an apostrophe" } }
+    let new = "$to.new"
+    // Made here, so that nobody else on the computer can read it: people's sessions are inside.
+    std.sys.Fs.remove(new) ?? ()
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(new), .ReadWriteCreateNew, 0o600) catch {
+        e => fail Trouble { why: "cannot write ${e.path}: ${e.kind.message()}" },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    errdefer { std.sys.Fs.remove(new) ?? () }
+    // `.backup` alone starts over whenever another process has written, and the gateway writes every second: of a
+    // database that takes longer to copy, there was never a copy. Inside a transaction that reads, it stays with what
+    // it saw first, and nobody has to wait for it. That ends with the program.
+    let _ = sqlite(p, [
+        "-bail", "-cmd", ".timeout 10000", p.database(), "BEGIN", "SELECT count(*) FROM sqlite_schema", ".backup '$new'",
+    ])?
+    check(p, new)?
+    std.sys.Fs.rename(new, to) catch { e => fail Trouble { why: "cannot write ${e.path}: ${e.kind.message()}" } }
+}
+
+/// Reads the whole file and says what is wrong with it.
+pub fn check(p: Place, path: str) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail Trouble { why: "there is no file $path" } }
+    // `immutable`: reading a copy must not leave files of its own beside it.
+    let said = sqlite(p, ["file:${escaped(path)}?immutable=1", "PRAGMA integrity_check"]) catch {
+        Trouble { why } => fail Trouble { why: "$path is not a whole database: $why" },
+    }
+    if std.text.trim(said) != "ok" { fail Trouble { why: "$path is damaged: ${std.text.trim(said)}" } }
+}
+
+/// The parts of a file name that mean something in an address.
+priv fn escaped(path: str) -> str { path.replace("%", "%25").replace("?", "%3f").replace("#", "%23") }
+
+priv fn sqlite(p: Place, move args: Vec<str>) -> str needs { std.sys.Process } fails { Trouble } {
+    let command = std.sys.command(p.sqlite)
+    command.args = args
+    let out = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { kind, .. } => fail Trouble { why: "cannot run ${p.sqlite}: ${kind.message()}" },
+    }
+    if !(out.status is .Code { code: 0 }) { fail Trouble { why: std.text.trim(out.stderr) } }
+    out.stdout
+}
+
+/// A copy that somebody asked for, in the folder of the others. Its name says so, and nobody deletes it but them.
+pub fn by_hand(p: Place, now_ms: i64) -> str needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    prepare(p)?
+    let to = "${p.folder()}/by-hand-${head_of(stamp(now_ms), 19).replace(":", "-")}.db"
+    copy(p, to)?
+    to
+}
+
+/// A copy in the folder, for the console.
+@derive(Eq, Show)
+pub struct Copy {
+    pub name: str
+    pub at_ms: i64
+    pub bytes: i64
+    /// The file is as long as the database in it. Every copy was whole when it was made, but a disk or a person can
+    /// cut one short later. [[check]] reads all of it, which takes too long for a list.
+    pub whole: bool
+}
+
+/// The copies in `DATA/backups`, the newest first.
+pub fn copies(data: str) -> Vec<Copy> needs { std.sys.Fs } fails { Trouble } {
+    let folder = "$data/backups"
+    if !(std.sys.Fs.exists(folder) ?? false) { return [] }
+    let out: Vec<Copy> = []
+    let entries = std.sys.Fs.list(folder) catch { e => fail Trouble { why: "cannot read $folder: ${e.kind.message()}" } }
+    for e in entries {
+        if !e.name.ends_with(".db") { continue }
+        // Old ones are deleted all the time, maybe right now.
+        if look_at(data, e.name) is .Some(c) { out.push(c.clone()) }
+    }
+    out.sort_by { a, b => b.at_ms.cmp(a.at_ms).then(b.name.cmp(a.name)) }
+    out
+}
+
+/// When the last whole copy was made, in milliseconds.
+pub fn newest(data: str) -> Option<i64> needs { std.sys.Fs } {
+    for c in copies(data) ?? [] { if c.whole { return .Some(c.at_ms) } }
+    .None
+}
+
+/// What somebody means who asks for `from`: a copy by its name, as the console lists it, or a file by its path.
+pub fn meant(data: str, from: str) -> str needs { std.sys.Fs } {
+    if !from.contains("/") && look_at(data, from) is .Some(_) { "$data/backups/$from" } else { from.clone() }
+}
+
+/// The copy `name` in `DATA/backups`.
+pub fn look_at(data: str, name: str) -> Option<Copy> needs { std.sys.Fs } {
+    let path = "$data/backups/$name"
+    let s = std.sys.Fs.stat(path) ?? return .None
+    .Some(Copy { name: name.clone(), at_ms: s.modified.ns / 1_000_000, bytes: std.num.min(s.len, std.i64.MAX.to_u64()).to_i64(), whole: length_in(head(path)) == .Some(s.len) })
+}
+
+priv fn head(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return []
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.with_capacity(HEAD)
+    let _ = std.sys.Fs.read_some(fd, mut out) ?? 0
+    out.into_vec()
+}
+
+/// As much of a database as tells its length: https://sqlite.org/fileformat.html#the_database_header
+priv const HEAD: u64 = 32
+
+/// How long a database that begins like this is. The size of a page stands at 16, 1 for 65536, and their number at 28.
+fn length_in(b: [u8]) -> Option<u64> {
+    if b.len() < HEAD || !std.bytes.starts_with(b, b"SQLite format 3\0") { return .None }
+    let page = b[16].to_u64() * 256 + b[17].to_u64()
+    let count = ((b[28].to_u64() * 256 + b[29].to_u64()) * 256 + b[30].to_u64()) * 256 + b[31].to_u64()
+    .Some((if page == 1 { 65_536u64 } else { page }) * count)
+}
+
+/// The copy of this hour, unless it is there already. Then deletes those nobody needs any more.
+pub fn hourly(p: Place, now_ms: i64) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    if !(std.sys.Fs.exists(p.database()) ?? false) { return }
+    prepare(p)?
+    let to = "${p.folder()}/${hour_of(now_ms)}.db"
+    if !(std.sys.Fs.exists(to) ?? false) { copy(p, to)? }
+    let names = [e.name.clone() for e in std.sys.Fs.list(p.folder()) ?? []]
+    for name in expired(names, now_ms) { std.sys.Fs.remove("${p.folder()}/$name") ?? () }
+}
+
+priv fn mark_in(data: str) -> str { "$data/version" }
+
+/// The version that `ix start` last ran on this data. Empty: it never has.
+pub fn last_version(data: str) -> str needs { std.sys.Fs } { std.text.trim(std.sys.Fs.read_text(mark_in(data)) ?? "") }
+
+/// A copy before `version` changes the database for the first time.
+pub fn before(p: Place, version: str, now_ms: i64) needs { std.sys.Fs, std.sys.Process } fails { Trouble } {
+    // Here, so that whoever looks for copies on the first day finds the place.
+    prepare(p)?
+    let mark = mark_in(p.data)
+    let last = last_version(p.data)
+    if last == version { return }
+    if std.sys.Fs.exists(p.database()) ?? false {
+        copy(p, "${p.folder()}/${hour_of(now_ms)}-before-$version.db")?
+    }
+    std.sys.Fs.write_atomic(mark, version) catch { e => fail Trouble { why: "cannot write $mark: ${e.kind.message()}" } }
+}
+
+priv fn prepare(p: Place) needs { std.sys.Fs } fails { Trouble } {
+    if std.sys.Fs.exists(p.folder()) ?? false { return }
+    std.sys.Fs.create_dir_mode(p.folder(), 0o700) catch {
+        e => fail Trouble { why: "cannot make ${p.folder()}: ${e.kind.message()}" },
+    }
+}
+
+/// The database and the two files beside it, which belong to it: left behind, they would spoil a copy.
+priv const FILES: [str; 3] = ["ix.db", "ix.db-wal", "ix.db-shm"]
+
+/// Puts the checked copy `from` in the place of the database, while no gateway runs. The present database
+/// moves to the folder this returns. When that fails half way, what has moved goes back. Where even that fails there is
+/// no `ix.db`, and nothing may start: it would begin with an empty one.
+pub fn swap(p: Place, from: str, now_ms: i64) -> str needs { std.sys.Fs } fails { Trouble } {
+    let aside = "${p.data}/before-restore-${stamp(now_ms)}"
+    std.sys.Fs.create_dir_mode(aside, 0o700) catch {
+        e => fail Trouble { why: "cannot make $aside: ${e.kind.message()}. The database is as it was" },
+    }
+    try {
+        for name in FILES {
+            if std.sys.Fs.exists("${p.data}/$name")? { std.sys.Fs.rename("${p.data}/$name", "$aside/$name")? }
+        }
+        std.sys.Fs.rename(from, p.database())?
+    } catch { std.sys.IoError { path, kind } => {
+        let what = "cannot move $path: ${kind.message()}"
+        put_back(p, aside) catch { Trouble { why } => fail Trouble { why: "$what, and then $why" } }
+        fail Trouble { why: "$what. The database is as it was" }
+    } }
+    aside
+}
+
+/// Undoes [[swap]]. When it fails, nothing may start.
+pub fn swap_back(p: Place, aside: str) needs { std.sys.Fs } fails { Trouble } {
+    // First everything of the copy, and only then the old files: until then they are together.
+    try {
+        for name in FILES { if std.sys.Fs.exists("${p.data}/$name")? { std.sys.Fs.remove("${p.data}/$name")? } }
+    } catch { std.sys.IoError { path, kind } => fail Trouble {
+        why: "cannot delete $path: ${kind.message()}. Delete everything in ${p.data} that begins with ix.db. ${whereabouts(p, aside)}",
+    } }
+    put_back(p, aside)?
+}
+
+/// The database itself comes last, so when it is in its place, all of it is.
+priv fn put_back(p: Place, aside: str) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        for name in ["ix.db-shm", "ix.db-wal", "ix.db"] {
+            if std.sys.Fs.exists("$aside/$name")? { std.sys.Fs.rename("$aside/$name", "${p.data}/$name")? }
+        }
+    } catch { std.sys.IoError { path, kind } => fail Trouble { why: "cannot move $path back: ${kind.message()}. ${whereabouts(p, aside)}" } }
+}
+
+priv fn whereabouts(p: Place, aside: str) -> str {
+    "No gateway may start now. The database from before is in $aside: move every file from there to ${p.data}, then start Intersection again"
+}
+
+/// Copies to delete: older than a day and not the first of its day, or older than a month.
+fn expired(move names: Vec<str>, now_ms: i64) -> Vec<str> {
+    names.sort()
+    let out: Vec<str> = []
+    let day = ""
+    for name in names {
+        let Some(at) = time_of(name) else { continue }
+        let age = now_ms.saturating_sub(at)
+        let first = !name.starts_with(day) || day.is_empty()
+        if first { day = head_of(name, 10) }
+        // One made before an upgrade stays for the month.
+        let kept = first || age <= HOURLY_MS || name.contains("-before-")
+        if age > DAILY_MS || !kept { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The hour in a copy's name. Anything else in the folder is not ours to delete.
+priv fn time_of(name: str) -> Option<i64> {
+    let b: [u8] = name
+    if b.len() < 16 || !name.ends_with(".db") || (b[13] != '.' && b[13] != '-') { return .None }
+    let t = std.time.parse_rfc3339("${head_of(name, 13)}:00:00Z") ?? return .None
+    .Some(t.ns / 1_000_000)
+}
+
+priv fn stamp(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms.saturating_mul(1_000_000) }) }
+
+fn hour_of(ms: i64) -> str { head_of(stamp(ms), 13) }
+
+priv fn head_of(text: str, n: u64) -> str {
+    let b: [u8] = text
+    std.text.from_utf8_lossy(b[..std.num.min(n, b.len())])
+}

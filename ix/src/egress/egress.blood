@@ -1,0 +1,111 @@
+/// The way out: which places there are, where they are and what they want to see. TLS is OpenSSL's, in
+/// `vendor/ossl`.
+namespace ix.egress
+
+/// One place outside: a provider's account, a sign-in provider, a webhook, the price list.
+@derive(Eq)
+pub struct Destination {
+    /// `Target.account` for a provider's account.
+    pub id: str
+    /// `https://api.anthropic.com`, `http://ollama:11434`. The path is the caller's business.
+    pub address: str
+    /// The credential's header, `authorization` or `x-api-key`; empty for none.
+    pub header: str = ""
+    /// The whole value, `Bearer …` included. For an account the bare credential, which can be a [[Grant]].
+    pub value: str = ""
+    /// For a provider's account: how it takes its credential, which may depend on the path. Then `header` is
+    /// empty and `value` the bare credential.
+    pub kind: Option<ix.core.Kind> = .None
+    /// A proxy of its own, or [[DIRECT]]. Empty: the general one.
+    pub proxy: str = ""
+}
+
+/// Without the credential: a journal or a failed test could print it.
+impl std.Show for Destination {
+    fn show(d: Self, mut s: str) { std.Show.show("${d.id} at ${d.address}", mut s) }
+}
+
+/// What stopped a call that nobody answered. Each asks for something else from the person who reads it.
+@derive(Copy, Eq, Show)
+pub enum Cause {
+    /// There is no such name, or nobody could look it up.
+    NoName
+    /// There was no connection: refused, unreachable, or not in time.
+    Nobody
+    /// The proxy between us and the internet does not let us through.
+    Proxy
+    /// The certificate is not one we trust, or it is for another name.
+    BadCertificate
+    /// What listens there does not speak TLS.
+    NoTls
+    /// Connected, but the whole answer was not there in time. A server that is still loading a model does that,
+    /// and so does an `https` address whose port speaks plain HTTP.
+    TooLate
+    /// The connection broke before the answer was whole.
+    Broken
+    /// Whoever gives us keys for a short time has given none: [[Grant]].
+    NoToken
+}
+
+@derive(Eq, Show)
+pub enum EgressError {
+    /// The address is not one we can call, or not one we may. For `apply`: one of them, and all others are in force.
+    Refused { why: str }
+    /// No answer: why, in words for a person.
+    NoAnswer { cause: Cause, why: str }
+}
+
+pub fn EgressError.why(e: EgressError) -> str { match e { .Refused { why } | .NoAnswer { why, .. } => why.clone() } }
+
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    /// At most 8 MB.
+    pub body: Vec<u8>
+}
+
+pub shareable service Egress {
+    /// Makes exactly these places reachable, without cutting a running answer.
+    fn apply(move places: Vec<Destination>) fails { EgressError }
+    /// A small call of our own, never on the data plane's thread. `timeout_ms` covers the whole of it.
+    fn call(to: str, method: str, target: str, headers: Vec<(str, str)>, body: [u8], timeout_ms: u64) -> Reply fails { EgressError }
+    /// One call to a place that is on no list: an account, a sign-in provider or a webhook that somebody tries
+    /// before saving it, or a collector, whose headers must not go to the next one. The list stays as it is.
+    /// Everything else as in `call`.
+    fn ask(place: Destination, method: str, target: str, headers: Vec<(str, str)>, body: [u8], timeout_ms: u64) -> Reply fails { EgressError }
+    /// Gets new keys for the accounts that have them only for a short time, before the old ones end. Takes its time.
+    fn renew() {}
+}
+
+/// Where the gate's requests go. Everything is in memory, so it answers at once.
+pub shareable service Ways {
+    /// The request to `to` (`Target.account`): its origin in front of `target`, its credential added to
+    /// `headers`, and how long its connection may be kept. `.None`: there is no such place, or its credential
+    /// is missing.
+    fn open(to: str, method: http.Method, target: str, move headers: http.ClientHeaders, patience: http.ClientTimeout) -> Option<http.ClientRequest>
+    /// Whether the credential of `to` is only on its way, so that nobody has to do anything.
+    fn is_coming(_to: str) -> bool { false }
+    /// The provider has turned the credential of `to` away. One that we got for a short time is thrown away.
+    fn turned_away(_to: str) {}
+}
+
+/// For tests: every place is at `origin`, and none has a credential.
+pub layer Ways.To(origin: str): Ways {
+    fn open(_to: str, method: http.Method, target: str, move headers: http.ClientHeaders, patience: http.ClientTimeout) -> Option<http.ClientRequest> {
+        let call = http.ClientRequest.new(method, "$origin$target")
+        call.headers = headers
+        .Some(call.with_timeout(patience))
+    }
+}
+
+/// For tests: nobody answers.
+pub layer Egress.Nowhere: Egress {
+    fn apply(move _places: Vec<Destination>) {}
+    fn call(_to: str, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> Reply fails { EgressError } {
+        fail EgressError.NoAnswer { cause: .Nobody, why: "no network in this test" }
+    }
+    fn ask(_place: Destination, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> Reply fails { EgressError } {
+        fail EgressError.NoAnswer { cause: .Nobody, why: "no network in this test" }
+    }
+}

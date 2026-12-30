@@ -1,0 +1,304 @@
+namespace ix.egress
+
+/// What everybody who goes outside shares: the places, and the addresses of their names. The gate's thread
+/// reads it for every request, so nothing is held for longer than a moment.
+pub struct Outside { priv inside: std.sync.Shared<Inside>, priv proxies: Proxies, priv machine: Machine }
+
+priv struct Inside {
+    places: std.sync.Mutex<Map<str, Place>>
+    /// By `Place.mark`. They outlive a change of the rules.
+    tokens: std.sync.Mutex<Map<ix.core.Digest, Token>>
+    names: std.sync.Mutex<Names>
+    /// Names that somebody waits for, and names to look at again. They are apart, so that slow answers about
+    /// known names hold up nobody.
+    wanted: std.sync.Channel<str>
+    known: std.sync.Channel<str>
+}
+
+/// A destination as the gate needs it.
+struct Place {
+    origin: str
+    host: str
+    via: Option<http.Via>
+    kind: Option<ix.core.Kind>
+    header: str
+    value: str
+    proxy: str
+    grant: Option<Grant>
+    /// Tells one grant from another. `.None`: the value is a key.
+    mark: Option<ix.core.Digest>
+}
+
+/// How often every name is looked up again.
+priv const AGAIN_NS: u64 = 30_000_000_000
+/// How long `apply` waits for the addresses of new names.
+priv const NEW_NAMES_MS: u64 = 1_500
+
+pub fn Outside.new(proxies: Proxies, machine: Machine) -> Outside {
+    Outside { proxies: proxies.clone(), machine: machine.clone(), inside: std.sync.Shared.new(Inside {
+        places: std.sync.Mutex.new(Map.new<str, Place>()),
+        tokens: std.sync.Mutex.new(Map.new<ix.core.Digest, Token>()),
+        names: std.sync.Mutex.new(Names.new()),
+        wanted: std.sync.Channel.unbounded<str>(),
+        known: std.sync.Channel.unbounded<str>(),
+    }) }
+}
+
+pub fn Outside.share(o: Outside) -> Outside { Outside { inside: o.inside.share(), proxies: o.proxies.clone(), machine: o.machine.clone() } }
+
+pub fn Outside.release(move o: Outside) {
+    let Outside { inside, .. } = move o
+    std.sync.Shared.release_with(move inside) { move i => empty(move i) }
+}
+
+priv fn empty(move i: Inside) {
+    let Inside { places, tokens, names, wanted, known } = move i
+    let _ = std.sync.Mutex.into_inner(move tokens)
+    let _ = std.sync.Mutex.into_inner(move places)
+    let _ = std.sync.Mutex.into_inner(move names)
+    std.sync.Channel.release(move wanted)
+    std.sync.Channel.release(move known)
+}
+
+fn let_go(move o: Outside) { o.release() }
+
+// Everything that takes a lock is a method of the inside, and none of them waits.
+
+/// Takes `headers` with it: a closure cannot move what it borrows.
+priv fn Inside.request(i: Inside, to: str, method: http.Method, target: str, mut headers: http.ClientHeaders, patience: http.ClientTimeout, now_ns: u64) -> Option<http.ClientRequest> {
+    let mark = i.mark(to)
+    let token: Option<str> = if mark is .Some(m) { i.token(m, now_ns) } else { .None }
+    i.places.with { mut p => request_to(p, token, to, method, target, mut headers, patience) }
+}
+
+priv fn mark_at(places: Map<str, Place>, to: str) -> Option<ix.core.Digest> { if places.get_view(to) is .Some(p) { p.mark } else { .None } }
+
+priv fn request_to(places: Map<str, Place>, token: Option<str>, to: str, method: http.Method, target: str, mut headers: http.ClientHeaders, patience: http.ClientTimeout) -> Option<http.ClientRequest> {
+    let .Some(place) = places.get_view(to) else { return .None }
+    place.request(token, method, target, std.mem.replace<http.ClientHeaders>(mut headers, http.ClientHeaders.new()), patience)
+}
+
+// Tokens
+
+priv fn Inside.mark(i: Inside, to: str) -> Option<ix.core.Digest> { i.places.with { mut p => mark_at(p, to) } }
+
+priv fn Inside.token_state(i: Inside, mark: ix.core.Digest) -> Option<Token> { i.tokens.with { mut t => t.get_cloned(mark) } }
+
+priv fn Inside.token(i: Inside, mark: ix.core.Digest, now_ns: u64) -> Option<str> {
+    let t = i.token_state(mark)?
+    if t.is_good(now_ns) { .Some(t.value) } else { .None }
+}
+
+priv fn Inside.keep_token(i: Inside, mark: ix.core.Digest, t: Token) { i.tokens.with { mut all => { let _ = all.insert(mark, t.clone()) } } }
+
+priv fn Inside.drop_token(i: Inside, to: str) {
+    let .Some(mark) = i.mark(to) else { return }
+    i.tokens.with { mut all => { let _ = all.remove(mark) } }
+}
+
+priv fn Inside.with_grant(i: Inside) -> Vec<Place> { i.places.with { mut p => [x.clone() for x in p.values_view() if x.mark is .Some(_)] } }
+
+/// Those that no place uses any more.
+priv fn Inside.forget_tokens(i: Inside, used: Vec<ix.core.Digest>) { i.tokens.with { mut all => keep_only(mut all, used) } }
+
+priv fn keep_only(mut all: Map<ix.core.Digest, Token>, used: Vec<ix.core.Digest>) { all.retain { mark, _ => used.contains(mark) } }
+
+priv fn Inside.place(i: Inside, id: str) -> Option<Place> { i.places.with { mut p => p.get_cloned(id) } }
+
+priv fn Inside.install(i: Inside, mut fresh: Map<str, Place>) { i.places.with { mut p => std.mem.swap(mut p, mut fresh) } }
+
+priv fn Inside.hosts(i: Inside) -> Set<str> { i.places.with { mut p => hosts_of(p) } }
+
+priv fn hosts_of(places: Map<str, Place>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for p in places.values_view() { let _ = out.insert(p.called()) }
+    out
+}
+
+priv fn Inside.addresses(i: Inside, host: str, now_ns: u64) -> Vec<str> { i.names.with { mut n => n.addresses(host, now_ns) } }
+
+priv fn Inside.note_dead(i: Inside, host: str, address: str, now_ns: u64) { i.names.with { mut n => n.note_dead(host, address, now_ns) } }
+
+priv fn Inside.trouble(i: Inside, host: str) -> Option<str> { i.names.with { mut n => .Some(n.trouble(host)) } }
+
+priv fn Inside.answers(i: Inside, host: str) -> u64 { i.names.with { mut n => n.answers(host) } }
+
+priv fn Inside.knows(i: Inside, host: str) -> bool { i.names.with { mut n => n.knows(host) } }
+
+priv fn Inside.learn(i: Inside, host: str, found: Vec<str>, trouble: str, now_ns: u64) -> bool { i.names.with { mut n => n.learn(host, found, trouble, now_ns) } }
+
+priv fn Inside.due(i: Inside, listed: Vec<str>, now_ns: u64) -> Vec<str> { i.names.with { mut n => n.due(listed, now_ns) } }
+
+// The gate's thread.
+
+pub layer Ways.Live(move o: Outside): Ways needs { std.sys.Clock } {
+    defer let_go(move o)
+    fn open(to: str, method: http.Method, target: str, move headers: http.ClientHeaders, patience: http.ClientTimeout) -> Option<http.ClientRequest> {
+        o.request(to, method, target, move headers, patience)
+    }
+    fn is_coming(to: str) -> bool { o.is_coming(to) }
+    fn turned_away(to: str) { o.inside.with { i => i.drop_token(to) } }
+}
+
+priv fn Outside.is_coming(o: Outside, to: str) -> bool {
+    let .Some(mark) = o.inside.with({ i => i.mark(to) }) else { return false }
+    !(o.inside.with({ i => i.token_state(mark) }) ?? Token {}).refused
+}
+
+priv fn Outside.request(o: Outside, to: str, method: http.Method, target: str, move headers: http.ClientHeaders, patience: http.ClientTimeout) -> Option<http.ClientRequest> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    o.inside.with { i => i.request(to, method, target, mut headers, patience, now_ns) }
+}
+
+/// The addresses of a name that is known already. Never asks anybody.
+pub layer Lookup(move o: Outside): http.HostLookup needs { std.sys.Clock } {
+    defer let_go(move o)
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let found = allowed(o.addresses(host)) catch { e => fail http.FetchError.NoAddress { host: host.clone(), why: e.why() } }
+        if found.is_empty() { fail http.FetchError.NoAddress { host: host.clone(), why: o.why_no_name(host) } }
+        found
+    }
+    fn failed(host: str, address: str) { o.note_dead(host, address) }
+}
+
+fn Outside.addresses(o: Outside, host: str) -> Vec<str> needs { std.sys.Clock } {
+    if literal(host) is .Some(a) { return [a] }
+    let now_ns = std.sys.Clock.now()
+    o.inside.with { i => i.addresses(host, now_ns) }
+}
+
+fn Outside.note_dead(o: Outside, host: str, address: str) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    o.inside.with { i => i.note_dead(host, address, now_ns) }
+}
+
+/// `192.0.2.1` and `[2001:db8::1]` are their own addresses.
+fn literal(host: str) -> Option<str> {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if http.parse_ip(bare) is .Some(_) { .Some(bare) } else { .None }
+}
+
+// Everybody else.
+
+fn Outside.token_state(o: Outside, mark: ix.core.Digest) -> Option<Token> { o.inside.with { i => i.token_state(mark) } }
+
+fn Outside.keep_token(o: Outside, mark: ix.core.Digest, t: Token) { o.inside.with { i => i.keep_token(mark, t) } }
+
+fn Outside.with_grant(o: Outside) -> Vec<Place> { o.inside.with { i => i.with_grant() } }
+
+fn Outside.forget_tokens(o: Outside, used: Vec<ix.core.Digest>) { o.inside.with { i => i.forget_tokens(used) } }
+
+fn Outside.place(o: Outside, id: str) -> Place fails { EgressError } {
+    o.inside.with({ i => i.place(id) }) ?? fail EgressError.Refused { why: "there is no place $id" }
+}
+
+fn Outside.why_no_name(o: Outside, host: str) -> str { o.inside.with({ i => i.trouble(host) }) ?? "" }
+
+/// Puts these places in force and waits a moment for names that are new. A place whose address makes no sense is
+/// left out, and then this fails, but the others are in force.
+fn Outside.apply(o: Outside, move places: Vec<Destination>) needs { std.sys.Clock } fails { EgressError } {
+    let fresh: Map<str, Place> = Map.new()
+    let hosts: Vec<str> = []
+    let bad: Option<EgressError> = .None
+    for d in places {
+        match (try Place.of(d, o.proxies)) {
+            .Ok(place) => {
+                hosts.push(place.called())
+                fresh.insert(d.id.clone(), place.clone())
+            },
+            .Err(e) => bad = .Some(e.clone()),
+        }
+    }
+    // Swapped inside the lock, thrown away outside.
+    o.inside.with { i => i.install(mut fresh) }
+    let _ = o.look_up(hosts, NEW_NAMES_MS)
+    if bad is .Some(e) { fail e }
+}
+
+/// Has the names among `hosts` looked up that have no address yet, and waits for that, but not longer than
+/// `wait_ms`. Answers whether all of them have one now.
+fn Outside.look_up(o: Outside, hosts: Vec<str>, wait_ms: u64) -> bool needs { std.sys.Clock } {
+    let open: Vec<(str, u64)> = []
+    for host in hosts {
+        if literal(host) is .Some(_) || o.inside.with({ i => i.knows(host) }) || open.any({ w => w.0 == host }) { continue }
+        open.push((host.clone(), o.inside.with({ i => i.answers(host) })))
+        o.inside.with { i => { let _ = i.wanted.try_send(host.clone()).is_ok() } }
+    }
+    let until_ns = std.sys.Clock.now().saturating_add(wait_ms.saturating_mul(1_000_000))
+    for (host, before) in open {
+        while o.inside.with({ i => i.answers(host) }) == before && std.sys.Clock.now() < until_ns { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    let all = true
+    for (host, _) in open { if !o.inside.with({ i => i.knows(host) }) { all = false } }
+    all
+}
+
+/// Looks up names until [[Outside.close]]. Give it a thread of its own: a resolver may keep silent for many
+/// seconds, and then only this waits.
+pub fn Outside.keep_names(o: Outside) needs { std.sys.Dns, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        // Two each: a name that nobody answers for does not hold up the next one.
+        let a = fork { o.answer(true) }
+        let b = fork { o.answer(true) }
+        let c = fork { o.answer(false) }
+        let d = fork { o.answer(false) }
+        while !o.is_closed() {
+            let next_ns = std.sys.Clock.now().saturating_add(AGAIN_NS)
+            // Unless the last round is still running.
+            if o.inside.with({ i => i.known.len() }) == 0 { o.ask_again() }
+            while !o.is_closed() && std.sys.Clock.now() < next_ns { std.sys.Clock.sleep(std.time.millis(200)) }
+        }
+        a.join_ok()
+        b.join_ok()
+        c.join_ok()
+        d.join_ok()
+    }
+}
+
+/// Nobody goes outside any more.
+pub fn Outside.close(o: Outside) {
+    o.inside.with { i => {
+        i.wanted.close()
+        i.known.close()
+    } }
+}
+
+priv fn Outside.is_closed(o: Outside) -> bool { o.inside.with { i => i.wanted.is_closed() } }
+
+priv fn Outside.ask_again(o: Outside) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let hosts: Set<str> = o.inside.with { i => i.hosts() }
+    let listed = [h.clone() for h in hosts.items_view() if literal(h) is .None]
+    for host in o.inside.with({ i => i.due(listed, now_ns) }) {
+        o.inside.with { i => { let _ = i.known.try_send(host.clone()).is_ok() } }
+    }
+}
+
+/// `.None`: closed.
+priv fn Inside.next(i: Inside, wanted: bool) -> Option<str> {
+    if wanted { (try i.wanted.recv()).ok() } else { (try i.known.recv()).ok() }
+}
+
+priv fn Outside.answer(o: Outside, wanted: bool) needs { std.sys.Dns, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let .Some(host) = o.inside.with({ i => i.next(wanted) }) else { return }
+        let (found, trouble): (Vec<str>, str) = match (try std.sys.Dns.resolve(host)) {
+            .Ok(list) => (list.clone(), ""),
+            .Err(e) => ([], dns_words(e)),
+        }
+        let now_ns = std.sys.Clock.now()
+        if !o.inside.with({ i => i.learn(host, found, trouble, now_ns) }) { continue }
+        std.sys.Stdio.eprintln(if trouble.is_empty() { "ix: the name $host is found again" } else { "ix: the name $host cannot be looked up: $trouble" })
+    }
+}
+
+fn dns_words(e: std.sys.DnsError) -> str {
+    match e {
+        .InvalidHost { .. } => "this is not a name",
+        .NotFound { .. } => "there is no such name",
+        .TemporaryFailure { .. } => "the name server does not answer",
+        .ServerFailure { .. } => "the name server refuses to answer",
+        .OutOfMemory { .. } => "out of memory",
+        .Platform { code, .. } => "error $code",
+    }
+}

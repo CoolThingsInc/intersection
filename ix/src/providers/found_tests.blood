@@ -1,0 +1,24 @@
+namespace ix.providers
+
+priv fn found(formats: str, found_ms: Option<i64>) -> ix.store.ProviderRow {
+    ix.store.ProviderRow {
+        id: "gpu", name: "Our GPU", kind: "compatible", address: "http://gpu:8000", formats: formats.clone(), paths: "{}", billing: 2, prices: "", zone: "",
+        enabled: true, found_ms,
+    }
+}
+
+test "what has turned out otherwise is told for a day" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("[\"chat\",\"embeddings\"]", .None),
+        ("[\"messages\",\"chat\",\"embeddings\"]", .Some("Now it also speaks Messages.")),
+        ("[\"messages\",\"responses\",\"chat\",\"embeddings\",\"images\"]", .Some("Now it also speaks Messages, Responses and Images.")),
+        ("[\"chat\"]", .Some("It does not speak Embeddings.")),
+        ("[\"messages\",\"responses\",\"chat\"]", .Some("Now it also speaks Messages and Responses, but not Embeddings.")),
+        ("[\"messages\"]", .Some("Now it also speaks Messages, but not Chat or Embeddings.")),
+    ]
+    for (formats, said) in cases {
+        std.test.assert_eq("$formats", news_of(found(formats, .Some(NOW)), NOW + 1), said)
+        // Not found yet, named by somebody, and long ago.
+        for (found_ms, now) in [(Option<i64>.Some(0), NOW), (.None, NOW), (.Some(NOW), NOW + 24 * 3_600_000)] { assert news_of(found(formats, found_ms), now) is .None }
+    }
+}

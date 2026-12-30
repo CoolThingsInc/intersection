@@ -1,0 +1,283 @@
+/// One request with everything that is known about it. All of it comes from the database, so the story can be told
+/// while the gateway is down, which is when it is wanted most.
+namespace ix.look
+
+/// This installation, as far as a story needs it.
+pub struct Here {
+    /// The data folder, for recordings.
+    pub data: str
+    pub public_url: str
+    pub calendar: ix.desk.Calendar
+    /// How long recorded texts are kept.
+    pub text_days: i64
+    pub now_ms: i64
+}
+
+/// One account that was asked.
+@derive(Eq, Show)
+struct Try {
+    provider: str
+    account: str
+    model: str
+    /// From the moment the request was accepted, in microseconds.
+    from_us: i64
+    /// When the gateway gave up on it. `.None`: this is the one that the client's answer came from.
+    until_us: Option<i64>
+    /// 0: no answer came.
+    status: i64
+    why: str = ""
+}
+
+/// An attempt before the last, as the gate wrote it down: `ix.core.Finished.attempts`. `us` is the moment when
+/// the gateway went on to the next account.
+@derive(std.Json)
+priv struct Tried {
+    provider: str = ""
+    account: str = ""
+    model: str = ""
+    status: i64 = 0
+    us: i64 = 0
+    why: str = ""
+}
+
+pub struct Story {
+    pub line: ix.store.RequestRow
+    detail: ix.store.RequestDetailRow
+    rest: ix.store.RequestRestRow
+    state: ix.core.State
+    pub reason: Option<ix.core.Reason>
+    kept: Kept
+    /// Empty when the key is unknown.
+    key: str
+    owner: str
+    project: str
+    device: str
+    tries: Vec<Try>
+    source: Option<ix.store.PriceSource>
+    tape: ix.tape.Kept
+    /// It should be running, and the process that ran it is gone.
+    lost: bool
+    here: Here
+    names: Names
+}
+
+pub fn Story.read(line: ix.store.RequestRow, move here: Here) -> Story needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let detail = ix.store.request_detail(line.id)?
+    let rest = ix.store.request_rest(line.id)?
+    let known = ix.store.names()?
+    let state = ix.core.State.from_number(line.state) ?? .Interrupted
+    let kept = Kept.read(detail.details)
+    let owner = if known.keys.get_view(line.key) is .Some(k) {
+        let name = known.owner_name(k.owner_kind, k.owner)
+        if k.owner_kind == ix.core.OwnerKind.Person.number() { name } else { "the project $name" }
+    } else { "" }
+    let device = if rest.device != "" { ix.store.device_name(rest.device)? ?? "" }
+        else if kept.tail is .Some(tail) { ix.store.lost_device(tail)? ?? "" }
+        else { "" }
+    let lost = state is .Running && !ix.store.instances()?.any({ i => i.id == rest.instance && here.now_ms - i.seen_ms < ix.store.SILENT_MS })
+    let names = Names {
+        key: "\"${known.key_name(line.key)}\"", owner: owner.clone(), provider: if line.provider == "" { "the provider" } else { line.provider.clone() },
+        model: line.model.clone(), stopped_by: if ix.store.stopper(detail, known)? is .Some(who) { who.1.clone() } else { "" }, device: device.clone(), offset_ms: here.calendar.offset_ms(here.now_ms),
+    }
+    Story {
+        state, kept, owner, device, lost, names,
+        reason: if line.reason is .Some(code) { ix.core.Reason.from_code(code) } else { .None },
+        key: if line.key == "" { "" } else { known.key_name(line.key) },
+        project: if line.project is .Some(id) { known.projects.get_cloned(id) ?? id.clone() } else { "" },
+        tries: tries_of(line, detail, ix.store.account_names()?),
+        source: ix.store.price_source(line.provider, line.model)?,
+        tape: ix.tape.state(here.data, line.id, line.started_ms, detail.recorded, here.text_days, here.now_ms),
+        line: line.clone(), detail, rest, here,
+    }
+}
+
+/// In order. Empty when the request never went to a provider.
+priv fn tries_of(line: ix.store.RequestRow, d: ix.store.RequestDetailRow, accounts: Map<str, str>) -> Vec<Try> {
+    let .Some(sent) = d.sent_us else { return [] }
+    let out: Vec<Try> = []
+    let from_us = sent
+    for t in (try std.json.decode<Vec<Tried>>(d.attempts ?? "[]")).ok() ?? [] {
+        out.push(Try {
+            provider: t.provider.clone(), account: accounts.get_cloned(t.account) ?? t.account.clone(), model: t.model.clone(),
+            from_us, until_us: .Some(t.us), status: t.status, why: t.why.clone(),
+        })
+        from_us = t.us
+    }
+    out.push(Try {
+        provider: line.provider.clone(), account: accounts.get_cloned(d.account) ?? d.account.clone(), model: line.model.clone(),
+        from_us, until_us: .None, status: if d.head_us is .Some(_) { line.http_status ?? 0 } else { 0 },
+    })
+    out
+}
+
+/// We answered ourselves, and no provider has seen the request.
+fn Story.is_refusal(s: Story) -> bool { s.reason is .Some(r) && r.http() != 0 && s.tries.is_empty() }
+
+pub fn Story.why(s: Story) -> Option<Why> {
+    if s.lost {
+        return .Some(Why {
+            what: "The gateway that was answering this request is gone.",
+            fix: "Start it. It then marks the request as interrupted, and the program has to send it again.",
+        })
+    }
+    if s.reason is .Some(r) { return .Some(why_of(r, s.kept, s.names)) }
+    let .Some(code) = s.line.reason else { return .None }
+    .Some(Why { what: "The reason is $code, which this version does not know.", fix: "Use the ix of the gateway that wrote it." })
+}
+
+/// How the latest request of a machine went wrong, in the provider's words too and with a link to it. `.None`: it went
+/// well, or none has ended in the last hour.
+pub fn last_failure(m: ix.store.MachineRow, move here: Here) -> Option<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let s = Story.read(ix.store.last_ended(m, here.now_ms)? ?? return .None, here)?
+    let why = s.why() ?? return .None
+    let said = if s.detail.provider_error is .Some(words) { " It said: ${ix.words.clip(words, 300)}" } else { "" }
+    .Some("${why.what}$said ${s.link()}")
+}
+
+/// How a request ended, in one word for a line.
+fn word_of(state: ix.core.State, refused: bool) -> (str, Tone) {
+    match state {
+        .Running => ("running", .Strong),
+        .Ok => ("ok", .Good),
+        .Failed => (if refused { "refused" } else { "failed" }, .Bad),
+        .Cancelled => ("cancelled", .Uneasy),
+        .Interrupted => ("interrupted", .Bad),
+    }
+}
+
+/// For a person.
+pub fn Story.text(s: Story, book: Option<ix.price.Book>, p: Paper) -> str {
+    let out = Sheet.on(p)
+    s.headline(mut out)
+    if s.why() is .Some(why) {
+        out.gap()
+        out.say(why.what, .Strong)
+        if s.detail.provider_error is .Some(words) { out.say("It said: ${ix.words.clip(words, 600)}", .Plain) }
+        out.say("Fix: ${why.fix}", .Plain)
+    }
+    out.gap()
+    s.facts(mut out)
+    if !s.is_refusal() {
+        out.gap()
+        s.course(mut out)
+        s.price(mut out, book)
+    }
+    out.gap()
+    s.leads(mut out)
+    out.text()
+}
+
+priv fn Story.headline(s: Story, mut out: Sheet) {
+    let (word, tone) = word_of(s.state, s.is_refusal())
+    let more = ""
+    if s.line.reason is .Some(code) { more.push("  $code") }
+    if s.line.http_status is .Some(status) { more.push("  $status") }
+    let whole = columns(s.line.id) + 2 + columns(word) + columns(more) <= out.paper.width
+    out.line("${out.paper.tint(s.line.id, .Strong)}${if whole { "  " } else { "\n" }}${out.paper.tint(word, tone)}$more")
+}
+
+priv fn Story.facts(s: Story, mut out: Sheet) {
+    let at = s.line.started_ms
+    let offset = s.here.calendar.offset_ms(at)
+    let when = "${ix.words.day(at, offset)}, ${ix.words.clock_to_second(at, offset)} (${ix.words.zone(offset)})"
+    out.fact("When", "$when, ${ix.words.ago(s.here.now_ms.saturating_sub(at))}", .Plain)
+    if s.key != "" {
+        let on = if s.rest.device != "" && s.device != "" { ", on ${s.device}" } else { "" }
+        out.fact("Key", "${s.key}, of ${s.owner}$on", .Plain)
+    } else {
+        out.fact("Key", if s.device == "" { "unknown" } else { "of ${s.device}, which was disconnected" }, .Plain)
+    }
+    if s.project != "" && s.owner != "the project ${s.project}" {
+        let from = match ix.core.ProjectFrom.from_number(s.rest.project_from) {
+            .Some(.Header) => ", named in x-ix-project",
+            .Some(.Repository) => ", by the repository it came from",
+            _ => "",
+        }
+        out.fact("Project", "${s.project}$from${if s.detail.pays_alone { ". It pays alone" } else { "" }}", .Plain)
+    }
+    if s.line.more > 0 { out.fact("More", "${ix.words.grouped(s.line.more)} like this one followed in the same minute. They were only counted", .Plain) }
+    let program = if s.detail.client == "" { "did not say its name" } else { s.detail.client.clone() }
+    out.fact("Program", "$program${if s.rest.ip == "" { "" } else { ", from ${s.rest.ip}" }}", .Plain)
+    let size = ix.words.size(std.num.max(s.rest.request_bytes, 0).to_u64())
+    out.fact("Request", "${s.detail.method} ${s.detail.path}, $size${if s.rest.stream { ", asks for a stream" } else { "" }}", .Plain)
+    if s.model_text() != "" { out.fact("Model", s.model_text(), .Plain) }
+    if s.detail.provider_request_id is .Some(id) { out.fact("Their id", id, .Plain) }
+}
+
+priv fn Story.model_text(s: Story) -> str {
+    if s.line.provider == "" { return (if s.detail.asked == "" { s.line.model } else { s.detail.asked }).clone() }
+    let target = "${s.line.provider}/${s.line.model}"
+    let asked = s.detail.asked
+    let text = if asked == "" || asked == target || asked == s.line.model { target } else { "$asked, which led to $target" }
+    if s.rest.served_model is .Some(served) && served != s.line.model { text.push("; the answer names $served") }
+    text
+}
+
+/// What happened, moment by moment.
+priv fn Story.course(s: Story, mut out: Sheet) {
+    if s.detail.checked_us is .Some(us) { step(mut out, us, "the key, its limits and the model are checked", .Quiet) }
+    for t in s.tries {
+        let whom = if t.account == "" { t.provider.clone() } else { "${t.provider}, account ${t.account}" }
+        step(mut out, t.from_us, "sent to $whom, for ${t.model}", .Plain)
+        if t.until_us is .Some(us) { step(mut out, us, "${told(t)}; went on to the next account", .Uneasy) }
+    }
+    let d: view ix.store.RequestDetailRow = s.detail
+    let bad: Tone = if s.state is .Ok { .Plain } else { .Bad }
+    if d.head_us is .Some(us) {
+        let status = s.line.http_status ?? 0
+        step(mut out, us, "the answer begins, $status", if status >= 400 { .Bad } else { .Plain })
+    }
+    if d.first_token_us is .Some(us) { step(mut out, us, "the first token", .Plain) }
+    if s.line.done_us is .Some(us) {
+        let size = ix.words.size(std.num.max(s.rest.response_bytes ?? 0, 0).to_u64())
+        let stop = if s.rest.stop_reason is .Some(why) { ", because of $why" } else { "" }
+        let end = match s.state {
+            .Ok => "the answer is over, $size$stop",
+            .Cancelled => "the program is gone; it got $size",
+            _ => if d.head_us is .Some(_) { "it ended here; $size went out" } else { "no answer came" },
+        }
+        step(mut out, us, end, bad)
+    } else if s.state is .Running && !s.lost {
+        step(mut out, s.here.now_ms.saturating_sub(s.line.started_ms).saturating_mul(1000), "still running", .Strong)
+    }
+}
+
+priv const MOMENT: u64 = 12
+
+priv fn step(mut out: Sheet, us: i64, text: str, tone: Tone) {
+    let at = fit_right(ix.words.took(std.num.max(us, 0).to_u64()), MOMENT - 2)
+    out.beside("${out.paper.tint(at, .Quiet)}  ", MOMENT, text, tone)
+}
+
+/// What an account answered that another one was asked after. The words for its marks are the gate's.
+priv fn told(t: Try) -> str {
+    if t.status != 0 {
+        let meaning = match t.status {
+            401 | 403 => ", so it does not accept this account's key",
+            402 => ", so its money is gone",
+            429 => ", so its limit has run out",
+            503 | 529 => ", so it is overloaded",
+            _ => "",
+        }
+        return "it answered ${t.status}$meaning"
+    }
+    ix.gate.told_by(t.why)
+}
+
+/// Where to go on looking.
+priv fn Story.leads(s: Story, mut out: Sheet) {
+    match s.tape {
+        .Recorded { expires_ms } => {
+            let until = ix.words.day_and_time(expires_ms, s.here.calendar.offset_ms(expires_ms))
+            out.fact("Recorded", "until $until. Play it again: ix replay ${s.line.id}", .Plain)
+        },
+        .Expired => out.fact("Recorded", "yes, but the texts are deleted by now", .Quiet),
+        .Nothing => if s.reason is .Some(.ProviderRejected | .ProviderFailed | .StreamBroken) {
+            out.fact("Recorded", "no. To see the texts of the next one, turn on recording on the page of the key", .Quiet)
+        },
+    }
+    out.fact("Console", s.link(), .Plain)
+}
+
+/// This request in the console.
+priv fn Story.link(s: Story) -> str { "${s.here.public_url}/#requests/${s.line.id}" }

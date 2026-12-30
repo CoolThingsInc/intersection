@@ -1,0 +1,12 @@
+/// The commands of `ix`. A command prints for people unless asked for JSON and returns the exit status.
+namespace ix.cli
+
+/// Writes one line to stdout. A closed pipe is not an error for a command that prints.
+pub fn print(line: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+pub fn version() -> u8 needs { std.sys.Stdio } {
+    print("{\"version\":\"${ix.build.VERSION}\",\"commit\":\"${ix.build.COMMIT}\",\"built_at\":\"${ix.build.BUILT_AT}\"}")
+    0
+}

@@ -1,0 +1,40 @@
+namespace ix.egress
+
+priv fn read(address: str) -> str {
+    match (try proxy_in(address)) {
+        .Ok(v) => "${if v.kind is .Http { "Http" } else { "Socks5" }} ${v.host} ${v.port} ${v.user} ${v.password}",
+        .Err(e) => e.why.clone(),
+    }
+}
+
+test "the address of a proxy is read, and what is wrong with it is said" {
+    assert read("http://proxy.example.com:8080") == "Http proxy.example.com 8080  "
+    assert read("http://proxy.example.com/") == "Http proxy.example.com 3128  "
+    assert read("SOCKS5://10.0.0.5") == "Socks5 10.0.0.5 1080  "
+    assert read("socks5h://ann:p%40ss%3a@proxy:80") == "Socks5 proxy 80 ann p@ss:"
+    assert read("http://ann:a@b@proxy:80") == "Http proxy 80 ann a@b"
+    assert read("http://ann:50%@proxy:80") == "Http proxy 80 ann 50%"
+    for (typed, shown) in [("socks5h://a%40b:secret@proxy", "socks5://a%40b@proxy:1080"), ("http://[::1]:8080", "http://[::1]:8080")] {
+        assert proxy_shown(proxy_in(typed)?) == shown && proxy_shown(proxy_in(shown)?) == shown
+    }
+    assert read("http://proxy:80").starts_with("Http proxy 80")
+    assert read("proxy.example.com:8080").contains("is written like")
+    assert read("https://proxy.example.com").contains("not https://")
+    for wrong in ["http://", "http://proxy/path", "http://pro xy", "http://proxy:99999"] { assert read(wrong).contains("is not the address of a proxy") }
+    assert read("http://:x@proxy").contains("no name in front")
+    assert read("http://a%0d%0ab:x@proxy").contains("line break")
+    assert read("http://169.254.169.254").contains("never calls those")
+}
+
+priv fn way(p: Proxies, host: str, own: str) -> str { match (try p.way_to(host, own)) { .Ok(v) => if v is .Some(x) { x.host.clone() } else { "straight" }, .Err(e) => e.why.clone() } }
+
+test "who is called through a proxy" {
+    let p = Proxies.of("http://out:3128", " Example.org, *.corp.example ,.quiet.example, 9.9.9.9")?
+    for host in ["api.openai.com", "notexample.org", "8.8.8.8"] { assert way(p, host, "") == "out" }
+    for host in ["example.org", "a.EXAMPLE.org", "x.corp.example", "corp.example", "quiet.example", "9.9.9.9"] { assert way(p, host, "") == "straight" }
+    // Nobody in front of the internet knows these.
+    for host in ["ollama", "localhost", "10.1.2.3", "192.168.0.9", "127.0.0.1", "[::1]", "gpu.internal"] { assert way(p, host, "") == "straight" }
+    // The word of a provider stands above all that.
+    assert way(p, "ollama", "socks5://own") == "own" && way(p, "api.openai.com", "none") == "straight"
+    assert way(Proxies.of("", "")?, "api.openai.com", "") == "straight" && way(Proxies.of("", "")?, "api.openai.com", "http://own") == "own"
+}

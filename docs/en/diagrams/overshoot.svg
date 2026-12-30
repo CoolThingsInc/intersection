@@ -1,0 +1,28 @@
+<svg class="ixd" xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 360 260" role="img" aria-labelledby="overshoot-t">
+<title id="overshoot-t">Spending passes the limit by the cost of requests already running</title>
+<style>
+.ixd{--d-ink:var(--color-ink,#1f1e1b);--d-muted:var(--color-muted,#69665f);--d-line:var(--color-outline,#dcd8d0);--d-wash:var(--color-wash,#f5f3ef);--d-canvas:var(--color-canvas,#fff);--d-accent:var(--color-road,#0e6a80);--d-soft:var(--color-road-soft,#e5f1f4);--d-danger:var(--color-danger,#b52b2b);--d-ds:var(--color-danger-soft,#fdf1ef);--d-pos:var(--color-positive,#1d7f55);font:400 13px 'Onest Variable',system-ui,sans-serif}
+@media (prefers-color-scheme:dark){.ixd{--d-ink:var(--color-ink,#f2f0ec);--d-muted:var(--color-muted,#aeaaa2);--d-line:var(--color-outline,#403d38);--d-wash:var(--color-wash,#252320);--d-canvas:var(--color-canvas,#1b1a18);--d-accent:var(--color-road,#84cbdb);--d-soft:var(--color-road-soft,#1c3036);--d-danger:var(--color-danger,#ff9a92);--d-ds:var(--color-danger-soft,#35201e);--d-pos:var(--color-positive,#6fcf9f)}}
+.ixd text{fill:var(--d-ink)} .ixd .m{fill:var(--d-muted)} .ixd .s{font-size:12px} .ixd .b{font-weight:610}
+.ixd .dt{fill:var(--d-danger)} .ixd .at{fill:var(--d-accent)}
+.ixd .box{fill:var(--d-canvas);stroke:var(--d-line)} .ixd .wash{fill:var(--d-wash)} .ixd .soft{fill:var(--d-soft)} .ixd .bad{fill:var(--d-ds);stroke:var(--d-danger)}
+.ixd .l{fill:none;stroke:var(--d-muted);stroke-width:1.5} .ixd .a{fill:none;stroke:var(--d-accent);stroke-width:1.5} .ixd .d{fill:none;stroke:var(--d-danger);stroke-width:1.5}
+.ixd .fa{fill:var(--d-accent)} .ixd .fd{fill:var(--d-danger)} .ixd .fm{fill:var(--d-muted)} .ixd .track{fill:var(--d-line)}
+</style>
+<text x="8" y="20" class="m s">Spent</text>
+<path d="M8 64H352" class="d"/>
+<text x="352" y="56" class="dt s" text-anchor="end">limit $200</text>
+<path d="M8 88H176V52H232V32H352" class="a"/>
+<text x="8" y="108" class="s at">$199</text>
+<text x="352" y="28" class="s at" text-anchor="end">$203</text>
+<path d="M176 88V140M232 88V172" class="l" stroke-dasharray="2 4"/>
+<rect x="48" y="128" width="128" height="24" rx="4" class="soft"/>
+<text x="60" y="144" class="s">A, $2</text>
+<rect x="72" y="160" width="160" height="24" rx="4" class="soft"/>
+<text x="84" y="176" class="s">B, $2</text>
+<rect x="264" y="192" width="88" height="24" rx="4" class="bad"/>
+<text x="308" y="208" class="s dt" text-anchor="middle">C, refused</text>
+<path d="M8 232H348" class="l"/>
+<polygon points="345,228 345,236 352,232" class="fm"/>
+<text x="8" y="252" class="m s">time</text>
+</svg>

@@ -1,0 +1,472 @@
+/// Rules of access on made-up companies, against a plain reading of them written down a second time. What stands under
+/// «The plain reading» asks nothing of the code under test: it knows the few names and patterns that are drawn by a table.
+/// Prices, limits and formats are left out, so that only rules can stand in the way.
+namespace ix.desk
+
+// What is drawn. The ranges are small, so that rules half overlap: with many names everything would simply be closed.
+
+priv const SHOPS: [str; 4] = ["openai", "router", "azure", "gemini"]
+/// Three models, as everybody calls them.
+priv const BASES: [str; 3] = ["opus-5-6", "opus-5-5", "mini-4"]
+priv const DATED: str = "-20260801"
+priv const NAMES: [str; 2] = ["fast", "best"]
+
+/// One model in five spellings. The last one names its maker.
+priv fn written_as(k: u64, style: u64) -> str {
+    let base: str = BASES[k].clone()
+    match style { 0 => base, 1 => "$base$DATED", 2 => ["opus-5.6", "opus-5.5", "mini-4"][k].clone(), 3 => ["Opus-5-6", "Opus-5-5", "Mini-4"][k].clone(), _ => "acme/${["opus-5.6", "opus-5.5", "mini-4"][k]}" }
+}
+
+@derive(Eq, Show)
+priv enum Pattern { All, At { shop: u64 }, Bare { base: str }, Dated { base: str }, Begins { word: str }, Whole { shop: u64, name: str }, Called { name: str } }
+
+priv fn Pattern.text(p: Pattern) -> str {
+    match p {
+        .All => "*", .At { shop } => "${SHOPS[shop]}/*", .Bare { base } => base.clone(), .Dated { base } => "$base$DATED", .Begins { word } => "$word*",
+        .Whole { shop, name } => "${SHOPS[shop]}/$name", .Called { name } => name.clone(),
+    }
+}
+
+/// A pattern as it stands on a list: it opens, or with a mark in front it closes.
+@derive(Eq, Show)
+priv struct Line { shut: bool, of: Pattern }
+
+priv fn Line.text(l: Line) -> str { if l.shut { "!${l.of.text()}" } else { l.of.text() } }
+
+@derive(Eq, Show)
+priv struct Named { shop: u64, accounts: Option<Vec<str>> }
+
+@derive(Eq, Show)
+priv struct Drawn { shops: Option<Vec<Named>> = .None, models: Option<Vec<Line>> = .None }
+
+@derive(Eq, Show)
+priv struct Seat { id: str, models: Option<Vec<Line>> }
+
+@derive(Eq, Show)
+priv struct Shop { seats: Vec<Seat>, models: Vec<str> }
+
+@derive(Copy, Eq, Show)
+priv enum Owner { Person, Member, Project }
+
+@derive(Eq, Show)
+priv struct Company {
+    shops: Vec<Shop>
+    /// By the place in `NAMES`.
+    aliases: Vec<Vec<(u64, str)>>
+    owner: Owner
+    /// Of the key, of its owner and of the project that a request may name.
+    rules: Vec<Drawn>
+    /// Account, model, and whether it said that it has no such model.
+    tired: Vec<(str, str, bool)>
+}
+
+@derive(Eq, Show)
+priv enum What { Alias { at: u64 }, Exact { shop: u64, name: str }, Bare { name: str }, Unread, List }
+
+@derive(Eq, Show)
+priv struct Question { path: Option<u64>, what: What, others: Vec<str>, project: u64 }
+
+priv fn draw_pattern(mut t: std.Tape, shops: u64, own: bool) -> Pattern {
+    let k = t.pick(3)
+    match t.pick(if own { 4 } else { 7 }) {
+        0 => .Bare { base: BASES[k].clone() }, 1 => .Dated { base: BASES[k].clone() }, 2 => .Begins { word: ["opus", "opus", "mini"][k].clone() }, 3 => .All,
+        4 => .At { shop: t.pick(shops) }, 5 => .Whole { shop: t.pick(shops), name: written_as(k, t.pick(5)) }, _ => .Called { name: NAMES[t.pick(2)].clone() },
+    }
+}
+
+priv fn draw_patterns(mut t: std.Tape, shops: u64, own: bool) -> Vec<Line> { [Line { shut: t.pick(4) == 3, of: draw_pattern(mut t, shops, own) } for _ in 0..1 + t.pick(3)] }
+
+priv fn draw_rule(mut t: std.Tape, shops: Vec<Shop>) -> Drawn {
+    let r = Drawn {}
+    if t.pick(3) > 0 {
+        let named: Vec<Named> = []
+        for shop in 0..shops.len() {
+            if t.pick(4) == 3 { continue }
+            let some: Vec<str> = []
+            if t.bool() {
+                for s in shops[shop].seats { if t.bool() { some.push(s.id.clone()) } }
+                // One that is gone.
+                if some.is_empty() || t.pick(8) == 7 { some.push("gone") }
+            }
+            named.push(Named { shop, accounts: if some.is_empty() { .None } else { .Some(some) } })
+        }
+        r.shops = .Some(named)
+    }
+    if t.pick(2) == 1 { r.models = .Some(if t.pick(12) == 11 { [] } else { draw_patterns(mut t, shops.len(), false) }) }
+    r
+}
+
+priv fn draw_company(mut t: std.Tape) -> Company {
+    let shops: Vec<Shop> = []
+    for at in 0..2 + t.pick(3) {
+        let seats: Vec<Seat> = []
+        for i in 0..[2u64, 1, 3, 2, 3, 2, 3, 0][t.pick(8)] { seats.push(Seat { id: "${SHOPS[at]}_$i", models: if t.pick(5) > 2 { .Some(draw_patterns(mut t, 1, true)) } else { .None } }) }
+        // Each model once: of two that are equally near nobody would know which is meant.
+        let models: Vec<str> = []
+        for k in 0..3u64 { if t.pick(4) < 3 { models.push(written_as(k, t.pick(5))) } }
+        models.sort()
+        shops.push(Shop { seats, models })
+    }
+    let n = shops.len()
+    let aliases: Vec<Vec<(u64, str)>> = []
+    for _ in 0..t.pick(3) { aliases.push([(t.pick(n), written_as(t.pick(3), t.pick(5))) for _ in 0..1 + t.pick(3)]) }
+    let owner = [Owner.Person, .Member, .Project][t.pick(3)]
+    let rules = [draw_rule(mut t, shops) for _ in 0..3u64]
+    // Half of them have no rule at all.
+    for i in 0..3u64 { if t.bool() { rules[i] = Drawn {} } }
+    let tired: Vec<(str, str, bool)> = []
+    for s in shops { for x in s.seats { if t.pick(6) == 5 { tired.push((x.id.clone(), written_as(t.pick(3), t.pick(5)), t.pick(3) == 2)) } } }
+    Company { shops, aliases, owner, rules, tired }
+}
+
+priv fn draw_question(mut t: std.Tape, c: Company) -> Question {
+    let n = c.shops.len()
+    let path: Option<u64> = if t.pick(3) == 2 { .Some(t.pick(n)) } else { .None }
+    let k = t.pick(3)
+    let what: What = match t.pick(12) {
+        0 | 1 | 2 | 3 => if c.aliases.is_empty() { .Bare { name: written_as(k, 0) } } else { .Alias { at: t.pick(c.aliases.len()) } },
+        4 | 5 | 6 => .Exact { shop: t.pick(n), name: written_as(k, t.pick(5)) },
+        7 | 8 | 9 => .Bare { name: written_as(k, t.pick(4)) },
+        10 => .Unread, _ => .List,
+    }
+    let others: Vec<str> = if what is .List { [] } else { [written_as(t.pick(3), t.pick(5)) for _ in 0..[0u64, 0, 1, 2][t.pick(4)]] }
+    Question { path, what, others, project: t.pick(3) }
+}
+
+// The same for the code under test.
+
+priv fn Drawn.access(r: Drawn) -> ix.core.Access {
+    ix.core.Access {
+        providers: if r.shops is .Some(list) { .Some([ix.core.OpenProvider { id: SHOPS[n.shop].clone(), accounts: n.accounts.clone() } for n in list]) } else { .None },
+        models: texts(r.models),
+    }
+}
+
+priv fn texts(p: Option<Vec<Line>>) -> Option<Vec<str>> { if p is .Some(list) { .Some([x.text() for x in list]) } else { .None } }
+
+priv fn Company.built(c: Company) -> Rules {
+    let r = Rules.new()
+    r.directory.revision = 1
+    for at in 0..c.shops.len() {
+        let p = provider(SHOPS[at], ["chat"], c.shops[at].models)
+        p.accounts = [AccountEntry { models: texts(s.models), ..account(s.id) } for s in c.shops[at].seats]
+        r.directory.providers.push(p)
+    }
+    for i in 0..c.aliases.len() { r.directory.aliases.insert(NAMES[i].clone(), [AliasTarget { provider: SHOPS[x.0].clone(), model: x.1.clone() } for x in c.aliases[i]]) }
+    r.directory.people.insert("alice", OwnerEntry { access: c.rules[1].access(), from_settings: c.owner is .Member, ..person("alice", "Alice") })
+    r.directory.projects.insert("own", OwnerEntry { access: c.rules[1].access(), ..person("own", "Own") })
+    r.directory.projects.insert("other", OwnerEntry { access: c.rules[2].access(), ..person("other", "Other") })
+    r.directory.repositories.insert("github.com/x/other", "other")
+    let owner = if c.owner is .Project { of_project("own") } else { of_person("alice") }
+    r.directory.add_key(KeyEntry { access: c.rules[0].access(), ..key("mine", owner) })
+    let _ = r.seats.insert("dev mine")
+    r.directory.index()
+    for x in c.tired { r.account_failed(x.0, x.1, .Chat, if x.2 { .Missing } else { .Limited { retry_after_s: 60 } }, NOW) }
+    r
+}
+
+priv fn Company.asked(c: Company, q: Question) -> Ask {
+    let a = Ask { provider: if q.path is .Some(at) { SHOPS[at].clone() } else { "" }, family: .Chat, format: "chat", model: .None, others: q.others.clone() }
+    match q.what {
+        .Alias { at } => a.model = .Some(NAMES[at].clone()),
+        .Exact { shop, name } => a.model = .Some(if q.path is .Some(_) { name.clone() } else { "${SHOPS[shop]}/$name" }),
+        .Bare { name } => a.model = .Some(name.clone()),
+        .Unread => a.trouble = "the body is compressed",
+        .List => { a.costs_nothing = true; a.format = ""; a.family = .Models },
+    }
+    // The key of a project may name no other one.
+    if !(c.owner is .Project) {
+        if q.project == 1 { a.project_header = .Some("other") }
+        if q.project == 2 { a.repository = .Some("github.com/x/other") }
+    }
+    a
+}
+
+// The plain reading.
+
+/// `opus-5-6` for `acme/Opus-5.6-20260801`.
+priv fn plain(name: str) -> str {
+    let last = name.split("/")
+    std.text.ascii_lower_str(last[last.len() - 1]).replace(".", "-").replace(DATED, "")
+}
+
+/// `alias`: by which this model was asked, or nothing.
+priv fn Pattern.means(p: Pattern, shop: u64, name: str, alias: str) -> bool {
+    match p {
+        .All => true,
+        .At { shop: at } => at == shop,
+        .Bare { base } => plain(name) == base,
+        .Dated { base } => plain(name) == base && name.ends_with(DATED),
+        .Begins { word } => plain(name).starts_with(word),
+        .Whole { shop: at, name: whole } => at == shop && std.text.ascii_lower_str(whole) == std.text.ascii_lower_str(name),
+        .Called { name: called } => alias == called || name == called,
+    }
+}
+
+priv fn opened_by(list: Option<Vec<Line>>, shop: u64, name: str, alias: str) -> bool {
+    let .Some(patterns) = list else { return true }
+    if patterns.any({ l => l.shut && l.of.means(shop, name, "") }) { return false }
+    !patterns.is_empty() && patterns.all({ l => l.shut }) || patterns.any({ l => !l.shut && l.of.means(shop, name, alias) })
+}
+
+priv fn Drawn.names_shop(r: Drawn, shop: u64) -> bool {
+    let .Some(list) = r.shops else { return true }
+    for n in list { if n.shop == shop { return true } }
+    false
+}
+
+priv fn Drawn.names_seat(r: Drawn, shop: u64, seat: str) -> bool {
+    let .Some(list) = r.shops else { return true }
+    for n in list { if n.shop == shop { return if n.accounts is .Some(ids) { ids.contains(seat) } else { true } } }
+    false
+}
+
+/// Whether a list of models has anything of this provider.
+priv fn Drawn.reaches_shop(r: Drawn, shop: u64) -> bool {
+    let .Some(patterns) = r.models else { return true }
+    if patterns.any({ l => l.shut && match l.of { .All => true, .At { shop: at } => at == shop, _ => false } }) { return false }
+    if patterns.all({ l => l.shut }) { return !patterns.is_empty() }
+    patterns.any({ l => !l.shut && match l.of { .At { shop: at } => at == shop, .Whole { shop: at, .. } => at == shop, _ => true } })
+}
+
+/// The rules that hold, in the order in which a refusal names them.
+priv fn Company.in_force(c: Company, q: Question) -> Vec<Drawn> {
+    let out: Vec<Drawn> = [c.rules[0].clone(), c.rules[1].clone()]
+    if q.project != 0 && !(c.owner is .Project) { out.push(c.rules[2].clone()) }
+    out
+}
+
+/// Who has what is asked for, and under which name, whether or not it is open.
+priv fn Company.has(c: Company, q: Question) -> Vec<(u64, str)> {
+    if q.path is .Some(at) {
+        return match q.what { .Alias { at: i } => [(at, NAMES[i].clone())], .Exact { name, .. } | .Bare { name } => [(at, name.clone())], .Unread | .List => [] }
+    }
+    match q.what {
+        .Alias { at } => c.aliases[at].clone(),
+        .Exact { shop, name } => [(shop, name.clone())],
+        .Bare { name } => {
+            let out: Vec<(u64, str)> = []
+            let day = if name.ends_with(DATED) { DATED.clone() } else { "" }
+            for at in 0..c.shops.len() { for m in c.shops[at].models { if plain(m) == plain(name) { out.push((at, "${m.replace(DATED, "")}$day")) } } }
+            out
+        },
+        .Unread | .List => [],
+    }
+}
+
+priv fn Question.alias(q: Question) -> str { if q.path is .None && q.what is .Alias { at } { NAMES[at].clone() } else { "" } }
+
+/// The accounts that are open for it, `openai_1=opus-5-6`: every rule names the provider and this account and opens every
+/// model that is named, and the account's own list has them all.
+priv fn Company.open(c: Company, q: Question, rules: Vec<Drawn>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (shop, name) in c.has(q) {
+        for s in c.shops[shop].seats {
+            let ok = opened_by(s.models, shop, name, "") && q.others.all({ o => opened_by(s.models, shop, o, "") })
+            for r in rules {
+                ok = ok && r.names_seat(shop, s.id) && opened_by(r.models, shop, name, q.alias()) && q.others.all({ o => opened_by(r.models, shop, o, "") })
+            }
+            if ok { out.push("${s.id}=$name") }
+        }
+    }
+    if q.path is .Some(shop) && q.what is .Unread | .List {
+        for s in c.shops[shop].seats {
+            let ok = q.what is .List || s.models is .None
+            for r in rules { ok = ok && r.names_seat(shop, s.id) && (if q.what is .List { r.reaches_shop(shop) } else { r.models is .None }) }
+            if ok { out.push("${s.id}=") }
+        }
+    }
+    once(out)
+}
+
+priv fn once(move list: Vec<str>) -> Vec<str> {
+    list.sort()
+    let out: Vec<str> = []
+    for x in list { if out.is_empty() || out[out.len() - 1] != x { out.push(x.clone()) } }
+    out
+}
+
+priv fn holds_all(whole: Vec<str>, part: Vec<str>) -> bool { part.all({ x => whole.contains(x) }) }
+
+// What has to be true.
+
+priv fn went(a: Ask, x: Admission) -> Vec<str> { once(["${t.account}=${t.model ?? a.model ?? ""}" for t in x.targets]) }
+
+/// The place of the rule that a refusal names.
+priv fn place(w: ix.refusal.Whose) -> u64 { match w { .Key { .. } => 0, .Person { .. } | .Settings => 1, .Project { id, .. } => if id == "own" { 1 } else { 2 } } }
+
+/// Whether the refusal names the first rule that closes what it says is closed.
+priv fn is_right(c: Company, q: Question, rules: Vec<Drawn>, why: ix.refusal.Refusal) -> bool {
+    let (whose, what, closed) = match why {
+        .ProviderBlocked { whose, provider, closed, .. } => (place(whose), "$provider/", closed.clone()),
+        .ModelBlocked { whose, model, closed, .. } => (place(whose), model.clone(), closed.clone()),
+        // Nobody is there to go through, whoever may ask.
+        .ProviderNotConfigured { provider } => {
+            let shop = SHOPS.find_index({ s => s == provider }) ?? return false
+            return rules.all({ r => r.names_shop(shop) }) && c.shops[shop].seats.is_empty()
+        },
+        _ => return true,
+    }
+    let slash = std.text.find(what, "/") ?? return false
+    let shop = SHOPS.find_index({ s => s == what[..slash] }) ?? return false
+    let name: str = what[slash + 1..].clone()
+    if whose >= rules.len() { return false }
+    if !closed.is_empty() {
+        // Those it closes are the ones that the rules before it had left.
+        for id in closed {
+            if rules[whose].names_seat(shop, id) || !rules[whose].names_shop(shop) { return false }
+            for i in 0..whose { if !rules[i].names_seat(shop, id) { return false } }
+        }
+        return true
+    }
+    for i in 0..rules.len() {
+        let r = rules[i]
+        let closes = if name == "" { !r.names_shop(shop) || (q.path is .Some(_) && !r.reaches_shop(shop)) } else {
+            let is_main = c.has(q).any({ x => x.0 == shop && x.1 == name })
+            (is_main && !opened_by(r.models, shop, name, q.alias())) || (q.others.contains(name) && !opened_by(r.models, shop, name, ""))
+        }
+        if closes { return i == whose }
+    }
+    false
+}
+
+/// What the lists of the key show: `openai/opus-5-6`, or an alias.
+priv fn Company.shown(c: Company) -> Vec<str> {
+    let rules: Vec<Drawn> = [c.rules[0].clone(), c.rules[1].clone()]
+    let out: Vec<str> = []
+    for i in 0..c.aliases.len() { if !c.open(Question { path: .None, what: .Alias { at: i }, others: [], project: 0 }, rules).is_empty() { out.push(NAMES[i].clone()) } }
+    for shop in 0..c.shops.len() {
+        for m in c.shops[shop].models {
+            if !c.open(Question { path: .None, what: .Exact { shop, name: m.clone() }, others: [], project: 0 }, rules).is_empty() { out.push("${SHOPS[shop]}/$m") }
+        }
+    }
+    once(out)
+}
+
+/// The names that a provider's own list keeps.
+priv fn kept(s: Option<ix.wire.Sieve>, shop: str, models: Vec<str>) -> Vec<str> {
+    let .Some(sieve) = s else { return models.clone() }
+    let body = "{\"data\":[${std.text.join(["{\"id\":\"$m\"}" for m in models], ",")}]}"
+    let left = std.text.from_utf8_lossy(ix.wire.filter_models(shop, sieve, body) catch { ix.wire.BadList { .. } => return ["not a list"] })
+    models.filter({ m => left.contains("{\"id\":\"$m\"}") })
+}
+
+/// How often something came up, by its name.
+priv fn tally(mut seen: Map<str, u64>, what: str) { seen.insert(what.clone(), (seen.get_cloned(what) ?? 0) + 1) }
+
+/// Notes what is wrong for whoever reads the smallest case.
+priv fn wrong(mut t: std.Tape, why: str) -> bool {
+    t.show("wrong", why)
+    false
+}
+
+/// What the journal says about a refusal is the refusal, as long as nothing changes. And whoever presses `Allow` until it says
+/// that the request passes gets one that does.
+priv fn allows_in_the_end(mut t: std.Tape, mut seen: Map<str, u64>, r: Rules, c: Company, q: Question, a: Ask, why: ix.refusal.Refusal) -> bool {
+    let line = line_of(r, "mine", a, why)
+    let is_beside = line.closed is .Some(m) && q.alias() == "" && !c.has(q).any({ x => "${SHOPS[x.0]}/${x.1}" == m || plain(x.1) == plain(m) })
+    // Of the others that a request names the journal has only the one that was closed.
+    if !q.others.is_empty() && !is_beside { return true }
+    if r.directory.again(line, NOW) != .Some(.Closed { why: why.clone() }) { return wrong(mut t, "the journal says something else than $why") }
+    if is_beside { tally(mut seen, "one beside it"); return true }
+    let now = r.clone()
+    for _ in 0..12u64 {
+        match now.directory.again(line, NOW) {
+            .Some(.Closed { why: next }) => now.allow(next),
+            .Some(.Open) => {
+                tally(mut seen, "allowed")
+                return if answer(now, "mine", a) is .Err(last) { wrong(mut t, "it is said to pass and gets ${last.reason().code()}") } else { true }
+            },
+            // By an alias either the model it leads to was closed or one beside it, and the journal has only one name.
+            .None => return if q.alias() == "" && answer(now, "mine", a) is .Ok(_) { wrong(mut t, "it passes, and nobody says so") } else { true },
+        }
+    }
+    wrong(mut t, "allowing never ends")
+}
+
+priv fn holds(mut t: std.Tape, b: ix.price.Book, mut seen: Map<str, u64>) -> bool {
+    let c = draw_company(mut t)
+    let q = draw_question(mut t, c)
+    t.show("company", c)
+    t.show("question", q)
+    let r = c.built()
+    let a = c.asked(q)
+    let rules = c.in_force(q)
+    let open = c.open(q, rules)
+    // Whoever has said that it lacks the model is left out while there are others, and that is no rule.
+    let lacking = c.tired.any({ x => x.2 })
+    let is_our_list = q.path is .None && q.what is .List
+    match answer(r, "mine", a) {
+        .Ok(x) => {
+            let targets = went(a, x)
+            if !holds_all(open, targets) { return wrong(mut t, "it goes to ${std.text.join(targets, " ")}, and open are only ${std.text.join(open, " ")}") }
+            if !lacking && targets != open { return wrong(mut t, "it goes only to ${std.text.join(targets, " ")} of ${std.text.join(open, " ")}") }
+            if targets.is_empty() && !is_our_list { return wrong(mut t, "it goes nowhere") }
+            tally(mut seen, if targets.len() > 1 { "several ways" } else { "one way" })
+            if q.alias() != "" { tally(mut seen, "an alias passes") }
+        },
+        .Err(why) => {
+            if !open.is_empty() { return wrong(mut t, "${why.reason().code()}, although ${std.text.join(open, " ")} is open") }
+            if !is_right(c, q, rules, why) { return wrong(mut t, "$why") }
+            tally(mut seen, why.reason().code())
+            match why {
+                .ProviderBlocked { whose, closed, .. } | .ModelBlocked { whose, closed, .. } => {
+                    tally(mut seen, match whose { .Key { .. } => "key", .Person { .. } => "person", .Settings => "settings", .Project { .. } => "project" })
+                    if !closed.is_empty() { tally(mut seen, "closed accounts") }
+                    if !allows_in_the_end(mut t, mut seen, r, c, q, a, why) { return false }
+                },
+                _ => {},
+            }
+        },
+    }
+
+    // Without one of the rules, or with one that opens more, whatever was open still is.
+    let at = t.pick(3)
+    let wider = c.clone()
+    match t.pick(3) {
+        0 => wider.rules[at] = Drawn {},
+        1 => wider.rules[at].models = .None,
+        _ => if wider.rules[at].shops is .Some(list) { wider.rules[at].shops = .Some([Named { shop: n.shop, accounts: .None } for n in list]) },
+    }
+    let (narrow, wide) = (answer(r, "mine", a), answer(wider.built(), "mine", a))
+    if narrow is .Ok(x) {
+        let .Ok(y) = wide else { return wrong(mut t, "a wider rule $at has closed it") }
+        if !lacking && !holds_all(went(a, y), went(a, x)) { return wrong(mut t, "a wider rule $at has closed an account") }
+    } else if wide is .Ok(_) { tally(mut seen, "opened by a wider rule") }
+
+    // The lists know the rules of the key and of its owner.
+    let shown = c.shown()
+    let listed = once([if l.open.provider == "" { l.open.model.clone() } else { "${l.open.provider}/${l.open.model}" } for l in r.sight_of("mine").list_for("mine", b, NOW)])
+    if listed != shown { return wrong(mut t, "the list has ${std.text.join(listed, " ")}, and open is ${std.text.join(shown, " ")}") }
+    let k = r.directory.keys.get_cloned("mine") ?? return false
+    let direct = once([if o.provider == "" { o.model.clone() } else { "${o.provider}/${o.model}" } for o in r.directory.open_to(r.directory.bounds(k), b)])
+    if direct != shown { return wrong(mut t, "open_to says something else than the list") }
+    for name in listed { if answer(r, "mine", chat(name)) is .Err(why) { return wrong(mut t, "$name is on the list and gets ${why.reason().code()}") } }
+    // A provider's own list, as far as the key gets one at all.
+    let shop = t.pick(c.shops.len())
+    if answer(r, "mine", Ask { model: .None, costs_nothing: true, ..ask(SHOPS[shop], "") }) is .Ok(_) {
+        let left = once(["${SHOPS[shop]}/$m" for m in kept(r.sieve("mine", SHOPS[shop]), SHOPS[shop], c.shops[shop].models)])
+        let own = [x.clone() for x in shown if x.starts_with("${SHOPS[shop]}/")]
+        if left != own { return wrong(mut t, "of ${SHOPS[shop]} the list keeps ${std.text.join(left, " ")}, and open is ${std.text.join(own, " ")}") }
+        tally(mut seen, "a list of a provider")
+    }
+    // What a refusal suggests instead of a name that nobody has.
+    if answer(r, "mine", chat("opus-5-7")) is .Err(.ModelNotFound { near, .. }) {
+        for n in near { if !shown.any({ s => s == n || s.ends_with("/$n") }) { return wrong(mut t, "$n is suggested and closed") } }
+        if !near.is_empty() { tally(mut seen, "suggestions") }
+    }
+    true
+}
+
+priv const TRIALS: u64 = 3_000
+
+test "whatever the rules, nothing closed is reached, nothing open is refused, and a refusal names the right rule" {
+    let b = book()?
+    let seen: Map<str, u64> = Map.new()
+    verify.property(.{ name: "access", seed: 12, trials: TRIALS }) { mut t => holds(mut t, b, mut seen) }
+    // Every case has to come up, or the test proves nothing about it.
+    for what in ["several ways", "one way", "an alias passes", "provider_blocked", "model_blocked", "provider_not_configured", "model_unreadable", "key", "person", "settings", "project",
+        "closed accounts", "opened by a wider rule", "a list of a provider", "suggestions", "allowed", "one beside it"] {
+        if (seen.get_cloned(what) ?? 0) * 200 < TRIALS { std.test.assert_eq("how often: $what", seen.get_cloned(what) ?? 0, TRIALS / 200) }
+    }
+}

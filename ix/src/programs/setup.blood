@@ -1,0 +1,96 @@
+/// The choice as the API and the script write it.
+namespace ix.programs
+
+/// What was chosen for the programs of one computer.
+@derive(std.Json, ix.openapi.Described)
+pub struct Setup {
+    /// What the gateway is called inside the programs.
+    name: str
+    /// By the name of the program: `claude-code`, `codex`, `omp`, `opencode` and others that the script knows here.
+    programs: Map<str, ProgramSetup>
+}
+
+/// How one program is set up. A field that the program has no use for is not there.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct ProgramSetup {
+    /// Whether the gateway is set up in it.
+    on: bool
+    /// Codex: `default`, or `asked` for only with `codex -p NAME`. omp and OpenCode: `own`, a provider beside the others with
+    /// every model of the key, or `instead`, behind the names `anthropic` and `openai`.
+    @std.Json(omit_empty: true)
+    how: Option<str>
+    /// Its main model. `null`: the one that it takes by itself or has already.
+    @std.Json(omit_empty: true)
+    model: Option<Option<str>>
+    /// Claude Code: what answers when it asks for Opus. `null`: Opus.
+    @std.Json(omit_empty: true)
+    opus: Option<Option<str>>
+    /// Claude Code: what answers when it asks for Sonnet. `null`: Sonnet.
+    @std.Json(omit_empty: true)
+    sonnet: Option<Option<str>>
+    /// Claude Code: what answers when it asks for Haiku. `null`: Haiku.
+    @std.Json(omit_empty: true)
+    haiku: Option<Option<str>>
+    /// omp: its model for small things. `null`: the one that it has.
+    @std.Json(omit_empty: true)
+    fast: Option<Option<str>>
+}
+
+/// A part of a `Setup`. What is missing stays as it was chosen, and `null` takes a choice back.
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct SetupPatch {
+    /// What the gateway is called inside the programs: lowercase letters, digits and hyphens. `null`: after this installation.
+    pub name: std.FieldPatch<str> = .Unchanged
+    /// By the name of the program, as in `Setup`.
+    pub programs: Map<str, ProgramPatch> = Map.new()
+}
+
+/// The fields are those of `ProgramSetup`. One that the program has no use for is refused.
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct ProgramPatch {
+    /// `null`: on, if the key has a model for it.
+    pub on: std.FieldPatch<bool> = .Unchanged
+    /// `null`: the usual way, `default` or `own`.
+    pub how: std.FieldPatch<str> = .Unchanged
+    /// `null`: the one that it takes by itself or has already.
+    pub model: std.FieldPatch<str> = .Unchanged
+    /// `null`: Opus.
+    pub opus: std.FieldPatch<str> = .Unchanged
+    /// `null`: Sonnet.
+    pub sonnet: std.FieldPatch<str> = .Unchanged
+    /// `null`: Haiku.
+    pub haiku: std.FieldPatch<str> = .Unchanged
+    /// `null`: the one that it has.
+    pub fast: std.FieldPatch<str> = .Unchanged
+}
+
+/// One program as it will be.
+struct Settled {
+    on: bool = false
+    /// Empty: there is only one way.
+    how: str = ""
+    /// In the order of [[Program.settings]].
+    models: Vec<(str, Option<str>)> = []
+}
+
+/// `.None`: the program has no such setting. Inside, `.None` is the program's own model.
+fn Settled.model(s: Settled, setting: str) -> Option<Option<str>> {
+    for m in s.models { if m.0 == setting { return .Some(m.1.clone()) } }
+    .None
+}
+
+fn Settled.way(s: Settled) -> Option<str> { if s.how == "" { .None } else { .Some(s.how.clone()) } }
+
+fn Settled.setup(s: Settled) -> ProgramSetup {
+    ProgramSetup {
+        on: s.on, how: s.way(), model: s.model("model"), opus: s.model("opus"), sonnet: s.model("sonnet"), haiku: s.model("haiku"), fast: s.model("fast"),
+    }
+}
+
+fn setup_of(name: str, programs: Vec<Program>, one: |Program| -> Settled) -> Setup {
+    let all: Map<str, ProgramSetup> = Map.new()
+    for p in programs { all.insert(p.id.clone(), one(p).setup()) }
+    Setup { name: name.clone(), programs: all }
+}

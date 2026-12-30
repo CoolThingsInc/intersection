@@ -1,0 +1,256 @@
+namespace ix.look
+
+/// 24 December 2026, 12:00 UTC.
+priv const NOON: i64 = 1_798_113_600_000
+priv const USD: i64 = ix.core.PICO_PER_USD
+priv const PLAIN: Paper = Paper { width: 100 }
+priv const FIRST: str = "ixr_01MAJYXEKT000097MTQD3XBDTX"
+priv const SECOND: str = "ixr_01MAJYXEKT0000A7MTQD3XBDTX"
+priv const LOST: str = "ixr_01MAJZ0000000097MTQD3XBDTX"
+
+test "a cell takes exactly its columns, whatever people call their keys" {
+    for text in ["", "Alice", "Ёлка 🎄", "日本語のキー", "a\nb\x1b[31mred", "e\u{301}clair"] {
+        for width in 0..24u64 { assert columns(fit(text, width)) == width }
+    }
+    assert fit("claude-opus-5-6", 8) == "claude-…" && fit_right("$$0.57", 8) == "   $$0.57" && fit_right("1,234,567", 5) == "1,23…"
+}
+
+test "sentences break between words, and links do not break at all" {
+    let text = "The gateway stopped. See https://gw.example.com/a/very/long/address/that/leads/somewhere for more."
+    for width in 1..120u64 {
+        let lines = wrap(text, width)
+        assert std.text.join(lines, " ") == text
+        for l in lines { assert columns(l) <= width || !l.contains(" ") }
+    }
+    assert wrap("", 10).is_empty() && wrap("  a  b ", 10) == ["a b"]
+}
+
+priv fn accepted(id: str, at_ms: i64) -> ix.core.Started {
+    ix.core.Started {
+        id: id.clone(), at_ms, key: "key_a", device: "dev_a", person: .Some("alice"), provider: "openai", account: "acc_old", asked: "fast", family: .Chat,
+        method: "POST", path: "/v1/chat/completions", model: "gpt-6-luna", stream: true, client: "curl/8.7.1", ip: "203.0.113.7", request_bytes: 812,
+    }
+}
+
+priv const TRIED: str = "[{\"provider\":\"openai\",\"account\":\"acc_old\",\"model\":\"gpt-6-luna\",\"status\":401,\"us\":61000},{\"provider\":\"openai\",\"account\":\"acc_main\",\"model\":\"gpt-6-luna\",\"status\":0,\"us\":10061000,\"why\":\"connect_failed\"}]"
+
+/// Answered by the third account that was asked.
+priv fn answered(id: str, at_ms: i64) -> ix.scribe.Op {
+    let bill = ix.core.Bill {
+        usage: .Final, tokens: ix.core.Tokens { input: 1_000, cache_read: 5_000, output: 50, reasoning: 20 }, cost: .Some(USD / 100), charge_cost: USD / 100,
+        charge_tokens: 6_050, price_match: .Exact,
+    }
+    .Finish { started: accepted(id, at_ms), finished: ix.core.Finished {
+        id: id.clone(), at_ms: at_ms + 12_500, state: .Ok, http_status: 200, provider: "anthropic", account: "acc_a", model: "claude-haiku-5-5", attempts: TRIED,
+        marks: ix.core.Marks { checked: 100, sent: 1_000, head: 11_000_000, first_token: 11_400_000, done: 12_500_000 }, response_bytes: 5_120,
+        served_model: "claude-haiku-5-5", provider_request_id: "req_011CSHoEeqs5C35K2UUqR7Fy", stop_reason: "end_turn", bill: .Some(bill),
+    } }
+}
+
+priv fn overloaded(id: str, at_ms: i64) -> ix.scribe.Op {
+    .Finish { started: ix.core.Started { asked: "", ..accepted(id, at_ms) }, finished: ix.core.Finished {
+        id: id.clone(), at_ms: at_ms + 300, state: .Failed, reason: .Some(.ProviderFailed), http_status: 529,
+        marks: ix.core.Marks { checked: 100, sent: 200, head: 299_000, done: 300_000 }, provider_error: "overloaded_error: The model is overloaded, try again later.",
+        bill: .Some(ix.core.Bill { usage: .Nothing, tokens: ix.core.Tokens {}, cost: .Some(0), charge_cost: 0, charge_tokens: 0, price_match: .Exact }),
+    } }
+}
+
+/// Alice with one key, two providers, and what `ops` tells.
+priv fn journal_of(ops: Vec<ix.scribe.Op>) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    ix.store.migrate()?
+    let _ = sql"INSERT INTO person(id, name, email, role, active, created_ms) VALUES('alice', 'Alice', 'alice@example.com', 'owner', 1, 1)".exec()?
+    let _ = sql"INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES('key_a', 'Alice''s laptop', 1, 'alice', 1, 1)".exec()?
+    let _ = sql"INSERT INTO device(id, key, kind, name, sha256, tail, created_ms) VALUES('dev_a', 'key_a', 0, 'MacBook', x'01', 'x7Qp', 1)".exec()?
+    let _ = sql"""
+        INSERT INTO provider(id, name, kind, address, formats, billing, prices, enabled, position, created_ms)
+        VALUES('anthropic', 'Anthropic', 'anthropic', 'https://api.example.com', '["messages"]', 0, 'anthropic', 1, 1, 1)
+        """.exec()?
+    let _ = ix.store.write(ops, "one", ix.desk.Calendar.utc())?
+}
+
+priv fn number_of(found: Found) -> str {
+    match found { .One { line } => line.id.clone(), .Several { lines } => "${lines.len()}, first ${lines[0].id}", .Nothing => "nothing" }
+}
+
+test "whatever people paste leads to the request" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        journal_of([answered(FIRST, NOON), answered(SECOND, NOON), overloaded(LOST, NOON + 60_000)])?
+        let same = [
+            FIRST.clone(), "  $FIRST\n", "x-ix-request-id: $FIRST", "https://gw.example.com/#requests/$FIRST", std.text.lower(FIRST),
+            "API Error: 402 {\"error\":{\"message\":\"The limit has run out. https://gw.example.com/#requests/$FIRST\"}}", "ixr_01MAJYXEKT00009",
+        ]
+        for text in same { std.test.assert_eq(text, number_of(find(text)?), FIRST) }
+        // Two came in the same millisecond, and the newest is the likeliest.
+        assert number_of(find("ixr_01MAJYXEKT")?) == "2, first $SECOND" && number_of(find("…ixr_01MAJYXEKT…")?) == "2, first $SECOND"
+        // The provider's number belongs to both. Any of them has the answer.
+        assert number_of(find("Request ID: req_011CSHoEeqs5C35K2UUqR7Fy")?).starts_with("ixr_01MAJYXEKT")
+        assert number_of(find("529 The model is overloaded, try again later.")?) == LOST
+        for text in ["", "ixr_", "ixr_01", "%", "'; DROP TABLE request; --", "ixr_01MAJYXEKT000097MTQD3XBDTY", "401", "the model is", "日本語のキー日本語のキー"] {
+            std.test.assert_eq(text, number_of(find(text)?), "nothing")
+        }
+    }
+}
+
+priv fn story(id: str, now_ms: i64) -> Story needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let found = find(id)?
+    assert found is .One { .. }
+    let line = match found { .One { line } => line.clone(), .Several { lines } => lines[0].clone(), .Nothing => return story(id, now_ms)? }
+    Story.read(line, Here { data: "/nowhere", public_url: "https://gw.example.com", calendar: ix.desk.Calendar.utc(), text_days: 3, now_ms })?
+}
+
+test "the way of a request over three accounts is told with its times and reasons" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        journal_of([answered(FIRST, NOON), overloaded(LOST, NOON)])?
+        let text = story(FIRST, NOON + 3_600_000)?.text(.None, PLAIN)
+        for line in [
+            "$FIRST  ok  200",
+            "When       Dec 24, 12:00:00 (UTC), 1 hour ago",
+            "Key        Alice's laptop, of Alice, on MacBook",
+            "Model      fast, which led to anthropic/claude-haiku-5-5",
+            "    1.0 ms  sent to openai, account acc_old, for gpt-6-luna",
+            "     61 ms  it answered 401, so it does not accept this account's key; went on to the next account",
+            "     61 ms  sent to openai, account acc_main, for gpt-6-luna",
+            "    10.0 s  no answer: it refuses connections; went on to the next account",
+            "    11.0 s  the answer begins, 200",
+            "    12.5 s  the answer is over, 5.0 KB, because of end_turn",
+            "Cost       $$0.01, by the price list",
+            "Tokens     1,000 input, 5,000 cache read, 50 output",
+            "Console    https://gw.example.com/#requests/$FIRST",
+        ] { std.test.assert_eq(line, "\n$text".contains("\n$line\n"), true) }
+        let failed = story(LOST, NOON + 3_600_000)?
+        let head = "$LOST  failed  provider_failed  529\n\nSomething broke at openai.\nIt said: overloaded_error: The model is overloaded, try again later.\nFix: "
+        let told = failed.text(.None, PLAIN)
+        std.test.assert_eq("a failure begins with its cause", told[..told.floor_char_boundary(head.len())].clone(), head)
+        assert !failed.text(.None, PLAIN).contains("\x1b") && failed.text(.None, Paper { colours: true }).contains("\x1b[31mfailed\x1b[0m")
+        let book = ix.price.Book.read(std.sys.Fs.read("config/prices.json")?, std.sys.Fs.read("config/prices.override.json")?)?
+        let priced = story(FIRST, NOON + 3_600_000)?
+        assert priced.text(.Some(book.clone()), PLAIN).contains("\n       1,000 input ")
+        for width in 40..=160u64 {
+            for text in [failed.text(.None, Paper { width }), priced.text(.Some(book.clone()), Paper { width })] {
+                for l in text.split("\n") { std.test.assert_eq("$width: $l", columns(l) <= width || l.contains("https://"), true) }
+            }
+        }
+    }
+}
+
+test "a request whose gateway is gone does not run for ever" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        journal_of([.Start { started: accepted(FIRST, NOON) }])?
+        let _ = sql"INSERT INTO instance(id, version, started_ms, seen_ms, draining) VALUES('one', '1.0', 1, ${NOON + 5_000}, 0)".exec()?
+        let alive = story(FIRST, NOON + 9_000)?
+        assert alive.why() is .None && alive.text(.None, PLAIN).contains("     9.0 s  still running\n")
+        let late = story(FIRST, NOON + 5_000 + ix.store.SILENT_MS)?
+        let text = late.text(.None, PLAIN)
+        assert text.contains("\nThe gateway that was answering this request is gone.\nFix: ") && !text.contains("still running")
+    }
+}
+
+priv fn some_names() -> Names {
+    Names { key: "\"Support bot\"", owner: "the project Support", provider: "openai", model: "gpt-5.4-mini", stopped_by: "Alice", device: "", offset_ms: 0 }
+}
+
+test "every reason says in whole sentences what happened and what to do" {
+    for reason in ix.core.REASONS {
+        // A row can also be damaged, or from another version.
+        for details in ["", "{", "{\"value\":\"gpt-9\",\"why\":\"connection refused\",\"tail\":\"x7Qp\",\"new\":1}"] {
+            let w = why_of(reason, Kept.read(.Some(details.clone())), some_names())
+            for text in [w.what, w.fix] {
+                assert text.len() > 12 && text.ends_with(".") && !text.contains("..") && !text.contains("  ") && !text.contains(" .")
+            }
+        }
+    }
+}
+
+test "a refusal is explained with the numbers it left behind" {
+    let limit = ix.refusal.Refusal.LimitReached { scope: .Key, id: "key_a", name: "Support bot", unit: .Money, amount: 5 * USD, used: 5 * USD + USD / 50, period: .Day, resets_ms: NOON + 12 * 3_600_000 }
+    let w = why_of(limit.reason(), Kept.read(.Some(limit.details())), some_names())
+    assert w.what == "The key \"Support bot\" used $$5.02 of $$5 today." && w.fix.starts_with("It starts again on Dec 25, 00:00 (UTC). To go on now, raise the limit of the key \"Support bot\"")
+    let tokens = ix.refusal.Refusal.LimitReached { scope: .Project, id: "support", name: "Support", unit: .Tokens, amount: 20_000_000, used: 20_000_001, period: .Hour, resets_ms: NOON }
+    let w = why_of(tokens.reason(), Kept.read(.Some(tokens.details())), some_names())
+    assert w.what.starts_with("The project Support used 20,000,001 of 20,000,000 tokens") && w.fix.starts_with("It starts again at 12:00 (UTC).")
+
+    let lost = ix.refusal.Refusal.KeyNotFound { tail: "x7Qp" }
+    assert why_of(lost.reason(), Kept.read(.Some(lost.details())), some_names()).what == "The key ending in x7Qp is not known here."
+    assert why_of(lost.reason(), Kept.read(.Some(lost.details())), Names { device: "MacBook", ..some_names() }).what == "The key ending in x7Qp is no longer valid: MacBook was disconnected."
+    let silent = ix.refusal.Refusal.ProviderUnreachable { provider: "openai", why: "the name api.example.com has no address" }
+    assert why_of(silent.reason(), Kept.read(.Some(silent.details())), some_names()).what == "There was no answer from openai: the name api.example.com has no address."
+    // Four things are called `busy`, and they need different cures.
+    for x in [
+        (ix.refusal.Refusal.Busy, "The gateway was answering as many requests as it can."),
+        (.KeyBusy, "The gateway had no place for it: its key had a quarter of the gateway."),
+        (.PersonBusy, "The gateway had no place for it: the keys of its person had a quarter of the gateway."),
+        (.JournalBehind, "The gateway had no place for it: the disk could not keep up with the journal."),
+    ] { assert why_of(x.0.reason(), Kept.read(.Some(x.0.details())), some_names()).what == x.1 }
+}
+
+test "the last refusal of a minute that was kept tells of those that were not" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let blocked = ix.core.Finished { id: LOST, at_ms: NOON, state: .Failed, reason: .Some(.ModelBlocked), http_status: 403, marks: ix.core.Marks {}, bill: .None }
+        journal_of([.Answer { started: accepted(LOST, NOON), finished: blocked }, .More { id: LOST, more: 4_211 }, answered(FIRST, NOON)])?
+        let rows = past(Wanted {}, 2)?
+        assert [told_more(r, PLAIN) for r in rows] == ["          and 4,211 more like this", ""]
+        assert story(LOST, NOON + 1_000)?.text(.None, PLAIN).contains("4,211 like this one followed in the same minute. They were only counted")
+        assert !story(FIRST, NOON + 1_000)?.text(.None, PLAIN).contains("only counted")
+    }
+}
+
+test "a request takes one line of every terminal, with enough of its number to ask about it" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        journal_of([answered(FIRST, NOON), overloaded(LOST, NOON)])?
+        let rows = past(Wanted {}, 2)?
+        assert [r.id.clone() for r in rows] == [LOST, FIRST]
+        rows.reverse()
+        rows.push(ix.store.RequestRow { reason: .Some("provider_not_configured"), http_status: .None, key: "", ..rows[1].clone() })
+        rows.push(ix.store.RequestRow { cost: .Some(std.i64.MAX), done_us: .Some(std.i64.MAX), model: "日本語日本語日本語日本語日本語日本語日本語", ..rows[0].clone() })
+        for width in 40..=200u64 {
+            let p = Paper { width }
+            assert columns(heading(p)) <= width
+            for r in rows {
+                for key in ["k", "日本語のキー日本語のキー", "The key of the program that sums up the week"] {
+                    let line = told_in_line(r, key, ix.desk.Calendar.utc(), p)
+                    assert columns(line) <= width && line.contains(r.id[..14])
+                }
+            }
+        }
+        let utc = ix.desk.Calendar.utc()
+        assert told_in_line(rows[0], "Alice's laptop", utc, PLAIN) == "12:00:12  200  Alice's laptop   anthropic/claude-haiku-5-5       12.5 s        $$0.01  ixr_01MAJYXEKT"
+        assert told_in_line(rows[1], "Alice's laptop", utc, Paper { width: 60 }) == "12:00:00 529 Alice's la… provider_failed      ixr_01MAJZ0000"
+        assert told_in_line(rows[1], "Alice's laptop", utc, Paper { width: 40 }) == "12:00:00 529 provider_fa… ixr_01MAJZ0000"
+    }
+}
+
+priv fn begun(id: str) -> ix.scribe.Op { .Start { started: accepted(id, NOON) } }
+
+test "every request is told once, when it is over, in the order in which they end" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        journal_of([begun(FIRST), answered("ixr_00000000000000000000000001", NOON - 60_000)])?
+        let f = Follower.start()?
+        assert f.running.len() == 1 && f.look()?.is_empty()
+        let utc = ix.desk.Calendar.utc()
+        // One begins and one is refused; then the older of the two that run ends after the younger.
+        let _ = ix.store.write([begun(SECOND), overloaded(LOST, NOON + 1_000)], "one", utc)?
+        assert [r.id.clone() for r in f.look()?] == [LOST] && f.running.len() == 2
+        let _ = ix.store.write([answered(SECOND, NOON), .Finish { started: accepted(FIRST, NOON + 5_000), finished: ended_at(FIRST, NOON + 20_000) }], "one", utc)?
+        assert [r.id.clone() for r in f.look()?] == [SECOND, FIRST] && f.running.is_empty() && f.look()?.is_empty()
+    }
+}
+
+priv fn ended_at(id: str, at_ms: i64) -> ix.core.Finished {
+    ix.core.Finished { id: id.clone(), at_ms, state: .Cancelled, reason: .Some(.ClientLeft), http_status: 200, marks: ix.core.Marks { checked: 1, done: 20_000_000 } }
+}
+
+test "the past is as long as asked, and holds only what is wanted" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let ops: Vec<ix.scribe.Op> = []
+        for i in 0..30i64 {
+            let id = "ixr_000000000000000000000000${10 + i}"
+            ops.push(if i % 3 == 0 { overloaded(id, NOON + i * 1_000) } else { answered(id, NOON + i * 1_000) })
+        }
+        journal_of(ops)?
+        assert past(Wanted {}, 7)?.len() == 7 && past(Wanted {}, 1_000)?.len() == 30 && past(Wanted {}, 0)?.is_empty()
+        let failed = past(Wanted { failed: true }, 4)?
+        assert [r.started_ms - NOON for r in failed] == [18_000, 21_000, 24_000, 27_000]
+        assert past(Wanted { model: "HAIKU" }, 100)?.len() == 20 && past(Wanted { model: "openai/" }, 100)?.len() == 10
+        assert past(Wanted { keys: .Some(["key_b"]) }, 100)?.is_empty() && past(Wanted { project: .Some("support") }, 100)?.is_empty()
+    }
+}

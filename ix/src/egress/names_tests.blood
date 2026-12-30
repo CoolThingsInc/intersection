@@ -1,0 +1,39 @@
+namespace ix.egress
+
+const S: u64 = 1_000_000_000
+
+test "a dead address is tried last, and gets another chance" {
+    let n = Names.new()
+    assert n.learn("api.example", ["192.0.2.1", "192.0.2.2", "2001:db8::1"], "", S) == false
+    assert n.addresses("api.example", S) == ["192.0.2.1", "192.0.2.2", "2001:db8::1"]
+    n.note_dead("api.example", "192.0.2.1", 2 * S)
+    assert n.addresses("api.example", 3 * S) == ["192.0.2.2", "2001:db8::1", "192.0.2.1"]
+    n.note_dead("api.example", "192.0.2.2", 4 * S)
+    assert n.addresses("api.example", 5 * S) == ["2001:db8::1", "192.0.2.1", "192.0.2.2"]
+    // The name is looked up again and still leads there.
+    let _ = n.learn("api.example", ["192.0.2.1", "192.0.2.3"], "", 6 * S)
+    assert n.addresses("api.example", 6 * S) == ["192.0.2.3", "192.0.2.1"]
+    assert n.addresses("api.example", 302 * S) == ["192.0.2.1", "192.0.2.3"]
+}
+
+test "a name that cannot be looked up keeps its addresses, and that is news once" {
+    let n = Names.new()
+    let _ = n.learn("api.example", ["192.0.2.1"], "", S)
+    assert n.learn("api.example", [], "nobody answers", 2 * S)
+    assert !n.learn("api.example", [], "nobody answers", 3 * S)
+    assert n.addresses("api.example", 4 * S) == ["192.0.2.1"]
+    assert n.learn("api.example", ["192.0.2.9"], "", 5 * S)
+    assert n.addresses("api.example", 6 * S) == ["192.0.2.9"]
+    assert n.learn("typo.example", [], "no such name", S) && !n.knows("typo.example") && n.answers("typo.example") == 1
+}
+
+test "names on no list are forgotten after ten minutes without a question" {
+    let n = Names.new()
+    let _ = n.learn("listed.example", ["192.0.2.1"], "", S)
+    let _ = n.learn("tried.example", ["192.0.2.2"], "", S)
+    assert n.due(["listed.example"], 500 * S) == ["listed.example", "tried.example"]
+    let _ = n.addresses("tried.example", 500 * S)
+    assert n.due(["listed.example"], 1_000 * S).len() == 2
+    assert n.due(["listed.example"], 1_100 * S) == ["listed.example"]
+    assert n.addresses("listed.example", 1_100 * S) == ["192.0.2.1"]
+}

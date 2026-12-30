@@ -1,0 +1,40 @@
+namespace ix.wire
+
+test "a recording says how long it lasts" {
+    provide { std.sys.Host } {
+        // Made by ffmpeg and measured by ffprobe: three seconds and a half. The bare one has no note of its frames, and the last is not full.
+        for (name, ms, off) in [
+            ("tone-wav", 3500u64, 0u64), ("tone-flac", 3500, 0), ("tone-opus.ogg", 3506, 1), ("tone-m4a", 3500, 70), ("tone-cbr.mp3", 3500, 110), ("tone-vbr.mp3", 3500, 110), ("tone-bare.mp3", 3600, 40),
+        ] {
+            let raw = std.sys.Fs.read("tests/vectors/sound/$name")?
+            let found = sound_ms(raw) ?? 0
+            std.test.assert_eq("$name lasts $found", found + off >= ms && found <= ms + off, true)
+        }
+    }
+}
+
+test "what cannot be read is unknown, and nothing ends the process" {
+    for other in ["", "RIFF", "RIFF....WAVE", "OggS", "....ftyp", "ID3", "plain words", "\u{ff}\u{ff}"] { assert sound_ms(other) is .None }
+    provide { std.sys.Host } {
+        let files = [std.sys.Fs.read("tests/vectors/sound/tone-$n")? for n in ["wav", "flac", "opus.ogg", "m4a", "vbr.mp3"]]
+        verify.property(.{ name: "a damaged recording", seed: 11, trials: 20_000 }) { mut t =>
+            let f = files[t.pick(files.len())].clone()
+            for _ in 0..1 + t.pick(12) { f[if t.bool() { t.pick(64) } else { t.pick(f.len()) }] = t.pick(256).to_u8() }
+            f.truncate(t.pick(f.len() + 1))
+            (sound_ms(f) ?? 1) <= 7 * 86_400_000
+        }
+    }
+}
+
+test "letters and recordings are counted in the request" {
+    assert read_body(.Speech, .None, "application/json", "", r#"{"model":"tts-1","input":"Grüße \u0041!","voice":"a"}"#).characters == 8
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("tests/vectors/sound/tone-wav")?
+        let form = std.bytes.Bytes.new()
+        form.push_str("--b\r\ncontent-disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--b\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n")
+        form.push_bytes(raw)
+        form.push_str("\r\n--b--\r\n")
+        let b = read_body(.Transcribe, .None, "multipart/form-data; boundary=b", "", form.view_of())
+        assert b.model == .Some("whisper-1") && b.sound_ms == .Some(3500) && b.sound_bytes == raw.len() && b.trouble == ""
+    }
+}

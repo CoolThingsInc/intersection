@@ -1,0 +1,108 @@
+/// `GET /requests/groups`: requests that have something in common, added up.
+namespace ix.manage
+
+@derive(std.Json, ix.openapi.Described)
+pub struct RequestGroup {
+    /// For `of` of `GET /api/requests`. `null`: the requests that have nothing of the kind. Ask for them with `-`.
+    id: Option<str>
+    /// Of a key, a project, a person or a provider. `null`: the ID says it.
+    name: Option<str>
+    /// Refusals that were counted and not kept are among them.
+    requests: i64
+    failed: i64
+    cost_nusd: i64
+    /// How many have ended and nobody knows their cost.
+    unpriced: i64
+    first_at: str
+    last_at: str
+    /// Whose conversation it is. `null` for groups of another kind.
+    key: Option<Named>
+    /// The program of the conversation. `null` for groups of another kind.
+    client: Option<str>
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct RequestGroupTotal {
+    /// How many there are, also those that `limit` left out.
+    groups: i64
+    requests: i64
+    failed: i64
+    cost_nusd: i64
+    unpriced: i64
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct RequestGroups {
+    /// The requests that have nothing of the kind stand last.
+    items: Vec<RequestGroup>
+    total: RequestGroupTotal
+}
+
+const REQUEST_GROUPS: [(str, ix.store.GroupBy); 8] = [
+    ("session", .Session), ("key", .Key), ("project", .Project), ("person", .Person), ("model", .Model), ("provider", .Provider),
+    ("client", .Client), ("result", .Result),
+]
+
+const GROUP_ORDERS: [str; 4] = ["last", "requests", "failed", "cost"]
+
+priv fn group_by(word: str) -> ix.store.GroupBy fails { ix.store.Refused } {
+    for g in REQUEST_GROUPS { if g.0 == word { return g.1 } }
+    fail ix.store.Refused.Invalid { why: "group must be one of ${std.text.join([g.0.clone() for g in REQUEST_GROUPS], ", ")}." }
+}
+
+/// The one group that a list is asked for.
+fn part_asked(given: Vec<(str, str)>) -> Option<(ix.store.GroupBy, str)> fails { ix.store.Refused } {
+    match (value(given, "group"), value(given, "of")) {
+        (.None, .None) => .None,
+        (.Some(by), .Some(id)) => .Some((group_by(by)?, if id == "-" { "" } else { id })),
+        _ => fail ix.store.Refused.Invalid { why: "group and of go together: which kind of group, and which one." },
+    }
+}
+
+fn request_groups(h: Here, sight: ix.store.Sight, query: str, most: u64) -> RequestGroups needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let given = http.Form.parse(query)
+    let size = page_size(given, 50, most)?
+    let by = group_by(value(given, "group") ?? "")?
+    let order = Order.of(given, GROUP_ORDERS, "-last")?
+    let rows = ix.store.request_groups(by, wanted_requests(h, given)?, sight)?
+    let total = RequestGroupTotal { groups: rows.len().to_i64(), requests: 0, failed: 0, cost_nusd: 0, unpriced: 0 }
+    let cost: i64 = 0
+    for r in rows {
+        total.requests += r.requests
+        total.failed += r.failed
+        total.unpriced += r.unpriced
+        cost = cost.saturating_add(r.cost)
+    }
+    total.cost_nusd = nano(cost)
+    rows.sort_by({ (a: ix.store.RequestGroupRow, b: ix.store.RequestGroupRow) -> Ordering => {
+        let (x, y) = (group_rank(a, order.by), group_rank(b, order.by))
+        (a.id == "").cmp(b.id == "").then(if order.back { y.cmp(x) } else { x.cmp(y) }).then(b.last_ms.cmp(a.last_ms)).then(a.id.cmp(b.id))
+    } })
+    rows.truncate(size)
+    let names = ix.store.names()?
+    let providers: Map<str, str> = if by is .Provider { ix.store.setup_names()? } else { Map.new() }
+    let items: Vec<RequestGroup> = []
+    for r in rows {
+        let name: Option<str> = if r.id == "" { .None } else {
+            match by {
+                .Key => .Some(names.key_name(r.id)),
+                .Project => .Some(names.projects.get_cloned(r.id) ?? r.id.clone()),
+                .Person => .Some(names.people.get_cloned(r.id) ?? r.id.clone()),
+                .Provider => .Some(providers.get_cloned(r.id) ?? r.id.clone()),
+                _ => .None,
+            }
+        }
+        let talk = by is .Session && r.id != ""
+        items.push(RequestGroup {
+            id: filled(r.id), name, requests: r.requests, failed: r.failed, cost_nusd: nano(r.cost), unpriced: r.unpriced,
+            first_at: instant_text(r.first_ms), last_at: instant_text(r.last_ms),
+            key: if talk && r.key != "" { .Some(Named { id: r.key.clone(), name: names.key_name(r.key) }) } else { .None },
+            client: if talk { filled(r.client) } else { .None },
+        })
+    }
+    RequestGroups { items, total }
+}
+
+priv fn group_rank(r: ix.store.RequestGroupRow, by: str) -> i64 {
+    match by { "requests" => r.requests, "failed" => r.failed, "cost" => r.cost, _ => r.last_ms }
+}

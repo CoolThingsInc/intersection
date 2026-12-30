@@ -1,0 +1,385 @@
+/// People and groups of a directory in our tables. The directory decides about everybody it knows: whom it suspends is
+/// out in the same second, whatever the console says.
+namespace ix.access.scim
+
+@derive(sql.Row, Eq, Show)
+pub struct Person {
+    pub id: str
+    /// Empty: the directory has not said anything about them yet.
+    pub user_name: str
+    pub external_id: str
+    pub name: str
+    pub given_name: str
+    pub family_name: str
+    pub email: str
+    pub active: bool
+    /// Who has suspended them, as the audit log knows them.
+    pub suspended_by: str
+    pub role: str
+    pub created_ms: i64
+}
+
+/// The rest of a [[Person]] from its table.
+priv const OF_PERSON: str = "id, name, email, active, suspended_by, role, created_ms, coalesce(external_id, '') AS external_id, coalesce(given_name, '') AS given_name, coalesce(family_name, '') AS family_name"
+
+@derive(sql.Row, Eq, Show)
+pub struct GroupRow { pub id: str, pub name: str, pub external_id: str, pub created_ms: i64, pub changed_ms: i64 }
+
+/// What a filter asks for. `.None`: any.
+@derive(Eq, Show)
+pub struct Wanted {
+    pub id: Option<str> = .None
+    pub name: Option<str> = .None
+    pub external_id: Option<str> = .None
+    pub user_name: Option<str> = .None
+    pub email: Option<str> = .None
+    pub active: Option<bool> = .None
+    /// Of a group.
+    pub member: Option<str> = .None
+    /// The conditions exclude each other.
+    pub nobody: bool = false
+}
+
+pub fn wanted(filter: str) -> Wanted fails { Wrong } {
+    let w = Wanted { }
+    if filter.trim() == "" { return w }
+    for c in conditions(filter)? {
+        match c.place.attr {
+            "id" => narrow(mut w.id, c.value, mut w.nobody),
+            "externalid" => narrow(mut w.external_id, c.value, mut w.nobody),
+            "username" => narrow(mut w.user_name, c.value, mut w.nobody),
+            "displayname" => narrow(mut w.name, c.value, mut w.nobody),
+            // We keep one address for each person, the one for work.
+            "emails" | "emails.value" => {
+                if c.place.only is .Some(t) && t.attr == "type" && !t.value.eq_ignore_ascii_case("work") { w.nobody = true }
+                narrow(mut w.email, std.text.lower(c.value), mut w.nobody)
+            },
+            "members" | "members.value" => narrow(mut w.member, c.value, mut w.nobody),
+            "active" => w.active = .Some(c.value.eq_ignore_ascii_case("true")),
+            other => fail Wrong { status: 400, kind: "invalidFilter", why: "Nobody can be found by \"$other\"." },
+        }
+    }
+    w
+}
+
+priv fn narrow(mut slot: Option<str>, value: str, mut nobody: bool) {
+    if slot is .Some(was) && was != value { nobody = true }
+    slot = .Some(value.clone())
+}
+
+priv fn people_like(w: Wanted) -> sql.Query {
+    let q = sql.frag("deleted_ms IS NULL")
+    if w.nobody || w.member is .Some(_) { return sql.frag("1 = 0") }
+    if w.id is .Some(x) { q = sql"($q AND id = $x)" }
+    if w.user_name is .Some(x) { q = sql"($q AND lower(coalesce(user_name, email)) = lower($x))" }
+    if w.name is .Some(x) { q = sql"($q AND lower(name) = lower($x))" }
+    if w.external_id is .Some(x) { q = sql"($q AND external_id = $x)" }
+    if w.email is .Some(x) { q = sql"($q AND email = $x)" }
+    if w.active is .Some(x) { q = sql"($q AND active = $x)" }
+    q
+}
+
+/// How many match, and the page of them that was asked for, always in the same order.
+pub fn people(w: Wanted, skip: i64, most: i64) -> (i64, Vec<Person>) needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM person WHERE ${people_like(w)}".scalar<i64>()?
+    let rows = sql"""
+        SELECT coalesce(user_name, email) AS user_name, ${sql.frag(OF_PERSON)} FROM person WHERE ${people_like(w)} ORDER BY created_ms, id LIMIT $most OFFSET $skip
+        """.query_as<Person>()?
+    (n, rows)
+}
+
+priv fn groups_like(w: Wanted) -> sql.Query {
+    let q = sql.frag("1 = 1")
+    if w.nobody || w.user_name is .Some(_) || w.email is .Some(_) || w.active is .Some(_) { return sql.frag("1 = 0") }
+    if w.id is .Some(x) { q = sql"($q AND id = $x)" }
+    if w.name is .Some(x) { q = sql"($q AND lower(name) = lower($x))" }
+    if w.external_id is .Some(x) { q = sql"($q AND external_id = $x)" }
+    if w.member is .Some(x) { q = sql"($q AND name IN (SELECT m.name FROM person_group m WHERE m.person = $x AND m.origin = ${ix.access.DIRECTORY}))" }
+    q
+}
+
+pub fn groups(w: Wanted, skip: i64, most: i64) -> (i64, Vec<GroupRow>) needs { sql.Db } fails { sql.Error } {
+    let n = sql"SELECT count(*) FROM directory_group WHERE ${groups_like(w)}".scalar<i64>()?
+    let rows = sql"""
+        SELECT id, name, coalesce(external_id, '') AS external_id, created_ms, changed_ms FROM directory_group
+        WHERE ${groups_like(w)} ORDER BY created_ms, id LIMIT $most OFFSET $skip
+        """.query_as<GroupRow>()?
+    (n, rows)
+}
+
+/// Where somebody belongs, or who belongs to a group: IDs and names.
+@derive(sql.Row, Eq, Show)
+pub struct Tie { pub id: str, pub name: str }
+
+pub fn groups_of(person: str) -> Vec<Tie> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT g.id, g.name FROM person_group m JOIN directory_group g ON g.name = m.name
+        WHERE m.person = $person AND m.origin = ${ix.access.DIRECTORY} ORDER BY g.name
+        """.query_as<Tie>()?
+}
+
+pub fn members_of(group: str) -> Vec<Tie> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT p.id, p.name FROM person_group m JOIN person p ON p.id = m.person AND p.deleted_ms IS NULL
+        WHERE m.origin = ${ix.access.DIRECTORY} AND m.name = $group ORDER BY p.id
+        """.query_as<Tie>()?
+}
+
+// Changes. Each runs inside the caller's transaction and writes the audit log there.
+
+priv fn by_id(mut tx: sql.Tx, id: str) -> Option<Person> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<Person>(sql"""
+        SELECT coalesce(user_name, '') AS user_name, ${sql.frag(OF_PERSON)} FROM person WHERE id = $id AND deleted_ms IS NULL
+        """)?
+}
+
+priv fn as_user(p: Person) -> User {
+    User {
+        user_name: if p.user_name == "" { p.email.clone() } else { p.user_name.clone() }, external_id: p.external_id.clone(), display: p.name.clone(),
+        given: p.given_name.clone(), family: p.family_name.clone(), email: p.email.clone(), active: p.active,
+    }
+}
+
+/// Makes a person, or takes one over who came here before the directory did: the address says that it is the same
+/// one. Returns the ID.
+pub fn create_user(mut tx: sql.Tx, by: ix.store.Author, u: User) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, ix.store.Refused, Wrong }
+{
+    if u.user_name == "" { fail Wrong { status: 400, kind: "invalidValue", why: "A person needs a userName." } }
+    let email = address_for(u)?
+    let known = tx.query_opt<Person>(sql"""
+        SELECT coalesce(user_name, '') AS user_name, ${sql.frag(OF_PERSON)} FROM person WHERE email = $email AND deleted_ms IS NULL
+        """)?
+    if known is .Some(k) && k.user_name != "" { fail taken("the address $email") }
+    if name_taken(mut tx, u.user_name, if known is .Some(k) { k.id.clone() } else { "" })? { fail taken("the userName ${u.user_name}") }
+    let id = if known is .Some(k) { k.id.clone() } else {
+        ix.store.create_person(mut tx, by, name: shown(u), email: email.clone(), role: usual_role(mut tx)?, origin: ix.access.DIRECTORY)?
+    }
+    write_user(mut tx, by, id, u, email)?
+    id
+}
+
+/// Takes over what has changed. An empty `userName` cannot come this far.
+pub fn change_user(mut tx: sql.Tx, by: ix.store.Author, id: str, body: std.json.Value, whole: bool)
+    needs { sql.Db } fails { sql.Error, ix.store.Refused, Wrong }
+{
+    let was = by_id(mut tx, id)? ?? fail Wrong { status: 404, why: "There is no user \"$id\"." }
+    let u = as_user(was)
+    if whole { u.take(body)? } else { u.patch(body)? }
+    let email = address_for(u)?
+    // Whoever has the address can sign in as this person. The token of a directory lies around in another system and
+    // outlives whoever has made it, so it must not open the account of somebody who decides here.
+    if email != was.email && (was.role == ix.core.Role.Owner.word() || was.role == ix.core.Role.Admin.word()) {
+        fail ix.store.Refused.NotAllowed {
+            why: "${was.name} is an ${was.role} here, and whoever has their address can sign in as them. So the directory cannot change it. Take the role away first, in the console or with the group that gives it, and give it back afterwards.",
+        }
+    }
+    let others = tx.scalar<i64>(sql"SELECT count(*) FROM person WHERE email = $email AND id <> $id")?
+    if others > 0 { fail taken("the address $email") }
+    if name_taken(mut tx, u.user_name, id)? { fail taken("the userName ${u.user_name}") }
+    write_user(mut tx, by, id, u, email)?
+}
+
+/// The address somebody signs in with. Many directories use it as the `userName` and send no other.
+priv fn address_for(u: User) -> str fails { Wrong } {
+    if u.email != "" { return u.email.clone() }
+    ix.access.email_of(u.user_name) catch { _ => fail Wrong { status: 400, kind: "invalidValue", why: "${u.user_name} needs an e-mail address: people sign in by it." } }
+}
+
+priv fn shown(u: User) -> str {
+    let name = ix.access.oidc.one_line(u.display)
+    if name != "" { return name }
+    let at = u.user_name.find("@") ?? u.user_name.len()
+    let short = ix.access.oidc.one_line(u.user_name[..at])
+    if short == "" { "Unnamed" } else { short }
+}
+
+priv fn taken(what: str) -> Wrong { Wrong { status: 409, kind: "uniqueness", why: "Somebody here already has $what." } }
+
+/// Whether somebody else goes by this name. SCIM does not tell capital letters from small ones here.
+priv fn name_taken(mut tx: sql.Tx, user_name: str, but: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM person WHERE deleted_ms IS NULL AND id <> $but AND lower(coalesce(user_name, email)) = lower($user_name)
+        """)? > 0
+}
+
+/// The role of somebody whom no group gives one: what the first provider that has a default role gives everybody.
+priv fn usual_role(mut tx: sql.Tx) -> ix.core.Role needs { sql.Db } fails { sql.Error } {
+    let word = tx.scalar_opt<str>(sql"SELECT default_role FROM sign_in WHERE enabled = 1 AND default_role <> '' ORDER BY position, id LIMIT 1")? ?? ""
+    ix.core.Role.from_word(word) ?? .Member
+}
+
+priv fn write_user(mut tx: sql.Tx, by: ix.store.Author, id: str, u: User, email: str) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let was = by_id(mut tx, id)? ?? return
+    // First, because these can be refused.
+    if u.active && !was.active && was.suspended_by != by.actor {
+        fail ix.store.Refused.NotAllowed { why: "${was.name} was suspended here and not by the directory. An owner or an admin can lift that in the console." }
+    }
+    if u.active != was.active { ix.store.change_person(mut tx, by, id, ix.store.PersonChange { active: .Some(u.active) }, true)? }
+    ix.access.take_over(mut tx, by, id)?
+    let name = shown(u)
+    let d = ix.store.Diff.new()
+    d.text("name", was.name, name)
+    d.text("email", was.email, email)
+    d.text("user_name", was.user_name, u.user_name)
+    let external: Option<str> = if u.external_id == "" { .None } else { .Some(u.external_id.clone()) }
+    let _ = tx.exec(sql"""
+        UPDATE person SET name = $name, email = $email, user_name = ${u.user_name}, given_name = ${u.given}, family_name = ${u.family},
+            external_id = $external WHERE id = $id
+        """)?
+    if !d.is_empty() { ix.store.audit(mut tx, by, action: "change", kind: "person", target: id.clone(), changes: d.done())? }
+}
+
+/// Removes somebody for good. Their requests and what they spent stay under their name; their keys, sessions and
+/// memberships go, and the address is free again.
+pub fn delete_user(mut tx: sql.Tx, by: ix.store.Author, id: str) needs { sql.Db } fails { sql.Error, ix.store.Refused, Wrong } {
+    let was = by_id(mut tx, id)? ?? fail Wrong { status: 404, why: "There is no user \"$id\"." }
+    // Refuses the last owner, and closes the sessions.
+    ix.store.change_person(mut tx, by, id, ix.store.PersonChange { active: .Some(false), limits: .Some([]) }, true)?
+    let person = ix.core.OwnerKind.Person.number()
+    for k in tx.query_as<Tie>(sql"SELECT id, name FROM key WHERE owner_kind = $person AND owner = $id AND deleted_ms IS NULL")? {
+        ix.store.delete_key(mut tx, by, k.id, .All)?
+    }
+    let _ = tx.exec(sql"DELETE FROM identity WHERE person = $id")?
+    let _ = tx.exec(sql"DELETE FROM person_group WHERE person = $id")?
+    let _ = tx.exec(sql"DELETE FROM project_member WHERE person = $id")?
+    let _ = tx.exec(sql"DELETE FROM one_time WHERE person = $id")?
+    let _ = tx.exec(sql"""
+        UPDATE person SET deleted_ms = ${by.now_ms}, email = $id, user_name = NULL, external_id = NULL, password = NULL, role_sign_in = '', role_group = ''
+        WHERE id = $id
+        """)?
+    let d = ix.store.Diff.new()
+    d.json("name", std.json.encode(was.name), "null")
+    d.json("email", std.json.encode(was.email), "null")
+    ix.store.changed(mut tx, by, action: "delete", kind: "person", target: id.clone(), changes: d.done())?
+}
+
+priv fn group_by_id(mut tx: sql.Tx, id: str) -> GroupRow needs { sql.Db } fails { sql.Error, Wrong } {
+    tx.query_opt<GroupRow>(sql"SELECT id, name, coalesce(external_id, '') AS external_id, created_ms, changed_ms FROM directory_group WHERE id = $id")?
+        ?? fail Wrong { status: 404, why: "There is no group \"$id\"." }
+}
+
+pub fn create_group(mut tx: sql.Tx, by: ix.store.Author, g: Group) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, ix.store.Refused, Wrong }
+{
+    if g.name == "" { fail Wrong { status: 400, kind: "invalidValue", why: "A group needs a displayName." } }
+    if group_taken(mut tx, g.name, "")? { fail group_exists(g.name) }
+    let id = ix.store.new_id("grp_", by.now_ms)?
+    let external: Option<str> = if g.external_id == "" { .None } else { .Some(g.external_id.clone()) }
+    let _ = tx.exec(sql"""
+        INSERT INTO directory_group(id, name, external_id, created_ms, changed_ms) VALUES($id, ${g.name}, $external, ${by.now_ms}, ${by.now_ms})
+        """)?
+    let ruled = is_ruled(mut tx, g.name, g.external_id)?
+    put_members(mut tx, by, g.name, g.members, ruled)?
+    ix.access.settle_first(mut tx, by.now_ms)?
+    let d = ix.store.Diff.new()
+    d.json("name", "null", std.json.encode(g.name))
+    ix.store.audit(mut tx, by, action: "create", kind: "group", target: id.clone(), changes: d.done())?
+    id
+}
+
+pub fn change_group(mut tx: sql.Tx, by: ix.store.Author, id: str, body: std.json.Value, whole: bool)
+    needs { sql.Db } fails { sql.Error, ix.store.Refused, Wrong }
+{
+    let was = group_by_id(mut tx, id)?
+    let g = Group { name: was.name.clone(), external_id: was.external_id.clone() }
+    if whole { g.take(body)? } else { g.patch(body)? }
+    let ruled = is_ruled(mut tx, was.name, was.external_id)? || is_ruled(mut tx, g.name, g.external_id)?
+    if g.name != was.name {
+        if group_taken(mut tx, g.name, id)? { fail group_exists(g.name) }
+        for m in tx.query_as<Id>(members(was.name))? {
+            let _ = tx.exec(sql"UPDATE person_group SET name = ${g.name} WHERE person = ${m.person} AND origin = ${ix.access.DIRECTORY} AND name = ${was.name}")?
+        }
+    }
+    let external: Option<str> = if g.external_id == "" { .None } else { .Some(g.external_id.clone()) }
+    let _ = tx.exec(sql"UPDATE directory_group SET name = ${g.name}, external_id = $external, changed_ms = ${by.now_ms} WHERE id = $id")?
+    // Rules go by the name or by the number, so everybody in the group is concerned.
+    if ruled && (g.name != was.name || g.external_id != was.external_id) {
+        ix.access.concern(mut tx, by, members(g.name))?
+    }
+    let before = member_count(mut tx, g.name)?
+    put_members(mut tx, by, g.name, g.members, ruled)?
+    ix.access.settle_first(mut tx, by.now_ms)?
+    let d = ix.store.Diff.new()
+    d.text("name", was.name, g.name)
+    d.number("members", .Some(before), .Some(member_count(mut tx, g.name)?))
+    if !d.is_empty() { ix.store.audit(mut tx, by, action: "change", kind: "group", target: id.clone(), changes: d.done())? }
+}
+
+pub fn delete_group(mut tx: sql.Tx, by: ix.store.Author, id: str) needs { sql.Db } fails { sql.Error, Wrong } {
+    let was = group_by_id(mut tx, id)?
+    let ruled = is_ruled(mut tx, was.name, was.external_id)?
+    put_members(mut tx, by, was.name, [Members.Exactly { people: [] }], ruled)?
+    let _ = tx.exec(sql"DELETE FROM directory_group WHERE id = $id")?
+    ix.access.settle_first(mut tx, by.now_ms)?
+    let d = ix.store.Diff.new()
+    d.json("name", std.json.encode(was.name), "null")
+    ix.store.audit(mut tx, by, action: "delete", kind: "group", target: id.clone(), changes: d.done())?
+}
+
+priv fn group_exists(name: str) -> Wrong { Wrong { status: 409, kind: "uniqueness", why: "There is already a group \"$name\"." } }
+
+/// Rules know groups by their names, so two of one name could not be told apart.
+priv fn group_taken(mut tx: sql.Tx, name: str, but: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM directory_group WHERE lower(name) = lower($name) AND id <> $but")? > 0
+}
+
+priv fn member_count(mut tx: sql.Tx, group: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM person_group WHERE origin = ${ix.access.DIRECTORY} AND name = $group")?
+}
+
+/// Whether some rule knows a group by its name or by its number.
+priv fn is_ruled(mut tx: sql.Tx, name: str, number: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM group_rule WHERE name <> '' AND name IN ($name, $number)")? > 0
+}
+
+/// Goes through the steps and notes whom they move. IDs that nobody here has, such as groups inside groups, are passed
+/// over. `ruled`: some rule knows the group.
+priv fn put_members(mut tx: sql.Tx, by: ix.store.Author, group: str, steps: Vec<Members>, ruled: bool) needs { sql.Db } fails { sql.Error } {
+    for s in steps {
+        match s {
+            .Exactly { people } => {
+                // Only numbers of our own go into the set: what the call brings could be made to collide there.
+                let left: Set<str> = Set.new()
+                for m in tx.query_as<Id>(members(group))? { let _ = left.insert(m.person.clone()) }
+                let come = [p.clone() for p in people if !left.remove(p)]
+                leave(mut tx, by, group, left.items(), ruled)?
+                join(mut tx, by, group, come, ruled)?
+            },
+            .Add { people } => join(mut tx, by, group, people, ruled)?,
+            .Remove { people } => leave(mut tx, by, group, people, ruled)?,
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct Id { person: str }
+
+/// Everybody in a group.
+priv fn members(group: str) -> sql.Query { sql"SELECT person FROM person_group WHERE origin = ${ix.access.DIRECTORY} AND name = $group" }
+
+/// Most groups of a directory have no rule, and a company of thousands must not be gone through for them. Then only
+/// those matter whom the directory names for the first time: it takes them over.
+priv fn join(mut tx: sql.Tx, by: ix.store.Author, group: str, people: Vec<str>, ruled: bool) needs { sql.Db } fails { sql.Error } {
+    // Into an empty group everybody comes anew. Noted at once, a whole company takes half the time.
+    let is_empty = tx.scalar<i64>(sql"SELECT count(*) FROM (${members(group)} LIMIT 1)")? == 0
+    for p in people {
+        let came = tx.exec(sql"""
+            INSERT INTO person_group(person, origin, name) SELECT id, ${ix.access.DIRECTORY}, $group FROM person WHERE id = $p AND deleted_ms IS NULL
+            ON CONFLICT(person, origin, name) DO NOTHING
+            """)? > 0
+        if !came || is_empty { continue }
+        ix.access.concern(mut tx, by, if ruled { sql"SELECT $p AS person" } else { sql"SELECT id AS person FROM person WHERE id = $p AND origin <> ${ix.access.DIRECTORY}" })?
+    }
+    if !is_empty { return }
+    ix.access.concern(mut tx, by, if ruled { members(group) } else {
+        sql"SELECT m.person FROM (${members(group)}) m JOIN person p ON p.id = m.person WHERE p.origin <> ${ix.access.DIRECTORY}"
+    })?
+}
+
+priv fn leave(mut tx: sql.Tx, by: ix.store.Author, group: str, people: Vec<str>, ruled: bool) needs { sql.Db } fails { sql.Error } {
+    for p in people {
+        let went = tx.exec(sql"DELETE FROM person_group WHERE person = $p AND origin = ${ix.access.DIRECTORY} AND name = $group")? > 0
+        if went && ruled { ix.access.concern(mut tx, by, sql"SELECT $p AS person")? }
+    }
+}

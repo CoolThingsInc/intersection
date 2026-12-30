@@ -1,0 +1,14 @@
+namespace ix.providers
+
+/// The header that carries a provider's credential on a call to `path`, and what stands there in front of the
+/// credential. Tried on every vendor's own address. Nothing is allocated: the way out asks for each request.
+pub fn key_header(kind: ix.core.Kind, path: [u8]) -> (str, str) {
+    match kind {
+        .Anthropic => ("x-api-key", ""),
+        .Azure => ("api-key", ""),
+        // Google has OpenAI's calls beside its own. Each side takes the key in its own way only, and refuses a
+        // call that carries both.
+        .Gemini => if std.bytes.find(path, 0, path.len(), "/openai/") < path.len() { ("authorization", "Bearer ") } else { ("x-goog-api-key", "") },
+        .OpenAi | .OpenRouter | .OpenCodeGo | .Vertex | .Compatible => ("authorization", "Bearer "),
+    }
+}

@@ -1,0 +1,120 @@
+/// `Accept: text/csv`: the rows of any list as a table. It is made from the JSON that everybody else gets, so the two
+/// cannot tell different things.
+namespace ix.manage
+
+/// How many rows one answer may hold. A table is for a file, a page is for a screen.
+pub fn most_rows(req: http.Request) -> u64 { if wants_table(req) { 10_000 } else { 200 } }
+
+pub fn wants_table(req: http.Request) -> bool { (try std.text.find(req.header("accept") ?? "", "text/csv")).ok() is .Some(_) }
+
+/// `reply` as a table, or as it was when there is no list in it.
+pub fn as_table(move reply: http.Response) -> http.Response {
+    if reply.status != 200 || reply.content_type != "application/json" { return reply }
+    let text = table_of(reply.body.as_bytes()) catch { std.json.Bad { .. } => return reply }
+    if text is .Some(t) { http.Response.text(200, t).with_content_type("text/csv; charset=utf-8") } else { reply }
+}
+
+/// Columns in the order in which they first appear.
+priv struct Table {
+    names: Vec<str>
+    /// Whether anything but `null` ever stood there.
+    used: Vec<bool>
+    places: Map<str, u64>
+    lines: Vec<Vec<(u64, str)>>
+}
+
+/// The list itself, or what an object has under `rows` or `items`.
+priv fn table_of(json: [u8]) -> Option<str> fails { std.json.Bad } {
+    let whole = std.json.Cursor.new(json)
+    let rows = match whole.kind()? {
+        .Array => whole,
+        .Object => whole.opt_field("rows")? ?? whole.opt_field("items")? ?? return .None,
+        _ => return .None,
+    }
+    if !(rows.kind()? is .Array) { return .None }
+    let t = Table { names: [], used: [], places: Map.new(), lines: [] }
+    while rows.next_elem()? is .Some(row) {
+        t.lines.push([])
+        t.add(row, "")?
+    }
+    .Some(t.text())
+}
+
+/// `{"key":{"id":…}}` becomes the column `key_id`. A list inside a row has no place in a table.
+priv fn Table.add(mut t: Table, from: std.json.Cursor, column: str) fails { std.json.Bad } {
+    let value: str = match from.kind()? {
+        .Object => {
+            let fields = from
+            while fields.next_field()? is .Some(f) {
+                let name = f.key_str()?
+                t.add(f.value, if column == "" { name } else { "${column}_$name" })?
+            }
+            return
+        },
+        .Array => return,
+        .Null => {
+            let _ = t.place(column)
+            return
+        },
+        .Str => cell(from.as_str()?),
+        .Number | .Bool => std.text.from_utf8_lossy(from.raw()?),
+    }
+    let at = t.place(column)
+    t.used[at] = true
+    let last = t.lines.len() - 1
+    t.lines[last].push((at, value))
+}
+
+priv fn Table.place(mut t: Table, column: str) -> u64 {
+    if t.places.get_cloned(column) is .Some(at) { return at }
+    let at = t.names.len()
+    t.places.insert(column.clone(), at)
+    t.names.push(column.clone())
+    t.used.push(false)
+    at
+}
+
+priv fn Table.text(t: Table) -> str {
+    // `project` is empty where a request has none, and `project_id` stands where another has one.
+    let shown: Vec<u64> = []
+    for i in 0..t.names.len() {
+        if t.used[i] || !t.names.any({ n => n.starts_with("${t.names[i]}_") }) { shown.push(i) }
+    }
+    let out: str = ""
+    for i in 0..shown.len() { out.push("${if i > 0 { "," } else { "" }}${t.names[shown[i]]}") }
+    out.push("\n")
+    for l in t.lines {
+        let row: Vec<str> = Vec.filled(t.names.len(), "")
+        for (at, value) in l { row[at] = value.clone() }
+        for i in 0..shown.len() { out.push("${if i > 0 { "," } else { "" }}${row[shown[i]]}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// A spreadsheet runs a text that begins like a formula, and anybody can give a key or a model such a name. The
+/// apostrophe says that it is text.
+///
+/// In half of Europe a spreadsheet splits at `;` and not at the comma, and some split at tabs. For them our quotes begin in the
+/// middle of a cell and mean nothing. So what follows such a sign or a line break is guarded like the beginning.
+fn cell(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+    let (begins, quoted) = (true, false)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if begins && is_formula(bytes[i..]) || i == 0 && b is '\t' | '\r' { out.push_byte('\'') }
+        begins = b is ';' | '\t' | '\n' | '\r'
+        if begins || b is '"' | ',' { quoted = true }
+        if b == '"' { out.push_byte(b) }
+        out.push_byte(b)
+    }
+    let safe = std.text.from_utf8_lossy(out.view_of())
+    if quoted { "\"$safe\"" } else { safe }
+}
+
+/// Also behind quotes and spaces: a reader that takes them for its own drops them.
+priv fn is_formula(piece: [u8]) -> bool {
+    for b in piece { if !(b is '"' | ' ') { return b is '=' | '+' | '-' | '@' } }
+    false
+}

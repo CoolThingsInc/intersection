@@ -1,0 +1,17 @@
+namespace ossl
+
+test "a certificate's day is written out" {
+    for (at, want) in [
+        (0i64, "1 January 1970"), (951_782_400, "29 February 2000"), (951_868_800, "1 March 2000"), (1_738_367_999, "31 January 2025"),
+        (1_797_033_600, "12 December 2026"), (4_107_542_400, "1 March 2100"),
+        // A stranger chose these.
+        (-1, "1 January 1970"), (std.i64.MIN, "1 January 1970"), (std.i64.MAX, "31 December 9999"),
+    ] { assert day(at) == want }
+}
+
+test "the owner reads what is wrong with a certificate" {
+    assert cert_error(10, 1_797_033_600, "", "certificate has expired").why() == "its certificate expired on 12 December 2026"
+    assert cert_error(62, 0, "a.example, b.example", "hostname mismatch").why() == "the name is not in its certificate, which is for a.example, b.example"
+    assert cert_error(20, 0, "Corp CA", "unable to get local issuer certificate").why() == "its certificate is signed by \"Corp CA\", which we do not trust"
+    assert cert_error(23, 0, "", "certificate revoked").why() == "its certificate is not valid: certificate revoked"
+}

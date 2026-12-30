@@ -1,0 +1,79 @@
+namespace ix.desk
+
+/// What an answer of ten tokens in and two out costs.
+priv fn cost_of(model: str) -> Option<i64> needs { Desk } {
+    let to = ix.core.Target { provider: "openai", account: "acc_openai", kind: .OpenAi, prices: "openai" }
+    let reading = ix.usage.Reading {
+        state: .Final, parts: [ix.usage.Part { model: "", tokens: ix.core.Tokens { input: 10, output: 2 } }], complete: true,
+    }
+    Desk.bill(to, reading, ix.price.Facts { asked_model: model.clone(), started_ms: NOW }).cost
+}
+
+test "a bill goes by the owner's price, else by the list, and a newer list counts at once" {
+    let office = Office.new(book()?)
+    defer office.release()
+    let d = company()
+    d.prices.insert("openai/new", ix.price.Custom.read(r#"[{"in":3,"out":5}]"#)?)
+    d.public_url = "https://gw.example.com"
+    d.calendar = plus_5()
+    office.install(move d, [])
+    provide { Desk.Live(office.share()) } {
+        assert cost_of("new") == .Some(40) && cost_of("gpt-4o") == .Some(36) && cost_of("gpt-4o-mini") is .None
+        office.use_prices(ix.price.Book.read(r#"{"fetched":"2026-12-24","lists":{"openai":[{"model":"gpt-4o","in":1,"out":1}]}}"#, "{}")?)
+        assert cost_of("new") == .Some(40) && cost_of("gpt-4o") == .Some(12)
+        assert Desk.wording().public_url == "https://gw.example.com" && Desk.wording().calendar.zone == plus_5().zone
+        assert Desk.has_provider("openai") && !Desk.has_provider("nobody")
+        Desk.account_failed("acc_openai", "gpt-4o", .Chat, .Refused, NOW)
+    }
+    assert office.resting(NOW) == [Resting { account: "acc_openai", trouble: .Refused, since_ms: NOW, until_ms: NOW + 300_000, provider: "openai", name: "acc_openai" }]
+}
+
+test "a temporary price is superfluous once the list has one, and only then" {
+    let office = Office.new(book()?)
+    defer office.release()
+    let d = company()
+    for name in ["openai/gpt-4o", "openai/new", "nobody/gpt-4o", "no slash"] { d.prices.insert(name.clone(), .SameAs { prices: "openai", model: "gpt-4o" }) }
+    // The owner's own price stays, whatever the list says.
+    d.prices.insert("gemini/m", ix.price.Custom.read(r#"[{"in":3,"out":5}]"#)?)
+    office.install(move d, [])
+    assert office.settled_prices(NOW) == ["openai/gpt-4o"]
+}
+
+priv fn started(n: u64) -> ix.core.Started { ix.core.Started { id: "r$n", at_ms: NOW, key: "k", method: "POST", path: "/" } }
+
+/// How many records are written down and not thrown away yet.
+priv fn piled(o: Office) -> u64 { o.inside.with { i => i.used.with { pile => pile.len() } } }
+
+test "every record comes to the scribe once, and what is written down goes with those that follow" {
+    let office = Office.new(book()?)
+    defer office.release()
+    verify.property(.{ name: "pile", seed: 3, trials: 40 }) { mut t =>
+        let (sent, got): (Vec<str>, Vec<str>) = ([], [])
+        let batch: Vec<ix.scribe.Op> = []
+        let most: u64 = 0
+        let is_bounded = true
+        for _ in 0..t.int_span(1, 12) {
+            provide { Desk.Live(office.share()) } {
+                for _ in 0..t.pick(30) {
+                    let s = started(sent.len())
+                    sent.push(s.id.clone())
+                    Desk.start(s)
+                }
+            }
+            if t.pick(4) == 0 { continue }
+            let _ = office.take(mut batch, 1 + t.pick(40), 0)
+            for op in batch { if op is .Start { started: s } { got.push(s.id.clone()) } }
+            most = std.num.max(most, batch.len())
+            office.put_back(mut batch)
+            is_bounded = is_bounded && batch.is_empty() && piled(office) <= 2 * most
+        }
+        while office.waiting() > 0 {
+            let _ = office.take(mut batch, 100, 0)
+            for op in batch { if op is .Start { started: s } { got.push(s.id.clone()) } }
+            office.put_back(mut batch)
+        }
+        // Nobody comes any more: the pile goes with the first idle moment.
+        let _ = office.take(mut batch, 100, 0)
+        is_bounded && got == sent && piled(office) == 0
+    }
+}

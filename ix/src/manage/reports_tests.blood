@@ -1,0 +1,595 @@
+namespace ix.manage
+
+/// One request as the gateway knew it, before it became rows.
+priv struct Made {
+    s: ix.core.Started
+    f: ix.core.Finished
+}
+
+priv const SPAN_MS: i64 = 65 * 86_400_000
+
+/// Requests of the last 65 days. The steps have no common divisor, so every mix of key, model and result comes up.
+priv fn made(n: i64) -> Vec<Made> {
+    let keys = [("key_ann", "per_ann"), ("key_bob", "per_bob"), ("key_bot", "")]
+    let models = [("openai", "gpt-5.5"), ("openai", "gpt-5.5-mini"), ("plans", "gpt-5.5")]
+    let programs = ["claude-cli/2.1.300", "codex_cli_rs/0.50.1", "claude-cli/2.1.311"]
+    let out: Vec<Made> = []
+    for i in 0..n {
+        let (key, person) = keys[(i % 3).to_u64()]
+        let (provider, model) = models[(i / 3 % 3).to_u64()]
+        let project: Option<str> = match i % 5 { 0 => .None, 1 => .Some("secret"), _ => .Some("support") }
+        // Every other one is from the last two days, where hours count.
+        let at_ms = NOW - 1 - i * 7_919_003 % (if i % 2 == 0 { 2 * 86_400_000 } else { SPAN_MS })
+        let read = i * 37 % 5000
+        let first = if i % 7 == 0 { 0 } else { (200 + i * 13 % 1900).to_u64() * 1000 }
+        out.push(Made {
+            s: ix.core.Started {
+                id: "ixr_$i", at_ms, key: key.clone(), person: if person == "" { .None } else { .Some(person.clone()) }, project, provider: provider.clone(), account: "acc", family: .Messages,
+                billing: if provider == "plans" { .Subscription } else { .Billed }, method: "POST", path: "/v1/messages", model: model.clone(), stream: true,
+                client: programs[(i / 9 % 3).to_u64()].clone(),
+            },
+            f: ix.core.Finished {
+                id: "ixr_$i", at_ms: at_ms + 9_000, state: if i % 11 == 0 { .Failed } else { .Ok }, http_status: 200,
+                marks: ix.core.Marks { checked: 100, sent: 200, head: 900, first_token: first, done: first + (i * 17 % 90).to_u64() * 10_000 + 1 },
+                bill: .Some(ix.core.Bill {
+                    usage: .Final, tokens: ix.core.Tokens { input: i % 900, cache_read: read, cache_write_short: i % 70, cache_write_long: i % 3, output: i % 401, image_output: i % 2 },
+                    cost: if i % 13 == 0 { .None } else { .Some(i * i % 1000 * 1_000_007_000) }, saved: read * 1000, charge_cost: 0, charge_tokens: 0, price_match: .Exact,
+                }),
+            },
+        })
+    }
+    out
+}
+
+/// The same numbers as [[sums]], from the requests one by one.
+priv fn counted(of: Vec<Made>) -> Sums {
+    let s = Sums {
+        cost_nusd: 0, subscription_nusd: 0, requests: 0, failed: 0, unpriced: 0, tokens: TokenSums { input: 0, cache_read: 0, cache_write: 0, output: 0 },
+        cache_share: .None, cache_saved_nusd: 0, first_token_ms: .None, tokens_per_second: .None,
+    }
+    for m in of {
+        let .Some(b) = m.f.bill else { continue }
+        s.requests += 1
+        if m.f.state is .Failed { s.failed += 1 }
+        if b.cost is .None { s.unpriced += 1 }
+        s.cost_nusd += (b.cost ?? 0) / 1000
+        if m.s.billing is .Subscription { s.subscription_nusd += (b.cost ?? 0) / 1000 }
+        s.cache_saved_nusd += b.saved / 1000
+        s.tokens.input += b.tokens.input
+        s.tokens.cache_read += b.tokens.cache_read
+        s.tokens.cache_write += b.tokens.cache_write_short + b.tokens.cache_write_long
+        s.tokens.output += b.tokens.output + b.tokens.image_output
+    }
+    // The scale has tests of its own.
+    let speeds = ix.store.Speeds.new()
+    for m in of { if m.f.bill is .Some(b) { speeds.add(m.f.marks.first_token.to_i64(), m.f.marks.done.to_i64(), b.tokens.output) } }
+    s.first_token_ms = spread(speeds.first_token, .Long)
+    s.tokens_per_second = spread(speeds.pace, .Low)
+    let read = s.tokens.input + s.tokens.cache_read + s.tokens.cache_write
+    if read > 0 { s.cache_share = .Some(s.tokens.cache_read.to_f64() / read.to_f64()) }
+    s
+}
+
+priv fn same(got: Sums, want: Sums, what: str) -> bool needs { std.sys.Stdio } {
+    let (g, w) = (std.json.encode(got), std.json.encode(want))
+    if g != w { std.sys.Stdio.eprintln("$what\n  got  $g\n  want $w") }
+    g == w
+}
+
+/// Which group a request belongs to. Empty: nobody's.
+priv fn group_in(m: Made, by: str) -> str {
+    match by {
+        "project" => m.s.project.clone() ?? "",
+        "person" => m.s.person.clone() ?? "",
+        "key" => m.s.key.clone(),
+        "model" => "${m.s.provider}/${m.s.model}",
+        "provider" => m.s.provider.clone(),
+        _ => if m.s.client.starts_with("claude") { "claude-code" } else { "codex" },
+    }
+}
+
+/// Resting accounts as given.
+priv layer Tired(all: Vec<ix.desk.Resting>): ix.desk.Rest { fn now() -> Vec<ix.desk.Resting> { all.clone() } }
+
+test "usage, overview and providers say what a plain count of the requests says" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            // Days begin five hours before those of UTC.
+            let _ = sql"INSERT INTO setting(name, value) VALUES('time_zone', '\"Asia/Karachi\"')".exec()?
+            let h = here(about, NOW)?
+            assert h.calendar.zone == "Asia/Karachi"
+            let all = made(700)
+            let ops: Vec<ix.scribe.Op> = [.Finish { started: m.s.clone(), finished: m.f.clone() } for m in all]
+            let _ = ix.store.write(ops, "one", h.calendar)?
+            // A list of models costs nothing and is no usage.
+            let list = all[1].clone()
+            list.s.id = "ixr_list"
+            list.f.id = "ixr_list"
+            list.s.family = .Models
+            list.f.marks.first_token = 0
+            let _ = ix.store.write([.Finish { started: list.s.clone(), finished: list.f.clone() }], "one", h.calendar)?
+            let today = h.calendar.day_number(NOW)
+
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                for (from, to) in [(today - 40, today - 3), (today, today), (today - 6, today + 2)] {
+                    let within = [m.clone() for m in all if m.s.at_ms >= h.calendar.day(from).start_ms && m.s.at_ms < h.calendar.day(to).end_ms]
+                    assert !within.is_empty()
+                    for by in ["project", "person", "key", "model", "provider", "client"] {
+                        let target = "/api/usage?from=${day_text(from)}&to=${day_text(to)}&group=$by"
+                        let u = std.json.decode<Usage>(ask(s, "vic", .Get, target, "").body_text()?)?
+                        assert same(u.total, counted(within), target)
+                        let groups: Set<str> = Set.new()
+                        for m in within { let _ = groups.insert(group_in(m, by)) }
+                        assert u.rows.len() == groups.len()
+                        for r in u.rows {
+                            let own = [m.clone() for m in within if group_in(m, by) == (r.id ?? "")]
+                            assert same(r.sum, counted(own), "$target ${r.id ?? "nobody"}")
+                            for p in r.parts {
+                                let part = [m.clone() for m in own if group_in(m, if by == "model" { "key" } else { "model" }) == p.id]
+                                assert same(p.sum, counted(part), "$target ${r.id ?? "nobody"} ${p.id}")
+                            }
+                        }
+                        // The chart adds up to the total, and shows no hour or day to come.
+                        let requests: i64 = 0
+                        for p in u.series { requests += p.requests }
+                        assert requests == u.total.requests && u.series.len().to_i64() == (if from == to { 15 } else { std.num.min(to, today) - from + 1 })
+                    }
+                }
+
+                // Every filter leaves what it names.
+                let span = "from=${day_text(today - 6)}&to=${day_text(today)}&group=model"
+                let week = [m.clone() for m in all if m.s.at_ms >= h.calendar.day(today - 6).start_ms]
+                for (field, id) in [("project", "support"), ("person", "per_bob"), ("key", "key_bot"), ("provider", "plans"), ("model", "openai/gpt-5.5")] {
+                    let u = std.json.decode<Usage>(ask(s, "vic", .Get, "/api/usage?$span&$field=$id", "").body_text()?)?
+                    let own = [m.clone() for m in week if group_in(m, field) == id]
+                    assert !own.is_empty() && same(u.total, counted(own), "$field $id")
+                }
+                // Bob gets his own, whatever he asks for.
+                let bobs = [m.clone() for m in week if m.s.key == "key_bob"]
+                assert same(std.json.decode<Usage>(ask(s, "bob", .Get, "/api/usage?$span", "").body_text()?)?.total, counted(bobs), "bob")
+                assert std.json.decode<Usage>(ask(s, "bob", .Get, "/api/usage?$span&key=key_ann", "").body_text()?)?.total.requests == 0
+
+                let periods: [(str, i64); 3] = [("today", 1), ("7d", 7), ("30d", 30)]
+                for (period, length) in periods {
+                    let o = std.json.decode<Overview>(ask(s, "vic", .Get, "/api/overview?period=$period", "").body_text()?)?
+                    let first = today - length + 1
+                    let now = [m.clone() for m in all if m.s.at_ms >= h.calendar.day(first).start_ms]
+                    assert o.from == day_text(first) && o.to == day_text(today) && same(o.total, counted(now), period)
+                    // Until the same time of the last day, or all of it where its requests are gone by now.
+                    let start = h.calendar.day(first - length).start_ms
+                    let (whole, same_time) = (h.calendar.day(first).start_ms, NOW - length * 86_400_000)
+                    let then = [m.clone() for m in all if m.s.at_ms >= start && m.s.at_ms < (if length < 30 { same_time } else { whole })]
+                    assert o.before is .Some(b) && same(b, counted(then), "before $period")
+                    assert o.series.len() == (if length == 1 { 15 } else { length.to_u64() })
+                    for i in 0..o.series.len() {
+                        let from = if length == 1 { whole + i.to_i64() * 3_600_000 } else { h.calendar.day(first + i.to_i64()).start_ms }
+                        let to = if length == 1 { from + 3_600_000 } else { h.calendar.day(first + i.to_i64()).end_ms }
+                        let point = [m.clone() for m in now if m.s.at_ms >= from && m.s.at_ms < to]
+                        let want = counted(point)
+                        let got = o.series[i]
+                        assert got.requests == want.requests && got.failed == want.failed && got.cost_nusd == want.cost_nusd
+                        assert std.json.encode(got.first_token_ms) == std.json.encode(want.first_token_ms)
+                    }
+                    for (list, by) in [(o.top.project.clone(), "project"), (o.top.person.clone(), "person"), (o.top.key.clone(), "key"), (o.top.model.clone(), "model")] {
+                        for t in list {
+                            let want = counted([m.clone() for m in now if group_in(m, by) == (t.id ?? "")])
+                            assert t.cost_nusd == want.cost_nusd && t.requests == want.requests && t.failed == want.failed
+                            assert std.json.encode(t.first_token_ms) == std.json.encode(want.first_token_ms)
+                        }
+                        // Nobody who failed more often than one of the list is missing from it.
+                        let ids: Set<str> = Set.new()
+                        let failed: Vec<i64> = []
+                        for m in now {
+                            let id = group_in(m, by)
+                            if id != "" && ids.insert(id.clone()) { failed.push(counted([x.clone() for x in now if group_in(x, by) == id]).failed) }
+                        }
+                        failed.sort_by_key(|n| -n)
+                        let told = [t.failed for t in list if t.id is .Some(_)]
+                        told.sort_by_key(|n| -n)
+                        for i in 0..std.num.min(5u64, failed.len()) { assert failed[i] == 0 || told[i] == failed[i] }
+                        for i in 1..list.len() { assert list[i].id is .None || list[i - 1].cost_nusd >= list[i].cost_nusd }
+                    }
+                    assert o.top.person.any({ t => t.id is .None }) && !o.top.model.any({ t => t.id is .None }) && o.mine is .None
+                }
+            }
+
+            let sums = provider_sums(h)?
+            let month = [m.clone() for m in all if m.s.at_ms >= h.calendar.window(.Month, NOW).start_ms]
+            for id in ["openai", "plans"] {
+                let own = [m.clone() for m in month if m.s.provider == id]
+                let fresh = [m.clone() for m in own if m.s.at_ms >= h.calendar.day(today).start_ms]
+                assert sums.get_cloned(id) is .Some(p) && same(p.month, counted(own), "$id this month") && same(p.day, counted(fresh), "$id today")
+            }
+            assert sums.len() == 2
+        }
+    }
+}
+
+test "the overview names what needs somebody, and a member sees their own part" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        let tired: Vec<ix.desk.Resting> = [
+            ix.desk.Resting { account: "acc_1", trouble: .Refused, since_ms: NOW - 60_000, until_ms: NOW, provider: "openai", name: "Main" },
+            ix.desk.Resting { account: "acc_2", trouble: .Unpaid, since_ms: NOW - 60_000, until_ms: NOW, provider: "openai", name: "Spare" },
+            // It wakes by itself.
+            ix.desk.Resting { account: "acc_3", trouble: .Away, since_ms: NOW, until_ms: NOW + 10_000, provider: "openai", name: "Third" },
+        ]
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, Tired(tired),
+        } {
+            fresh()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let _ = sql"INSERT INTO person(id, name, email, role, created_ms) VALUES('per_first', 'First', 'first@example.com', 'owner', ${NOW - 60_000})".exec()?
+                assert attention_of(s, "alice")? == "{\"kind\":\"no_provider\"}"
+                // A full disk ends the gateway, also one that nobody has set up yet.
+                provide { Cramped } { provide { Console(about) } {
+                    let cramped = http.TestServer.new()?
+                    let slow = "{\"kind\":\"journal_behind\",\"at\":\"2026-12-24T09:01:11.204Z\",\"waited\":12,\"refused\":3}"
+                    assert attention_of(cramped, "alice")? == "{\"kind\":\"disk_low\",\"free_bytes\":3,\"size_bytes\":1000},$slow,{\"kind\":\"no_provider\"}"
+                } }
+                company()?
+                assert attention_of(s, "alice")? == "{\"kind\":\"no_request\"}"
+
+                for i in 0..5 { insert(Entry { id: "bad$i", at_ms: NOW - 60_000 * (i.to_i64() + 1), state: 2, reason: .Some("provider_unreachable"), status: .Some(502) })? }
+                let _ = sql"INSERT INTO alias(name, targets, created_ms) VALUES('fast', '[{\"provider\":\"openai\",\"model\":\"a\"},{\"provider\":\"plans\",\"model\":\"b\"}]', 1)".exec()?
+                let _ = sql"INSERT INTO limits(scope, subject, unit, amount, period) VALUES(0, 'key_bob', 0, 1000000000000, 2), (1, 'per_ann', 0, 1000000000000, 2)".exec()?
+                let hour = NOW - NOW % 3_600_000
+                let _ = sql"INSERT INTO spend(scope, subject, hour, cost, tokens) VALUES(0, 'key_bob', $hour, 1000000000000, 5), (1, 'per_ann', $hour, 850000000000, 5)".exec()?
+                let _ = sql"UPDATE key SET expires_ms = ${NOW + 86_400_000} WHERE id = 'key_bot'".exec()?
+                let _ = sql"UPDATE project SET expires_ms = ${NOW + 2 * 86_400_000} WHERE id = 'support'".exec()?
+                // Both have requests of unknown cost, but the second one has a price: its answer broke off.
+                let used: [(str, i64); 2] = [("new", 3), ("text-embedding-3-small", 1)]
+                for (model, n) in used {
+                    let _ = sql"""
+                        INSERT INTO day(day, key, project, provider, model, client, billing, requests, failed, unpriced, cost, saved, tokens, input, cache_read, cache_write, output)
+                        VALUES(${NOW / 86_400_000}, 'key_bot', '', 'openai', $model, '', 0, 5, 0, $n, 0, 0, 0, 0, 0, 0, 0)
+                        """.exec()?
+                }
+                let found = attention_of(s, "vic")?
+                let kinds = [part[..std.text.find(part, "\"")?].clone() for part in found.split("\"kind\":\"") if part != "{"]
+                assert std.text.join([k.clone() for k in kinds if !(k is "key" | "person" | "project")], " ")
+                    == "provider_in_trouble account_refused account_unpaid limit_reached limit_near key_expires project_expires model_unpriced backup_late"
+                assert found.contains("\"provider\":{\"id\":\"openai\",\"name\":\"OpenAI\"},\"failed\":5,\"requests\":5,\"reason\":\"provider_unreachable\",\"since\":\"2026-12-24T08:57:11.204Z\",\"aliases\":[\"fast\"]")
+                assert found.contains("{\"kind\":\"account_unpaid\",\"provider\":{\"id\":\"openai\",\"name\":\"OpenAI\"},\"account\":{\"id\":\"acc_2\",\"name\":\"Spare\"},\"since\":\"2026-12-24T09:01:11.204Z\"}")
+                assert found.ends_with("{\"kind\":\"model_unpriced\",\"model\":\"openai/new\",\"requests\":3},{\"kind\":\"backup_late\",\"at\":null}")
+
+                // Bob hears of his own limit, not of Ann's, of providers or of copies.
+                assert attention_of(s, "bob")?.starts_with("{\"kind\":\"limit_reached\",\"owner\":{\"kind\":\"key\",\"id\":\"key_bob\"") && !attention_of(s, "bob")?.contains("},{\"kind\"")
+                assert ask(s, "bob", .Get, "/api/state", "").body_text()?.contains("\"attention\":1}")
+                assert ask(s, "vic", .Get, "/api/state", "").body_text()?.contains("\"attention\":9}")
+
+                // Vic hides all of it. It is gone for Vic alone, comes back as it was, and nobody reads of it in the audit log.
+                let deeds = sql"SELECT count(*) FROM audit".scalar<i64>()?
+                let all = attention_of(s, "vic")?
+                assert ask(s, "vic", .Post, "/api/overview/hide", "{\"attention\":[$all]}").body_text()? == "{\"until\":\"2026-12-25T09:02:11.204Z\"}"
+                assert attention_of(s, "vic")? == "" && list_of(s, "vic", "hidden")? == all && attention_of(s, "alice")?.contains("provider_in_trouble")
+                assert ask(s, "vic", .Get, "/api/state", "").body_text()?.contains("\"attention\":0}")
+                // More of the same is no news. The same provider with another trouble is, and so is a limit that was changed.
+                insert(Entry { id: "bad9", at_ms: NOW - 1000, state: 2, reason: .Some("provider_unreachable"), status: .Some(502) })?
+                assert attention_of(s, "vic")? == ""
+                for i in 0..9 { insert(Entry { id: "worse$i", at_ms: NOW - 2000, state: 2, reason: .Some("provider_limit"), status: .Some(429) })? }
+                let _ = sql"UPDATE limits SET amount = 999000000000 WHERE subject = 'key_bob'".exec()?
+                let news = attention_of(s, "vic")?
+                assert news.starts_with("{\"kind\":\"provider_in_trouble\"") && news.contains("\"reason\":\"provider_limit\"") && news.contains("},{\"kind\":\"limit_reached\"") && !news.contains("limit_near")
+                assert ask(s, "vic", .Get, "/api/state", "").body_text()?.contains("\"attention\":2}")
+                // What does not stand now is not kept, whatever somebody sends.
+                let kept = sql"SELECT count(*) FROM hidden".scalar<i64>()?
+                assert ask(s, "vic", .Post, "/api/overview/hide", "{\"attention\":[{\"kind\":\"model_unpriced\",\"model\":\"no/such\",\"requests\":1},{\"kind\":\"no_provider\"}]}").body_text()? == "{\"until\":null}"
+                assert ask(s, "vic", .Post, "/api/overview/hide", "{\"attention\":[{\"kind\":\"rubbish\"}]}").status == 400
+                assert sql"SELECT count(*) FROM hidden".scalar<i64>()? == kept
+                // A day later the trouble that still stands is shown again. The rest stays hidden.
+                let _ = sql"UPDATE hidden SET until_ms = $NOW WHERE until_ms <= ${NOW + 86_400_000}".exec()?
+                assert attention_of(s, "vic")?.ends_with("{\"kind\":\"backup_late\",\"at\":null}") && !attention_of(s, "vic")?.contains("account_refused")
+                let _ = ix.store.sweep(30, NOW + 1)?
+                assert sql"SELECT count(*) FROM hidden WHERE what = 'backup_late'".scalar<i64>()? == 0
+                assert ask(s, "vic", .Post, "/api/overview/show", "{\"attention\":[${list_of(s, "vic", "hidden")?}]}").status == 204
+                assert list_of(s, "vic", "hidden")? == "" && ask(s, "vic", .Get, "/api/state", "").body_text()?.contains("\"attention\":9}")
+                assert sql"SELECT count(*) FROM audit".scalar<i64>()? == deeds
+                let _ = sql"DELETE FROM request WHERE id LIKE 'worse%' OR id = 'bad9'".exec()?
+                let _ = sql"UPDATE limits SET amount = 1000000000000 WHERE subject = 'key_bob'".exec()?
+
+                // Whoever has made the directory's token and left still knows it. Owners hear of it, before any limit.
+                let _ = sql"INSERT INTO person(id, name, email, role, created_ms, deleted_ms) VALUES('per_gone', 'Gone', 'per_gone', 'owner', 1, 2)".exec()?
+                let _ = sql"INSERT INTO token(id, name, tail, role, created_by, created_ms) VALUES('tok_1', 'Okta', 'abcd', 'scim', 'per_gone', 1)".exec()?
+                let line = "{\"kind\":\"token_orphaned\",\"token\":{\"id\":\"tok_1\",\"name\":\"Okta\"},\"maker\":{\"id\":\"per_gone\",\"name\":\"Gone\"},\"why\":\"left\"}"
+                assert attention_of(s, "alice")?.contains("$line,{\"kind\":\"limit_reached\"") && ask(s, "alice", .Get, "/api/state", "").body_text()?.contains("\"attention\":10}")
+                for who in ["ann", "vic", "bob"] { assert !attention_of(s, who)?.contains("token_orphaned") }
+                // With a price there is nothing left to do, although the cost of those requests stays unknown.
+                let _ = sql"INSERT INTO price(model, rates, created_ms) VALUES('openai/new', '[{\"in\":1000,\"out\":2000}]', 1)".exec()?
+                assert !attention_of(s, "alice")?.contains("model_unpriced")
+
+                insert(Entry { id: "bobs", key: "key_bob", person: .Some("per_bob"), state: 0 })?
+                insert(Entry { id: "bots", state: 0 })?
+                let o = std.json.decode<Overview>(ask(s, "bob", .Get, "/api/overview", "").body_text()?)?
+                assert o.top.project.is_empty() && o.running.count == 1 && o.running.items.len() == 1 && o.running.items[0].id == "bobs"
+                assert o.mine is .Some(mine) && mine.keys.len() == 1 && mine.keys[0].id == "key_bob" && mine.projects.len() == 1 && mine.projects[0].id == "support" && mine.latest.len() == 1
+                assert std.json.decode<Overview>(ask(s, "vic", .Get, "/api/overview", "").body_text()?)?.running.count == 2
+            }
+        }
+    }
+}
+
+/// Nearly nothing is free on the disk, and it is slow.
+priv layer Cramped: ix.desk.Rest {
+    fn now() -> Vec<ix.desk.Resting> { [] }
+    fn low_disk() -> Option<ix.disk.Volume> { .Some(ix.disk.Volume { kind: "ext4", free: 3, size: 1_000 }) }
+    fn behind() -> ix.desk.Behind { ix.desk.Behind { last_ms: NOW - 60_000, waited: 12, refused: 3 } }
+}
+
+/// The list as it stands in the answer, without its brackets.
+priv fn attention_of(s: http.TestServer, who: str) -> str needs { http.Exchange } fails { std.Malformed, std.json.Bad } { list_of(s, who, "attention")? }
+
+priv fn list_of(s: http.TestServer, who: str, field: str) -> str needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let body = ask(s, who, .Get, "/api/overview?period=today", "").body_text()?
+    let list = std.text.from_utf8_lossy(std.json.Cursor.new(body).field(field)?.raw()?)
+    list[1..list.len() - 1].clone()
+}
+
+test "a list can be had as a table, and no name in it is run by a spreadsheet" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            let _ = sql"UPDATE key SET name = ${"=1+1, \"x\""} WHERE id = 'key_bot'".exec()?
+            insert(Entry { id: "r1", project: .None, cost: .None })?
+            insert(Entry { id: "r2", cost: .Some(5_000), reason: .Some("provider_failed"), state: 2, status: .Some(500) })?
+            // Whoever answers for a provider chooses these words.
+            let _ = sql"UPDATE request SET provider_error = '=1+2: Down' WHERE id = 'r2'".exec()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let r = s.call(http.TestReq.get("/api/requests?limit=1000").bearer("vic").header("accept", "text/csv"))
+                let head = "id,started_at,status,reason,http_status,provider,model,key_id,key_name,owner_kind,owner_id,owner_name,project_id,project_name,cost_nusd,billing,duration_ms,more,provider_said"
+                let bot = "key_bot,\"'=1+1, \"\"x\"\"\",project,support,Support"
+                assert told(r)? == "200 $head\nr2,2026-12-24T09:02:11.204Z,failed,provider_failed,500,openai,gpt-5.5,$bot,support,Support,5,billed,3,0,'=1+2: Down\nr1,2026-12-24T09:02:11.204Z,ok,,200,openai,gpt-5.5,$bot,,,,billed,3,0,\n"
+                assert r.header("content-type") == .Some("text/csv; charset=utf-8")
+                assert s.call(http.TestReq.get("/api/requests?limit=1000").bearer("vic")).status == 400
+                // Only lists are tables.
+                assert s.call(http.TestReq.get("/api/state").bearer("vic").header("accept", "text/csv")).body_text()?.starts_with("{\"version\"")
+                assert s.call(http.TestReq.get("/api/keys/none").bearer("vic").header("accept", "text/csv")).status == 404
+                assert s.call(http.TestReq.get("/api/audit").bearer("vic").header("accept", "text/csv")).body_text()? == "\n"
+            }
+        }
+    }
+}
+
+/// The cells of one text as a spreadsheet makes them that splits at `sign`: quotes count only where a cell begins.
+priv fn split_at(text: str, sign: u8) -> Vec<Vec<u8>> {
+    let bytes: [u8] = text
+    let (out, cell): (Vec<Vec<u8>>, Vec<u8>) = ([], [])
+    let (begins, inside) = (true, false)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if inside {
+            if b != '"' { cell.push(b) } else if i < bytes.len() && bytes[i] == '"' {
+                cell.push(b)
+                i += 1
+            } else { inside = false }
+        } else if begins && b == '"' {
+            inside = true
+            begins = false
+        } else if b == sign || b is '\n' | '\r' {
+            out.push(cell.clone())
+            cell.clear()
+            begins = true
+        } else {
+            cell.push(b)
+            begins = false
+        }
+    }
+    out.push(cell)
+    out
+}
+
+priv fn runs(cell: [u8]) -> bool { !cell.is_empty() && cell[0] is '=' | '+' | '-' | '@' }
+
+test "no text becomes a formula, wherever a spreadsheet splits it" {
+    for (text, want) in [
+        ("Support bot", "Support bot"), ("=1+1", "'=1+1"), ("a;=1+1;b", "\"a;'=1+1;b\""), ("a\t@SUM(1)", "\"a\t'@SUM(1)\""), ("a;\"=1+1", "\"a;'\"\"=1+1\""),
+        ("a\n-1", "\"a\n'-1\""), ("a;b", "\"a;b\""), ("a-b=c@d", "a-b=c@d"), ("x, y", "\"x, y\""), ("", ""),
+    ] { assert cell(text) == want }
+    let formulas: u64 = 0
+    let splits: [u8; 3] = [',', ';', '\t']
+    verify.property(.{ name: "cells", seed: 11, trials: 20_000 }) { mut t =>
+        let signs = ["a", "1", "=", "+", "-", "@", ";", "\t", "\n", "\r", ",", "\"", "'", " ", "é"]
+        let text = std.text.join([signs[t.uint_span(0, signs.len() - 1)].clone() for _ in 0..t.uint_span(1, 9)], "")
+        let guarded = cell(text)
+        for sign in splits {
+            // The field stands behind another one, as nearly all do, and alone.
+            for line in ["k,$guarded,3", guarded.clone()] {
+                if split_at(line, sign).any({ c => runs(c) }) { return false }
+            }
+            if split_at("k,$text,3", sign).any({ c => runs(c) }) { formulas += 1 }
+        }
+        // At commas it is one cell, whatever is in it.
+        split_at("k,$guarded,3", ',').len() == 3
+    }
+    // The texts were dangerous before.
+    assert formulas > 5_000
+}
+
+/// `PATCH /api/settings` alone. Two threads of a test can share nothing that leads to a library in C, and the whole server does.
+priv layer Saves(about: view About): http.Exchange needs { ix.desk.Reload, ix.egress.Egress, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Patch, "/api/settings", 0)? }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let role = if req.bearer() == .Some("alice") { ix.core.Role.Owner } else { ix.core.Role.Admin }
+        let actor = ix.access.Actor { person: "per_x", name: "X", role }
+        let answer: Option<http.Response> = try { settle(about, here(about, std.sys.Clock.wall().ns / 1_000_000)?, actor, .Change, req)? }
+        .Reply(answer ?? http.Response.status(500))
+    }
+}
+
+/// Saves one field again and again, each time with another value, as a clerk of the running server does it: with a
+/// connection of its own. Nobody else saves this field, so the last value is still there each time. How often it was not.
+priv fn save_often(about: About, who: str) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let undone: u64 = 0
+    let opening = ix.store.Opening.new()
+    loop {
+        try {
+            provide {
+                sql.sqlite.Open(std.path.join(about.config.data, "ix.db"), ix.store.options()), ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere,
+            } {
+                opening.succeeded()
+                provide { Saves(about) } {
+                    let s = (try http.TestServer.new()).ok() ?? return 1_000
+                    for n in 1i64..31 {
+                        let body: str = if who == "alice" { "{\"text_days\":$n}" } else { "{\"otlp_url\":\"https://otlp$n.example.com\"}" }
+                        let saved = ask(s, who, .Patch, "/api/settings", body).status == 200
+                        let now = ix.settings.load()?
+                        let kept = if who == "alice" { now.text_days == n } else { now.otlp_url == "https://otlp$n.example.com" }
+                        if !saved || !kept { undone += 1 }
+                    }
+                }
+            }
+            return undone
+        } catch { e => opening.wait(e)? }
+    }
+}
+
+test "an admin who saves at the same moment as an owner puts nothing back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book) = (settings(dir.path()), prices()?)
+        let about = About { config, prices: book, site: ix.site.Files.none() }
+        provide { sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), ix.store.options()) } {
+            fresh()?
+            company()?
+            scope {
+                let owner = fork { (try save_often(about, "alice")).ok() }
+                let admin = fork { (try save_often(about, "ann")).ok() }
+                let (one, other) = (owner.join_ok(), admin.join_ok())
+                assert one == .Some(0) && other == .Some(0)
+            }
+            let now = ix.settings.load()?
+            assert now.text_days == 30 && now.otlp_url == "https://otlp30.example.com"
+        }
+    }
+}
+
+test "an owner decides about the installation, an admin about the collector, and texts stay where they are" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let before = "{\"name\":\"Acme\",\"public_url\":\"https://llm.example.com\",\"time_zone\":\"UTC\",\"passwords\":true,\"passwords_left\":0,\"passwords_locked\":true,\"own_keys\":true,\"member_limit_nusd\":0,\"member_access\":null,\"request_days\":30,\"text_days\":3,\"fresh_prices\":true,\"otlp_url\":\"\",\"otlp_headers_set\":false,\"otlp_texts\":false,\"otlp_error\":null}"
+                assert told(ask(s, "ann", .Get, "/api/settings", ""))? == "200 $before" && ask(s, "vic", .Get, "/api/settings", "").status == 403
+                let cases: Vec<(str, str, u16, str)> = [
+                    ("bob", "{\"name\":\"X\"}", 403, "The role member does not allow this."),
+                    ("ann", "{\"name\":\"X\"}", 403, "Only an owner can change name. The role admin may change otlp_url and otlp_headers."),
+                    ("ann", "{\"otlp_url\":\"https://otlp.example.com\",\"otlp_texts\":true}", 403, "Only an owner can change otlp_texts. The role admin may change otlp_url and otlp_headers."),
+                    ("alice", "{\"time_zone\":\"Mars/Base\"}", 400, "\"Mars/Base\" is not a time zone. Write it like Europe/Berlin."),
+                    ("alice", "{\"request_days\":0}", 400, "Requests are kept between 1 and 400 days, not 0."),
+                    ("alice", "{\"otlp_headers\":\"just words\"}", 400, "Write header fields as name=value, with a comma between two of them."),
+                    ("alice", "{\"passwords\":false}", 409, "No owner could sign in any more. Let an owner connect a sign-in provider that stays on, on their own page, and try again."),
+                    ("alice", "{\"member_limit_nusd\":9007199254740992}", 400, "member_limit_nusd is too large."),
+                    ("alice", "{\"name\":null}", 400, "The field name cannot be null."),
+                ]
+                for (who, body, status, why) in cases {
+                    let r = ask(s, who, .Patch, "/api/settings", body)
+                    if r.status != status || !r.body_text()?.contains(std.json.encode(why)) { std.sys.Stdio.eprintln("$who $body: ${told(r)?}") }
+                    assert r.status == status && r.body_text()?.contains(std.json.encode(why))
+                }
+                assert told(ask(s, "ann", .Get, "/api/settings", ""))? == "200 $before" && sql"SELECT count(*) FROM audit".scalar<i64>()? == 0
+
+                let changed = ask(s, "alice", .Patch, "/api/settings", "{\"name\":\" Acme AI \",\"public_url\":\"https://ai.example.com/\",\"time_zone\":\"Asia/Karachi\",\"otlp_url\":\"https://otlp.example.com\",\"otlp_headers\":\"authorization=Basic%20c2s=\",\"otlp_texts\":true}").body_text()?
+                assert changed.contains("\"name\":\"Acme AI\",\"public_url\":\"https://ai.example.com\",\"time_zone\":\"Asia/Karachi\"") && changed.contains("\"otlp_url\":\"https://otlp.example.com\",\"otlp_headers_set\":true,\"otlp_texts\":true")
+                assert !changed.contains("Basic") && !ask(s, "vic", .Get, "/api/audit", "").body_text()?.contains("Basic")
+                // An admin points the collector at a place of their own: neither the texts nor the owner's headers go there.
+                let taken = ask(s, "ann", .Patch, "/api/settings", "{\"otlp_url\":\"https://mine.example.com\"}").body_text()?
+                assert taken.contains("\"otlp_texts\":false") && taken.contains("\"otlp_headers_set\":false")
+                assert ask(s, "vic", .Get, "/api/audit?limit=1", "").body_text()?.contains("\"target\":{\"kind\":\"settings\",\"id\":\"\",\"name\":\"Settings\"},\"changes\":{\"otlp_url\":[\"https://otlp.example.com\",\"https://mine.example.com\"],\"otlp_headers\":[\"set\",null],\"otlp_texts\":[true,false]}")
+                // Headers belong to one place, an owner's too. Another path there is still the same place.
+                for (url, stay) in [("https://OTLP.example.com/v1/traces", true), ("http://otlp.example.com/v1/traces", false), ("https://otlp.example.com:444", false), ("https://otlp.example.com.evil.example", false), ("", false)] {
+                    let _ = ask(s, "alice", .Patch, "/api/settings", "{\"otlp_url\":\"https://otlp.example.com/a\",\"otlp_headers\":\"x-key=k\"}")
+                    assert ask(s, "alice", .Patch, "/api/settings", "{\"otlp_url\":\"$url\"}").body_text()?.contains("\"otlp_headers_set\":$stay")
+                }
+                // Without an address nobody can say whom they are for.
+                assert told(ask(s, "alice", .Patch, "/api/settings", "{\"otlp_headers\":\"x-key=k\"}"))? == "400 {\"error\":{\"code\":\"invalid\",\"message\":\"Header fields belong to an address. Enter the address first.\"}}"
+                let _ = ask(s, "alice", .Patch, "/api/settings", "{\"otlp_url\":\"https://otlp.example.com\"}")
+                // Nobody answers in a test, and the page says so.
+                assert ask(s, "ann", .Post, "/api/settings/otlp/test", "{}").body_text()?.starts_with("{\"ok\":false,\"message\":\"")
+            }
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Spoken { items: Vec<Who> }
+
+@derive(std.Json)
+priv struct Who { actor: Named, target: Named }
+
+test "the audit log calls everything by its name, also what is gone" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            let _ = sql"INSERT INTO connect(id, key, sha256, created_ms, expires_ms) VALUES('con_1', 'key_bob', x'01', 1, 2), ('con_2', 'key_bot', x'02', 1, 2)".exec()?
+            let _ = sql"INSERT INTO device(id, key, kind, name, sha256, tail, connect, created_ms) VALUES('dev_1', 'key_bob', 0, 'MacBook', x'03', 'x7Qp', 'con_1', 1)".exec()?
+            let _ = sql"UPDATE provider SET deleted_ms = 5".exec()?
+            let _ = sql"""
+                INSERT INTO audit(at_ms, actor, action, target_kind, target, changes) VALUES
+                    (1, 'con_1', 'create', 'device', 'dev_1', '{}'), (2, 'con_2', 'connect', 'key', 'key_bot', '{}'), (3, 'dev_1', 'change', 'device', 'dev_1', '{}'),
+                    (4, 'per_ann', 'delete', 'provider', 'openai', '{}'), (5, 'per_ann', 'invite', 'invite', 'inv_1', '{"email":[null,"eve@example.com"]}'),
+                    (6, 'per_ann', 'delete', 'channel', 'chn_1', '{"name":["#alerts",null]}'), (7, 'ix apply', 'create', 'account', 'acc_9', 'not json')
+                """.exec()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let said = ["${d.actor.name} > ${d.target.name}" for d in std.json.decode<Spoken>(ask(s, "vic", .Get, "/api/audit", "").body_text()?)?.items]
+                assert said == ["ix > acc_9", "Ann > #alerts", "Ann > eve@example.com", "Ann > OpenAI", "MacBook of Laptop > MacBook of Laptop", "Support bot > Support bot", "MacBook of Laptop > MacBook of Laptop"]
+
+                // So does a request that somebody stopped.
+                let _ = sql"INSERT INTO token(id, name, sha256, tail, role, created_by, created_ms) VALUES('tok_1', 'Terraform', x'04', '9fKd', 'admin', 'per_ann', 1)".exec()?
+                let stoppers: Vec<(str, str)> = [
+                    ("per_ann", "{\"id\":\"per_ann\",\"name\":\"Ann\"}"), ("token:tok_1", "{\"id\":\"tok_1\",\"name\":\"Terraform\"}"),
+                    ("token:tok_gone", "{\"id\":\"tok_gone\",\"name\":\"tok_gone\"}"), ("", "null"),
+                ]
+                insert(Entry { id: "cut", state: 3, reason: .Some("stopped") })?
+                for (by, want) in stoppers {
+                    let _ = sql"UPDATE request SET stopped_by = $by WHERE id = 'cut'".exec()?
+                    assert std.json.Value.parse(ask(s, "vic", .Get, "/api/requests/cut", "").body_text()?)?.get("stopped_by")?.encode() == want
+                }
+            }
+        }
+    }
+}

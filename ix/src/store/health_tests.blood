@@ -1,0 +1,108 @@
+namespace ix.store
+
+/// Endings of requests to one provider: how, how many and since when.
+priv fn at(provider: str, reason: str, requests: i64, first_ms: i64) -> Ending {
+    Ending { provider: provider.clone(), reason: if reason.is_empty() { .None } else { .Some(reason.clone()) }, requests, first_ms }
+}
+
+test "a provider is in trouble when most requests fail by its fault, and enough of them" {
+    let got = judge([
+        // Our refusals and the caller's mistakes say nothing about it.
+        at("a", "budget_exceeded", 100, 1), at("a", "provider_failed", 2, 30), at("a", "provider_unreachable", 4, 20), at("a", "", 5, 10),
+        at("b", "", 6, 1), at("b", "provider_limit", 6, 1), at("c", "provider_auth", 4, 1), at("d", "client_left", 3, 1), at("d", "provider_rejected", 9, 1),
+        at("e", "a reason of a newer version", 7, 1),
+    ])
+    assert got == [
+        Health { provider: "a", requests: 11, failed: 6, reason: .Some(.ProviderUnreachable), since_ms: 20 },
+        Health { provider: "b", requests: 12, failed: 6, reason: .Some(.ProviderLimit), since_ms: 1 },
+        Health { provider: "c", requests: 4, failed: 4, reason: .Some(.ProviderAuth), since_ms: 1 },
+        Health { provider: "d", requests: 12 }, Health { provider: "e", requests: 7 },
+    ]
+    assert [h.is_trouble() for h in got] == [true, false, false, false, false]
+}
+
+test "only the last ten minutes count, and not what is still running" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let failed = ix.core.Finished { state: .Failed, reason: .Some(.ProviderTimeout), bill: .None, ..ended("x", bill(0, 0)) }
+        for x in [("r1", NOON), ("r2", NOON - HEALTH_MS), ("r3", NOON - HEALTH_MS - 1)] {
+            let _ = put([.Finish { started: ix.core.Started { at_ms: x.1, ..accepted(x.0) }, finished: ix.core.Finished { id: x.0.clone(), ..failed.clone() } }])?
+        }
+        let _ = put([start("r4")])?
+        assert provider_health(NOON)? == [Health { provider: "anthropic", requests: 2, failed: 2, reason: .Some(.ProviderTimeout), since_ms: NOON - HEALTH_MS }]
+    } }
+}
+
+/// A request as it is drawn: when it began, whom it asked, how it ended, and whether the last one was in vain too.
+priv struct Drawn { at_ms: i64, chain: Vec<u64>, running: bool, reason: Option<ix.core.Reason>, in_vain: bool, details: str }
+
+test "a day read by half hours says what a plain count of all tries says" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let seen: (u64, u64, u64) = (0, 0, 0)
+        verify.property(.{ name: "provider day", seed: 5, trials: 40 }) { mut t =>
+            let (from, to) = (NOON / STEP_MS - 2, NOON / STEP_MS + 1)
+            let ends: [Option<ix.core.Reason>; 6] = [.None, .None, .Some(.ProviderLimit), .Some(.StreamBroken), .Some(.ProviderRejected), .Some(.BudgetExceeded)]
+            let drawn: Vec<Drawn> = []
+            for _ in 0..t.uint_span(1, 25) {
+                // Often on the very edge of a half hour, or a moment beside it.
+                let edge = (from + t.uint_span(0, 3).to_i64()) * STEP_MS + t.uint_span(0, 2).to_i64() - 1
+                let at_ms = if t.uint_span(0, 1) == 0 { edge } else { from * STEP_MS - 100_000 + t.uint_span(0, 5_600_000).to_i64() }
+                drawn.push(Drawn {
+                    at_ms, chain: [t.uint_span(0, 3) for _ in 0..t.uint_span(1, 4)], running: t.uint_span(0, 5) == 0, reason: ends[t.uint_span(0, ends.len() - 1)],
+                    // The words of a failure can hold anything, also what the store writes for itself.
+                    in_vain: t.uint_span(0, 1) == 0, details: if t.uint_span(0, 1) == 0 { "" } else { "{\"why\":${std.json.encode(PASSED_OVER)}}" },
+                })
+            }
+            let day = (try count_drawn(drawn, from, to)).ok() ?? return false
+            // A plain count of the provider's requests, and of the tries of each account.
+            let whole: (i64, i64) = (0, 0)
+            let tries: Vec<Tries> = Vec.filled(4, Tries {})
+            for d in drawn {
+                if d.running || d.at_ms < from * STEP_MS || d.at_ms >= to * STEP_MS { continue }
+                let last = d.chain.len() - 1
+                for i in 0..last { tries[d.chain[i]] = Tries { asked: tries[d.chain[i]].asked + 1, failed: tries[d.chain[i]].failed + 1 } }
+                let (ours, vain): (bool, i64) = (d.reason is .Some(.BudgetExceeded), if d.in_vain { 1 } else { 0 })
+                let one = tries[d.chain[last]]
+                tries[d.chain[last]] = Tries { asked: one.asked + if ours { vain } else { 1 }, failed: one.failed + vain }
+                if !ours { whole = (whole.0 + 1, whole.1 + if d.reason is .Some(.ProviderLimit | .StreamBroken) { 1 } else { 0 }) }
+            }
+            for a in 0..tries.len() {
+                if (day.accounts.get_cloned("acc_$a") ?? Tries {}) != tries[a] { return false }
+                seen = (seen.0 + tries[a].asked.to_u64(), seen.1 + tries[a].failed.to_u64(), seen.2 + whole.1.to_u64())
+            }
+            let got: (i64, i64) = (0, 0)
+            for s in day.stretches { got = (got.0 + s.requests, got.1 + s.failed) }
+            got == whole && day.stretches.all({ s => s.provider == "anthropic" && s.step >= from && s.step < to })
+        }
+        // Everything there is to count has been there.
+        assert seen.0 > 100 && seen.1 > 30 && seen.2 > 100
+    } }
+}
+
+/// Writes them as the scribe does, in place of those before them.
+priv fn count_drawn(drawn: Vec<Drawn>, from: i64, to: i64) -> ProviderDay needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error } {
+    let _ = sql"DELETE FROM request".exec()?
+    let ops: Vec<ix.scribe.Op> = []
+    for n in 0..drawn.len() {
+        let d = drawn[n]
+        let id = "r$n"
+        let started = ix.core.Started { at_ms: d.at_ms, account: "acc_${d.chain[0]}", ..accepted(id) }
+        if d.running {
+            ops.push(.Start { started })
+            continue
+        }
+        let tries = [
+            r#"{"provider":"anthropic","account":"ASKED","model":"a \"b\", [c]","status":0,"why":"it said: {\"account\":\"acc_9\"}","us":7}"#.replace("ASKED", "acc_$a")
+            for a in d.chain[..d.chain.len() - 1]
+        ]
+        let finished = ix.core.Finished {
+            at_ms: d.at_ms + 5, state: if d.reason is .Some(_) { .Failed } else { .Ok }, reason: d.reason, bill: .None,
+            account: if tries.is_empty() { "" } else { "acc_${d.chain[d.chain.len() - 1]}" }, provider: if tries.is_empty() { "" } else { "anthropic" },
+            attempts: if tries.is_empty() { "" } else { "[${std.text.join(tries, ",")}]" }, passed_over: d.in_vain, details: d.details.clone(), ..ended(id, bill(0, 0))
+        }
+        ops.push(.Finish { started, finished })
+    }
+    let _ = put(ops)?
+    // Now some of them stand before the place where one list of tries ends, and some after it.
+    let _ = sql"UPDATE request SET seq = seq + 246".exec()?
+    provider_day(from, to)?
+}

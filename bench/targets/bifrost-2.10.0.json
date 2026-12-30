@@ -1,0 +1,47 @@
+{
+  "name": "bifrost-2.10.0",
+  "note": "defaults plus 20 virtual keys with a budget and a rate limit each, SQLite config and log stores, logging on, content logging off",
+  "cmd": [
+    "${BENCH_WORK}/bin/bifrost-v2.10.0",
+    "-app-dir",
+    ".",
+    "-host",
+    "127.0.0.1",
+    "-port",
+    "18161",
+    "-log-level",
+    "info",
+    "-log-style",
+    "json"
+  ],
+  "env": {
+    "FAKE_UPSTREAM_KEY": "sk-fake"
+  },
+  "dir": "${BENCH_WORK}/run/bifrost-2.10.0",
+  "url": "http://127.0.0.1:18161",
+  "headers": {
+    "x-bf-vk": "{key}"
+  },
+  "paths": {
+    "chat": "/openai/v1/chat/completions",
+    "messages": "/anthropic/v1/messages",
+    "responses": "/openai/v1/responses",
+    "embeddings": "/openai/v1/embeddings"
+  },
+  "ship": [
+    "${BENCH_WORK}/bin/bifrost-v2.10.0"
+  ],
+  "prepare": [
+    "bun",
+    "setup.ts",
+    "bifrost"
+  ],
+  "health": "/health",
+  "keys": "${BENCH_WORK}/run/bifrost-2.10.0/keys",
+  "image_mb": 130.1,
+  "journal": [
+    "sqlite3",
+    "${BENCH_WORK}/run/bifrost-2.10.0/logs.db",
+    "select count(*), sum(prompt_tokens - cached_read_tokens), sum(cached_read_tokens), sum(completion_tokens), round(sum(cost) * 1e12) from logs where status = 'success'"
+  ]
+}

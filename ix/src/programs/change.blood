@@ -1,0 +1,67 @@
+/// Reads a part of a choice that somebody sends.
+namespace ix.programs
+
+/// `given`: a [[SetupPatch]] that has been read already, so its shape is right. What it says is held against what the key has.
+/// A choice never opens anything: whatever a program asks for later goes through the checks of the key like everything else.
+pub fn Kit.change(k: Kit, c: Chosen, given: std.json.Value, book: ix.price.Book) -> Chosen fails { ix.store.Refused } {
+    check(given, k.programs)?
+    if word_in(given, "name") is .Some(name) && flaw_of(name, book) is .Some(why) { fail ix.store.Refused.Invalid { why } }
+    let out = c.with(given)
+    for p in k.programs {
+        let part = part_of(given, p) ?? continue
+        if word_in(part, "how") == .Some("instead") && k.homes().is_empty() {
+            fail ix.store.Refused.Invalid { why: "The field setup.programs.${p.id}.how cannot be instead: this key has no model of Anthropic or OpenAI." }
+        }
+        let how = k.way(out, p)
+        for s in p.settings() {
+            let asked = word_in(part, s.0) ?? continue
+            let field = "setup.programs.${p.id}.${s.0}"
+            let m = k.found(k.askable(p), asked) ?? fail ix.store.Refused.Invalid { why: "The field $field names \"$asked\", and this key has no such model for ${p.title}." }
+            if how == "instead" && m.at_home() is .None {
+                fail ix.store.Refused.Invalid { why: "The field $field names \"$asked\". In the place of anthropic and openai ${p.title} only has models of these two." }
+            }
+        }
+        if out.on(p.id) == .Some(true) && !k.settled(out, p).on {
+            fail ix.store.Refused.Invalid { why: "The field setup.programs.${p.id}.on cannot be true. ${k.why(p) ?? ""}" }
+        }
+    }
+    out
+}
+
+/// What a computer tells about itself. It has happened already, so nobody asks whether the key has these models. `scripts`:
+/// see [[Place]].
+pub fn told(c: Chosen, given: std.json.Value, scripts: Vec<str>) -> Chosen fails { ix.store.Refused } {
+    check(given, programs_of(scripts))?
+    c.with(given)
+}
+
+/// What can be said without looking at a key.
+priv fn check(given: std.json.Value, programs: Vec<Program>) fails { ix.store.Refused } {
+    if word_in(given, "name") is .Some(name) && (name.is_empty() || ix.store.slug(name) != name) {
+        fail ix.store.Refused.Invalid { why: "The field setup.name must be lowercase Latin letters, digits and single hyphens between them." }
+    }
+    let .Some(.Object { keys, values }) = given.get_view("programs") else { return }
+    for i in 0..keys.len() {
+        let p = programs.find({ p => p.id == keys[i] }) ?? fail ix.store.Refused.Invalid { why: "There is no program \"${keys[i]}\" here." }
+        let field = "setup.programs.${p.id}"
+        if keys.view_of()[..i].any({ k => k == p.id }) { fail ix.store.Refused.Invalid { why: "The field $field is given twice." } }
+        let .Object { keys: names, .. } = values[i] else { continue }
+        for name in names.view_of() {
+            let is_ours = name == "on" || name == "how" && p.ways != "" || p.settings().any({ s => s.0 == name })
+            if !is_ours { fail ix.store.Refused.Invalid { why: "There is no field $field.$name here." } }
+        }
+        if word_in(values[i], "how") is .Some(how) && !p.has_way(how) {
+            let what = if p.foreign { "one word of lowercase Latin letters and hyphens, at most $LONGEST_WAY" } else { p.ways.replace(" ", " or ") }
+            fail ix.store.Refused.Invalid { why: "The field $field.how must be $what." }
+        }
+        for s in p.settings() {
+            if word_in(values[i], s.0) is .Some(asked) && !ix.store.is_model(asked) {
+                fail ix.store.Refused.Invalid { why: "The field $field.${s.0} must be the name of a model." }
+            }
+        }
+    }
+}
+
+priv fn part_of(given: std.json.Value, p: Program) -> Option<view std.json.Value> { given.get_view("programs")?.get_view(p.id) }
+
+priv fn word_in(v: std.json.Value, field: str) -> Option<str> { v.get_view(field)?.as_str() }

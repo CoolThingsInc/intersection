@@ -1,0 +1,144 @@
+/// Which header fields cross the gateway. Everything does unless it is named here: a list of what may pass
+/// would break with every release of Claude Code.
+namespace ix.wire
+
+/// Whether the provider gets this field of a request. Fields that `Connection` names stay as well, and only
+/// the caller of this function can know those.
+pub fn keeps_request_header(name: [u8]) -> bool {
+    !(is_of_connection(name) || is_from_proxy(name) || is_from_browser(name) || is_private(name) || is_other_call(name) || match name.len() {
+        // Framing is written anew, `expect` has been answered.
+        4 => is(name, "host")
+        6 => is(name, "cookie") || is(name, "expect")
+        7 => is(name, "api-key")
+        9 => is(name, "x-api-key")
+        13 => is(name, "authorization")
+        14 => is(name, "content-length") || is(name, "x-goog-api-key") || is(name, "openai-project")
+        // Google cuts an answer down to these fields, and the usage would be gone.
+        16 => is(name, "x-goog-fieldmask")
+        // Whose account pays is ours to say.
+        18 => is(name, "chatgpt-account-id")
+        19 => is(name, "openai-organization") || is(name, "proxy-authorization") || is(name, "x-goog-user-project")
+        22 => is(name, "anthropic-workspace-id")
+        _ => false
+    })
+}
+
+/// Whether the owner of a provider may set this field for every request to it. Whose account pays is theirs to say, and only the
+/// key has a place of its own.
+pub fn is_owners_header(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.clone())
+    match low {
+        "openai-organization" | "openai-project" | "x-goog-user-project" | "anthropic-workspace-id" | "chatgpt-account-id" => true,
+        "content-type" | "accept-encoding" | "content-encoding" => false,
+        _ => keeps_request_header(low),
+    }
+}
+
+/// Whether the client gets this field of an answer.
+pub fn keeps_response_header(name: [u8]) -> bool {
+    !(is_of_connection(name) || is_private(name) || begins(name, "access-control-") || match name.len() {
+        // Some of them speak to a browser about everything at the address they came from, and that is ours.
+        3 => is(name, "via") || is(name, "nel")
+        6 => is(name, "server")
+        7 => is(name, "alt-svc")
+        9 => is(name, "report-to")
+        10 => is(name, "set-cookie")
+        11 => is(name, "set-cookie2")
+        15 => is(name, "clear-site-data")
+        // How to log in at the provider, and a note of our HTTP library that names an inner address.
+        16 => is(name, "www-authenticate") || is(name, "x-upstream-error")
+        18 => is(name, "proxy-authenticate")
+        19 => is(name, "reporting-endpoints")
+        25 => is(name, "strict-transport-security")
+        _ => false
+    })
+}
+
+/// Whether a browser would run a body of this type as a page of the address it came from: HTML, or any XML, since
+/// a script can stand in a drawing too. It guesses when no type is named, and may arrive at HTML. `kind`: the value of
+/// `content-type`. Of several in one line a browser takes one, so each of them counts.
+pub fn may_be_page(kind: [u8]) -> bool {
+    let from: u64 = 0
+    loop {
+        let to = std.bytes.find_byte(kind, from, kind.len(), ',')
+        if is_page(kind[from..std.bytes.find_byte(kind, from, to, ';')]) { return true }
+        if to == kind.len() { return false }
+        from = to + 1
+    }
+}
+
+/// `kind`: one type without its parameters.
+priv fn is_page(kind: [u8]) -> bool {
+    let from: u64 = 0
+    let to = kind.len()
+    while from < to && (kind[from] == ' ' || kind[from] == '\t') { from += 1 }
+    while to > from && (kind[to - 1] == ' ' || kind[to - 1] == '\t') { to -= 1 }
+    let kind: [u8] = kind[from..to]
+    let slash = std.bytes.find_byte(kind, 0, kind.len(), '/')
+    // This is no type at all.
+    if slash == 0 || slash + 1 >= kind.len() { return true }
+    // The parts of a `multipart` answer have types of their own.
+    begins(kind, "multipart/") || ends(kind, "/xml") || ends(kind, "+xml") || match kind.len() {
+        // The standard for guessing takes these three for «not named».
+        3 => is(kind, "*/*")
+        15 => is(kind, "unknown/unknown")
+        19 => is(kind, "application/unknown")
+        8 => is(kind, "text/xsl")
+        9 => is(kind, "text/html")
+        _ => false
+    }
+}
+
+/// Fields that belong to one connection and end with it (RFC 9110, 7.6.1).
+priv fn is_of_connection(name: [u8]) -> bool {
+    match name.len() {
+        2 => is(name, "te")
+        7 => is(name, "trailer") || is(name, "upgrade")
+        10 => is(name, "connection") || is(name, "keep-alive")
+        16 => is(name, "proxy-connection")
+        17 => is(name, "transfer-encoding")
+        _ => false
+    }
+}
+
+/// What a reverse proxy in front of this gateway adds: it describes our side and the person's address. Worse,
+/// many providers stand behind Cloudflare, and that refuses every request that already carries its own
+/// `cf-connecting-ip` (error 1000).
+priv fn is_from_proxy(name: [u8]) -> bool {
+    begins(name, "x-forwarded-") || begins(name, "cf-") || ends(name, "client-ip") || match name.len() {
+        3 => is(name, "via")
+        8 => is(name, "x-scheme") || is(name, "cdn-loop")
+        9 => is(name, "forwarded") || is(name, "x-real-ip")
+        _ => false
+    }
+}
+
+/// What a browser says about the page that sent the request.
+priv fn is_from_browser(name: [u8]) -> bool { begins(name, "sec-") || is(name, "origin") || is(name, "referer") }
+
+/// Fields that make some servers serve another method or path than the one we have checked.
+priv fn is_other_call(name: [u8]) -> bool {
+    match name.len() {
+        13 => is(name, "x-http-method") || is(name, "x-rewrite-url")
+        14 => is(name, "x-original-url")
+        17 => is(name, "x-method-override")
+        22 => is(name, "x-http-method-override")
+        _ => false
+    }
+}
+
+/// Words between a client and this gateway. A provider has no use for them and may not speak in our name.
+priv fn is_private(name: [u8]) -> bool { begins(name, "x-ix-") }
+
+@inline
+priv fn is(name: [u8], lower: str) -> bool { std.bytes.eq_ignore_ascii_case(name, 0, name.len(), lower) }
+
+@inline
+priv fn begins(name: [u8], lower: str) -> bool {
+    name.len() >= lower.len() && std.bytes.eq_ignore_ascii_case(name, 0, lower.len(), lower)
+}
+
+@inline
+priv fn ends(name: [u8], lower: str) -> bool {
+    name.len() >= lower.len() && std.bytes.eq_ignore_ascii_case(name, name.len() - lower.len(), name.len(), lower)
+}

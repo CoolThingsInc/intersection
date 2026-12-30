@@ -1,0 +1,49 @@
+/// The providers that an installation begins with, for those who install without hands: `IX_PROVIDER_OPENAI=sk-…`.
+namespace ix.manage
+
+/// On the first start each variable makes the provider of its preset with the account `Main`, all of them or none.
+/// After that the console has the say: where there has ever been a provider, even a deleted one, nothing happens.
+/// Answers lines for the log. `ix.config.BadConfig`: a variable leads to no provider. The gateway ends with it,
+/// because a typo would look like an installation without providers.
+pub fn begin(c: ix.core.Config, now_ms: i64) -> Vec<str>
+    needs { ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Env, std.sys.Fs, std.sys.Random } fails { sql.Error, ix.config.BadConfig }
+{
+    if c.provider_secrets.is_empty() || sql"SELECT count(*) FROM provider".scalar<i64>()? > 0 { return [] }
+    let known = ix.providers.presets(c.assets) catch { ix.providers.BadPresets { why } => fail ix.config.BadConfig { why } }
+    for (id, _) in c.provider_secrets { if why_not(known, id) is .Some(why) { fail ix.config.BadConfig { why } } }
+
+    let by = ix.store.Author { actor: "server", now_ms }
+    let made: Vec<Newcomer> = []
+    let said: Vec<str> = []
+    // Variables have no order, and the first provider that has a model answers for it. So the presets give theirs.
+    for p in known {
+        let .Some(given) = c.provider_secrets.find({ s => s.0 == p.id }) else { continue }
+        made.push(newcomer(c.assets, by, true, ProviderInput {
+            name: p.name.clone(), preset: .Some(p.id.clone()), account: .Some(AccountInput { name: "Main", secret: given.1.clone() }),
+        }) catch {
+            ix.store.Refused.Invalid { why } | ix.store.Refused.NotAllowed { why } | ix.store.Refused.NotFound { why }
+                | ix.store.Refused.NameTaken { why } | ix.store.Refused.InUse { why } | ix.vault.Sealed { why } =>
+                fail ix.config.BadConfig { why: "${variable(p.id)}: $why" },
+            std.os.Errno { code } => fail ix.config.BadConfig { why: "The system gave no random bytes: error $code." },
+        })
+        said.push("${variable(p.id)} has added ${p.name}. From now on it is changed in the console")
+    }
+    ix.store.durable()?
+    sql.tx_write { mut tx => for n in made { n.enter(mut tx, by)? } } catch {
+        ix.store.Refused.Invalid { why } | ix.store.Refused.NotAllowed { why } | ix.store.Refused.NotFound { why }
+            | ix.store.Refused.NameTaken { why } | ix.store.Refused.InUse { why } => fail ix.config.BadConfig { why },
+        _ => ?,
+    }
+    said
+}
+
+priv fn variable(preset: str) -> str { "IX_PROVIDER_${std.text.ascii_upper_str(preset)}" }
+
+/// Why a key alone makes no provider of this name. `.None`: it does.
+priv fn why_not(known: Vec<ix.providers.Preset>, id: str) -> Option<str> {
+    let preset = known.find({ p => p.id == id })
+    if preset is .Some(p) && !p.address.is_empty() { return .None }
+    let why = if preset is .Some(p) { "${p.name} needs its address too, like ${p.address_hint ?? ""}" } else { "there is no such provider" }
+    let names = [variable(p.id) for p in known if !p.address.is_empty()]
+    .Some("${variable(id)}: $why. A key alone is enough for ${std.text.join(names, ", ")}. Add others in the console.")
+}

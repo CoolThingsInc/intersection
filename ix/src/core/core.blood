@@ -1,0 +1,917 @@
+/// Words every part of the gateway agrees on: who calls, where it goes, what a request became.
+/// Plain data and small pure functions. No I/O, no services.
+namespace ix.core
+
+/// Picodollars. Every price per token is a whole number in this unit.
+pub const PICO_PER_USD: i64 = 1_000_000_000_000
+/// The management API speaks nanodollars: JavaScript keeps them exact.
+pub const PICO_PER_NANO: i64 = 1_000
+
+// Who
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OwnerKind { Person, Project }
+
+/// Whom a key belongs to.
+@derive(Eq, Hash, Show)
+pub struct OwnerRef {
+    pub kind: OwnerKind
+    pub id: str
+}
+
+/// What a limit sits on. The number is what the database stores.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Scope { Key, Person, Project }
+
+pub fn Scope.number(s: Scope) -> i64 { match s { .Key => 0, .Person => 1, .Project => 2 } }
+
+pub fn Scope.from_number(n: i64) -> Option<Scope> {
+    for x in [Scope.Key, Scope.Person, Scope.Project] { if x.number() == n { return .Some(x) } }
+    .None
+}
+
+/// The scope of the owner's own limits.
+pub fn OwnerKind.scope(k: OwnerKind) -> Scope { match k { .Person => .Person, .Project => .Project } }
+
+/// The same numbers as `Scope`, so that a key's owner can be matched with limits and spending.
+pub fn OwnerKind.number(k: OwnerKind) -> i64 { k.scope().number() }
+
+pub fn OwnerKind.from_number(n: i64) -> Option<OwnerKind> {
+    for x in [OwnerKind.Person, OwnerKind.Project] { if x.number() == n { return .Some(x) } }
+    .None
+}
+
+/// SHA-256 of a secret, in a form that is cheap to compare and to look up.
+@derive(Copy, Eq, Hash, Show)
+pub struct Digest {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub d: u64
+}
+
+pub fn Digest.of(secret: [u8]) -> Digest {
+    let raw = std.crypto.sha256(secret)
+    Digest.from_bytes(raw) ?? Digest { a: 0, b: 0, c: 0, d: 0 }
+}
+
+/// `.None` when `raw` is not 32 bytes long.
+pub fn Digest.from_bytes(raw: [u8]) -> Option<Digest> {
+    if raw.len() != 32 { return .None }
+    .Some(Digest { a: word(raw, 0), b: word(raw, 8), c: word(raw, 16), d: word(raw, 24) })
+}
+
+pub fn Digest.to_bytes(d: Digest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u64_be(d.a)
+    out.push_u64_be(d.b)
+    out.push_u64_be(d.c)
+    out.push_u64_be(d.d)
+    out.into_vec()
+}
+
+/// Big-endian. The caller has checked that `raw` is long enough.
+priv fn word(raw: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in at..at + 8 { n = (n << 8) | raw[i].to_u64() }
+    n
+}
+
+/// The lowest `5 * chars` bits of `value`, highest first, in Crockford's alphabet: no I, L, O or U, so that a
+/// number read from a screen or aloud is not misread. Everything we number is written with it.
+pub fn push_base32(mut out: str, value: u64, chars: u64) requires chars <= 12 {
+    let alphabet: [u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let left = chars
+    while left > 0 {
+        left -= 1
+        // `& 31` keeps the index inside the 32 letters. `& 127` changes none of them: it shows that they are ASCII.
+        out.push_byte(alphabet[(value >> (left * 5)) & 31] & 127)
+    }
+}
+
+// Limits
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Unit { Money, Tokens, Requests }
+
+pub const UNITS: [Unit; 3] = [.Money, .Tokens, .Requests]
+
+pub fn Unit.number(u: Unit) -> i64 { match u { .Money => 0, .Tokens => 1, .Requests => 2 } }
+
+pub fn Unit.from_number(n: i64) -> Option<Unit> {
+    for x in UNITS { if x.number() == n { return .Some(x) } }
+    .None
+}
+
+/// As the API calls it. Money leaves this program in nanodollars.
+pub fn Unit.word(u: Unit) -> str { match u { .Money => "nusd", .Tokens => "tokens", .Requests => "requests" } }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Period { Minute, Hour, Day, Week, Month }
+
+/// From the shortest. A version before the minute has numbered the others.
+pub const PERIODS: [Period; 5] = [.Minute, .Hour, .Day, .Week, .Month]
+
+pub fn Period.number(p: Period) -> i64 { match p { .Hour => 0, .Day => 1, .Week => 2, .Month => 3, .Minute => 4 } }
+
+pub fn Period.from_number(n: i64) -> Option<Period> {
+    for x in PERIODS { if x.number() == n { return .Some(x) } }
+    .None
+}
+
+pub fn Period.word(p: Period) -> str { match p { .Minute => "minute", .Hour => "hour", .Day => "day", .Week => "week", .Month => "month" } }
+
+pub fn Period.from_word(s: str) -> Option<Period> {
+    for x in PERIODS { if x.word() == s { return .Some(x) } }
+    .None
+}
+
+/// Requests are counted by the minute only, against a program that runs wild. Money is not: what an answer costs is known
+/// when it is over, and that is too late for a minute.
+pub fn Period.suits(p: Period, u: Unit) -> bool {
+    match u { .Money => !(p is .Minute), .Tokens => true, .Requests => p is .Minute }
+}
+
+/// Whether a limit of a project counts all its work together or each person's apart.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Each {
+    No
+    /// Nobody may use more than the amount.
+    Amount
+    /// Nobody may use more than an equal part of the project's own limit for the same time.
+    Equal
+}
+
+pub fn Each.number(e: Each) -> i64 { match e { .No => 0, .Amount => 1, .Equal => 2 } }
+
+pub fn Each.from_number(n: i64) -> Option<Each> { match n { 0 => .Some(.No), 1 => .Some(.Amount), 2 => .Some(.Equal), _ => .None } }
+
+/// As the API calls it. `.None`: the limit is for all together.
+pub fn Each.word(e: Each) -> Option<str> { match e { .No => .None, .Amount => .Some("amount"), .Equal => .Some("equal") } }
+
+pub fn Each.from_word(w: str) -> Option<Each> { match w { "amount" => .Some(.Amount), "equal" => .Some(.Equal), _ => .None } }
+
+@derive(Eq, Show)
+pub struct Limit {
+    pub unit: Unit
+    /// Picodollars, tokens or requests.
+    pub amount: i64
+    pub period: Period
+    /// A higher amount that holds until `raised_until_ms`, the end of the window it was set in.
+    pub raised_to: Option<i64> = .None
+    pub raised_until_ms: i64 = 0
+    /// Nobody has set it for this person: the settings give it to each member, for all their keys together.
+    pub from_settings: bool = false
+    /// A pattern as in [[Access]]: only what these models use counts. Empty: everything does.
+    pub only: str = ""
+    /// Only of a project. The amount of an equal part is worked out by [[parted]].
+    pub each: Each = .No
+}
+
+/// Counts everything that its owner uses.
+pub fn Limit.is_whole(l: Limit) -> bool { l.only == "" && l.each is .No }
+
+/// The same limit, whatever its amount.
+pub fn Limit.is(a: Limit, b: Limit) -> bool { a.unit == b.unit && a.period == b.period && a.each == b.each && a.only == b.only }
+
+/// Why these cannot all hold for one owner. `.None`: they can.
+pub fn trouble_with(limits: Vec<Limit>, of_project: bool) -> Option<str> {
+    if limits.len() > 20 { return .Some("There can be 20 limits, not more.") }
+    for i in 0..limits.len() {
+        let l: view Limit = limits[i]
+        if !l.period.suits(l.unit) {
+            return .Some(if l.unit is .Requests { "Requests are limited by the minute only." } else { "Money is limited by the hour or longer: what an answer costs is known only when it is over." })
+        }
+        if !(l.each is .No) {
+            if !of_project { return .Some("Only a project can have a limit for each person.") }
+            if !(l.unit is .Money) || l.only != "" { return .Some("A limit for each person is in money, and for all models.") }
+        }
+        if l.only != "" && l.period is .Minute { return .Some("A limit on some models is by the hour or longer: which model answers is known only when it has.") }
+        for other in limits[..i] {
+            if other.is(l) { return .Some("There are two limits on the same thing for the same time.") }
+            if (other.from_settings || l.from_settings) && other.unit == l.unit && other.is_whole() && l.is_whole() { return .Some("Leave the limit that the settings give, or set another one. Not both.") }
+        }
+        if l.each is .Equal && !limits.any({ x => x.is_whole() && x.unit == l.unit && x.period == l.period }) {
+            return .Some("Equal parts need a limit on money for the whole project for the same time.")
+        }
+    }
+    .None
+}
+
+/// With the amounts of equal parts among so many people. Where there is nothing to divide, or nobody, the limit is left out.
+pub fn parted(limits: Vec<Limit>, people: u64) -> Vec<Limit> {
+    let out: Vec<Limit> = []
+    for l in limits {
+        if !(l.each is .Equal) { out.push(l.clone()); continue }
+        if people == 0 { continue }
+        let .Some(whole) = limits.find({ x => x.is_whole() && x.unit == l.unit && x.period == l.period }) else { continue }
+        let n = people.to_i64()
+        out.push(Limit {
+            amount: std.num.max(whole.amount / n, 1), raised_to: if whole.raised_to is .Some(to) { .Some(std.num.max(to / n, 1)) } else { .None },
+            raised_until_ms: whole.raised_until_ms, ..l.clone()
+        })
+    }
+    out
+}
+
+// Where
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Billing { Billed, Subscription, Free }
+
+pub fn Billing.number(b: Billing) -> i64 { match b { .Billed => 0, .Subscription => 1, .Free => 2 } }
+
+pub fn Billing.from_number(n: i64) -> Option<Billing> {
+    for x in [Billing.Billed, Billing.Subscription, Billing.Free] { if x.number() == n { return .Some(x) } }
+    .None
+}
+
+pub fn Billing.from_word(w: str) -> Option<Billing> {
+    for x in [Billing.Billed, Billing.Subscription, Billing.Free] { if x.word() == w { return .Some(x) } }
+    .None
+}
+
+pub fn Billing.word(b: Billing) -> str {
+    match b { .Billed => "billed", .Subscription => "subscription", .Free => "free" }
+}
+
+/// How a provider wants to be spoken to: where its paths are, in which header the credential goes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Kind {
+    Anthropic
+    OpenAi
+    Azure
+    Gemini
+    OpenRouter
+    OpenCodeGo
+    /// Vertex AI of Google Cloud: [[ix.wire.vertex_target]].
+    Vertex
+    /// Any address that speaks one of the known formats: Mistral, Groq, Ollama, vLLM, another gateway.
+    Compatible
+}
+
+pub fn Kind.word(k: Kind) -> str {
+    match k {
+        .Anthropic => "anthropic",
+        .OpenAi => "openai",
+        .Azure => "azure",
+        .Gemini => "gemini",
+        .OpenRouter => "openrouter",
+        .OpenCodeGo => "opencode-go",
+        .Vertex => "vertex",
+        .Compatible => "compatible",
+    }
+}
+
+pub fn Kind.from_word(w: str) -> Option<Kind> {
+    for k in [Kind.Anthropic, Kind.OpenAi, Kind.Azure, Kind.Gemini, Kind.OpenRouter, Kind.OpenCodeGo, Kind.Vertex, Kind.Compatible] {
+        if k.word() == w { return .Some(k) }
+    }
+    .None
+}
+
+/// Where one attempt of a request goes. Providers change while the gateway runs, so an attempt
+/// carries all it needs instead of pointing into a list.
+@derive(Eq, Show)
+pub struct Target {
+    pub provider: str
+    /// The provider's account. The egress proxy adds its credential by this id.
+    pub account: str
+    pub kind: Kind
+    /// Path of the provider's address, without a slash at the end: `/api` of `https://openrouter.ai/api`.
+    pub prefix: str = ""
+    /// Where the format of this request stands when the provider keeps it apart from the others:
+    /// `/anthropic/v1/messages`. Empty: below `prefix`, as nearly everywhere.
+    pub path: str = ""
+    /// What to write in place of the model the client named. `.None`: the body stays byte for byte.
+    pub model: Option<str> = .None
+    pub billing: Billing = .Billed
+    /// Whose price list applies, and from which region the provider serves.
+    pub prices: str = ""
+    pub zone: str = ""
+    pub keeps_encoding: bool = false
+    /// [[Provider.headers]] and [[Provider.most_at_once]].
+    pub headers: Vec<Header> = []
+    pub most_at_once: u64 = 0
+    /// The provider does not speak the client's format: it is asked in this one, and the gate translates both ways.
+    pub through: Option<Family> = .None
+    /// The model's levels of reasoning, weakest first, and its longest answer. Only a translation has to know them.
+    pub efforts: Vec<str> = []
+    pub longest: Option<i64> = .None
+}
+
+/// One provider as the owner has set it up.
+@derive(Eq, Show)
+pub struct Provider {
+    /// First path segment, and the word before the slash in `openai/gpt-…`.
+    pub id: str
+    pub name: str = ""
+    pub kind: Kind = .Compatible
+    /// Port of the egress proxy that adds this provider's credential.
+    pub port: u16 = 0
+    /// Goes between the origin and the client's native path: `/openrouter/v1/…` is sent as `/api/v1/…`.
+    pub prefix: str = ""
+    /// Formats that do not stand below the address, each with its own path on the same host:
+    /// `("messages", "/anthropic/v1/messages")`. `models` is the list of models. Nearly everybody has none.
+    pub paths: Vec<(str, str)> = []
+    pub billing: Billing
+    /// Whose price list applies: `anthropic`, `openai`, …; `maker`: that of whoever made the model.
+    pub prices: str
+    /// `messages`, `responses`, `chat`, `embeddings`, `images`, `gemini`.
+    pub formats: Vec<str>
+    /// Where the provider serves from, when that changes the price: `us`, `eu`.
+    pub zone: Option<str> = .None
+    /// What the owner has said about single models, the first that fits decides.
+    pub native: Vec<FormatRule> = []
+    /// It knows programs by the exact words of their header fields, so it gets the client's own `accept-encoding`.
+    pub keeps_encoding: bool = false
+    /// The owner's own fields for every request to it, in the place of the client's of the same name.
+    pub headers: Vec<Header> = []
+    /// So many requests may be there at the same time. 0: no end.
+    pub most_at_once: u64 = 0
+}
+
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct Header {
+    /// `OpenAI-Organization`.
+    pub name: str
+    pub value: str
+}
+
+/// In which format the owner wants some models of a provider to be asked.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct FormatRule {
+    /// A model by the provider's own name, or a pattern: `prod-chat`, `local-*`.
+    pub models: str
+    /// One of the provider's formats.
+    pub format: str
+}
+
+/// The path of a format that stands apart, or nothing.
+pub fn Provider.path(p: Provider, format: str) -> str {
+    for x in p.paths { if x.0 == format { return x.1.clone() } }
+    ""
+}
+
+/// `https://openrouter.ai/api/` as the place to call and what goes in front of every path there:
+/// `https://openrouter.ai` and `/api`.
+pub fn split_address(address: str) -> (str, str) {
+    let host = (std.text.find(address, "://") ?? return (address.clone(), "")) + 3
+    let slash = std.text.find(address[host..], "/") ?? return (address.clone(), "")
+    let path: str = address[host + slash..].clone()
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    (address[..host + slash].clone(), path)
+}
+
+/// The place in an address of Vertex AI: `global`, `us`, `europe-west1`. `.None`: it names no project or no place.
+pub fn vertex_place(address: str) -> Option<str> {
+    let (_, path) = split_address(address)
+    let parts = path.split("/")
+    if parts.len() != 6 || parts[2] != "projects" || parts[3].is_empty() || parts[4] != "locations" || parts[5].is_empty() { return .None }
+    .Some(parts[5].clone())
+}
+
+/// Where a provider serves from, when that changes the price. The address of Vertex AI says it: outside of `global` it costs more.
+pub fn zone_of(kind: Kind, address: str, chosen: str) -> Option<str> {
+    if !chosen.is_empty() { return .Some(chosen.clone()) }
+    if !(kind is .Vertex) { return .None }
+    let place = vertex_place(address)?
+    if place == "global" { .None } else { .Some(place) }
+}
+
+/// What stands in front of every path at a provider. Azure keeps OpenAI's calls below `/openai`, and the address that its
+/// portal shows ends before that.
+pub fn prefix_of(kind: Kind, address: str) -> str {
+    let (_, path) = split_address(address)
+    if kind is .Azure && !path.split("/").contains("openai") { "$path/openai" } else { path }
+}
+
+/// What kind of call this is: decides where the model is, how usage is reported and how a refusal looks.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Family {
+    Messages
+    CountTokens
+    Responses
+    Compact
+    Chat
+    Embeddings
+    ImagesGenerate
+    ImagesEdit
+    Speech
+    Transcribe
+    Rerank
+    Gemini
+    GeminiOther
+    Models
+}
+
+pub fn Family.word(f: Family) -> str {
+    match f {
+        .Messages => "messages",
+        .CountTokens => "count_tokens",
+        .Responses => "responses",
+        .Compact => "compact",
+        .Chat => "chat",
+        .Embeddings => "embeddings",
+        .ImagesGenerate => "images",
+        .ImagesEdit => "image_edits",
+        .Speech => "speech",
+        .Transcribe => "transcriptions",
+        .Rerank => "rerank",
+        .Gemini => "gemini",
+        .GeminiOther => "gemini_other",
+        .Models => "models",
+    }
+}
+
+/// Which API's error envelope the caller understands. Codex and Claude Code hide the text of some statuses, so
+/// they have dialects of their own.
+@derive(Copy, Eq, Show)
+pub enum Dialect { Anthropic, OpenAi, Gemini, Codex, ClaudeCode }
+
+// Outcome
+
+/// Why a request did not end well. `code` is a public name: documentation pages, metrics and Admin use it.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Reason {
+    PathNotFound
+    WebsocketNotSupported
+    KeyRequired
+    AmbiguousKey
+    KeyNotFound
+    KeyInactive
+    KeyExpired
+    OwnerSuspended
+    OwnerBlocked
+    ProjectExpired
+    Busy
+    ProjectNotFound
+    ProviderBlocked
+    BodyTooLarge
+    BackgroundUnsupported
+    ModelUnreadable
+    ModelNotFound
+    ModelBlocked
+    ModelUnpriced
+    BudgetExceeded
+    TokenLimited
+    RateLimited
+    ProviderNotConfigured
+    ProviderBusy
+    FormatUnsupported
+    ProviderUnreachable
+    ProviderTimeout
+    ProviderRejected
+    ProviderAuth
+    ProviderLimit
+    ProviderFailed
+    StreamBroken
+    ClientLeft
+    Stopped
+    Interrupted
+}
+
+/// Every reason once, in the order the checks run.
+pub const REASONS: [Reason; 35] = [
+    .PathNotFound, .WebsocketNotSupported, .KeyRequired, .AmbiguousKey, .KeyNotFound, .KeyInactive, .KeyExpired,
+    .OwnerSuspended, .OwnerBlocked, .ProjectExpired, .Busy, .ProjectNotFound, .ProviderBlocked, .BodyTooLarge, .BackgroundUnsupported,
+    .ModelUnreadable, .ModelNotFound, .ModelBlocked,
+    .ModelUnpriced, .BudgetExceeded, .TokenLimited, .RateLimited, .ProviderNotConfigured, .ProviderBusy, .FormatUnsupported, .ProviderUnreachable,
+    .ProviderTimeout, .ProviderRejected, .ProviderAuth, .ProviderLimit, .ProviderFailed, .StreamBroken, .ClientLeft,
+    .Stopped, .Interrupted,
+]
+
+pub fn Reason.code(r: Reason) -> str {
+    match r {
+        .PathNotFound => "path_not_found",
+        .WebsocketNotSupported => "websocket_not_supported",
+        .KeyRequired => "key_required",
+        .AmbiguousKey => "ambiguous_key",
+        .KeyNotFound => "key_not_found",
+        .KeyInactive => "key_inactive",
+        .KeyExpired => "key_expired",
+        .OwnerSuspended => "owner_suspended",
+        .OwnerBlocked => "owner_blocked",
+        .ProjectExpired => "project_expired",
+        .ProjectNotFound => "project_not_found",
+        .ProviderBlocked => "provider_blocked",
+        .BodyTooLarge => "body_too_large",
+        .BackgroundUnsupported => "background_unsupported",
+        .ModelUnreadable => "model_unreadable",
+        .ModelNotFound => "model_not_found",
+        .ModelBlocked => "model_blocked",
+        .ModelUnpriced => "model_unpriced",
+        .BudgetExceeded => "budget_exceeded",
+        .TokenLimited => "token_limited",
+        .RateLimited => "rate_limited",
+        .Busy => "busy",
+        .ProviderNotConfigured => "provider_not_configured",
+        .ProviderBusy => "provider_busy",
+        .FormatUnsupported => "format_unsupported",
+        .ProviderUnreachable => "provider_unreachable",
+        .ProviderTimeout => "provider_timeout",
+        .ProviderRejected => "provider_rejected",
+        .ProviderAuth => "provider_auth",
+        .ProviderLimit => "provider_limit",
+        .ProviderFailed => "provider_failed",
+        .StreamBroken => "stream_broken",
+        .ClientLeft => "client_left",
+        .Stopped => "stopped",
+        .Interrupted => "interrupted",
+    }
+}
+
+pub fn Reason.from_code(code: str) -> Option<Reason> {
+    for r in REASONS { if r.code() == code { return .Some(r) } }
+    .None
+}
+
+/// The status of our own refusal. 0 for what is not a refusal: the client saw the provider's answer or none.
+pub fn Reason.http(r: Reason) -> u16 {
+    match r {
+        .BackgroundUnsupported | .ModelUnreadable | .FormatUnsupported => 400,
+        .KeyRequired | .AmbiguousKey | .KeyNotFound => 401,
+        .BudgetExceeded | .TokenLimited => 402,
+        .KeyInactive | .KeyExpired | .OwnerSuspended | .OwnerBlocked | .ProjectExpired | .ProjectNotFound | .ProviderBlocked
+            | .ModelBlocked | .ModelUnpriced => 403,
+        .PathNotFound | .ModelNotFound => 404,
+        .BodyTooLarge => 413,
+        .WebsocketNotSupported => 426,
+        .RateLimited | .ProviderBusy => 429,
+        .ProviderUnreachable => 502,
+        .Busy | .ProviderNotConfigured => 503,
+        .ProviderTimeout => 504,
+        .ProviderRejected | .ProviderAuth | .ProviderLimit | .ProviderFailed | .StreamBroken | .ClientLeft | .Stopped
+            | .Interrupted => 0,
+    }
+}
+
+/// Whether the provider, or the way to it, is to blame. Not for a request that it rejected as wrong.
+pub fn Reason.is_providers_fault(r: Reason) -> bool {
+    match r {
+        .ProviderNotConfigured | .ProviderUnreachable | .ProviderTimeout | .ProviderAuth | .ProviderLimit | .ProviderFailed
+            | .StreamBroken => true,
+        .PathNotFound | .WebsocketNotSupported | .KeyRequired | .AmbiguousKey | .KeyNotFound | .KeyInactive | .KeyExpired
+            | .OwnerSuspended | .OwnerBlocked | .ProjectExpired | .ProjectNotFound | .ProviderBlocked | .BodyTooLarge | .BackgroundUnsupported
+            | .ModelUnreadable | .ModelNotFound | .FormatUnsupported
+            | .ModelBlocked | .ModelUnpriced | .BudgetExceeded | .TokenLimited | .RateLimited | .Busy | .ProviderBusy | .ProviderRejected | .ClientLeft
+            | .Stopped | .Interrupted => false,
+    }
+}
+
+/// Whether sending the same request again can help without anybody changing anything.
+pub fn Reason.may_pass_later(r: Reason) -> bool { r is .Busy | .RateLimited | .ProviderBusy | .ProviderUnreachable | .ProviderTimeout }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum State { Running, Ok, Failed, Cancelled, Interrupted }
+
+pub fn State.number(s: State) -> i64 {
+    match s { .Running => 0, .Ok => 1, .Failed => 2, .Cancelled => 3, .Interrupted => 4 }
+}
+
+pub fn State.from_number(n: i64) -> Option<State> {
+    for x in [State.Running, State.Ok, State.Failed, State.Cancelled, State.Interrupted] { if x.number() == n { return .Some(x) } }
+    .None
+}
+
+pub fn State.word(s: State) -> str {
+    match s {
+        .Running => "running",
+        .Ok => "ok",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+        .Interrupted => "interrupted",
+    }
+}
+
+// Usage and money
+
+/// Disjoint counts: `input` excludes the cache, `reasoning` is a part of `output` and is never added.
+@derive(Copy, Eq, Show, Default)
+pub struct Tokens {
+    pub input: i64 = 0
+    pub cache_read: i64 = 0
+    /// 5 minutes at Anthropic, 30 minutes at OpenAI.
+    pub cache_write_short: i64 = 0
+    /// 1 hour at Anthropic, 12 hours at OpenAI.
+    pub cache_write_long: i64 = 0
+    pub output: i64 = 0
+    pub reasoning: i64 = 0
+    pub image_input: i64 = 0
+    pub image_output: i64 = 0
+    /// Searches on the web, and those that a reranker bills.
+    pub searches: i64 = 0
+    pub audio_input: i64 = 0
+    pub audio_output: i64 = 0
+    /// How long the sound lasted, where that is what costs.
+    pub audio_ms: i64 = 0
+    /// Letters that were read aloud.
+    pub characters: i64 = 0
+}
+
+/// What a token limit counts. The counts are a provider's words, so the sum stops at the top of the range.
+pub fn Tokens.total(t: Tokens) -> i64 {
+    t.input.saturating_add(t.cache_read).saturating_add(t.cache_write_short).saturating_add(t.cache_write_long)
+        .saturating_add(t.output).saturating_add(t.image_input).saturating_add(t.image_output)
+        .saturating_add(t.audio_input).saturating_add(t.audio_output)
+}
+
+/// Whether the provider told what it used. `Nothing`: it refused, so there is nothing to pay for.
+@derive(Copy, Eq, Ord, Show)
+pub enum UsageState { Final, Partial, Absent, Nothing }
+
+pub fn UsageState.number(u: UsageState) -> i64 { match u { .Final => 0, .Partial => 1, .Absent => 2, .Nothing => 3 } }
+
+pub fn UsageState.from_number(n: i64) -> Option<UsageState> {
+    for x in [UsageState.Final, UsageState.Partial, UsageState.Absent, UsageState.Nothing] { if x.number() == n { return .Some(x) } }
+    .None
+}
+
+/// How the price was found, from certain to a guess.
+@derive(Copy, Eq, Ord, Show)
+pub enum PriceMatch { Own, Exact, Alias, Suffix, Date, Asked, SameAs, Provider, Free, Missing }
+
+pub fn PriceMatch.word(m: PriceMatch) -> str {
+    match m {
+        .Own => "own",
+        .Exact => "exact",
+        .Alias => "alias",
+        .Suffix => "suffix",
+        .Date => "date",
+        .Asked => "asked",
+        .SameAs => "same_as",
+        .Provider => "provider",
+        .Free => "free",
+        .Missing => "missing",
+    }
+}
+
+/// What one request used and cost.
+@derive(Eq, Show)
+pub struct Bill {
+    pub usage: UsageState
+    pub tokens: Tokens
+    /// JSON list of per-model parts, empty unless two or more models were billed.
+    pub segments: str = ""
+    /// Picodollars at list price. `.None`: unknown, never zero.
+    pub cost: Option<i64>
+    /// How much more it would have cost without the provider's cache, at list price. Below zero when writing to
+    /// the cache cost more than reading from it saved. 0 when unknown.
+    pub saved: i64 = 0
+    /// What counts against limits: the cost, plus an estimate when usage is incomplete.
+    pub charge_cost: i64
+    pub charge_tokens: i64
+    pub estimated: bool = false
+    /// The provider lost details that change the price.
+    pub approx: bool = false
+    /// A tool fee that the answer does not mention.
+    pub unpriced_tools: bool = false
+    pub price_match: PriceMatch
+    pub tier: str = "standard"
+    pub zone: str = ""
+}
+
+// Records
+
+@derive(Copy, Eq, Show)
+pub enum ProjectFrom {
+    Nowhere, Key, Header, Repository,
+    /// The request names none, an earlier one of the same conversation did.
+    Session,
+}
+
+pub fn ProjectFrom.number(p: ProjectFrom) -> i64 { match p { .Nowhere => 0, .Key => 1, .Header => 2, .Repository => 3, .Session => 4 } }
+
+pub fn ProjectFrom.from_number(n: i64) -> Option<ProjectFrom> {
+    for x in [ProjectFrom.Nowhere, .Key, .Header, .Repository, .Session] { if x.number() == n { return .Some(x) } }
+    .None
+}
+
+/// Microseconds since the request was accepted. 0 = did not happen.
+@derive(Copy, Eq, Show, Default)
+pub struct Marks {
+    pub checked: u64 = 0
+    pub sent: u64 = 0
+    pub head: u64 = 0
+    pub first_token: u64 = 0
+    pub done: u64 = 0
+}
+
+/// Everything known when a request is accepted or refused.
+@derive(Eq, Show)
+pub struct Started {
+    /// `ixr_` and 26 characters, sortable by time.
+    pub id: str
+    pub at_ms: i64
+    /// Empty when the key is unknown.
+    pub key: str = ""
+    pub device: str = ""
+    pub person: Option<str> = .None
+    pub project: Option<str> = .None
+    pub project_from: ProjectFrom = .Nowhere
+    /// Only the project pays: the limits of the person and of their key do not count it.
+    pub pays_alone: bool = false
+    pub provider: str = ""
+    /// The provider's account the first attempt went to.
+    pub account: str = ""
+    pub family: Family = .Models
+    pub billing: Billing = .Billed
+    pub method: str
+    /// Without the query: a query can carry a key.
+    pub path: str
+    /// The model as the provider gets it.
+    pub model: str = ""
+    /// The model as the client wrote it: an alias, `openai/gpt-…`. Empty when it is the same.
+    pub asked: str = ""
+    pub stream: bool = false
+    /// `claude-cli/2.1.357`.
+    pub client: str = ""
+    pub ip: str = ""
+    pub session: str = ""
+    /// `traceparent` as the client sent it, so that our span joins its trace. Not kept in the journal.
+    pub trace: str = ""
+    pub request_bytes: u64 = 0
+    pub recorded: bool = false
+}
+
+/// What became of it.
+@derive(Eq, Show)
+pub struct Finished {
+    pub id: str
+    pub at_ms: i64
+    pub state: State
+    pub reason: Option<Reason> = .None
+    /// JSON with the numbers behind a refusal: the limit, the unknown project, the model.
+    pub details: str = ""
+    /// What the client received; 0 if nothing.
+    pub http_status: u16 = 0
+    pub marks: Marks
+    pub response_bytes: u64 = 0
+    /// Who answered in the end, when it was not the first target. Empty: the one in `Started`.
+    pub provider: str = ""
+    pub account: str = ""
+    pub model: str = ""
+    pub billing: Option<Billing> = .None
+    /// JSON list of the attempts before the last:
+    /// `[{"provider":"openai","account":"acc_…","model":"gpt-…","status":429,"us":41200}]`. Status 0: no answer
+    /// came, and `why` says what the egress proxy saw.
+    pub attempts: str = ""
+    /// The account that had it last did not work either. The gate would have gone on, but nobody was left to ask.
+    pub passed_over: bool = false
+    pub served_model: str = ""
+    pub provider_request_id: str = ""
+    pub stop_reason: str = ""
+    /// The provider's own words, up to 2 KB.
+    pub provider_error: str = ""
+    pub stopped_by: str = ""
+    pub bill: Option<Bill> = .None
+}
+
+/// Asks the data plane to end running streams.
+@derive(Eq, Show)
+pub enum Cut {
+    /// Keys, people or projects changed: end every stream whose caller is no longer allowed.
+    Recheck
+    Request { id: str, by: str }
+}
+
+// People
+
+/// What a person or an API token may do. Stored by name.
+@derive(Copy, Eq, Hash, Show)
+pub enum Role {
+    /// Everything, including sign-in, owners and settings.
+    Owner
+    /// Providers, projects, everybody's keys and limits, people other than owners.
+    Admin
+    /// Their own keys, usage and requests.
+    Member
+    /// Sees everything except recorded text, changes nothing.
+    Viewer
+}
+
+/// From the most to the fewest rights.
+pub const ROLES: [Role; 4] = [.Owner, .Admin, .Member, .Viewer]
+
+pub fn Role.word(r: Role) -> str {
+    match r { .Owner => "owner", .Admin => "admin", .Member => "member", .Viewer => "viewer" }
+}
+
+pub fn Role.from_word(w: str) -> Option<Role> {
+    for r in ROLES { if r.word() == w { return .Some(r) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Permission {
+    /// See other people's keys, usage and requests.
+    SeeAll
+    /// Create, connect and change one's own keys.
+    ManageOwn
+    /// Keys, limits and projects of everybody.
+    ManageAll
+    /// Providers, accounts, aliases, prices.
+    ManageProviders
+    /// Invite, suspend, change roles below owner.
+    ManagePeople
+    /// Where telemetry and notifications go. Sending recorded text there takes `ReadText` too.
+    ManageTelemetry
+    /// Sign-in, owners, API tokens, retention, backups.
+    ManageSettings
+    /// Open recorded text and turn recording on.
+    ReadText
+}
+
+pub const PERMISSIONS: [Permission; 8] = [.SeeAll, .ManageOwn, .ManageAll, .ManageProviders, .ManagePeople, .ManageTelemetry, .ManageSettings, .ReadText]
+
+/// How the API says it.
+pub fn Permission.word(p: Permission) -> str {
+    match p {
+        .SeeAll => "see_all",
+        .ManageOwn => "manage_own",
+        .ManageAll => "manage_all",
+        .ManageProviders => "manage_providers",
+        .ManagePeople => "manage_people",
+        .ManageTelemetry => "manage_telemetry",
+        .ManageSettings => "manage_settings",
+        .ReadText => "read_text",
+    }
+}
+
+/// The whole table of roles.
+pub fn Role.may(r: Role, p: Permission) -> bool {
+    match p {
+        .SeeAll => r is .Owner | .Admin | .Viewer,
+        .ManageOwn => r is .Owner | .Admin | .Member,
+        .ManageAll | .ManageProviders | .ManagePeople | .ManageTelemetry => r is .Owner | .Admin,
+        .ManageSettings | .ReadText => r is .Owner,
+    }
+}
+
+// Settings
+
+/// What the environment says. The rest is set in the console: `ix.settings`. Names and meaning: `ix.config`.
+pub struct Config {
+    /// What the installation calls itself in the console and in the connect script.
+    pub name: str = "Intersection"
+    pub public_url: str = "http://127.0.0.1:8080"
+    pub listen: u16 = 8080
+    pub any_address: bool = false
+    /// The database and the recordings.
+    pub data: str = "/data"
+    /// Prices, providers, documentation, connect scripts.
+    pub assets: str = "/app"
+    /// The key our providers' secrets are sealed with.
+    pub secret_key_file: str = "/data/secret.key"
+    /// A folder beside `/run/secrets` from which secrets may be read. Empty: none. `ix.vault.read_source`
+    pub secrets_dir: str = ""
+    /// Where a newer price list is fetched every day. Empty: nowhere.
+    pub prices_url: str = "https://raw.githubusercontent.com/CoolThingsInc/intersection/prices/prices.json"
+    /// Networks whose word about a client's address is believed. `ix.config.networks` reads it.
+    pub trusted_proxies: str = "127.0.0.0/8,::1/128"
+    /// PEM file with an authority of the owner's. Empty: none.
+    pub ca_file: str = ""
+    /// The proxy between this gateway and the internet, and whom it is not for. `ix.egress.Proxies` reads them.
+    pub proxy: str = ""
+    pub no_proxy: str = ""
+    /// Whoever first signs in with this address owns the installation. Empty: the link of `ix setup` decides.
+    pub owner_email: str = ""
+    /// A sign-in provider that needs no console. All three or none.
+    pub oidc_issuer: str = ""
+    pub oidc_client_id: str = ""
+    pub oidc_client_secret: str = ""
+    /// Accounts to begin with: the id of a preset and its secret. `IX_PROVIDER_OPENAI=sk-…` is `("openai", "sk-…")`.
+    pub provider_secrets: Vec<(str, str)> = []
+}
+
+/// The address on this computer, as long as nobody has named the one that people use.
+pub fn Config.near_url(c: Config) -> str { "http://127.0.0.1:${c.listen}" }
+
+/// A range of addresses: `10.0.0.0/8`.
+@derive(Copy, Eq, Show)
+pub struct Network {
+    pub base: std.sys.IpAddr
+    /// How many leading bits count: at most 32 or 128.
+    pub bits: u8
+}
+
+pub fn Network.holds(n: Network, ip: std.sys.IpAddr) -> bool {
+    match (n.base, ip) {
+        (.V4(a), .V4(b)) => same_start(a.octets(), b.octets(), n.bits),
+        (.V6(a), .V6(b)) => same_start(a.octets(), b.octets(), n.bits),
+        _ => false,
+    }
+}
+
+priv fn same_start(a: [u8], b: [u8], bits: u8) -> bool {
+    let left = bits
+    for i in 0..a.len() {
+        if left == 0 { return true }
+        let take: u8 = if left < 8 { left } else { 8 }
+        if (a[i] ^ b[i]) >> (8 - take) != 0 { return false }
+        left -= take
+    }
+    true
+}

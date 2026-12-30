@@ -1,0 +1,213 @@
+/// The answer of Chat Completions as events of Messages. A client of Responses gets them translated once more.
+namespace ix.translate
+
+/// What is open now.
+@derive(Copy, Eq)
+priv enum Now {
+    Nothing
+    Text
+    Thinking
+    /// The call with this number. Pieces of it go out as they come.
+    Call { at: i64 }
+}
+
+/// A call that has to wait, because another one is open. It goes out as a whole at the end.
+priv struct Waiting {
+    at: i64
+    id: str = ""
+    name: str = ""
+    input: std.bytes.Bytes
+}
+
+/// A stream of Chat on its way to a client of Messages.
+struct Pieces {
+    now: Now = .Nothing
+    next: i64 = 0
+    id: str = ""
+    begun: bool = false
+    ended: bool = false
+    /// The field in which this provider gives its thoughts.
+    field: str = ""
+    calls: i64 = 0
+    /// The numbers of the calls that have gone out, or are open.
+    gone: Vec<i64> = []
+    waiting: Vec<Waiting> = []
+    /// Why it stopped. Empty: it has not.
+    stop: str = ""
+    usage: Option<Used> = .None
+}
+
+@derive(Copy)
+priv struct Used {
+    input: i64 = 0
+    read: i64 = 0
+    output: i64 = 0
+    thought: i64 = 0
+}
+
+/// Chat counts what came from a cache among the input, Messages beside it.
+priv fn used_in(u: std.json.Cursor) -> Used fails { std.json.Bad } {
+    let read = if inside(u, "prompt_tokens_details")? is .Some(d) { number(d, "cached_tokens")? } else { number(u, "prompt_cache_hit_tokens")? }
+    let thought = if inside(u, "completion_tokens_details")? is .Some(d) { number(d, "reasoning_tokens")? } else { 0 }
+    Used { input: std.num.max(number(u, "prompt_tokens")? - read, 0), read, output: number(u, "completion_tokens")?, thought }
+}
+
+priv fn Used.told(u: Used) -> str {
+    "{\"input_tokens\":${u.input},\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":${u.read},\"output_tokens\":${u.output},\"output_tokens_details\":{\"thinking_tokens\":${u.thought}}}"
+}
+
+priv fn stop_of(finish: str, calls: i64) -> str {
+    match finish {
+        "length" => "max_tokens",
+        "content_filter" => "refusal",
+        // Some say `stop` although they have called a tool.
+        _ => if calls > 0 { "tool_use" } else { "end_turn" },
+    }
+}
+
+/// The thoughts in a message or a piece of one, with the name of their field.
+priv fn thoughts_in(m: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    for field in ["reasoning_content", "reasoning"] {
+        let text = word(m, field)?
+        if !text.is_empty() { return (field.clone(), text) }
+    }
+    ("", "")
+}
+
+/// Not every provider gives its calls a number.
+priv fn call_id(given: str, message: str, at: i64) -> str { if given.is_empty() { "call_${message}_$at" } else { given.clone() } }
+
+priv fn Pieces.open(mut s: Pieces, now: Now, block: str, mut out: std.bytes.Bytes) {
+    s.close(mut out)
+    s.now = now
+    send(mut out, "content_block_start", ",\"index\":${s.next},\"content_block\":$block")
+}
+
+priv fn Pieces.delta(s: Pieces, kind: str, field: str, value: str, mut out: std.bytes.Bytes) {
+    send(mut out, "content_block_delta", ",\"index\":${s.next},\"delta\":{\"type\":\"$kind\",\"$field\":${quoted(value)}}")
+}
+
+priv fn Pieces.close(mut s: Pieces, mut out: std.bytes.Bytes) {
+    if s.now is .Nothing { return }
+    if s.now is .Thinking { s.delta("signature_delta", "signature", worded(s.field), mut out) }
+    send(mut out, "content_block_stop", ",\"index\":${s.next}")
+    s.now = .Nothing
+    s.next += 1
+}
+
+priv fn Pieces.begin_call(mut s: Pieces, at: i64, id: str, name: str, mut out: std.bytes.Bytes) {
+    s.gone.push(at)
+    s.open(.Call { at }, "{\"type\":\"tool_use\",\"id\":${quoted(call_id(id, s.id, at))},\"name\":${quoted(name)},\"input\":{}}", mut out)
+}
+
+fn Pieces.take(mut s: Pieces, data: [u8], mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    if s.ended { return }
+    let e = std.json.Cursor.new(data)
+    if inside(e, "error")? is .Some(why) {
+        send(mut out, "error", ",\"error\":${complaint(500, why)?}")
+        s.ended = true
+        return
+    }
+    if !s.begun {
+        s.begun = true
+        s.id = word(e, "id")?
+        send(mut out, "message_start", ",\"message\":{\"id\":${quoted("msg_${s.id}")},\"type\":\"message\",\"role\":\"assistant\",\"model\":${quoted(word(e, "model")?)},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":${Used {}.told()}}")
+    }
+    if inside(e, "usage")? is .Some(u) { s.usage = .Some(used_in(u)?) }
+    if inside(e, "x_groq")? is .Some(x) && inside(x, "usage")? is .Some(u) { s.usage = .Some(used_in(u)?) }
+    let .Some(choices) = e.opt_field("choices")? else { return }
+    if !(choices.kind()? is .Array) { return }
+    let choice = choices.next_elem()? ?? return
+    if inside(choice, "delta")? is .Some(d) { s.piece(d, mut out)? }
+    let finish = word(choice, "finish_reason")?
+    if !finish.is_empty() { s.stop = finish }
+}
+
+priv fn Pieces.piece(mut s: Pieces, d: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let (field, thought) = thoughts_in(d)?
+    if !thought.is_empty() {
+        if !(s.now is .Thinking) { s.open(.Thinking, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}", mut out) }
+        s.field = field
+        s.delta("thinking_delta", "thinking", thought, mut out)
+    }
+    for name in ["content", "refusal"] {
+        let text = word(d, name)?
+        if text.is_empty() { continue }
+        if !(s.now is .Text) { s.open(.Text, "{\"type\":\"text\",\"text\":\"\"}", mut out) }
+        s.delta("text_delta", "text", text, mut out)
+    }
+    let .Some(calls) = d.opt_field("tool_calls")? else { return }
+    if !(calls.kind()? is .Array) { return }
+    while calls.next_elem()? is .Some(c) {
+        let f = inside(c, "function")? ?? continue
+        // Without a number a new name begins a new call.
+        let name = word(f, "name")?
+        let at = if c.opt_field("index")? is .Some(i) && i.kind()? is .Number { i.as_i64()? } else if name.is_empty() { s.calls - 1 } else { s.calls }
+        s.calls = std.num.max(s.calls, at + 1)
+        let input = word(f, "arguments")?
+        let is_open = s.now is .Call { at: mine } && mine == at
+        if !is_open && !s.gone.contains(at) && !(s.now is .Call { .. }) && s.waiting.is_empty() && !name.is_empty() {
+            s.begin_call(at, word(c, "id")?, name, mut out)
+            is_open = true
+        }
+        if is_open {
+            if !input.is_empty() { s.delta("input_json_delta", "partial_json", input, mut out) }
+            continue
+        }
+        let row = s.waiting.find_index({ w => w.at == at }) ?? {
+            s.waiting.push(Waiting { at, input: std.bytes.Bytes.new() })
+            s.waiting.len() - 1
+        }
+        if !name.is_empty() { s.waiting[row].name = name }
+        if !word(c, "id")?.is_empty() { s.waiting[row].id = word(c, "id")? }
+        s.waiting[row].input.push_str(input)
+        // Its pieces are held back, and the client's patience ends when it hears nothing at all.
+        send(mut out, "ping", "")
+    }
+}
+
+/// The provider has said its last word, or hung up after it. Without a reason to stop it broke off.
+fn Pieces.end(mut s: Pieces, mut out: std.bytes.Bytes) {
+    if s.ended || s.stop.is_empty() { return }
+    s.close(mut out)
+    let waiting = std.mem.replace<Vec<Waiting>>(mut s.waiting, [])
+    for w in waiting {
+        s.begin_call(w.at, w.id, w.name, mut out)
+        s.delta("input_json_delta", "partial_json", std.text.from_utf8_lossy(w.input.view_of()), mut out)
+        s.close(mut out)
+    }
+    let usage = s.usage ?? Used {}
+    send(mut out, "message_delta", ",\"delta\":{\"stop_reason\":\"${stop_of(s.stop, s.calls)}\",\"stop_sequence\":null},\"usage\":${usage.told()}")
+    send(mut out, "message_stop", "")
+    s.ended = true
+}
+
+/// A whole answer that was not asked for as a stream.
+fn chat_to_message(body: [u8]) -> str fails { std.json.Bad } {
+    let r = std.json.Cursor.new(body)
+    let id = word(r, "id")?
+    let choices = r.field("choices")?
+    let blocks: Vec<str> = []
+    let calls: i64 = 0
+    let finish = ""
+    if choices.next_elem()? is .Some(choice) {
+        finish = word(choice, "finish_reason")?
+        let m = choice.field("message")?
+        let (field, thought) = thoughts_in(m)?
+        if !thought.is_empty() { blocks.push("{\"type\":\"thinking\",\"thinking\":${quoted(thought)},\"signature\":${quoted(worded(field))}}") }
+        for name in ["content", "refusal"] {
+            let text = word(m, name)?
+            if !text.is_empty() { blocks.push(text_block(text)) }
+        }
+        if m.opt_field("tool_calls")? is .Some(list) && list.kind()? is .Array {
+            while list.next_elem()? is .Some(c) {
+                let f = c.field("function")?
+                let input = word(f, "arguments")?
+                blocks.push("{\"type\":\"tool_use\",\"id\":${quoted(call_id(word(c, "id")?, id, calls))},\"name\":${quoted(word(f, "name")?)},\"input\":${if is_object(input) { input } else { "{}" }}}")
+                calls += 1
+            }
+        }
+    }
+    let usage = if inside(r, "usage")? is .Some(u) { used_in(u)? } else { Used {} }
+    "{\"id\":${quoted("msg_$id")},\"type\":\"message\",\"role\":\"assistant\",\"model\":${quoted(word(r, "model")?)},\"content\":[${std.text.join(blocks, ",")}],\"stop_reason\":\"${stop_of(finish, calls)}\",\"stop_sequence\":null,\"usage\":${usage.told()}}"
+}

@@ -1,0 +1,261 @@
+namespace ix.refusal
+
+priv fn wording() -> Wording { Wording { public_url: "https://gateway.example.com", calendar: ix.desk.Calendar.utc() } }
+
+/// A field of an input in the vectors.
+priv fn text_in(v: std.json.Value, key: str) -> str { (v.get(key) ?? return "").as_str() ?? "" }
+priv fn number_in(v: std.json.Value, key: str) -> i64 { (v.get(key) ?? return 0).as_i64() ?? 0 }
+priv fn list_in(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let value = v.get(key) ?? return []
+    if value is .List(items) { for i in 0..items.len() { out.push(items[i].as_str() ?? "") } }
+    out
+}
+
+/// `whose` as the journal keeps it. The settings have nothing but a kind.
+priv fn whose_in(v: std.json.Value) -> Whose {
+    let w = v.get("whose") ?? return .Settings
+    let (id, name) = (text_in(w, "id"), text_in(w, "name"))
+    match text_in(w, "kind") { "key" => .Key { id, name }, "person" => .Person { id, name }, "project" => .Project { id, name }, _ => .Settings }
+}
+
+/// Builds the refusal that a row of `tests/vectors/refusals.json` describes.
+priv fn told(reason: str, v: std.json.Value) -> Refusal {
+    match reason {
+        "path_not_found" => .PathNotFound { path: text_in(v, "path"), served: list_in(v, "served") }
+        "websocket_not_supported" => .WebsocketNotSupported
+        "key_required" => .KeyRequired
+        "ambiguous_key" => .AmbiguousKey
+        "key_not_found" => .KeyNotFound { tail: text_in(v, "tail") }
+        "key_inactive" => .KeyInactive { key: text_in(v, "key") }
+        "key_expired" => .KeyExpired { key: text_in(v, "key"), at_ms: number_in(v, "at_ms") }
+        "project_expired" => .ProjectExpired { project: text_in(v, "project"), at_ms: number_in(v, "at_ms") }
+        "owner_suspended" => .OwnerSuspended { person: text_in(v, "person"), key: text_in(v, "key") }
+        "owner_blocked" => .OwnerBlocked { owner: text_in(v, "owner") }
+        "project_not_found" => {
+            let key = text_in(v, "key")
+            .ProjectNotFound { value: text_in(v, "value"), key: if key == "" { .None } else { .Some(key) } }
+        }
+        "provider_blocked" => .ProviderBlocked { whose: whose_in(v), provider: text_in(v, "provider"), allowed: list_in(v, "allowed"), closed: list_in(v, "closed") }
+        "body_too_large" => .BodyTooLarge { limit_mb: number_in(v, "limit_mb").to_u64() }
+        "background_unsupported" => .BackgroundUnsupported { field: text_in(v, "field") }
+        "model_unreadable" => .ModelUnreadable { why: text_in(v, "why") }
+        "model_not_found" if text_in(v, "provider") != "" => .ModelNotOffered { provider: text_in(v, "provider"), model: text_in(v, "model") }
+        "model_not_found" => .ModelNotFound { model: text_in(v, "model"), near: list_in(v, "near") }
+        "model_blocked" => .ModelBlocked { whose: whose_in(v), model: text_in(v, "model"), allowed: list_in(v, "allowed"), closed: list_in(v, "closed") }
+        "model_unpriced" => .ModelUnpriced { model: text_in(v, "model"), limited: text_in(v, "limited") }
+        "budget_exceeded" | "token_limited" | "rate_limited" => .LimitReached {
+            scope: match text_in(v, "scope") { "key" => .Key, "person" => .Person, _ => .Project },
+            id: text_in(v, "id"), name: text_in(v, "name"), unit: match text_in(v, "unit") { "money" => .Money, "tokens" => .Tokens, _ => .Requests },
+            amount: number_in(v, "amount"), used: number_in(v, "used"),
+            period: ix.core.Period.from_word(text_in(v, "period")) ?? .Hour, resets_ms: number_in(v, "resets_ms"),
+        }
+        // Four with one name.
+        "busy" => match text_in(v, "short_of") { "places for the key" => .KeyBusy, "places for the person" => .PersonBusy, "disk" => .JournalBehind, _ => .Busy }
+        "provider_busy" => .ProviderBusy { provider: text_in(v, "provider"), most: number_in(v, "most").to_u64() }
+        "provider_not_configured" => .ProviderNotConfigured { provider: text_in(v, "provider") }
+        "format_unsupported" => .FormatUnsupported { provider: text_in(v, "provider"), what: text_in(v, "what") }
+        "provider_unreachable" => .ProviderUnreachable { provider: text_in(v, "provider"), why: text_in(v, "why") }
+        "provider_timeout" => .ProviderTimeout { provider: text_in(v, "provider"), seconds: number_in(v, "seconds").to_u64() }
+        _ => .ProviderFailed { provider: text_in(v, "provider"), why: text_in(v, "why") }
+    }
+}
+
+priv const DIALECTS: [(str, ix.core.Dialect); 5] = [
+    ("anthropic", .Anthropic), ("openai", .OpenAi), ("gemini", .Gemini), ("codex", .Codex), ("claude_code", .ClaudeCode),
+]
+
+test "every refusal reads exactly as agreed, in every dialect" {
+    provide { std.sys.Host } {
+        let file = std.json.Value.parse_bytes(std.sys.Fs.read("tests/vectors/refusals.json")?)?
+        let id = text_in(file, "id")
+        let w = Wording { public_url: text_in(file, "public_url"), calendar: ix.desk.Calendar.load("", text_in(file, "time_zone"))? }
+        let std.json.Value.List { items } = file.get("cases")? else { assert false; return }
+        let seen: Vec<str> = []
+        for i in 0..items.len() {
+            let c: view std.json.Value = items[i]
+            let reason = text_in(c, "reason")
+            let input = c.get("input")?
+            let r = told(reason, input)
+            assert r.reason().code() == reason
+            assert r.text(w, id) == text_in(c, "text")
+            assert std.json.Value.parse_bytes(r.details())? == c.get("details")?
+            let family: ix.core.Family = if text_in(input, "family") == "images" { .ImagesGenerate } else { .Chat }
+            for d in DIALECTS {
+                let want = c.get("answers")?.get(d.0)?
+                let got = r.answer(w, id, d.1, family)
+                assert got.status.to_i64() == number_in(want, "status")
+                assert got.body == text_in(want, "body")
+                assert got.final_word == !(c.get("retry")?.as_bool() ?? false)
+            }
+            if !seen.contains(reason) { seen.push(move reason) }
+        }
+        // Whatever we answer ourselves is in the file.
+        for reason in ix.core.REASONS {
+            if reason.http() != 0 || reason is .ProviderFailed { assert seen.contains(reason.code()) }
+        }
+    }
+}
+
+priv fn draw_name(mut t: std.Tape) -> str {
+    let raw = std.bytes.Bytes.new()
+    let pieces = ["\"", "\\", "\n", "\u{1b}[31m", "é", "😀", "a", "Support bot ", "/", "</script>", "\u{0}", "\u{7f}", "ж", "{}", "$$"]
+    for _ in 0..[0u64, 1, 5, 40, 400][t.pick(5)] {
+        if t.pick(5) == 0 { raw.push_byte(t.pick(256).to_u8()) } else { raw.push_str(pieces[t.pick(pieces.len())]) }
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn draw_number(mut t: std.Tape) -> i64 {
+    match t.pick(5) {
+        0 => 0
+        1 => [std.i64.MAX, std.i64.MIN][t.pick(2)]
+        2 => t.uint_span(0, 1_000_000).to_i64()
+        3 => t.uint_span(0, 1_000_000_000_000_000).to_i64()
+        _ => t.uint_span(1_700_000_000_000, 1_900_000_000_000).to_i64()
+    }
+}
+
+priv fn draw_whose(mut t: std.Tape, name: str) -> Whose {
+    match t.pick(4) {
+        0 => .Key { id: "key_1", name: name.clone() },
+        1 => .Person { id: "per_1", name: name.clone() },
+        2 => .Project { id: "support", name: name.clone() },
+        _ => .Settings,
+    }
+}
+
+priv fn draw_refusal(mut t: std.Tape) -> Refusal {
+    let (a, b) = (draw_name(mut t), draw_name(mut t))
+    let list: Vec<str> = []
+    for _ in 0..t.pick(5) { list.push(draw_name(mut t)) }
+    match t.pick(28) {
+        0 => .PathNotFound { path: a, served: list }
+        1 | 20 => .ModelNotFound { model: a, near: list }
+        2 => .KeyNotFound { tail: a }
+        3 => .KeyInactive { key: a }
+        4 => .KeyExpired { key: a, at_ms: draw_number(mut t) }
+        5 => .OwnerSuspended { person: a, key: b }
+        6 => .OwnerBlocked { owner: a }
+        7 => .ProjectNotFound { value: a, key: if t.bool() { .Some(b) } else { .None } }
+        8 => .ProviderBlocked { whose: draw_whose(mut t, a), provider: b, allowed: list.clone(), closed: if t.bool() { list } else { [] } }
+        9 => .ModelUnreadable { why: a }
+        10 => .ModelBlocked { whose: draw_whose(mut t, a), model: b, allowed: list.clone(), closed: if t.bool() { list } else { [] } }
+        11 => .ModelUnpriced { model: a, limited: b }
+        12 | 13 | 14 => .LimitReached {
+            scope: [ix.core.Scope.Key, ix.core.Scope.Person, ix.core.Scope.Project][t.pick(3)], id: b, name: a,
+            unit: ix.core.UNITS[t.pick(3)], amount: draw_number(mut t), used: draw_number(mut t),
+            period: ix.core.PERIODS[t.pick(5)], resets_ms: draw_number(mut t),
+        }
+        15 => .ProviderNotConfigured { provider: a }
+        16 | 17 => .ProviderUnreachable { provider: a, why: b }
+        18 => .ProviderTimeout { provider: a, seconds: t.pick(20_000) }
+        19 => .ProviderFailed { provider: a, why: b }
+        21 => .BackgroundUnsupported { field: ["background", "deferred"][t.pick(2)].clone() }
+        22 => .KeyBusy
+        23 => .JournalBehind
+        24 => .ModelNotOffered { provider: a, model: b }
+        25 => .PersonBusy
+        26 => .FormatUnsupported { provider: a, what: b }
+        _ => .BodyTooLarge { limit_mb: t.pick(1000) }
+    }
+}
+
+test "any name and any moment make a valid answer and a short sentence" {
+    let families = [ix.core.Family.Messages, ix.core.Family.ImagesEdit, ix.core.Family.Gemini]
+    provide { std.sys.Host } {
+        let w = Wording { public_url: "https://gateway.example.com", calendar: ix.desk.Calendar.load("", "Europe/Berlin")? }
+        for seed in 0..4_000u64 {
+            let t = std.tape.fresh(seed)
+            let r = draw_refusal(mut t)
+            let id = "ixr_01JFX4T2M7Q9Z6B3K8W5R1N0CD"
+            let text = r.text(w, id)
+            // The link is whole and stands last, whatever a name holds.
+            let link = "https://gateway.example.com/#requests/$id?reason=${r.reason().code()}"
+            assert text.ends_with(": $link")
+            let size = std.text.char_count(text) - link.len()
+            if size > 200 { let _ = dbg("$size: $text") }
+            assert size <= 200
+            for c in text.chars() { assert c >= 0x20 && c != 0x7f }
+            assert std.json.Value.parse_bytes(r.details())? is .Object { .. }
+            for d in DIALECTS {
+                let got = r.answer(w, id, d.1, families[t.pick(3)])
+                let body = std.json.Value.parse_bytes(got.body)?
+                assert text_in(body.get("error")?, "message") == text
+                assert got.status >= 400 && (got.status == 429) == (r.reason() is .RateLimited | .ProviderBusy)
+                assert (got.again_ms is .Some(_)) == (r.reason() is .RateLimited | .ProviderBusy)
+            }
+        }
+    }
+}
+
+test "only what may pass by itself may be repeated" {
+    for reason in ix.core.REASONS {
+        assert reason.may_pass_later() == (reason is .Busy | .RateLimited | .ProviderBusy | .ProviderUnreachable | .ProviderTimeout)
+    }
+    let w = wording()
+    // No key for the provider: a 503 that no repeating can heal.
+    assert Refusal.ProviderNotConfigured { provider: "openai" }.answer(w, "ixr_1", .OpenAi, .Chat).final_word
+    assert !Refusal.Busy.answer(w, "ixr_1", .OpenAi, .ImagesGenerate).final_word
+    let late = Refusal.ProviderTimeout { provider: "openai", seconds: 900 }
+    assert !late.answer(w, "ixr_1", .OpenAi, .Chat).final_word
+    assert late.answer(w, "ixr_1", .OpenAi, .ImagesGenerate).final_word && late.answer(w, "ixr_1", .Gemini, .ImagesEdit).final_word
+}
+
+test "Claude Code sees our text without guesses of its own" {
+    let w = wording()
+    for (r, status) in [(Refusal.PathNotFound { path: "/v1/message" }, 404u16), (.ModelNotFound { model: "claude-opus", near: [] }, 404u16), (.ProviderNotConfigured { provider: "x" }, 503u16)] {
+        let got = r.answer(w, "ixr_1", .ClaudeCode, .Messages)
+        assert got.status == 403 && got.final_word && got.body.contains("\"permission_error\"") && got.body.contains("\"error_code\":\"${r.reason().code()}\"")
+        assert r.answer(w, "ixr_1", .Anthropic, .Messages).status == status
+    }
+    // This one does pass by itself, as it says there.
+    assert Refusal.Busy.answer(w, "ixr_1", .ClaudeCode, .Messages).status == 503
+    // Its own words for a large body are good advice.
+    assert Refusal.BodyTooLarge { limit_mb: 64 }.answer(w, "ixr_1", .ClaudeCode, .Messages).status == 413
+}
+
+test "Codex sees every text at once and still leaves its WebSocket" {
+    let w = wording()
+    let rows: Vec<(Refusal, u16, str)> = [
+        (.ModelUnreadable { why: "x" }, 400, "invalid_prompt"), (.KeyRequired, 400, "invalid_prompt"), (.KeyInactive { key: "x" }, 400, "invalid_prompt"),
+        (.PathNotFound { path: "/x" }, 400, "invalid_prompt"), (.BodyTooLarge { limit_mb: 64 }, 400, "invalid_prompt"),
+        (example_limit(.Money, 1, .Day, 0), 400, "invalid_prompt"),
+        // It waits for the time that this one names, and then goes on.
+        (example_limit(.Requests, 60, .Minute, 0), 429, "rate_limited"), (example_limit(.Tokens, 60, .Minute, 0), 429, "rate_limited"),
+        (.WebsocketNotSupported, 426, "websocket_not_supported"), (.Busy, 503, "busy"),
+        (.ProviderNotConfigured { provider: "x" }, 400, "invalid_prompt"), (.ProviderTimeout { provider: "x", seconds: 1 }, 504, "provider_timeout"),
+    ]
+    for row in rows {
+        let got = row.0.answer(w, "ixr_1", .Codex, .Responses)
+        assert got.status == row.1 && got.body.contains("\"code\":\"${row.2}\"")
+    }
+}
+
+test "the table lists every reason once, in the order of the checks" {
+    let list = std.json.Value.parse_bytes(rows())?
+    let std.json.Value.List { items } = list else { assert false; return }
+    assert items.len() == ix.core.REASONS.len()
+    let last: i64 = 0
+    for i in 0..items.len() {
+        let row: view std.json.Value = items[i]
+        let reason = ix.core.Reason.from_code(text_in(row, "code")) ?? { assert false; return }
+        assert reason == ix.core.REASONS[i]
+        // Every row has every field, and a text of ours is the one that requests get.
+        for key in ["title", "group", "by", "text"] { assert row.get(key)?.as_str() is .Some(_) }
+        for key in ["order", "http"] { assert row.get(key)?.as_i64() is .Some(_) }
+        let text = text_in(row, "text")
+        if example(reason) is .Some(r) {
+            assert text == r.text(wording(), EXAMPLE_ID)
+            assert r.reason() == reason && number_in(row, "http") == r.http().to_i64()
+        } else {
+            assert text == ""
+        }
+        let order = number_in(row, "order")
+        if order != 0 {
+            assert order == last || order == last + 1
+            last = order
+        }
+    }
+    assert last == 20
+}

@@ -1,0 +1,134 @@
+namespace ix.providers
+
+priv const LIST_MS: u64 = 15_000
+/// No vendor has a tenth of it. A server that always promises another page has to stop somewhere.
+priv const MOST_PAGES: u64 = 50
+priv const MOST_MODELS: u64 = 20_000
+/// The longest name that a request can have.
+priv const LONGEST_NAME: u64 = 256
+
+/// What a provider lists.
+pub struct Listing {
+    /// Sorted, each once.
+    pub names: Vec<str> = []
+    /// `owned_by` of those that have one: whoever made the model, or anything else.
+    pub owners: Map<str, str> = Map.new()
+}
+
+/// The models that an account can use, by the provider's own list.
+pub fn models_of(a: Access) -> Listing needs { ix.egress.Egress } fails { Unheard } {
+    // It has a list only of what somebody has trained there. As Bedrock, it is known by what has answered.
+    if a.kind is .Vertex { fail Unheard.Answer { reply: ix.egress.Reply { status: 404, headers: [], body: [] } } }
+    let out = Listing {}
+    let after = ""
+    for _ in 0..MOST_PAGES {
+        let reply = a.call("GET", a.list_path(after), "", LIST_MS)?
+        if reply.status != 200 { fail Unheard.Answer { reply } }
+        let Some(page) = read_page(reply.body) else { fail Unheard.Answer { reply } }
+        for e in page.entries { out.add(e.0, e.1) }
+        if page.next.is_empty() || page.next == after || out.names.len() >= MOST_MODELS { break }
+        after = page.next.clone()
+    }
+    out.settle()
+    out
+}
+
+fn Listing.add(mut l: Listing, name: str, owner: str) {
+    l.names.push(name.clone())
+    if !owner.is_empty() { l.owners.insert(name.clone(), owner.clone()) }
+}
+
+fn Listing.settle(mut l: Listing) {
+    l.names.sort()
+    l.names.dedup()
+}
+
+/// Our path for a page of the list: [[Access.list_path]].
+fn question(kind: ix.core.Kind, after: str) -> str {
+    let (path, word) = match kind {
+        .Anthropic => ("/v1/models?limit=1000", "after_id"),
+        .Gemini => ("/v1beta/models?pageSize=1000", "pageToken"),
+        // Unasked, OpenRouter leaves out the models for embeddings and images.
+        .OpenRouter => ("/v1/models?output_modalities=all", "after"),
+        .OpenAi | .Azure | .OpenCodeGo | .Vertex | .Compatible => ("/v1/models", "after"),
+    }
+    if after.is_empty() { return path }
+    let out = "$path${if path.contains("?") { "&" } else { "?" }}$word="
+    std.enc.push_percent(mut out, after, .Component)
+    out
+}
+
+priv struct Page {
+    /// Each name, and `owned_by` or nothing.
+    entries: Vec<(str, str)> = []
+    /// Empty: this was the last one.
+    next: str = ""
+}
+
+/// `.None`: no list of models. OpenAI and nearly everybody have `data`, Google `models`, and Together sends the bare
+/// list.
+fn read_page(body: [u8]) -> Option<Page> {
+    let p = Page {}
+    let found = false
+    let more = false
+    let last = ""
+    try {
+        let whole = std.json.Cursor.new(body)
+        if first_byte(body) == '[' {
+            p.entries = entries_in(body)?
+            return .Some(p)
+        }
+        while whole.next_field()? is .Some(field) {
+            if field.key_eq("data") || field.key_eq("models") {
+                p.entries = entries_in(field.value.raw()?)?
+                found = true
+            } else if field.key_eq("has_more") {
+                more = std.bytes.eq(field.value.raw()?, b"true")
+            } else if field.key_eq("last_id") {
+                last = text_of(field.value.raw()?)
+            } else if field.key_eq("nextPageToken") {
+                p.next = text_of(field.value.raw()?)
+            }
+        }
+        if !whole.at_end() { return .None }
+    } catch { std.json.Bad { .. } => return .None }
+    if !found { return .None }
+    if more { p.next = last }
+    .Some(p)
+}
+
+priv fn first_byte(body: [u8]) -> u8 {
+    for c in body { if !std.text.is_ascii_space(c) { return c } }
+    0
+}
+
+/// A string, or nothing for `null` and whatever else stands there.
+priv fn text_of(raw: [u8]) -> str { std.json.decode_bytes<str>(raw) ?? "" }
+
+/// The entries of a list of models. One without a name that a request could carry is left out.
+priv fn entries_in(list: [u8]) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let entries = std.json.Cursor.new(list)
+    while entries.next_elem()? is .Some(entry) {
+        let raw = entry.raw()?
+        let name = ix.wire.entry_name(raw) ?? continue
+        // Google writes `models/gemini-…`, and requests name the model without it.
+        if name.starts_with("models/") { name = name["models/".len()..].clone() }
+        if is_name(name) { out.push((move name, owner_in(raw))) }
+    }
+    out
+}
+
+/// Whom an entry names as the owner of its model. Nothing when it does not, or not in a word.
+priv fn owner_in(entry: [u8]) -> str {
+    let fields = std.json.Cursor.new(entry)
+    try { while fields.next_field()? is .Some(f) { if f.key_eq("owned_by") { return text_of(f.value.raw()?) } } } catch { std.json.Bad { .. } => return "" }
+    ""
+}
+
+/// Whether a request can name a model so.
+priv fn is_name(name: [u8]) -> bool {
+    if name.is_empty() || name.len() > LONGEST_NAME { return false }
+    for c in name { if c <= 0x20 || c == 0x7f || c == '"' || c == '\\' { return false } }
+    true
+}

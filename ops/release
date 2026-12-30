@@ -1,0 +1,155 @@
+#!/usr/bin/env bun
+// mise run release VERSION: builds everything that is published for a version, for every platform, without Docker.
+//   mise run release 1.2.3   a commit that passed every check; pushed if IX_REGISTRY names where to
+//   mise run release try     whatever is in this folder now, unchecked and never pushed, to look at
+import { $ } from "bun";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { image, tar, walk } from "./image";
+import { copyFolder, everyPlatform, fail, llvm, out, type Platform, platforms, repo, run, say, text } from "./lib";
+import { contents, foreign, notices } from "./notices";
+import { authorities, sqlite, sysroot, zones } from "./parts";
+
+const trying = process.argv[2] === "try";
+const version = trying ? "0.0.0-try" : (process.argv[2] ?? "");
+if (!/^\d+\.\d+\.\d+(-[0-9a-z.]+)?$/.test(version)) fail("Usage: mise run release 1.2.3, or mise run release try");
+// Without these it would fail only after all the checks. mise.toml brings the first three.
+for (const tool of ["crane", "helm", "zig"]) await run([tool, "version"]);
+const objcopy = llvm("llvm-objcopy"), strip = llvm("llvm-strip");
+const registry = trying ? undefined : process.env.IX_REGISTRY;
+const github = "CoolThingsInc/intersection";
+// It has to be installed and signed in: the files of a release go there.
+if (registry) await run(["gh", "auth", "status"]);
+const tag = `v${version}`;
+
+const commit = await text(["git", "rev-parse", "HEAD"]);
+if (!trying) {
+  const dirty = await text(["git", "status", "--porcelain"]);
+  if (dirty) fail(`Commit these first, a release is always a commit:\n${dirty}`);
+  if (await text(["git", "tag", "--list", tag])) fail(`${tag} exists already`);
+  await run(["mise", "run", "check-all"], { show: true });
+  // A quarter of an hour has passed, and the sources are taken from this folder.
+  const now = await text(["git", "rev-parse", "HEAD"]), since = await text(["git", "status", "--porcelain"]);
+  if (now !== commit || since) fail(`This folder has changed during the checks, so they say nothing about it. Run this again.\n${now === commit ? since : `HEAD was ${commit} and is ${now}`}`);
+  say("checks passed");
+}
+const builtAt = trying ? new Date().toISOString() : new Date(await text(["git", "show", "-s", "--format=%cI", commit])).toISOString();
+say(`version ${version}, commit ${commit.slice(0, 12)}`);
+
+// A copy of the sources, because the version is written into them. Its .blood folder stays between
+// releases: with it a build takes seconds.
+const stage = join(out, "release/source");
+mkdirSync(stage, { recursive: true });
+// `rm`, because Bun's own removal gives up on a deep folder with EFAULT.
+await $`find ${stage} -mindepth 1 -maxdepth 1 ! -name .blood -exec rm -rf {} +`.quiet();
+const files = (await text(["git", "ls-files", "--cached", "--others", "--exclude-standard"])).split("\n").filter((f) => existsSync(join(repo, f)));
+await $`tar -cf - -T - < ${Buffer.from(files.join("\n"))} | tar -xf - -C ${stage}`.cwd(repo).quiet();
+const constants = join(stage, "ix/src/build/build.blood");
+let source = readFileSync(constants, "utf8");
+for (const [name, value] of Object.entries({ VERSION: version, COMMIT: commit, BUILT_AT: builtAt })) {
+  const line = new RegExp(`(const ${name}: str = )"[^"]*"`);
+  if (!line.test(source)) fail(`ix/src/build/build.blood has no ${name}`);
+  source = source.replace(line, `$1"${value}"`);
+}
+writeFileSync(constants, source);
+await $`mise trust --quiet ${stage}`.quiet();
+
+const result = join(out, "release", version);
+rmSync(result, { recursive: true, force: true });
+mkdirSync(result, { recursive: true });
+
+// What the program serves and reads. In the image it is /app. It goes first: it fails in a minute, and the
+// programs take twenty.
+const app = join(out, "release/app");
+rmSync(app, { recursive: true, force: true });
+mkdirSync(app, { recursive: true });
+for (const name of ["config", "connect"]) await copyFolder(join(stage, name), join(app, name));
+// The guides for whoever works on the script stay here.
+for (const guide of ["AGENTS.md", "CLAUDE.md"]) rmSync(join(app, "connect", guide));
+await copyFolder(join(await zones(), "zoneinfo"), join(app, "zoneinfo"));
+copyFileSync(join(await authorities(), "ca.pem"), join(app, "ca.pem"));
+if (existsSync(join(stage, "console/package.json"))) {
+  await run(["bun", "install", "--frozen-lockfile", "--silent"], { cwd: join(stage, "console") });
+  await run(["bun", "run", "build"], { cwd: join(stage, "console") });
+  await copyFolder(join(stage, "console/dist"), join(app, "console"));
+}
+if (existsSync(join(stage, "tools/docs/package.json"))) {
+  // A real version needs every page complete, with outputs of the real programs.
+  await run(["mise", "run", "docs", ...(trying ? [] : ["--", "--release"])], { cwd: stage });
+  await copyFolder(join(stage, "out/docs"), join(app, "docs"));
+}
+// Whoever passes a program on has to pass on the terms of everything in it.
+const others = await foreign(stage);
+rmSync(join(app, "console/licenses.json"));
+for (const name of ["LICENSE", "NOTICE"]) copyFileSync(join(stage, name), join(app, name));
+writeFileSync(join(app, "THIRD-PARTY-NOTICES.txt"), notices(version, others));
+
+const programs = (platform: Platform) => join(out, "release/programs", platform);
+for (const platform of everyPlatform) {
+  const folder = programs(platform);
+  mkdirSync(folder, { recursive: true });
+  const whole = join(folder, "ix.full");
+  // It fills the folder the build links from, one platform at a time.
+  await run(["tools/openssl", platforms[platform].triple], { cwd: stage });
+  await run(["mise", "exec", "--", "blood", "build", "--release", "--symbols", "--target", platforms[platform].triple, "-o", whole, "ix.main"], {
+    // Without this the program would need a processor with AVX2, and many virtual machines hide theirs.
+    cwd: stage, env: { BLOOD_MUSL_SYSROOT: await sysroot(platform), ...(platform === "amd64" ? { BLOOD_CPU: "generic" } : {}) },
+  });
+  // One build, split in two: names of functions stay in the program, lines of code go to a file for
+  // ops/trace. A second build with other flags would have other addresses.
+  const lines = join(folder, "ix.debug");
+  await run([objcopy, "--only-keep-debug", whole, lines]);
+  await run([strip, "--strip-debug", "-o", join(folder, "ix"), whole]);
+  // The folders of the build are in there, with the name of its builder. What stands for his home is as long, so nothing moves.
+  const home = homedir(), nameless = readFileSync(lines).toString("latin1").replaceAll(home, "/home".padEnd(home.length, "-").slice(0, home.length));
+  writeFileSync(join(result, `intersection-${version}-linux-${platform}.debug.gz`), Bun.gzipSync(Buffer.from(nameless, "latin1")));
+  copyFileSync(join(await sqlite(platform), "sqlite3"), join(folder, "sqlite3"));
+  say(`built for ${platform}`);
+}
+
+const layout = join(out, "release/image");
+rmSync(layout, { recursive: true, force: true });
+// Docker looks an image up by its whole name, also one that never saw a registry.
+const name = registry ?? "docker.io/library/intersection";
+const sizes = image({ version, commit, builtAt, programs, app }, layout, name);
+for (const platform of everyPlatform) say(`image for ${platform}: ${(sizes[platform] / 1e6).toFixed(1)} MB`);
+writeFileSync(join(result, `intersection-${version}-image.tar`), tar([...walk(layout, ".")]));
+
+for (const platform of everyPlatform) {
+  const top = `intersection-${version}`;
+  const bin = ["ix", "sqlite3"].map((tool) => ({ name: `${top}/bin/${tool}`, mode: 0o755, data: readFileSync(join(programs(platform), tool)) }));
+  const archive = tar([
+    { name: `${top}/`, mode: 0o755 },
+    { name: `${top}/bin/`, mode: 0o755 },
+    ...bin,
+    ...walk(app, `${top}/app`),
+    ...walk(join(stage, "deploy/systemd"), `${top}/systemd`),
+  ]);
+  writeFileSync(join(result, `${top}-linux-${platform}.tar.gz`), Bun.gzipSync(archive, { level: 9 }));
+}
+
+await run(["helm", "package", join(stage, "deploy/helm"), "--version", version, "--app-version", version, "--destination", result]);
+writeFileSync(join(result, `intersection-${version}.spdx.json`), JSON.stringify(contents(version, commit, builtAt, others), null, 2));
+const sums = readdirSync(result).sort().map((file) => `${new Bun.CryptoHasher("sha256").update(readFileSync(join(result, file))).digest("hex")}  ${file}`);
+writeFileSync(join(result, "SHA256SUMS"), `${sums.join("\n")}\n`);
+say(`everything is in ${result}`);
+
+if (!registry) {
+  say("nothing was pushed");
+  process.exit();
+}
+// GitHub comes first, and as a draft that only maintainers see: if this fails, nothing has been published yet.
+await run(["gh", "release", "create", tag, "--repo", github, "--draft", "--target", commit, "--title", `Version ${version}`, "--generate-notes",
+  ...(version.includes("-") ? ["--prerelease"] : []), ...readdirSync(result).map((file) => join(result, file))]);
+await run(["crane", "push", layout, `${registry}:${version}`]);
+if (!version.includes("-")) {
+  const [major, minor] = version.split(".");
+  // Before 1.0 every minor version may break something, so there is no tag for the major one.
+  for (const short of ["latest", `${major}.${minor}`, ...(major === "0" ? [] : [major!])]) await run(["crane", "tag", `${registry}:${version}`, short]);
+}
+await run(["helm", "push", join(result, `intersection-${version}.tgz`), `oci://${registry.replace(/\/[^/]+$/, "")}/charts`]);
+await run(["git", "tag", "--annotate", tag, "--message", `Version ${version}`, commit]);
+say(`pushed ${registry}:${version}. Two steps are yours. The first sends the tag, the second lets everybody see the files on GitHub:
+  git push origin ${tag}
+  gh release edit ${tag} --repo ${github} --draft=false`);

@@ -1,0 +1,93 @@
+namespace ix.store
+
+test "the schema applies twice and knows every table" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a.db")
+        provide { sql.sqlite.Open(path, options()) } {
+            let _ = sql.migrate(migrations())?
+            let _ = sql.migrate(migrations())?
+            assert sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '%migration%'".scalar<i64>()? == 37
+            assert sql"SELECT value FROM meta WHERE name = 'revision'".scalar<i64>()? == 1
+        }
+    }
+}
+
+test "a database of the first version goes on with its accounts, open for every model" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        let first = [m.clone() for m in migrations() if m.version == 1]
+        assert first.len() == 1 && sql.migrate(first)? == 1
+        let _ = sql"INSERT INTO account(id, provider, name, secret, tail, enabled, created_ms) VALUES('acc_1', 'openai', 'Main', x'01', 'x7Qp', 1, 1)".exec()?
+        assert sql.migrate(migrations())? == migrations().len() - 1
+        let kept = sql.tx { mut tx => accounts(tx)? }?
+        assert kept.len() == 1 && kept[0].name == "Main" && kept[0].kept && kept[0].models is .None
+    } }
+}
+
+priv fn told(d: DeviceRow) -> str { "${d.id} ${DeviceKind.word_of(d.kind)} ${d.name} ${d.tail} ${d.last_used_ms ?? 0} ${d.deleted_ms ?? 0}" }
+
+test "a device of the kind that is gone becomes a server, and its key answers to the secret it had" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        let earlier = [m.clone() for m in migrations() if m.version < 3]
+        assert sql.migrate(earlier)? == 2
+        let (old, own) = (ix.core.Digest.of("a-secret-of-any-look"), ix.core.Digest.of("sk-ix-made-up"))
+        let _ = sql"INSERT INTO project(id, name, created_ms) VALUES('support', 'Support', 1)".exec()?
+        let _ = sql"""
+            INSERT INTO key(id, name, owner_kind, owner, enabled, imported, created_ms)
+            VALUES('key_old', 'Old', 2, 'support', 1, 1, 1), ('key_new', 'New', 2, 'support', 1, 0, 1)
+            """.exec()?
+        let _ = sql"""
+            INSERT INTO device(id, key, kind, name, sha256, tail, created_ms, last_used_ms, deleted_ms) VALUES
+                ('dev_1', 'key_old', 2, 'Imported', ${old.to_bytes()}, 'x7Qp', 5, NULL, NULL),
+                ('dev_2', 'key_old', 2, 'Imported', NULL, 'b1Zz', 6, 7, 8),
+                ('dev_3', 'key_new', 0, 'MacBook', ${own.to_bytes()}, '9fKd', 9, NULL, NULL)
+            """.exec()?
+        assert sql.migrate(migrations())? == migrations().len() - 2
+
+        assert [told(d) for d in devices("key_old")?] == ["dev_1 server Server x7Qp 0 0", "dev_2 server Server b1Zz 7 8"]
+        assert [told(d) for d in devices("key_new")?] == ["dev_3 computer MacBook 9fKd 0 0"]
+        let directory = load_directory(10)?
+        assert directory.devices.get_view(old) is .Some(d) && d.key == "key_old" && directory.keys.contains("key_old")
+        // What version 0.1.0 asks for when somebody goes back to it.
+        assert sql"SELECT count(*) FROM key WHERE imported = 0".scalar<i64>()? == 2
+    } }
+}
+
+test "a database of version 5 with a restricted key goes on unchanged, and nobody gets a rule" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        let earlier = [m.clone() for m in migrations() if m.version < 6]
+        assert sql.migrate(earlier)? == 5
+        let _ = sql"INSERT INTO person(id, name, email, role, created_ms) VALUES('bob', 'Bob', 'bob@example.com', 'member', 1)".exec()?
+        let _ = sql"INSERT INTO project(id, name, created_ms) VALUES('support', 'Support', 1)".exec()?
+        let _ = sql"""
+            INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms, models) VALUES
+                ('few', 'Few', 1, 'bob', 1, 1, '["openai/*","fast"]'), ('none', 'None', 1, 'bob', 1, 1, '[]'), ('all', 'All', 2, 'support', 1, 1, NULL)
+            """.exec()?
+        assert sql.migrate(migrations())? == migrations().len() - 5
+        let d = load_directory(10)?
+        assert d.keys.get_view("few") is .Some(k) && k.access == ix.core.Access { models: .Some(["openai/*", "fast"]) }
+        assert d.keys.get_view("none") is .Some(k) && k.access == ix.core.Access { models: .Some([]) }
+        assert d.keys.get_view("all") is .Some(k) && k.access.is_open()
+        assert d.people.get_view("bob") is .Some(p) && p.access.is_open() && !p.from_settings
+        assert d.projects.get_view("support") is .Some(p) && p.access.is_open()
+    } }
+}
+
+test "CLIProxyAPI is a provider like any other now, and goes on as before" {
+    provide { std.sys.Host } { provide { sql.sqlite.Memory } {
+        let earlier = [m.clone() for m in migrations() if m.version < 5]
+        let _ = sql.migrate(earlier)?
+        let _ = sql"""
+            INSERT INTO provider(id, name, kind, address, formats, billing, prices, enabled, position, created_ms) VALUES
+                ('cpa', 'CPA', 'cliproxy', 'http://cpa:8317', '["messages"]', 1, 'cpa', 1, 1, 1), ('own', 'Own', 'cliproxy', 'http://own:8317', '["chat"]', 1, '', 1, 2, 1),
+                ('openai', 'OpenAI', 'openai', 'https://api.openai.com', '["responses"]', 0, 'openai', 1, 3, 1)
+            """.exec()?
+        let _ = sql"INSERT INTO provider_model(provider, model, seen_ms) VALUES('cpa', 'claude-opus-5-6', 1)".exec()?
+        assert sql.migrate(migrations())? == migrations().len() - 4
+        let d = load_directory(10)?
+        let now = ["${p.provider.id} ${p.provider.kind.word()} ${p.provider.prices} ${p.provider.keeps_encoding} ${p.provider.native.len()} ${std.text.join(p.models, ",")}" for p in d.providers]
+        assert now == ["cpa compatible maker true 0 claude-opus-5-6", "own compatible  true 0 ", "openai openai openai false 0 "]
+        assert !(sql"SELECT max(open_prices) FROM provider".scalar<bool>()?)
+    } }
+}

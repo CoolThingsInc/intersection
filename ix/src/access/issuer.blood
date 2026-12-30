@@ -1,0 +1,38 @@
+/// Addresses of sign-in providers.
+namespace ix.access
+
+priv const DOCUMENT: str = "/.well-known/openid-configuration"
+
+/// An issuer as an owner enters it, or one sentence about what is wrong with it. A slash at the end is kept as it is
+/// written; the address of the provider's document is accepted for the issuer it belongs to.
+pub fn issuer(given: str) -> str fails { ix.store.Refused } {
+    let text = given.trim()
+    if text.ends_with(DOCUMENT) { text = text[..text.len() - DOCUMENT.len()].clone() }
+    let odd = std.bytes.of_str(text).any({ b => b <= 32 || b >= 127 || match b { '?' | '#' | '@' | '\\' | '<' | '>' | '"' => true, _ => false } })
+    if odd { fail wrong(given, "It must be a plain address without a query.") }
+    if host_of(text) == "" { fail wrong(given, "It looks like https://login.example.com.") }
+    // Its certificate is the only proof we have that a token is real.
+    if !is_guarded(text) { fail wrong(given, "It must begin with https://.") }
+    if text.contains("{") || text.ends_with("/common/v2.0") || text.ends_with("/organizations/v2.0") || text.ends_with("/consumers/v2.0") {
+        fail wrong(given, "It must name your own organisation: with Microsoft Entra, https://login.microsoftonline.com/TENANT-ID/v2.0.")
+    }
+    text
+}
+
+priv fn wrong(given: str, why: str) -> ix.store.Refused { ix.store.Refused.Invalid { why: "\"${given.trim()}\" cannot be an issuer. $why" } }
+
+/// Whether nobody on the way can answer in its place: TLS, or no way at all because it runs on this computer.
+pub fn is_guarded(url: str) -> bool {
+    if url.starts_with("https://") { return true }
+    if !url.starts_with("http://") { return false }
+    let host = host_of(url)
+    for local in ["localhost", "127.0.0.1", "[::1]"] { if host == local || host.starts_with("$local:") { return true } }
+    false
+}
+
+/// The issuer as identities are kept by it.
+pub fn issuer_key(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' { end -= 1 }
+    url[..end].clone()
+}

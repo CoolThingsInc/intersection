@@ -1,0 +1,47 @@
+#!/usr/bin/env bun
+// Does the OpenSSL inside the product have known holes? Run it once a week and before a release: nobody else
+// watches, because an image from scratch has no package list that a scanner could read.
+//
+// Status 0: nothing to do. 1: there is a newer version, or a serious hole without one. 2: could not find out.
+import { fail, text } from "./lib";
+
+const page = "https://openssl-library.org/news/vulnerabilities/index.html";
+const releases = "https://api.github.com/repos/openssl/openssl/releases?per_page=100";
+
+async function get(url: string) {
+  const answer = await fetch(url, { headers: { "user-agent": "intersection-ops" }, signal: AbortSignal.timeout(30_000) }).catch((e) => e as Error);
+  if (answer instanceof Error || !answer.ok) {
+    console.error(`${url}: ${answer instanceof Error ? answer.message : answer.status}`);
+    process.exit(2);
+  }
+  return answer.text();
+}
+const parts = (version: string) => version.split(".").map(Number);
+/** Below zero: `a` is older. */
+const compare = (a: string, b: string) => parts(a).map((n, i) => n - parts(b)[i]).find((d) => d !== 0) ?? 0;
+
+const ours: string = JSON.parse(await text(["tools/openssl", "--about"])).version;
+const branch = ours.split(".").slice(0, 2).join(".");
+
+const tags = (JSON.parse(await get(releases)) as { tag_name: string }[]).map((r) => r.tag_name.replace("openssl-", ""));
+const newest = tags.filter((t) => new RegExp(`^${branch.replace(".", "\\.")}\\.\\d+$`).test(t)).sort(compare).at(-1);
+
+// Every advisory begins with its number and says for each branch "from 3.5.0 before 3.5.11".
+const plain = (await get(page)).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+const all = plain.split(/(?=CVE-\d{4}-\d+ Severity )/).slice(1).map((entry) => ({
+  id: entry.match(/^CVE-[\d-]+/)![0],
+  severity: entry.match(/Severity (\w+)/)?.[1] ?? "?",
+  title: entry.match(/ Title (.*?) (?:Found by|Affected) /)?.[1] ?? "?",
+  ranges: [...entry.matchAll(/from (\d+\.\d+\.\d+) before (\d+\.\d+\.\d+)/g)].map((m) => [m[1], m[2]]),
+}));
+if (!newest || all.length < 50 || !all.some((a) => a.ranges.length)) {
+  console.error(`${newest ? page : releases} looks different than it used to. Read it yourself, then repair ops/advisories.`);
+  process.exit(2);
+}
+
+const hit = all.filter((a) => a.ranges.some(([from, before]) => compare(from, ours) <= 0 && compare(ours, before) < 0));
+for (const a of hit) console.log(`${a.id}  ${a.severity.padEnd(8)}  fixed in ${a.ranges.find(([from]) => from.startsWith(`${branch}.`))?.[1]}  ${a.title}`);
+if (compare(ours, newest) < 0) fail(`OpenSSL ${newest} is out, we ship ${ours}. Change VERSION and SHA256 in tools/openssl, run mise run tls, release.`);
+const serious = hit.filter((a) => !/^(Low|Moderate)$/.test(a.severity));
+if (serious.length) fail(`OpenSSL ${ours} is the newest ${branch}, and ${serious.map((a) => a.id).join(", ")} has no release yet. Read whether it concerns a TLS client.`);
+console.log(`OpenSSL ${ours} is the newest ${branch}. ${hit.length ? "Nothing above is serious; the next version will fix it." : "No advisory names it."}`);

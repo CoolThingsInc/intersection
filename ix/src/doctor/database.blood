@@ -1,0 +1,108 @@
+namespace ix.doctor
+
+/// What the real `sqlite3` says after reading a whole database.
+@derive(Eq, Show)
+pub enum Reading {
+    Whole
+    Damaged { how: str }
+    /// It could not be asked: it is not here, or the file is so large that it did not come to an end.
+    NotRead { why: str }
+}
+
+priv const PATIENCE_NS: u64 = 120_000_000_000
+
+/// Reads everything. The gateway may go on writing meanwhile. `sqlite`: path of the program, or its name.
+pub fn read_through(sqlite: str, path: str) -> Reading needs { std.sys.Process } {
+    let c = std.sys.command(sqlite)
+    c.args = ["-readonly", "-cmd", ".timeout 10000", path.clone(), "PRAGMA quick_check(3)"]
+    c.timeout_ns = PATIENCE_NS
+    let out = std.sys.Process.run_status(c) catch { std.sys.IoError { kind, .. } => return .NotRead { why: "sqlite3 cannot be started: ${kind.message()}" } }
+    if out.timed_out { return .NotRead { why: "it takes longer than two minutes" } }
+    let said = std.text.trim(out.stdout)
+    let complaint = std.text.trim(out.stderr)
+    if complaint.contains("unable to open") || complaint.contains("locked") { return .NotRead { why: complaint } }
+    if said == "ok" && complaint == "" { return .Whole }
+    .Damaged { how: (if said == "" { complaint } else { said }).replace("\n", "; ") }
+}
+
+/// What to do when the database is lost, with the newest copy by name if there is one.
+priv fn go_back(newest: Option<str>) -> str {
+    let which = newest ?? "FILE"
+    "Put a copy in its place: ix restore $which. The damaged file is kept beside it."
+}
+
+pub fn judge_database(path: str, size: u64, reading: Reading, schema: Option<ix.store.Schema>, newest: Option<str>) -> Finding {
+    if reading is .Damaged { how } { return broken("database", "$path is damaged: ${ix.words.clip(how, 300)}", go_back(newest)) }
+    let .Some(tables) = schema else {
+        return broken("database", "$path cannot be read, although nothing in it looks damaged.", "See whether the file belongs to the user who runs this.")
+    }
+    let read = match reading { .Whole => "read through and whole", .NotRead { why } => "not read through, because $why", .Damaged { .. } => "" }
+    let seen = "$path, ${ix.words.size(size)}, $read"
+    match tables {
+        // Going back to the version before is allowed: a newer one only adds.
+        .Same | .Newer { .. } => {
+            let whose = if tables is .Newer { version } { "with tables of a newer version ($version), which ${ix.build.VERSION} works on too" } else { "with the tables of this version" }
+            if reading is .NotRead { .. } { unknown("database", "$seen, $whose") } else { fine("database", "$seen, $whose") }
+        },
+        .Older { version } => soon("database", "$seen. Its tables are of an older version ($version).", "Start Intersection ${ix.build.VERSION} once: it makes a backup and brings it up to date. Until then only ix start, ix backup and ix restore work on it."),
+        .Empty => soon("database", "$path is empty.", "Start the gateway once: it makes the tables."),
+        .Foreign => broken("database", "$seen, but its tables are not ours, or somebody has changed them by hand.", go_back(newest)),
+    }
+}
+
+/// `copies`: the newest first. `born_ms`: when this database began, 0 if nobody knows.
+pub fn judge_backup(copies: Vec<ix.backup.Copy>, born_ms: i64, now_ms: i64) -> Finding {
+    let who = "Copies are made every hour by ix start. Where only ix serve runs, let a timer call ix backup --hourly."
+    let .Some(last) = copies.find({ c => c.whole }) else {
+        if !copies.is_empty() { return broken("backup", "No copy of the database is whole. The last one, ${copies[0].name}, is cut short.", "See whether the disk is full, and make one now: ix backup.") }
+        if born_ms > 0 && now_ms - born_ms < 2 * HOUR_MS { return fine("backup", "none yet; the first one comes within an hour of the start") }
+        return broken("backup", "There is no copy of the database.", "Make one now: ix backup. $who")
+    }
+    let age = now_ms.saturating_sub(last.at_ms)
+    let seen = "the last copy is ${last.name}, from ${ix.words.ago(age)}"
+    if copies[0].name != last.name && age <= DAY_MS {
+        return soon("backup", "The last copy, ${copies[0].name}, is cut short. The one before it that is whole is ${last.name}, from ${ix.words.ago(age)}.", "See whether the disk is full, and make a new one: ix backup.")
+    }
+    if age > DAY_MS { broken("backup", "$seen.", "Make one now: ix backup. $who") }
+    else if age > 3 * HOUR_MS { soon("backup", "$seen, and they are made every hour.", "The log of the gateway says why there was none since: docker logs intersection, or journalctl -u intersection.") }
+    else { fine("backup", seen) }
+}
+
+const HOUR_MS: i64 = 3_600_000
+const DAY_MS: i64 = 24 * HOUR_MS
+
+/// Files made by a version that left them readable, in a folder that others may enter.
+pub fn judge_privacy(data: str, open: Vec<str>) -> Option<Finding> {
+    if open.is_empty() { return .None }
+    .Some(soon("privacy", "Other users of this computer can read ${std.text.join(open, ", ")} in $data.", "chmod -R go= $data"))
+}
+
+/// The file with the key that secrets in the database are encrypted with.
+pub struct KeyFile {
+    pub path: str
+    pub there: bool = true
+    /// Why no key could be read from it.
+    pub trouble: Option<str> = .None
+    /// `ix.vault.misfit`.
+    pub misfit: Option<str> = .None
+    /// How many secrets are encrypted with it.
+    pub sealed: i64 = 0
+    pub open_to_others: bool = false
+}
+
+pub fn judge_key(k: KeyFile) -> Finding {
+    let (path, sealed) = (k.path.clone(), k.sealed)
+    if k.trouble is .Some(why) { return broken("secret key", why, "Put the old file back. Without it the secrets in the database cannot be opened, and have to be entered again in the console.") }
+    if !k.there {
+        if sealed == 0 { return fine("secret key", "there is no $path yet, and nothing that was encrypted with it") }
+        return broken("secret key", "The file $path is gone, and $sealed ${if sealed == 1 { "secret in the database is" } else { "secrets in the database are" }} encrypted with it.",
+            "Put the file back from where you keep its copy. If it is lost, enter those secrets again in the console.")
+    }
+    if k.misfit is .Some(why) {
+        // What is wrong, and then what to do.
+        let parts = std.text.splitn(why, ". ", 2)
+        return broken("secret key", "${parts[0].trim_end()}.", if parts.len() == 2 { parts[1] } else { "Put the right file back." })
+    }
+    if k.open_to_others { return soon("secret key", "$path can be read by other users of this computer.", "chmod 600 $path") }
+    fine("secret key", "$path fits${if sealed == 0 { ", and nothing is encrypted with it yet" } else { " all $sealed secrets in the database" }}. Is there a copy of it, apart from the backups?")
+}

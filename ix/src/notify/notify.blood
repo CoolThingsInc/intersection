@@ -1,0 +1,80 @@
+/// Tells people about the few things they must not miss.
+namespace ix.notify
+
+/// Whom an event is about. `id` opens the right page of the console.
+@derive(Eq, Show)
+pub struct Subject {
+    pub scope: ix.core.Scope
+    pub id: str
+    pub name: str
+}
+
+/// Whoever sees one of these says so again and again while it is true, every minute if they like. What has
+/// been told once is remembered, over a restart too and between two versions that run side by side.
+@derive(Eq, Show)
+pub enum Event {
+    /// `used` and `limit` are in the limit's own unit. The window ends at `resets_ms`.
+    LimitNear { who: Subject, limit: ix.core.Limit, used: i64, resets_ms: i64 }
+    LimitReached { who: Subject, limit: ix.core.Limit, used: i64, resets_ms: i64 }
+    /// More than half of at least five requests in ten minutes failed, and the provider is to blame.
+    ProviderInTrouble { provider: str, failed: i64, requests: i64, reason: ix.core.Reason }
+    /// Can be said at any time: it is told only after `ProviderInTrouble` has been.
+    ProviderRecovered { provider: str }
+    /// `account` is its id.
+    AccountRefused { provider: str, account: str, name: str }
+    /// No money is left at the provider, or a spend limit set there is reached. Told as `account_refused`: it
+    /// takes the same person to help.
+    AccountUnpaid { provider: str, account: str, name: str }
+    /// `key` is its id.
+    KeyExpires { key: str, name: str, at_ms: i64 }
+    /// `project` is its id.
+    ProjectExpires { project: str, name: str, at_ms: i64 }
+    BackupFailed { why: str }
+    /// Bytes that are free, and the size of the disk.
+    DiskLow { free: u64, size: u64 }
+}
+
+/// What a channel can ask for: the word in `channel.events` and in the API, and what it means.
+pub const KINDS: [(str, str); 8] = [
+    ("limit_near", "A limit is 80% used"),
+    ("limit_reached", "A limit is used up"),
+    ("provider_in_trouble", "More than half of the requests to a provider fail, and later that it works again"),
+    ("account_refused", "A provider does not accept one of our keys, or no money is left there"),
+    ("key_expires", "A key expires within three days"),
+    ("project_expires", "A project ends within three days"),
+    ("backup_late", "A backup was not made"),
+    ("disk_low", "The disk is nearly full"),
+]
+
+pub fn Event.kind(e: Event) -> str {
+    match e {
+        .LimitNear { .. } => "limit_near",
+        .LimitReached { .. } => "limit_reached",
+        .ProviderInTrouble { .. } | .ProviderRecovered { .. } => "provider_in_trouble",
+        .AccountRefused { .. } | .AccountUnpaid { .. } => "account_refused",
+        .KeyExpires { .. } => "key_expires",
+        .ProjectExpires { .. } => "project_expires",
+        .BackupFailed { .. } => "backup_late",
+        .DiskLow { .. } => "disk_low",
+    }
+}
+
+/// Called by the scribe. Never waits.
+pub shareable service Notify { fn happened(e: Event, now_ms: i64) }
+
+pub layer Notify.Nobody: Notify { fn happened(_e: Event, _now_ms: i64) {} }
+
+/// An event on its way to the task that tells.
+@derive(Eq, Show)
+pub struct Note { pub event: Event, pub at_ms: i64 }
+
+/// The line that [[run]] reads. When it is full, an event is dropped: it will be said again.
+pub fn line() -> std.sync.Channel<Note> { std.sync.Channel.new(256) }
+
+/// Puts events into the line: `Notify.Live(line.sink())`.
+pub layer Notify.Live(move notes: std.sync.Sink<Note>): Notify {
+    defer let_go(move notes)
+    fn happened(e: Event, now_ms: i64) { let _ = notes.try_send(Note { event: e.clone(), at_ms: now_ms }).is_ok() }
+}
+
+priv fn let_go(move notes: std.sync.Sink<Note>) { notes.release() }

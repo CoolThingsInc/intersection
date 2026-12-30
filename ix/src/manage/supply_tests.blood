@@ -1,0 +1,284 @@
+namespace ix.manage
+
+/// OpenAI as far as these tests need it, a list of models for one key. And a server in the next room, which reads two
+/// formats and whose only model does not want to answer.
+priv layer Vendor(): ix.egress.Egress {
+    fn apply(move _places: Vec<ix.egress.Destination>) {}
+    fn call(_to: str, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> ix.egress.Reply fails { ix.egress.EgressError } {
+        fail ix.egress.EgressError.Refused { why: "nobody is saved here" }
+    }
+    fn ask(place: ix.egress.Destination, method: str, target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> ix.egress.Reply
+        fails { ix.egress.EgressError }
+    {
+        let (status, body): (u16, str) = if place.address == "http://gpu:8000" {
+            if target == "/v1/models" { (200, r#"{"data":[{"id":"qwen"}]}"#) } else if target == "/v1/messages" || target == "/v1/chat/completions" { (400, "{}") } else { (404, "") }
+        } else if place.address != "https://api.openai.com" {
+            fail ix.egress.EgressError.NoAnswer { cause: .NoName, why: "" }
+        } else if place.value != "sk-right" {
+            (401, r#"{"error":{"code":"invalid_api_key"}}"#)
+        } else if "$method $target" == "GET /v1/models" {
+            (200, r#"{"data":[{"id":"text-embedding-3-small"},{"id":"gpt-6.3"}]}"#)
+        } else {
+            (404, "")
+        }
+        ix.egress.Reply { status, headers: [], body: std.bytes.of_str(body) }
+    }
+}
+
+/// One provider with a key and three models, of which the list knows the price of one.
+priv fn stock() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE provider SET formats = $CHAT WHERE id = 'openai'".exec()?
+    let _ = sql"INSERT INTO account(id, provider, name, secret, tail, enabled, created_ms) VALUES('acc_1', 'openai', 'Main', ${std.bytes.of_str("sk-right")}, 'ight', 1, 1)".exec()?
+    let _ = sql"INSERT INTO provider_model(provider, model, seen_ms) VALUES('openai', 'text-embedding-3-small', $NOW), ('openai', 'gpt-6.3', $NOW), ('openai', 'meta/llama', $NOW)".exec()?
+}
+
+priv const CHAT: str = r#"["chat"]"#
+
+/// What the test says about each call: who calls, what, with which body, and the whole answer or its beginning.
+priv fn play(calls: Vec<(str, http.Method, str, str, str)>) needs { std.sys.Host, std.test.Asserts }
+    fails { std.Malformed, sql.Error, std.sys.IoError, ix.price.BadPrices, http.RouteConflict }
+{
+    let dir = std.test.TempDir.with_prefix("ix")?
+    defer std.test.TempDir.close_quiet(move dir)
+    let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+    let about = About { config, prices: book, site }
+    provide {
+        sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+        ix.desk.Reload.Nothing, ix.vault.Vault.Plain, Vendor(), ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+    } {
+        fresh()?
+        company()?
+        stock()?
+        provide { Console(about) } {
+            let s = http.TestServer.new()?
+            for (who, method, target, body, want) in calls {
+                let got = told(ask(s, who, method, target, body))?
+                std.test.assert_eq("$target $body: $got", got.starts_with(want), true)
+            }
+        }
+    }
+}
+
+priv const WRONG: str = r#"200 {"ok":false,"message":"OpenAI does not accept this key. Check that it was copied whole, and that nobody has withdrawn it.","models":0,"priced":0,"formats":"#
+
+test "an account is tried before it is saved, after it, and with another key" {
+    provide { std.sys.Host } {
+        play([
+            ("ann", .Post, "/api/providers/test", r#"{"name":"OpenAI","preset":"openai","account":{"name":"Main","secret":"sk-right","weight":1}}"#,
+                r#"200 {"ok":true,"message":null,"models":2,"priced":1,"formats":["responses","chat","embeddings","images","speech","transcriptions"],"paths":{},"model":null,"ms":0}"#),
+            ("ann", .Post, "/api/providers/test", r#"{"name":"OpenAI","preset":"openai","account":{"secret":"sk-wrong"}}"#, WRONG),
+            // An address that is not saved leaves a line in the log.
+            ("alice", .Get, "/api/audit", "", r#"200 {"items":[{"id":"2","at":"2026-12-24T09:02:11.204Z","actor":{"kind":"person","id":"per_ann","name":"Ann"},"address":"10.0.0.7","action":"try","target":{"kind":"address","id":"https://api.openai.com","name":"https://api.openai.com"},"changes":{"result":[null,"failed"]}},{"id":"1","at":"2026-12-24T09:02:11.204Z","actor":{"kind":"person","id":"per_ann","name":"Ann"},"address":"10.0.0.7","action":"try","target":{"kind":"address","id":"https://api.openai.com","name":"https://api.openai.com"},"changes":{"result":[null,"worked"]}}]"#),
+            // Its own address, its own formats: the preset only fills in what is left out.
+            ("ann", .Post, "/api/providers/test", r#"{"preset":"openai","address":"http://ollama:11434","formats":["chat"],"billing":"free","account":{"secret":""}}"#,
+                r#"200 {"ok":false,"message":"There is no address ollama:11434."#),
+            ("ann", .Post, "/api/providers/test", r#"{"id":"openai"}"#, r#"200 {"ok":true,"message":null,"models":2,"priced":1,"formats":["chat"],"paths":{},"model":null,"ms":0}"#),
+            ("ann", .Post, "/api/providers/test", r#"{"id":"openai","account":"acc_1"}"#, r#"200 {"ok":true"#),
+            // A new key for it, as the console asks before it saves one.
+            ("ann", .Post, "/api/providers/test", r#"{"id":"openai","account":{"name":"Reserve","secret":"sk-wrong"}}"#, WRONG),
+            ("alice", .Post, "/api/providers/test", r#"{"id":"openai","account":{"secret":"env:TEST_NOWHERE"}}"#, r#"200 {"ok":false,"message":"The variable TEST_NOWHERE is not set.""#),
+            // Together with the models that it should serve.
+            ("ann", .Post, "/api/providers/test", r#"{"id":"openai","account":{"secret":"sk-right","models":["gpt-*"]}}"#, r#"200 {"ok":true,"message":null,"models":1,"priced":0,"formats":["chat"],"#),
+            ("ann", .Post, "/api/providers/test", r#"{"preset":"openai","account":{"secret":"sk-right","models":["*"]}}"#, r#"200 {"ok":true,"message":null,"models":2,"#),
+            ("ann", .Post, "/api/providers/test", r#"{"preset":"openai","account":{"secret":"sk-right","models":["claude-*"]}}"#,
+                r#"200 {"ok":false,"message":"OpenAI has no model that the list of this account lets through. It writes them like gpt-6.3.","models":0,"#),
+            ("ann", .Post, "/api/providers/test", r#"{"id":"openai","account":{"secret":"sk-right","models":[]}}"#, r#"400 {"error":{"code":"invalid","message":"With an empty list the account could serve nothing."#),
+            ("ann", .Post, "/api/providers/test", r#"{"id":"openai","account":{"secret":7}}"#, r#"400 {"error":{"code":"invalid","message":"The field secret must be text."}}"#),
+            // A new one without a key is not the saved one.
+            ("ann", .Post, "/api/providers/test", r#"{"id":"openai","account":{"name":"Reserve"}}"#, r#"200 {"ok":false,"message":"OpenAI wants a key.""#),
+            ("ann", .Post, "/api/providers/test", r#"{"id":"openai","account":"acc_2"}"#, r#"404 {"error":{"code":"not_found","message":"There is no such account."}}"#),
+            ("ann", .Post, "/api/providers/test", r#"{"id":"nobody","account":{"secret":"x"}}"#, "404 "),
+            ("bob", .Post, "/api/providers/test", r#"{"id":"openai"}"#, "403 "),
+            ("ann", .Post, "/api/providers/test", r#"{"name":"X","account":{"secret":"x"}}"#, r#"400 {"error":{"code":"invalid","message":"\"\" is not an address."#),
+            ("ann", .Post, "/api/providers/test", r#"{"name":"X","address":"https://x.example.com","kind":"telepathy"}"#, r#"400 {"error":{"code":"invalid","message":"There is no kind \"telepathy\"."#),
+            ("ann", .Post, "/api/providers/test", r#"{"name":"X","address":"https://x.example.com","paths":{"chat":"/v1 HTTP/1.1\r\nx: y"}}"#, "400 "),
+            ("ann", .Post, "/api/providers/test", r#"{"adress":"https://x.example.com"}"#, r#"400 {"error":{"code":"invalid","message":"There is no field adress here."}}"#),
+        ])?
+    }
+}
+
+test "a server that was saved unseen is known once it has answered a check" {
+    provide { std.sys.Host } {
+        play([
+            ("ann", .Post, "/api/providers", r#"{"name":"Our GPU","address":"http://gpu:8000","billing":"free","account":{"name":"Main"}}"#,
+                r#"201 {"id":"our-gpu","name":"Our GPU","kind":"compatible","address":"http://gpu:8000","formats":["chat","embeddings"],"paths":{},"untested":true,"news":null,"#),
+            ("ann", .Post, "/api/providers", r#"{"name":"Far","address":"http://far:8000","account":{"name":"Main"}}"#, r#"201 {"id":"far","#),
+            // Nobody there: it stays what it was.
+            ("ann", .Post, "/api/providers/test", r#"{"id":"far","answer":true}"#, r#"200 {"ok":false,"message":"There is no address far:8000."#),
+            ("ann", .Patch, "/api/providers/far", "{}", r#"200 {"id":"far","name":"Far","kind":"compatible","address":"http://far:8000","formats":["chat","embeddings"],"paths":{},"untested":true,"news":null,"#),
+            // Its model does not answer, but what it reads is plain to see.
+            ("ann", .Post, "/api/providers/test", r#"{"id":"our-gpu","answer":true}"#,
+                r#"200 {"ok":false,"message":"Our GPU answered 400 and did not say why.","models":1,"priced":1,"formats":["messages","chat"],"paths":{},"#),
+            ("ann", .Patch, "/api/providers/our-gpu", "{}",
+                r#"200 {"id":"our-gpu","name":"Our GPU","kind":"compatible","address":"http://gpu:8000","formats":["messages","chat"],"paths":{},"untested":false,"news":"Now it also speaks Messages, but not Embeddings.","#),
+            // Whoever pressed the button has changed it.
+            ("vic", .Get, "/api/audit?limit=1", "",
+                r#"200 {"items":[{"id":"5","at":"2026-12-24T09:02:11.204Z","actor":{"kind":"person","id":"per_ann","name":"Ann"},"address":"10.0.0.7","action":"change","target":{"kind":"provider","id":"our-gpu","name":"Our GPU"},"changes":{"formats":[["chat","embeddings"],["messages","chat"]]}}]"#),
+            ("ann", .Post, "/api/providers/test", r#"{"id":"our-gpu"}"#, r#"200 {"ok":true,"message":null,"models":1,"priced":1,"formats":["messages","chat"],"#),
+        ])?
+    }
+}
+
+/// `GET /models` for the two models that have no price in the list.
+priv fn listed(llama: str, gpt: str) -> str {
+    "200 [${model_row("gpt-6.3", "gpt-6.3", "null", UNKNOWN, gpt)},${model_row("meta/llama", "llama", "\"meta\"", LLAMA, llama)},"
+}
+
+priv const UNKNOWN: str = r#""native":"chat","native_from":"common","context_tokens":null,"output_tokens":null,"reads":null,"makes":null,"effort":null"#
+priv const LLAMA: str = r#""native":"chat","native_from":"common","context_tokens":131072,"output_tokens":8192,"reads":["text","image"],"makes":["text"],"effort":["low","high"]"#
+
+priv fn model_row(name: str, base: str, maker: str, facts: str, price: str) -> str {
+    "{\"id\":\"openai/$name\",\"provider\":\"openai\",\"name\":\"$name\",\"base\":\"$base\",\"maker\":$maker,\"formats\":[\"chat\"],$facts,\"seen_at\":\"2026-12-24T09:02:11Z\",\"first_token_ms\":null,$price}"
+}
+
+priv const NONE: str = r#""price":null,"price_from":null,"same_as":null"#
+priv const OWN: str = r#""price":{"input_nusd":3000000000,"output_nusd":15000000000,"cache_read_nusd":300000000,"cache_write_nusd":3000000000,"minute_nusd":null,"characters_nusd":null},"price_from":"own","same_as":null"#
+priv const TWIN: str = r#""price":{"input_nusd":3000000000,"output_nusd":15000000000,"cache_read_nusd":300000000,"cache_write_nusd":3000000000,"minute_nusd":null,"characters_nusd":null},"price_from":"same_as","same_as":"openai/meta/llama""#
+
+test "the owner sets a price, lends it to another model and takes it back" {
+    provide { std.sys.Host } {
+        play([
+            ("bob", .Get, "/api/models", "", listed(NONE, NONE)), ("bob", .Get, "/api/models?provider=openai", "", listed(NONE, NONE)),
+            ("bob", .Get, "/api/models?provider=nobody", "", "200 []"), ("bob", .Get, "/api/models?prvider=openai", "", r#"400 {"error":{"code":"invalid","message":"There is no parameter \"prvider\" here. It takes provider."}}"#),
+            ("ann", .Get, "/api/prices?provider=openai", "", r#"400 {"error":{"code":"invalid","message":"This call takes no parameters."}}"#),
+            // Nobody can borrow from who has nothing.
+            ("ann", .Put, "/api/prices/openai/gpt-6.3", r#"{"same_as":"openai/meta/llama"}"#, r#"400 {"error":{"code":"invalid","message":"openai/meta/llama has no price either."}}"#),
+            ("ann", .Put, "/api/prices/openai/meta/llama", r#"{"input_nusd":3000000000,"output_nusd":15000000000,"cache_read_nusd":300000000,"cache_write_nusd":null}"#, "204 "),
+            ("bob", .Get, "/api/models", "", listed(OWN, NONE)),
+            ("ann", .Put, "/api/prices/openai/gpt-6.3", r#"{"same_as":"openai/meta/llama"}"#, "204 "),
+            ("bob", .Get, "/api/models", "", listed(OWN, TWIN)),
+            // Through somebody who borrows himself, to the one who has it. And in no circle.
+            ("ann", .Put, "/api/prices/openai/text-embedding-3-small", r#"{"same_as":"openai/gpt-6.3"}"#, "204 "),
+            ("ann", .Put, "/api/prices/openai/meta/llama", r#"{"same_as":"openai/gpt-6.3"}"#, r#"400 {"error":{"code":"invalid","message":"openai/meta/llama cannot borrow its price from itself."}}"#),
+            ("ann", .Delete, "/api/prices/openai/gpt-6.3", "", "204 "),
+            // The same name, as a browser may write it.
+            ("ann", .Delete, "/api/prices/openai/meta/ll%61ma", "", "204 "),
+            ("bob", .Get, "/api/models", "", listed(NONE, NONE)),
+            ("ann", .Delete, "/api/prices/openai/gpt-6.3", "", "404 "),
+            ("bob", .Put, "/api/prices/openai/gpt-6.3", r#"{"input_nusd":1000,"output_nusd":1000}"#, "403 "),
+            ("ann", .Put, "/api/prices/nobody/gpt-6.3", r#"{"input_nusd":1000,"output_nusd":1000}"#, r#"404 {"error":{"code":"not_found","message":"There is no provider \"nobody\"."}}"#),
+            ("ann", .Put, "/api/prices/openai/", r#"{"input_nusd":1000,"output_nusd":1000}"#, "400 "),
+            ("ann", .Put, "/api/prices/openai/gpt-6.3", r#"{"input_nusd":-1,"output_nusd":1000}"#, "400 "),
+            ("ann", .Put, "/api/prices/openai/gpt-6.3", r#"{"input_nusd":9223372036854775807,"output_nusd":1000}"#, "400 "),
+            ("ann", .Put, "/api/prices/openai/gpt-6.3", r#"{"input_nusd":1000}"#, "400 "),
+            ("ann", .Put, "/api/prices/openai/gpt-6.3", r#"{"same_as":"openai/meta/llama","input_nusd":1000,"output_nusd":1000}"#, "400 "),
+            ("ann", .Put, "/api/prices/openai/gpt-6.3", r#"{"same_as":"meta"}"#, "400 "),
+            ("vic", .Get, "/api/prices", "", r#"200 {"at":"2026-12-23","old":false,"asked_at":null,"error":null,"held":[]}"#),
+            ("bob", .Get, "/api/prices", "", "403 "),
+        ])?
+    }
+}
+
+test "an admin says how single models are asked, and whose prices a provider has" {
+    provide { std.sys.Host } {
+        let owners = r#""native":"chat","native_from":"owner","context_tokens":null,"output_tokens":null,"reads":null,"makes":null,"effort":null"#
+        play([
+            ("ann", .Patch, "/api/providers/openai", r#"{"native":[{"models":"gpt-*","format":"messages"}]}"#,
+                r#"400 {"error":{"code":"invalid","message":"OpenAI does not speak \"messages\", so gpt-* cannot be asked in it. It speaks chat."}}"#),
+            ("ann", .Patch, "/api/providers/openai", r#"{"native":[{"models":"","format":"chat"}]}"#, r#"400 {"error":{"code":"invalid","message":"\"\" is not a model."#),
+            ("ann", .Patch, "/api/providers/openai", r#"{"native":[{"models":"gpt-*"}]}"#, "400 "),
+            ("ann", .Patch, "/api/providers/openai", r#"{"native":null}"#, "400 "),
+            ("vic", .Patch, "/api/providers/openai", r#"{"native":[{"models":"gpt-*","format":"chat"}]}"#, "403 "),
+            // The list stays as it was sent, and the next look at the models already goes by it.
+            ("ann", .Patch, "/api/providers/openai", r#"{"native":[{"models":"gpt-*","format":"chat"},{"models":"*","format":"chat"}]}"#, "200 "),
+            ("bob", .Get, "/api/models", "", "200 [${model_row("gpt-6.3", "gpt-6.3", "null", owners, NONE)},"),
+            ("vic", .Get, "/api/audit?limit=1", "",
+                r#"200 {"items":[{"id":"1","at":"2026-12-24T09:02:11.204Z","actor":{"kind":"person","id":"per_ann","name":"Ann"},"address":"10.0.0.7","action":"change","target":{"kind":"provider","id":"openai","name":"OpenAI"},"changes":{"native":[[],[{"models":"gpt-*","format":"chat"},{"models":"*","format":"chat"}]]}}]"#),
+            // A provider that stops speaking a format has to be asked otherwise first.
+            ("ann", .Patch, "/api/providers/openai", r#"{"formats":["responses"]}"#, r#"400 {"error":{"code":"invalid","message":"OpenAI does not speak \"chat\", so gpt-* cannot be asked in it. It speaks responses."}}"#),
+            ("ann", .Patch, "/api/providers/openai", r#"{"native":[]}"#, "200 "), ("bob", .Get, "/api/models", "", listed(NONE, NONE)),
+            ("ann", .Patch, "/api/providers/openai", r#"{"prices":"nobodys"}"#,
+                r#"400 {"error":{"code":"invalid","message":"There is no price list \"nobodys\". Take the name of one, or \"maker\" for the list of whoever made each model."}}"#),
+            ("ann", .Patch, "/api/providers/openai", r#"{"prices":"maker","keeps_encoding":true}"#, r#"200 {"id":"openai","name":"OpenAI","#),
+            ("vic", .Get, "/api/audit?limit=1", "", r#"200 {"items":[{"id":"3","at":"2026-12-24T09:02:11.204Z","actor":{"kind":"person","id":"per_ann","name":"Ann"},"address":"10.0.0.7","action":"change","target":{"kind":"provider","id":"openai","name":"OpenAI"},"changes":{"prices":["openai","maker"],"keeps_encoding":[false,true]}}]"#),
+            ("ann", .Post, "/api/providers", r#"{"name":"Gateway","address":"http://gateway:8000","prices":"nobodys"}"#, r#"400 {"error":{"code":"invalid","message":"There is no price list \"nobodys\"."#),
+            ("ann", .Post, "/api/providers/test", r#"{"address":"http://gateway:8000","prices":"nobodys"}"#, r#"400 {"error":{"code":"invalid","message":"There is no price list \"nobodys\"."#),
+        ])?
+    }
+}
+
+/// Requests of one kind, `n` of them, `ago_ms` before now. Nobody was left to ask instead of an account that cannot be reached.
+priv fn requests(mut made: i64, n: i64, ago_ms: i64, account: str, reason: Option<str>) needs { sql.Db } fails { sql.Error } {
+    for _ in 0..n {
+        made += 1
+        insert(Entry { id: "ixr_$made", at_ms: NOW - ago_ms, state: if reason is .Some(_) { 2 } else { 1 }, reason: reason.clone() })?
+        let _ = sql"UPDATE request SET account = $account, details = ${if reason == .Some("provider_unreachable") { "{\"passed_over\":true}" } else { "" }} WHERE id = ${"ixr_$made"}".exec()?
+    }
+}
+
+/// A request that went from one account to the next, as the journal keeps it. `chain`: who was asked, the last one last.
+/// `reason`: why the last one did not work either, nothing when it answered.
+priv fn moved(id: str, ago_ms: i64, chain: Vec<str>, reason: Option<str>) needs { sql.Db } fails { sql.Error } {
+    insert(Entry { id: id.clone(), at_ms: NOW - ago_ms, provider: "openrouter", state: if reason is .Some(_) { 2 } else { 1 }, reason: reason.clone() })?
+    let tries: Vec<str> = []
+    for account in chain[..chain.len() - 1] {
+        tries.push("{\"provider\":\"openrouter\",\"account\":\"$account\",\"model\":\"google/gemma-4-31b-it:free\",\"status\":429,\"us\":41200}")
+    }
+    let last = chain[chain.len() - 1]
+    let _ = sql"UPDATE request SET account = $last, attempts = ${"[${std.text.join(tries, ",")}]"}, details = ${if reason is .Some(_) { "{\"passed_over\":true}" } else { "" }} WHERE id = $id".exec()?
+}
+
+priv fn tries(asked: i64, failed: i64) -> ix.store.Tries { ix.store.Tries { asked, failed } }
+
+test "every account that was asked in vain has a failure, whoever answered in the end" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        // One request, and all seven free accounts refused it.
+        let seven = ["acc_1", "acc_2", "acc_3", "acc_4", "acc_5", "acc_6", "acc_7"]
+        moved("all", 5_000, seven.to_vec(), .Some("provider_limit"))?
+        let c = conditions(NOW)?
+        for account in seven { std.test.assert_eq(account, c.account(account), tries(1, 1)) }
+        assert c.account("acc_8") == tries(0, 0)
+        // For the provider it is one request that failed.
+        assert c.health("openrouter").levels[47] == 2 && ix.store.provider_health(NOW)?[0].requests == 1
+
+        // A key that never works, beside one that always answers in its place.
+        for n in 0..6 { moved("aside$n", 60_000, ["bad", "good"], .None)? }
+        moved("good alone", 60_000, ["good"], .None)?
+        let c = conditions(NOW)?
+        assert c.account("bad") == tries(6, 6) && c.account("good") == tries(7, 0)
+        // Its provider does well: of eight requests one failed.
+        assert c.health("openrouter").levels[47] == 1 && c.trouble("openrouter") is .None
+        let h = ix.store.provider_health(NOW)?
+        assert h.len() == 1 && h[0].requests == 8 && h[0].failed == 1
+
+        // A list that the disk has damaged costs its tries, not the page.
+        let _ = sql"UPDATE request SET attempts = ${"[{\"account\":\"bad\""} WHERE id = 'aside0'".exec()?
+        assert conditions(NOW)?.account("good") == tries(7, 0)
+    } }
+}
+
+test "the strip shows when a provider began to fail, and whose key it was" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        let made: i64 = 0
+        let (minute, hour): (i64, i64) = (60_000, 3_600_000)
+        // NOW is 09:02, so the last half hour began two minutes ago and the first one at 09:30 yesterday.
+        requests(mut made, 3, 0, "acc_1", .None)?
+        requests(mut made, 3, 0, "acc_1", .Some("provider_unreachable"))?
+        requests(mut made, 1, 3 * minute, "acc_1", .None)?
+        requests(mut made, 2, 3 * minute, "acc_2", .Some("provider_failed"))?
+        // Our own refusals, and what the caller did wrong, are not the provider's fault.
+        requests(mut made, 4, hour, "acc_1", .Some("budget_exceeded"))?
+        requests(mut made, 4, hour, "acc_1", .Some("provider_rejected"))?
+        requests(mut made, 1, 23 * hour + 32 * minute, "acc_2", .Some("provider_timeout"))?
+        requests(mut made, 9, 23 * hour + 33 * minute, "acc_2", .Some("provider_timeout"))?
+        // A request from tomorrow, by a clock that was wrong.
+        requests(mut made, 1, -30 * hour, "acc_3", .Some("provider_timeout"))?
+        let _ = sql"UPDATE request SET provider = 'skewed' WHERE account = 'acc_3'".exec()?
+        let c = conditions(NOW)?
+        let h = c.health("openai")
+        let want: Vec<i64> = Vec.filled(48, -1)
+        // An hour ago it answered: that it said no was not its fault.
+        want[45] = 0
+        want[47] = 1
+        want[46] = 2
+        want[0] = 2
+        std.test.assert_eq("levels", h.levels, want)
+        assert h.to == "2026-12-24T09:30:00Z" && h.step_minutes == 30
+        assert c.health("quiet").levels == Vec.filled(48, -1) && c.health("skewed").levels == Vec.filled(48, -1)
+        // For an account counts only what sends a request on to the next one, and an internal error does not.
+        assert c.account("acc_1") == tries(11, 3) && c.account("acc_2") == tries(3, 0) && c.account("acc_9") == tries(0, 0)
+        // Five of nine in ten minutes.
+        std.test.assert_eq("trouble", c.trouble("openai"), .Some(Trouble { failed: 5, requests: 9, reason: "provider_unreachable", since: "2026-12-24T08:59:11.204Z" }))
+        assert c.trouble("quiet") is .None
+    } }
+}

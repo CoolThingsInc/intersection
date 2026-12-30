@@ -1,0 +1,235 @@
+namespace ix.cli
+
+/// What to play and how, as it was typed.
+pub struct Playing {
+    /// A folder with a recording, or whatever `ix show` finds a request by.
+    pub what: str
+    pub split: Option<u64> = .None
+    pub save: Option<str> = .None
+    /// Ask the provider itself.
+    pub real: bool = false
+    pub yes: bool = false
+}
+
+/// A recorded exchange with everything that is known about it.
+priv struct Taped {
+    recording: ix.tape.Recording
+    /// What the journal counted, or `expect.json` beside a saved one.
+    used: Option<ix.tape.Used>
+    scene: ix.dev.Scene
+    /// The model as the provider got it, when the request had another name for it.
+    model: Option<str> = .None
+    /// `.None` for a folder: nobody knows whose request that was.
+    line: Option<ix.store.RequestRow> = .None
+}
+
+priv struct NotPlayed { why: str }
+
+/// Plays a recorded exchange again: through a gateway of this version that is made for it and answers with the
+/// recording, or with `real` through the running one, by the provider itself. Shows the first byte that is not as
+/// it was. Status 0: nothing has changed, or the provider has answered. 1: something has, or it could not be played.
+/// 2: the settings are wrong.
+pub fn replay(p: Playing, program: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+    std.sys.Process.ignore_sigpipe()
+    if p.real && p.split is .Some(_) { return refuse("replay", "--split cuts a recorded answer, and with --real there is a new one") }
+    try {
+        let t = if std.sys.Fs.exists("${p.what}/request") ?? false { from_folder(p.what)? } else {
+            let .Some(config) = settings("replay") else { return 2 }
+            if p.real { return ask_provider(p, from_journal(p.what, config)?, config)? }
+            from_journal(p.what, config)?
+        }
+        if p.real { return refuse("replay", "a folder does not say whose request it was. For --real give the number of the request") }
+        let change = play_here(t, p.split, std.sys.Process.self_path() ?? program)?
+        if p.save is .Some(folder) { keep(folder, t)? }
+        if change is .Some(why) {
+            print("Not as it was.\n$why\n${exchange(t)}")
+            return 1
+        }
+        print("As it was, to the last byte${if t.used is .Some(_) { ", and it counts as much" } else { "" }}.\n${exchange(t)}")
+        0
+    } catch {
+        NotPlayed { why } | Unsuited { why } | ix.dev.Trouble { why } | ix.tape.Unreadable { why } => refuse("replay", why),
+        std.sys.IoError { path, kind } => refuse("replay", "$path: ${kind.message()}"),
+        e => refuse("replay", "the database: ${std.text.show(e)}"),
+    }
+}
+
+/// What was played, in one line.
+priv fn exchange(t: Taped) -> str {
+    let r: view ix.tape.Recording = t.recording
+    let pieces = if r.pieces.len() == 1 { "one piece" } else { "${r.pieces.len()} pieces" }
+    let asked = std.text.join(r.request.first.split(" ")[..std.num.min(2, r.request.first.split(" ").len())].to_vec(), " ")
+    "$asked: ${ix.words.size(r.request.body.len())} there, ${ix.words.size(r.answer.body.len())} back in $pieces, status ${status_in(r.answer.first)}."
+}
+
+priv fn from_folder(folder: str) -> Taped needs { std.sys.Fs } fails { ix.tape.Unreadable, NotPlayed } {
+    let recording = ix.tape.read(folder)?
+    let expected = std.sys.Fs.read_text("$folder/expect.json") ?? ""
+    let path = ix.tape.path_of(recording.request.first)
+    let family = ix.fake.family_of(path) ?? fail NotPlayed { why: "nothing is served at $path" }
+    // `/openai/v1/responses` names its provider, `/v1/responses` does not.
+    let first = (std.text.splitn(path, "/", 3)).get_cloned(1) ?? ""
+    let provider = if ix.wire.is_reserved(first) || first == "" { "recorded" } else { first }
+    let kind: ix.core.Kind = if family is .Messages | .CountTokens { .Anthropic } else if family is .Gemini | .GeminiOther { .Gemini } else { .OpenAi }
+    Taped { recording, used: (try std.json.decode<ix.tape.Used>(expected)).ok(), scene: ix.dev.Scene { provider, kind } }
+}
+
+priv fn from_journal(what: str, config: ix.core.Config) -> Taped needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, ix.tape.Unreadable, NotPlayed, Unsuited } {
+    let path = database(config)
+    if !(std.sys.Fs.exists(path) ?? false) { fail NotPlayed { why: "there is no database at $path, and no recording in a folder $what" } }
+    provide { ix.store.Look(path) } {
+        check_to_read("replay", config)?
+        let line = match ix.look.find(what)? {
+            .One { line } => line.clone(),
+            .Several { lines } => fail NotPlayed { why: "${lines.len()} requests begin like this. ix show $what lists them" },
+            .Nothing => fail NotPlayed { why: "there is no request and no folder \"${ix.words.clip(what, 60)}\"" },
+        }
+        let d = ix.store.request_detail(line.id)?
+        if !d.recorded { fail NotPlayed { why: "${line.id} was not recorded, so there is nothing to play. Turn recording on for its key in the console, and the next one can be played" } }
+        let folder = ix.tape.find(config.data, line.id, line.started_ms)
+            ?? fail NotPlayed { why: "the recording of ${line.id} is deleted by now: texts are kept for ${ix.settings.load()?.text_days} days" }
+        let recording = ix.tape.read(folder)?
+        // The recorder leaves out which provider the path named.
+        recording.request.first = "${d.method} ${d.path}${query_of(recording.request.first)} HTTP/1.1"
+        let known = sql.tx({ mut tx => ix.store.providers(tx)? })?.find({ p => p.id == line.provider })
+        let kind: ix.core.Kind = if known is .Some(p) { ix.core.Kind.from_word(p.kind) ?? .Compatible } else { .Compatible }
+        let prefix = if known is .Some(p) { ix.core.prefix_of(kind, p.address) } else { "" }
+        // `openai/gpt-…` names the provider in front of the model; any other name is an alias.
+        let is_alias = d.asked != "" && d.asked != "${line.provider}/${line.model}"
+        Taped {
+            recording, used: used_of(d), line: .Some(line.clone()), model: if d.asked == "" { .None } else { .Some(line.model.clone()) },
+            scene: ix.dev.Scene { provider: line.provider.clone(), kind, prefix, alias: if is_alias { .Some((d.asked.clone(), line.model.clone())) } else { .None } },
+        }
+    }
+}
+
+/// `POST /v1/messages?beta=true HTTP/1.1` → `?beta=true`.
+priv fn query_of(first: str) -> str {
+    let target = (first.split(" ")).get_cloned(1) ?? ""
+    let at = (try target.find("?")).ok() ?? return ""
+    target[at..].clone()
+}
+
+/// `HTTP/1.1 200` → `200`.
+priv fn status_in(first: str) -> str { (std.text.splitn(first, " ", 2)).get_cloned(1) ?? "" }
+
+/// What the journal counted, when the provider told all of it.
+priv fn used_of(d: ix.store.RequestDetailRow) -> Option<ix.tape.Used> {
+    let state = ix.core.UsageState.from_number(d.usage_state?)?
+    .Some(ix.tape.Used {
+        usage: ix.tape.usage_word(state), input: d.input ?? 0, cache_read: d.cache_read ?? 0, cache_write_short: d.cache_write_short ?? 0,
+        cache_write_long: d.cache_write_long ?? 0, output: d.output ?? 0, reasoning: d.reasoning ?? 0, image_input: d.image_input ?? 0,
+        image_output: d.image_output ?? 0, searches: d.searches ?? 0, audio_input: d.audio_input ?? 0, audio_output: d.audio_output ?? 0,
+        audio_ms: d.audio_ms ?? 0,
+    })
+}
+
+/// Through a gateway that lives for this one request.
+priv fn play_here(t: Taped, split: Option<u64>, program: str) -> Option<str> needs { std.sys.Host, std.os.Libc } fails { ix.dev.Trouble, ix.tape.Unreadable, std.sys.IoError, sql.Error } {
+    // Before a gateway is started for nothing.
+    if t.recording.ending is .Unknown {
+        fail ix.tape.Unreadable { why: "this recording stopped before the exchange was over: at a limit, on a full disk, with the gateway, or it goes on still. There is nothing whole to compare with" }
+    }
+    let provider = ix.fake.Server.open(0)?
+    defer ix.fake.Server.close(move provider)
+    let port = ix.dev.free_port()?
+    let folder = std.path.join(std.sys.temp_dir(), "ix-replay-$port")
+    // What cannot be deleted may belong to somebody else, and then `prepare` refuses it.
+    std.sys.Fs.remove_tree(folder) ?? ()
+    let home = ix.dev.Home { folder: folder.clone(), assets: "", port, provider: provider.port }
+    defer home.remove()
+    home.prepare()?
+    home.assets = ix.dev.find_assets(program, folder)?
+    let key = provide { sql.sqlite.Open(home.database(), ix.store.options()) } { ix.dev.set_scene(home, t.scene, now_ms())? }
+    let tenant = home.start(program)?
+    defer tenant.leave()
+    ix.tape.play(mut provider, ix.tape.Gateway { at: std.sys.SocketAddr.localhost(port), key }, t.recording, t.used, split, renamed(t))?
+}
+
+/// The request as the provider has to get it: with its own name of the model.
+priv fn renamed(t: Taped) -> Option<ix.tape.Side> {
+    let model = t.model?
+    let out = t.recording.request.clone()
+    let route = (try ix.wire.route("POST", ix.tape.path_of(out.first))).ok()?
+    // Google's calls name it in the path, and a batch repeats it in the body.
+    if route.model is .Some(asked) { out.first = out.first.replace("/models/$asked:", "/models/$model:") }
+    let b = ix.wire.read_body(route.family, route.model, out.field("content-type") ?? "", out.field("content-encoding") ?? "", out.body)
+    if !b.places.is_empty() && b.model != .Some(model.clone()) { out.body = ix.wire.rename(mut b.places, out.body.clone(), model) }
+    .Some(out)
+}
+
+/// Leaves a test behind: the same exchange with the texts replaced, and what it counted as.
+priv fn keep(folder: str, t: Taped) needs { std.sys.Fs, std.sys.Stdio } fails { ix.tape.Unreadable, std.sys.IoError, NotPlayed } {
+    let used = t.used.clone() ?? fail NotPlayed { why: "nobody knows what this exchange counted as, so it makes no test" }
+    ix.tape.save(folder, ix.tape.without_texts(t.recording)?, used)?
+    print("Kept in $folder, with every text replaced. Play it: ix replay $folder")
+}
+
+/// Asks the provider once more, through the running gateway and with a key that lives for a minute.
+priv fn ask_provider(p: Playing, t: Taped, config: ix.core.Config) -> u8 needs { std.sys.Host } fails { sql.Error, std.sys.IoError, NotPlayed } {
+    let line = t.line.clone() ?? return 1
+    let at = std.sys.SocketAddr.localhost(config.listen)
+    if (try ix.local.get(at, "/healthz")) is .Err(_) { fail NotPlayed { why: "no gateway answers on port ${config.listen}, and --real goes through the running one" } }
+    let cost = if line.cost is .Some(c) { "It cost ${ix.words.dollars(c)} then, and will cost about as much now." } else { "Nobody knows what it costs." }
+    print("This asks ${line.provider} for ${line.model} once more. $cost")
+    if !p.yes && !agreed("Go on?", "To ask without a question, add --yes.") { return 1 }
+
+    let path = database(config)
+    let lent = provide { sql.sqlite.Open(path, ix.store.options()) } { lend_key(line)? }
+    defer { take_back(path, lent.0) }
+    // The gateway looks for new keys every second.
+    std.sys.Clock.sleep(std.time.millis(1_500))
+    let now = ix.tape.ask_again(ix.tape.Gateway { at, key: lent.1.clone() }, t.recording.request)? ?? fail NotPlayed { why: "the gateway closed the connection without an answer" }
+    print(told_apart(line, t.recording, now))
+    0
+}
+
+/// A key of the same owner, for one request. It dies within an hour even if nobody takes it back.
+priv fn lend_key(line: ix.store.RequestRow) -> (str, str) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.sys.Clock } fails { sql.Error, NotPlayed } {
+    let now = now_ms()
+    let by = ix.store.Author { actor: "ix replay", now_ms: now }
+    let names = ix.store.names()?
+    let whose = names.keys.get_view(line.key) ?? fail NotPlayed { why: "the key of this request is gone, so nobody can say on whose account to ask again" }
+    let owner: ix.store.NewOwner = if whose.owner_kind == ix.core.OwnerKind.Person.number() { .Person { id: whose.owner.clone() } } else { .Project { id: whose.owner.clone() } }
+    try {
+        let secret = ix.store.new_secret()?
+        let id = sql.tx_write { mut tx =>
+            let id = ix.store.create_key(mut tx, by, name: "ix replay ${ix.words.clock_to_second(now, 0)}", owner: owner.clone(), expires_ms: .Some(now + 3_600_000))?
+            let _ = ix.store.add_device(mut tx, by, id, .All, "ix replay", secret)?
+            id
+        }?
+        (id, secret.text.clone())
+    } catch {
+        ix.store.Refused.Invalid { why } | ix.store.Refused.NotAllowed { why } | ix.store.Refused.NotFound { why }
+            | ix.store.Refused.NameTaken { why } | ix.store.Refused.InUse { why } => fail NotPlayed { why },
+        std.os.Errno { .. } => fail NotPlayed { why: "the system gives no random numbers" },
+        _ => ?,
+    }
+}
+
+priv fn take_back(path: str, key: str) needs { std.sys.Host } {
+    let gone: Option<()> = try {
+        provide { sql.sqlite.Open(path, ix.store.options()) } {
+            sql.tx_write { mut tx => ix.store.delete_key(mut tx, ix.store.Author { actor: "ix replay", now_ms: now_ms() }, key, .All)? }?
+        }
+    }
+    if gone is .None { std.sys.Stdio.eprintln("ix replay: the key made for this could not be deleted. It stops working in an hour.") }
+}
+
+/// Then and now, side by side.
+priv fn told_apart(line: ix.store.RequestRow, then: ix.tape.Recording, now: ix.tape.Answered) -> str {
+    let begun = if then.pieces.is_empty() { 0 } else { then.pieces[0].at_us }
+    let rows = [
+        ("", "then", "now"),
+        ("status", status_in(then.answer.first), status_in(now.side.first)),
+        ("first bytes", ix.words.took(begun), ix.words.took(now.head_us)),
+        ("over", ix.words.took(std.num.max(line.done_us ?? 0, 0).to_u64()), ix.words.took(now.over_us)),
+        ("size", ix.words.size(then.answer.body.len()), ix.words.size(now.side.body.len())),
+        ("end", if then.ending is .Whole { "whole" } else { "broken off" }, if now.whole { "whole" } else { "broken off" }),
+    ]
+    let out = ""
+    for (what, a, b) in rows { out.push("${"${ix.look.fit(what, 13)}${ix.look.fit(a, 14)}$b".trim_end()}\n") }
+    out.push("\n${ix.tape.first_difference(then.answer, now.side) ?? "Both answers are the same to the last byte."}\n")
+    if now.side.field("x-ix-request-id") is .Some(id) { out.push("What it cost now and all the rest: ix show $id") }
+    out
+}

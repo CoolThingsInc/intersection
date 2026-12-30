@@ -1,0 +1,55 @@
+/// Two ways into the console for whoever has the server: as its first owner, and as somebody who cannot sign in.
+namespace ix.cli
+
+/// Prints the link that makes the first owner. The one before it, in the log, stops working. Status 1: there is no
+/// link to give.
+pub fn setup() -> u8 needs { std.sys.Host } {
+    let .Some(config) = ready("setup") else { return 2 }
+    let answer: Option<str> = try {
+        provide { sql.sqlite.Open(database(config), ix.store.options()) } {
+            check_tables(config)?
+            let code = ix.access.offer_setup(now_ms())?
+            if code is .Some(c) { .Some(ix.access.link(ix.access.home(config)?, "setup/$c")) } else { .None }
+        }
+    } catch {
+        std.os.Errno { .. } => return refuse("setup", "the system gives no random numbers."),
+        Unsuited { why } => return refuse("setup", why),
+        e => return refuse("setup", "the database ${database(config)} does not answer: ${std.text.show(e)}."),
+    }
+    if answer is .Some(address) {
+        print("Open $address and make your account.")
+        return 0
+    }
+    refuse("setup", "this installation has an owner already. `ix login EMAIL` lets somebody in who is here.")
+}
+
+/// Prints a link that signs one person in, once and for ten minutes.
+pub fn login(email: str) -> u8 needs { std.sys.Host } {
+    let .Some(config) = ready("login") else { return 2 }
+    let by = ix.store.Author { actor: "ix login", now_ms: now_ms() }
+    try {
+        provide { sql.sqlite.Open(database(config), ix.store.options()) } {
+            check_tables(config)?
+            let (code, who) = ix.access.offer_link(by, email)?
+            print("${ix.access.link(ix.access.home(config)?, "login/$code")}\nSigns in $who. Works once, for ten minutes.")
+        }
+        0
+    } catch {
+        ix.store.Refused.NotFound { why } => refuse("login", why),
+        ix.store.Refused.NotAllowed { why } => refuse("login", why),
+        ix.store.Refused.Invalid { why } => refuse("login", why),
+        ix.store.Refused.NameTaken { why } => refuse("login", why),
+        ix.store.Refused.InUse { why } => refuse("login", why),
+        std.os.Errno { .. } => refuse("login", "the system gives no random numbers."),
+        Unsuited { why } => refuse("login", why),
+        e => refuse("login", "the database ${database(config)} does not answer: ${std.text.show(e)}."),
+    }
+}
+
+/// The settings, if the gateway has run by them: opening a database that is not there would make an empty one.
+priv fn ready(command: str) -> Option<ix.core.Config> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let config = settings(command)?
+    if std.sys.Fs.exists(database(config)) ?? false { return .Some(config) }
+    std.sys.Stdio.eprintln("ix $command: there is no database at ${database(config)}. Start the gateway first.")
+    .None
+}

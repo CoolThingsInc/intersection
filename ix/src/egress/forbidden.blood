@@ -1,0 +1,38 @@
+namespace ix.egress
+
+/// Outside of link-local: Azure (168.63.129.16), Alibaba (100.100.100.200), Oracle's older cloud (192.0.0.192).
+priv const SERVERS_V4: [u32; 3] = [0xa83f_8110, 0x6464_64c8, 0xc000_00c0]
+/// AWS (fd00:ec2::254), Google (fd20:ce::254), Oracle (fd00:c1::a9fe:a9fe), Scaleway (fd00:42::42).
+priv const SERVERS_V6: [(u64, u64); 4] = [
+    (0xfd00_0ec2_0000_0000, 0x254), (0xfd20_00ce_0000_0000, 0x254), (0xfd00_00c1_0000_0000, 0xa9fe_a9fe), (0xfd00_0042_0000_0000, 0x42),
+]
+
+/// Whoever may add a provider or a channel makes the gateway call an address of theirs, also inside its network.
+/// These alone are nobody's model: there a cloud hands a machine its credentials to whoever asks from it.
+fn is_forbidden(address: str) -> bool {
+    match http.parse_ip(address) {
+        .Some(.V4 { addr }) => is_forbidden_v4(addr),
+        .Some(.V6 { hi, lo }) => {
+            // An IPv4 address in IPv6 clothes: `::ffff:0:0/96`, and `64:ff9b::/96` of a NAT64.
+            let v4 = hi == 0 && lo >> 32 == 0xffff || hi == 0x0064_ff9b_0000_0000 && lo >> 32 == 0
+            // The first is fe80::/10.
+            hi >> 54 == 0x3fa || SERVERS_V6.any({ s => s.0 == hi && s.1 == lo }) || v4 && is_forbidden_v4((lo & 0xffff_ffff).to_u32())
+        },
+        // `fe80::1%eth0` and whatever else is no address we could call.
+        .None => true,
+    }
+}
+
+/// The first is 169.254.0.0/16.
+priv fn is_forbidden_v4(addr: u32) -> bool { addr >> 16 == 0xa9fe || SERVERS_V4.any({ s => s == addr }) }
+
+fn forbidden_words(address: str) -> str {
+    "$address is an address where clouds give a machine its credentials, and the gateway never calls those"
+}
+
+/// Those of a name's addresses that may be called. A name that leads only to others is refused.
+fn allowed(all: Vec<str>) -> Vec<str> fails { EgressError } {
+    let left = [a.clone() for a in all if !is_forbidden(a)]
+    if left.is_empty() && !all.is_empty() { fail EgressError.Refused { why: forbidden_words(all[0]) } }
+    left
+}

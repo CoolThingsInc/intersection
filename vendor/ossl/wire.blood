@@ -1,0 +1,65 @@
+/// A nonblocking socket and what waits to go through it.
+namespace ossl
+
+@derive(Eq, Show)
+pub enum Flow { Moved { n: u64 }, Blocked, Ended, Failed { error: Error } }
+
+@derive(Eq, Show)
+pub enum Flush { Done, Pending, Failed { error: Error } }
+
+/// TLS 1.2 allows a record 2 KB more than its 16 KB of data, TLS 1.3 only 256 bytes.
+priv const RECORD_MAX: u64 = 5 + 16_384 + 2_048
+
+struct Wire {
+    fd: std.os.Fd
+    /// Ciphertext that OpenSSL has not seen yet.
+    rx: std.bytes.Bytes
+    /// Ciphertext to send, and how much of it has left.
+    tx: std.bytes.Bytes
+    sent: u64
+}
+
+fn Wire.new(move fd: std.os.Fd) -> Wire { Wire { fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0 } }
+
+fn Wire.waiting(w: Wire) -> u64 { w.tx.len().saturating_sub(w.sent) }
+
+/// The first complete record that has arrived, header included, or 0. A length that no version allows counts
+/// as complete, so that OpenSSL sees it and refuses.
+fn Wire.record(w: Wire) -> u64 {
+    let rx: [u8] = w.rx.view_of()
+    if rx.len() < 5 { return 0 }
+    let n = 5 + (rx[3].to_u64() << 8 | rx[4].to_u64())
+    if n > RECORD_MAX { rx.len() } else if rx.len() >= n { n } else { 0 }
+}
+
+/// Whether what came first can be a TLS record at all. Asked before anything else has come.
+fn Wire.speaks_tls(w: Wire) -> bool {
+    let rx: [u8] = w.rx.view_of()
+    (rx.len() < 1 || rx[0] >= 20 && rx[0] <= 24) && (rx.len() < 2 || rx[1] == 3)
+}
+
+/// Sends what it can. False: the socket takes no more for now.
+fn Wire.drain(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
+    while w.sent < w.tx.len() {
+        let n = std.sys.Net.send_from(w.fd, w.tx, w.sent) catch { fault => {
+            if fault.kind is .WouldBlock { return false }
+            fail Error.Io { fault }
+        } }
+        if n == 0 { fail Error.Io { fault: std.sys.io(.BrokenPipe, "TLS socket write") } }
+        w.sent += n
+    }
+    w.tx.clear()
+    w.sent = 0
+    true
+}
+
+/// Reads once. Whether an end is one, TLS decides.
+fn Wire.receive(mut w: Wire) -> Flow needs { std.sys.Net } {
+    let n = std.sys.Net.recv_upto(w.fd, mut w.rx, RECORD_MAX) catch { fault => return if fault.kind is .WouldBlock { .Blocked } else { .Failed { error: Error.Io { fault } } } }
+    if n == 0 { .Ended } else { .Moved { n } }
+}
+
+fn Wire.close(move w: Wire) needs { std.sys.Net } {
+    let Wire { fd, .. } = move w
+    std.sys.Net.close(move fd) ?? ()
+}

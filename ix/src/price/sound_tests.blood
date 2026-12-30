@@ -1,0 +1,39 @@
+namespace ix.price
+
+priv fn billed(b: Book, list: str, model: str, r: ix.usage.Reading, f: Facts) -> ix.core.Bill {
+    b.bill(ix.core.Target { provider: list.clone(), account: "a", kind: .Compatible, prices: list.clone() }, r, Facts { asked_model: model.clone(), started_ms: 1_798_358_400_000, ..f.clone() })
+}
+
+priv fn silent() -> ix.usage.Reading { ix.usage.Reading { state: .Absent, complete: true } }
+
+priv const FILE: str = r#"{"fetched":"2026-12-24","lists":{"own":[{"model":"whisper","minute":6000000000,"least_s":10},{"model":"hear","in":2500000,"out":10000000,"audio_in":6000000},{"model":"tts","char":15000000},{"model":"voice","in":600000,"audio_out":12000000},{"model":"rank","search":2000000000,"in":0}]}}"#
+
+test "minutes, letters and searches have prices of their own" {
+    let b = Book.read(FILE, "{}")?
+    let facts = Facts { asked_model: "", started_ms: 0 }
+    let final = ix.usage.Reading { state: .Final, complete: true, parts: [ix.usage.Part { model: "", tokens: ix.core.Tokens { audio_ms: 90_000 } }] }
+    // A minute and a half at 0.6 cents.
+    assert billed(b, "own", "whisper", final, facts).cost == .Some(9_000_000_000)
+    let short = ix.usage.Reading { parts: [ix.usage.Part { model: "", tokens: ix.core.Tokens { audio_ms: 3_000 } }], ..final.clone() }
+    // As dear as ten seconds.
+    assert billed(b, "own", "whisper", short, facts).cost == .Some(1_000_000_000)
+    let heard = ix.usage.Reading { parts: [ix.usage.Part { model: "", tokens: ix.core.Tokens { input: 4, audio_input: 10, output: 101 } }], ..final.clone() }
+    assert billed(b, "own", "hear", heard, facts).cost == .Some(4 * 2_500_000 + 10 * 6_000_000 + 101 * 10_000_000)
+    let ranked = ix.usage.Reading { parts: [ix.usage.Part { model: "", tokens: ix.core.Tokens { searches: 2 } }], ..final.clone() }
+    assert billed(b, "own", "rank", ranked, facts).cost == .Some(4_000_000_000)
+
+    // The answer said nothing, and we know it from the request.
+    let read = billed(b, "own", "tts", silent(), Facts { characters: 1_000, ..facts.clone() })
+    assert read.cost == .Some(15_000_000_000) && read.tokens.characters == 1_000 && !read.estimated && !read.approx && read.usage is .Final
+    let measured = billed(b, "own", "whisper", silent(), Facts { sound_bytes: 9_999, sound_ms: .Some(60_000), ..facts.clone() })
+    assert measured.cost == .Some(6_000_000_000) && measured.approx
+    // Nobody knows it: no amount is made up, but limits count something.
+    let guessed = billed(b, "own", "whisper", silent(), Facts { sound_bytes: 240_000, ..facts.clone() })
+    assert guessed.cost is .None && guessed.estimated && guessed.charge_cost == 6_000_000_000
+    let voice = billed(b, "own", "voice", silent(), Facts { characters: 1_000, ..facts.clone() })
+    assert voice.cost is .None && voice.estimated && voice.charge_cost == 250 * 600_000 + 1_500 * 12_000_000
+    // An answer that was refused costs nothing.
+    assert billed(b, "own", "tts", ix.usage.Reading { state: .Nothing, complete: true }, Facts { characters: 1_000, ..facts.clone() }).charge_cost == 0
+    // Limits for tokens count those of sound, and neither minutes nor letters.
+    assert billed(b, "own", "hear", heard, facts).charge_tokens == 115 && read.charge_tokens == 0
+}

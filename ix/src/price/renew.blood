@@ -1,0 +1,104 @@
+namespace ix.price
+
+/// Compares newer lists with those we have, and with those that `came` with the program: a small step every day leads
+/// anywhere. A model with a price that is hard to believe is taken out of `fresh`, so that it keeps the old one, and named
+/// in the answer. Fails when a whole list looks wrong.
+fn compare(old: Map<str, List>, came: Map<str, List>, mut fresh: Map<str, List>, ours: Map<str, Vec<Row>>, at_ms: i64) -> Vec<str> fails { BadPrices } {
+    let (jumps, strays): (Vec<str>, Vec<str>) = ([], [])
+    let compared: u64 = 0
+    for name in old.keys() {
+        let had = old.get_view(name) ?? continue
+        let has = fresh.remove(name) ?? fail BadPrices { why: "the newer prices have no list `$name`" }
+        // Models come and go one by one. Vendors do not drop a quarter of them overnight.
+        let gone: u64 = 0
+        for model in had.models.keys_view() { if !has.models.contains(model) { gone += 1 } }
+        if gone > FEW && gone * 4 > had.models.len() {
+            fail BadPrices { why: "the newer list `$name` lacks $gone of our ${had.models.len()} models" }
+        }
+        for model in had.models.keys_view() {
+            // Where we correct the source, we do not take its word for a jump either.
+            if corrects(ours, name, model) { continue }
+            let before = had.models.get_view(model) ?? continue
+            let after = has.models.get_view(model) ?? continue
+            compared += 1
+            if first_jump(before.view_of(), after.view_of(), at_ms) is .Some(jump) {
+                jumps.push("$name/$model: $jump")
+            } else if strayed(came, name, model, after.view_of(), at_ms) is .Some(jump) {
+                strays.push("$name/$model: $jump since this version came out")
+            } else { continue }
+            let _ = has.models.remove(model)
+        }
+        fresh.insert(name.clone(), has)
+    }
+    // One odd price is a mistake in one row. Many are a mistake in the file. Those that went step by step do not count here:
+    // beside an old version many may have gone that far for good reasons.
+    if jumps.len() > FEW && jumps.len() * 50 > compared {
+        fail BadPrices { why: "${jumps.len()} of $compared prices jumped tenfold or more, the first is ${jumps[0]}" }
+    }
+    for s in move strays { jumps.push(move s) }
+    jumps
+}
+
+/// The same for a price that got there little by little. A model that is newer than the program has nothing to be held against.
+priv fn strayed(came: Map<str, List>, list: str, model: str, after: [Rate], at_ms: i64) -> Option<str> {
+    let first = came.get_view(list)?.models.get_view(model)?
+    first_jump(first.view_of(), after, at_ms)
+}
+
+priv const FEW: u64 = 5
+
+priv fn corrects(ours: Map<str, Vec<Row>>, list: str, model: str) -> bool {
+    let rows = ours.get_view(list) ?? return false
+    rows.any({ row => row.model == model })
+}
+
+/// In words, the first price that became ten times higher or lower, or went away.
+priv fn first_jump(before: [Rate], after: [Rate], at_ms: i64) -> Option<str> {
+    for r in after {
+        if r.from_ms > at_ms { continue }
+        let prompt = r.over + 1
+        let was = in_force(before, r.tier, r.zone, at_ms, prompt) ?? continue
+        let now = in_force(after, r.tier, r.zone, at_ms, prompt) ?? continue
+        for (kind, a, b) in [
+            ("input", was.price.input, now.price.input),
+            ("cache reads", was.price.cache_read, now.price.cache_read),
+            ("short cache writes", was.price.write_short, now.price.write_short),
+            ("long cache writes", was.price.write_long, now.price.write_long),
+            ("output", was.price.output, now.price.output),
+            ("image input", was.price.image_input, now.price.image_input),
+            ("image output", was.price.image_output, now.price.image_output),
+            ("search", was.price.search, now.price.search),
+            ("sound input", was.price.audio_input, now.price.audio_input),
+            ("sound output", was.price.audio_output, now.price.audio_output),
+            ("minutes", was.price.minute, now.price.minute),
+            ("letters", was.price.character, now.price.character),
+        ] {
+            let from = a ?? continue
+            // A free model that starts to cost something is news, not a mistake.
+            if from == 0 { continue }
+            let to = b ?? 0
+            // A decimal point in the wrong place makes exactly ten times.
+            if to >= from * 10 || to * 10 <= from {
+                // Searches are paid one by one.
+                if kind == "search" { return .Some("$kind from ${ix.words.usd_text(from / 1000)} to ${ix.words.usd_text(to / 1000)} each") }
+                return .Some("$kind from ${for_million(from)} to ${for_million(to)} for a million tokens")
+            }
+        }
+    }
+    .None
+}
+
+/// The newer lists over the old ones. What only the old ones have stays: somebody may still use it.
+fn merge(old: Map<str, List>, fresh: Map<str, List>) -> Map<str, List> {
+    let lists = old.clone()
+    fresh.for_each { name, newer =>
+        let list = lists.take_or(name, List.empty())
+        newer.models.for_each { model, rates => list.models.insert(model.clone(), rates.clone()) }
+        list.note_zones()
+        lists.insert(name.clone(), list)
+    }
+    lists
+}
+
+/// A picodollar for a token is a thousand nanodollars for a million of them.
+fn for_million(pico: i64) -> str { ix.words.usd_text(pico.saturating_mul(1000)) }

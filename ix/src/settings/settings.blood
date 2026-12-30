@@ -1,0 +1,95 @@
+/// What an owner sets in the console. Every setting has a default, so a new installation has none.
+/// Rows of the table `setting`: the name and a JSON value.
+namespace ix.settings
+
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    /// What the installation calls itself. Empty: `IX_NAME`.
+    pub name: str = ""
+    /// The address people use. Empty: `IX_PUBLIC_URL`.
+    pub public_url: str = ""
+    /// The time zone whose clocks say when a day begins: `Europe/Berlin`. Limits and reports go by it.
+    /// [[ix.desk.Calendar.load]] tells whether there is such a zone.
+    pub time_zone: str = "UTC"
+    /// Signing in with a password. Cannot be switched off before a sign-in provider has worked once.
+    pub passwords: bool = true
+    /// Members may make keys for themselves, each at most with this monthly limit in nanodollars; 0: no limit.
+    pub own_keys: bool = true
+    pub member_limit_nusd: i64 = 0
+    /// What each member may use who has no rule of their own. `.None`: everything. Owners and admins have none.
+    pub member_access: Option<ix.core.Access> = .None
+    pub request_days: i64 = 30
+    pub text_days: i64 = 3
+    /// Fetch the price list every day.
+    pub fresh_prices: bool = true
+    /// OpenTelemetry collector, `https://otlp.example.com`. Empty: off.
+    pub otlp_url: str = ""
+    /// Header fields it wants, its key among them, as `ix.telemetry.headers` reads them. Sealed for
+    /// `ix.telemetry.HEADERS`, in base64.
+    pub otlp_headers: str = ""
+    /// Send recorded text too.
+    pub otlp_texts: bool = false
+    /// Why the collector did not take the last batch. Written by the exporter, empty when it did.
+    pub otlp_error: str = ""
+}
+
+@derive(sql.Row)
+priv struct Line { name: str, value: str }
+
+pub fn load() -> Settings needs { sql.Db } fails { sql.Error } { sql.tx { mut tx => load_in(tx)? }? }
+
+/// Reads the rows. An unknown row is left alone: a newer version may have written it.
+pub fn load_in(tx: sql.Tx) -> Settings needs { sql.Db } fails { sql.Error } {
+    let s = Settings {}
+    for l in tx.query_as<Line>(sql"SELECT name, value FROM setting")? { s.take(l.name, l.value) }
+    s
+}
+
+/// Every setting an owner makes, by name with its value in JSON, as the rows hold them. `otlp_error` is not among
+/// them: the exporter writes it.
+pub fn Settings.rows(s: Settings) -> Vec<(str, str)> {
+    [
+        ("name", std.json.encode(s.name)),
+        ("public_url", std.json.encode(s.public_url)),
+        ("time_zone", std.json.encode(s.time_zone)),
+        ("passwords", std.json.encode(s.passwords)),
+        ("own_keys", std.json.encode(s.own_keys)),
+        ("member_limit_nusd", std.json.encode(s.member_limit_nusd)),
+        ("member_access", std.json.encode(s.member_access)),
+        ("request_days", std.json.encode(s.request_days)),
+        ("text_days", std.json.encode(s.text_days)),
+        ("fresh_prices", std.json.encode(s.fresh_prices)),
+        ("otlp_url", std.json.encode(s.otlp_url)),
+        ("otlp_headers", std.json.encode(s.otlp_headers)),
+        ("otlp_texts", std.json.encode(s.otlp_texts)),
+    ]
+}
+
+/// A broken value keeps the default, except for what restricts: a setting must not stop the gateway.
+priv fn Settings.take(mut s: Settings, name: str, value: str) {
+    match name {
+        "name" => s.name = text(value, s.name),
+        "public_url" => s.public_url = text(value, s.public_url),
+        "time_zone" => s.time_zone = text(value, s.time_zone),
+        "passwords" => s.passwords = truth(value, s.passwords),
+        "own_keys" => s.own_keys = truth(value, s.own_keys),
+        "member_limit_nusd" => s.member_limit_nusd = number(value, s.member_limit_nusd),
+        // It was written to restrict, so one that cannot be read opens nothing.
+        "member_access" => s.member_access = std.json.decode<Option<ix.core.Access>>(value) ?? .Some(closed()),
+        "request_days" => s.request_days = number(value, s.request_days),
+        "text_days" => s.text_days = number(value, s.text_days),
+        "fresh_prices" => s.fresh_prices = truth(value, s.fresh_prices),
+        "otlp_url" => s.otlp_url = text(value, s.otlp_url),
+        "otlp_headers" => s.otlp_headers = text(value, s.otlp_headers),
+        "otlp_texts" => s.otlp_texts = truth(value, s.otlp_texts),
+        "otlp_error" => s.otlp_error = text(value, s.otlp_error),
+        _ => (),
+    }
+}
+
+/// A rule that opens nothing.
+pub fn closed() -> ix.core.Access { ix.core.Access { providers: .Some([]), models: .Some([]) } }
+
+priv fn text(json: str, usual: str) -> str { std.json.decode<str>(json) ?? usual.clone() }
+priv fn truth(json: str, usual: bool) -> bool { std.json.decode<bool>(json) ?? usual }
+priv fn number(json: str, usual: i64) -> i64 { std.json.decode<i64>(json) ?? usual }

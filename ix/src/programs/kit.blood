@@ -1,0 +1,148 @@
+/// What a key has for the programs.
+namespace ix.programs
+
+/// A model that a key may name on the common address, as far as the choice goes by it.
+@derive(Eq, Show)
+struct Model {
+    /// What a program writes: `openai/gpt-6.3-astra`, or an alias.
+    id: str
+    /// Empty for an alias.
+    provider: str
+    /// As the provider calls it.
+    name: str
+    formats: Vec<str>
+    native: str
+    maker: str = ""
+    card: ix.price.Card = ix.price.Card {}
+    /// Its place among those to try a program with. The last: nobody would ask it.
+    turn: u64 = std.u64.MAX
+    /// What a token in and one out cost at its cheapest vendor, in picodollars.
+    price: Option<i64> = .None
+    /// Tokens that it has read and written here in thirty days.
+    work: i64 = 0
+}
+
+/// The installation, for sentences and addresses.
+pub struct Place {
+    pub name: str
+    pub public_url: str
+    /// The folder with the presets of providers.
+    pub assets: str
+    /// The programs that the script can set up here, by the names of their files.
+    pub scripts: Vec<str>
+}
+
+/// Everything about one key, read at one moment.
+pub struct Kit {
+    at: Place
+    /// What the key is called.
+    key: str
+    /// What the gateway is called inside the programs when nobody has chosen.
+    name: str
+    programs: Vec<Program>
+    /// What the key may name and what can hold a conversation, in the order of the list of models. There can be thousands
+    /// with a dozen strings in each, so a part of them is a list of places here.
+    models: Vec<Model>
+    /// Every format in which some model here can be asked, whether the key may use it or not.
+    spoken: Vec<str>
+    /// Those of the families that programs ask for by themselves, and of the big ones.
+    releases: Map<str, Vec<ix.price.Release>> = Map.new()
+    /// Providers that can hold a conversation and have not named their models yet, each with the formats it speaks.
+    silent: Vec<(str, Vec<str>)> = []
+    /// Who can open more to the key.
+    more: str = "The settings of the key can allow others."
+}
+
+/// Whether a conversation can be held in this format.
+fn talks(format: str) -> bool { format is "messages" | "responses" | "chat" | "gemini" }
+
+priv const DAY_MS: i64 = 86_400_000
+/// As long as the reports call a month.
+priv const LATELY_DAYS: i64 = 30
+
+/// `.None`: there is no such key.
+pub fn Kit.read(key: str, at: Place, book: ix.price.Book, now_ms: i64) -> Option<Kit>
+    needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    let d = ix.store.load_directory(now_ms)?
+    let k = d.keys.get_cloned(key) ?? return .None
+    let bounds = d.bounds(k)
+    let open = d.open_to(bounds, book).filter({ o => talks(o.native.format) })
+    let known = Known {
+        turns: Map.new(), prices: ix.providers.usual_prices(book, now_ms), work: ix.store.work_of_models(now_ms / DAY_MS - LATELY_DAYS)?,
+    }
+    let names = answering(open)
+    for x in ix.providers.in_order_to_try(d, names, at.assets, book, now_ms)? { known.turns.insert("${x.0}/${x.1}", known.turns.len()) }
+    let spoken: Vec<str> = []
+    let everybody = if bounds.is_empty() { [] } else { d.open_to(ix.desk.Bounds.none(), book) }
+    for all in [open.view_of(), everybody.view_of()] {
+        for o in all { if talks(o.native.format) { for f in o.formats { if !spoken.contains(f) { spoken.push(f.clone()) } } } }
+    }
+    let silent: Vec<(str, Vec<str>)> = []
+    for r in ix.store.call_rows(.None)? {
+        let may = bounds.reaches(r.provider) && (r.account == "" || bounds.opens_account(r.provider, r.account))
+        if r.seen_ms != 0 || !may || silent.any({ x => x.0 == r.name }) { continue }
+        let formats = std.json.decode<Vec<str>>(r.formats) ?? []
+        if formats.any({ f => talks(f) }) { silent.push((r.name.clone(), formats)) }
+    }
+    let programs = programs_of(at.scripts)
+    let releases: Map<str, Vec<ix.price.Release>> = Map.new()
+    for family in BIG { releases.insert(family.clone(), book.releases(family)) }
+    for p in programs { for s in p.settings() { if s.1 != "" { releases.insert(s.1.clone(), book.releases(s.1)) } } }
+    .Some(Kit {
+        at: at.clone(), key: k.name.clone(), name: usual_name(at.name, book), programs, models: [known.model(o) for o in open], spoken, releases, silent, more: more_for(k, bounds),
+    })
+}
+
+/// A key never does more than its owner, so its own settings help only as far as that goes.
+priv fn more_for(k: ix.desk.KeyEntry, b: ix.desk.Bounds) -> str {
+    let owner = b.owner() ?? return "The settings of the key can allow others."
+    if k.access.is_open() { "An admin can open others to $owner." } else { "The settings of the key can allow others, as far as they are open to $owner." }
+}
+
+/// Everybody who answers for a key, pairs of a provider and its model, each once: behind an alias stands one of the others,
+/// or one that the key can only reach through it.
+priv fn answering(open: Vec<ix.desk.Open>) -> Vec<(str, str)> {
+    let (out, met): (Vec<(str, str)>, Set<str>) = ([], Set.new())
+    for o in open {
+        let who: view ix.desk.AliasTarget = o.target
+        if met.insert("${who.provider}/${who.model}") { out.push((who.provider.clone(), who.model.clone())) }
+    }
+    out
+}
+
+/// What is known here of the models besides the catalogue's facts.
+priv struct Known {
+    /// By `provider/model`.
+    turns: Map<str, u64>
+    /// By the name that [[ix.providers.usual_name]] makes.
+    prices: Map<str, i64>
+    /// From [[ix.store.work_of_models]].
+    work: Map<str, i64>
+}
+
+/// What holds for the model that answers behind an alias, holds for the alias.
+priv fn Known.model(k: Known, o: ix.desk.Open) -> Model {
+    let who: view ix.desk.AliasTarget = o.target
+    let id = "${who.provider}/${who.model}"
+    Model {
+        id: if o.provider == "" { o.model.clone() } else { id.clone() }, provider: o.provider.clone(), name: o.model.clone(), formats: o.formats.clone(),
+        native: o.native.format.clone(), maker: o.maker.clone() ?? "", card: o.card.clone(), turn: k.turns.get_cloned(id) ?? std.u64.MAX,
+        price: k.prices.get_cloned(ix.providers.usual_name(who.model)), work: k.work.get_cloned("${who.provider}/${ix.wire.common_name(who.model)}") ?? 0,
+    }
+}
+
+/// The makers whose models omp and OpenCode know by themselves, and what they ask them in.
+const HOMES: [(str, str); 2] = [("anthropic", "messages"), ("openai", "responses")]
+
+/// The name under which omp and OpenCode know this model by themselves, `anthropic/claude-haiku-5-5`, when asking for it
+/// leads here. `.None`: they do not know it.
+fn Model.at_home(m: Model) -> Option<str> {
+    if m.provider == "" || !HOMES.any({ h => h.0 == m.maker && h.1 == m.native }) { return .None }
+    let word = m.card.at_maker.clone()?
+    if ix.wire.common_name(word) == ix.wire.common_name(m.name) { .Some("${m.maker}/$word") } else { .None }
+}
+
+/// What Claude Code and Codex write to get this model. By the maker's own name they know what it can do, and the common
+/// address takes it to whoever has the model.
+fn Model.written(m: Model) -> str { if m.at_home() is .Some(_) { m.card.at_maker.clone() ?? m.id.clone() } else { m.id.clone() } }

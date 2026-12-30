@@ -1,0 +1,46 @@
+/// Which project a conversation works for. Codex looks for its repository in the background, so its first
+/// requests say nothing about it. Once one has said it, the silent ones after it count for the same project.
+/// What was counted before stays where it is, and only this process remembers: after a restart the next
+/// request that names a project is the first again.
+namespace ix.desk
+
+/// At least as many conversations are remembered, those that were used last.
+priv const REMEMBERED: u64 = 5_000
+
+/// Two halves instead of a list by age. When the young one is full it becomes the old one, and what the
+/// old one held is forgotten. Whoever is asked for moves to the young half, so only the idle are lost.
+pub struct Conversations {
+    priv half: u64 = REMEMBERED
+    priv young: Map<ix.core.Digest, str>
+    priv old: Map<ix.core.Digest, str>
+}
+
+pub fn Conversations.new() -> Conversations { Conversations { young: Map.new(), old: Map.new() } }
+
+/// A fingerprint, because clients choose their sessions: none may choose its place in the map, and a long
+/// one takes no more room than a short one. A session has no spaces.
+priv fn id_of(key: str, session: str) -> ix.core.Digest { ix.core.Digest.of("$key $session") }
+
+/// The project that the conversation named last.
+pub fn Conversations.project_of(mut c: Conversations, key: str, session: str) -> Option<str> {
+    let id = id_of(key, session)
+    if c.young.get_view(id) is .Some(project) { return .Some(project.to_owned()) }
+    let project = c.old.remove(id)?
+    c.keep(id, project.clone())
+    .Some(project)
+}
+
+/// The conversation has just said for which project it works. `.None`: for none that we know.
+pub fn Conversations.names(mut c: Conversations, key: str, session: str, project: Option<str>) {
+    let id = id_of(key, session)
+    let _ = c.old.remove(id)
+    match project {
+        .Some(p) => c.keep(id, p.clone()),
+        .None => { let _ = c.young.remove(id) },
+    }
+}
+
+priv fn Conversations.keep(mut c: Conversations, id: ix.core.Digest, move project: str) {
+    if c.young.len() >= c.half && !c.young.contains(id) { c.old = std.mem.replace(mut c.young, Map.new()) }
+    c.young.insert(id, project)
+}

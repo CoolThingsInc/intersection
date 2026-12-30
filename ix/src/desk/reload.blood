@@ -1,0 +1,14 @@
+namespace ix.desk
+
+/// Makes a change in the database count here and now: rereads the directory and ends the streams that
+/// lost their right to run. The scribe calls it too when another process has changed something.
+pub shareable service Reload { fn now() fails { sql.Error } }
+
+/// Asks the scribe and waits for it, 10 seconds at most: by then the disk has answered, or the process has ended.
+pub layer Reload.Live(move o: Office): Reload {
+    defer let_go(move o)
+    fn now() fails { sql.Error } { o.reread()? }
+}
+
+/// For tests that only look at the database.
+pub layer Reload.Nothing: Reload { fn now() {} }

@@ -1,0 +1,348 @@
+namespace ix.wire
+
+priv const JSON: str = "application/json"
+priv const FORM: str = "multipart/form-data; boundary=----x7"
+
+/// A form as the clients of OpenAI write it. A part is a name, the name of a file or nothing, and a value.
+priv fn form(boundary: str, parts: Vec<(str, str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in parts {
+        out.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"${p.0}\"")
+        if p.1 != "" { out.push_str("; filename=\"${p.1}\"\r\nContent-Type: image/png") }
+        out.push_str("\r\n\r\n${p.2}\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    out.into_vec()
+}
+
+/// What stands at the places that [[rename]] would write to.
+priv fn stands(body: [u8], read: Body) -> Vec<str> { read.places.list.map({ p => std.text.from_utf8_lossy(body[p.from..p.to]) }) }
+
+test "the model is found where each call keeps it" {
+    let chat = r#"{"messages":[{"role":"user","content":"hi"}],"stream":true,"model":"gpt-6.3"}"#
+    let got = read_body(.Chat, .None, "$JSON; charset=utf-8", " Identity ", chat)
+    assert got.model == .Some("gpt-6.3") && got.trouble == "" && got.stream && got.text_bytes == chat.len()
+    assert stands(chat, got) == ["\"gpt-6.3\""]
+
+    let edit = form("----x7", [("model", "", "gpt-image-3"), ("image[]", "a.png", "PNG\r\n--not the end\r\n"), ("prompt", "", "a cat"), ("stream", "", "true")])
+    let image = read_body(.ImagesEdit, .None, FORM, "", edit)
+    assert image.model == .Some("gpt-image-3") && image.trouble == "" && image.stream
+    assert stands(edit, image) == ["gpt-image-3"]
+    // The picture is no text.
+    assert image.text_bytes == edit.len() - "PNG\r\n--not the end\r\n".len()
+    assert read_body(.ImagesEdit, .None, "Multipart/Form-Data; charset=utf-8; Boundary=\"----x7\"", "", edit) == image
+    // The same call takes JSON too.
+    assert read_body(.ImagesEdit, .None, JSON, "", r#"{"model":"gpt-image-3"}"#).model == .Some("gpt-image-3")
+}
+
+test "JSON goes on as JSON, whatever the client calls it" {
+    // In a form this names `dear`.
+    let trick = r#"{"model":"cheap","x":"&model=dear&"}"#
+    let plain = read_body(.Chat, .None, JSON, "", trick)
+    assert plain.model == .Some("cheap") && !plain.as_json
+    for kind in ["Application/JSON", " application/json ; charset=utf-8", "application/json;charset=\"UTF-8\"", "application/json; Charset=ISO-8859-1"] {
+        assert read_body(.Chat, .None, kind, "", trick) == plain
+    }
+    let blanks = " "
+    for _ in 0..8 { blanks = "$blanks$blanks\r\n\t" }
+    for kind in [
+        "", "application/x-www-form-urlencoded", "text/plain;charset=UTF-8", "multipart/form-data; boundary=b", "application/vnd.api+json", "application/jsonp",
+        "application/json; charset=utf-7", "application/json; charset", "application/json; x=1", "application/json;charset=utf-8;charset=utf-7",
+        "application/json, application/x-www-form-urlencoded", "application/x-www-form-urlencoded; application/json", ";", "\"",
+    ] {
+        for family in [ix.core.Family.Chat, .ImagesEdit] {
+            assert read_body(family, .None, kind, "", trick) == Body { as_json: true, ..plain.clone() }
+            let far = read_body(family, .None, kind, "", "$blanks$trick")
+            assert far.as_json && far.model == .Some("cheap")
+        }
+        // Broken JSON is still no form: the provider says where it breaks.
+        assert read_body(.Chat, .None, kind, "", "{\"model\":\"cheap\"").as_json
+        // And what is no JSON object keeps its name.
+        for other in ["", "[1]", "model=cheap", "\"{\"", "\u{feff}{}"] {
+            let got = read_body(.Chat, .None, kind, "", other)
+            assert !got.as_json && got.trouble != ""
+        }
+    }
+}
+
+test "work that goes on after the answer is seen, however it is written" {
+    for (body, field) in [
+        (r#"{"model":"a","background":true}"#, "background"), (r#"{"model":"a","stream":true,"background" : true }"#, "background"), (r#"{"deferred":true,"model":"a"}"#, "deferred"),
+        (r#"{"model":"a","backgro\u0075nd":true}"#, "background"), (r#"{"model":"a","Background":true}"#, "background"), (r#"{"model":"a","background":true,"background":false}"#, "background"),
+        // Whatever a provider may take for true.
+        (r#"{"model":"a","background":1}"#, "background"), (r#"{"model":"a","deferred":0}"#, "deferred"), (r#"{"model":"a","background":"true"}"#, "background"),
+        (r#"{"model":"a","background":"false"}"#, "background"), (r#"{"model":"a","deferred":{}}"#, "deferred"), (r#"{"model":"a","background":[false]}"#, "background"),
+        // Nothing is asked for, or the word belongs to somebody's data.
+        (r#"{"model":"a","background":false}"#, ""), (r#"{"model":"a","background":null,"deferred":null}"#, ""),
+        (r#"{"model":"a","tools":[{"type":"image_generation","background":true}],"metadata":{"background":true}}"#, ""), (r#"{"model":"a","input":"\"background\":true"}"#, ""),
+    ] { assert read_body(.Responses, .None, JSON, "", body).later == field }
+    // A picture has a background of its own, and there it is a word.
+    for family in [ix.core.Family.ImagesGenerate, .ImagesEdit] {
+        assert read_body(family, .None, JSON, "", r#"{"model":"a","background":"transparent"}"#).later == ""
+        assert read_body(family, .None, JSON, "", r#"{"model":"a","background":true}"#).later == "background"
+    }
+}
+
+test "one clean type takes the place of all others" {
+    let names = ["content-type", "Content-Type", "CONTENT-TYPE", "content-types", "x-content-type", "content-length", "accept", ""]
+    for seed in 0..2_000u64 {
+        let t = std.tape.fresh(seed)
+        let (before, after) = ("", "")
+        for i in 0..t.pick(6) {
+            let name = names[t.pick(8)].clone()
+            let line = "$name:${[" a/b; c=:d", "", " content-type: x"][t.pick(3)]}\r\n"
+            before.push(line)
+            if std.text.ascii_lower_str(name) != "content-type" { after.push(line) }
+        }
+        after.push("content-type: application/json\r\n")
+        assert std.text.from_utf8_lossy(call_it_json(before)) == after
+        // The last line may come without its end.
+        if before.ends_with("\r\n") { assert std.text.from_utf8_lossy(call_it_json(before[..before.len() - 2])) == after }
+    }
+}
+
+test "a body without a usable model says why" {
+    let twice = "the body names a model twice"
+    let odd = "a model in the body is not a plain name"
+    let rows = [
+        (JSON, "", "", "the body is empty"),
+        (JSON, "gzip", r#"{"model":"m"}"#, "the body is compressed"),
+        (JSON, "", r#"{"input":"hi"}"#, "the body names no model"),
+        (JSON, "", r#"{"model":null}"#, "the body names no model"),
+        (JSON, "", r#"{"model":"cheap","model":"dear"}"#, twice.clone()),
+        (JSON, "", r#"{"model":"same","model":"same"}"#, twice.clone()),
+        (JSON, "", r#"{"model":7}"#, odd.clone()), (JSON, "", r#"{"model":["m"]}"#, odd.clone()), (JSON, "", r#"{"model":""}"#, odd.clone()),
+        (JSON, "", r#"{"model":"a\nb"}"#, odd.clone()), (JSON, "", r#"{"model":"a\"b"}"#, odd.clone()),
+        (JSON, "", r#"{"model":"cheap","mod\u0065l":"dear"}"#, "the body writes a key with escapes or unusual signs"),
+        (JSON, "", "{\"model\":\"cheap\",\"model\u{0}\":\"dear\"}", "the body writes a key with escapes or unusual signs"),
+        (JSON, "", r#"{"model":"cheap","toolſ":[{"model":"dear"}]}"#, "the body writes a key with escapes or unusual signs"),
+        // Go and C# read the last of these two.
+        (JSON, "", r#"{"model":"cheap","Model":"dear"}"#, "the body writes the key \"model\" in another case"),
+        (JSON, "", r#"{"MODEL":"dear"}"#, "the body writes the key \"model\" in another case"),
+        (JSON, "", r#"{"model":"m""#, "the body breaks off or is not a JSON object, see byte 12"),
+        (JSON, "", r#"["model"]"#, "the body breaks off or is not a JSON object, see byte 0"),
+        (FORM, "", "------x7\r\n\r\nx", "the body breaks off or is not a JSON object, see byte 8"),
+    ]
+    for r in rows {
+        let got = read_body(.ImagesEdit, .None, r.0, r.1, r.2)
+        if got.trouble != r.3 { let _ = dbg("${r.2}: ${got.trouble}") }
+        assert got.trouble == r.3 && got.model is .None && got.places.is_empty()
+    }
+    let crowd = ""
+    for i in 0..MAX_OTHERS + 1 { crowd.push("${if i > 0 { "," } else { "" }}\"m$i\"") }
+    assert read_body(.Chat, .None, JSON, "", "{\"model\":\"m\",\"models\":[$crowd]}").trouble == "the body names too many models"
+}
+
+test "every model that a request may use is known" {
+    // Each vendor's own way to have more than one model work on a request, as its manual shows it.
+    let rows = [
+        // OpenRouter, Anthropic, and a gateway that takes bare names.
+        (r#"{"model":"a","models":["b","c"]}"#, "b c"), (r#"{"model":"a","fallbacks":[{"model":"b","max_tokens":9},{"model":"c"}]}"#, "b c"), (r#"{"model":"a","fallbacks":["b",{"model":"c"},"d"]}"#, "b c d"),
+        // Anthropic chooses, and says no name.
+        (r#"{"model":"a","fallbacks":"default"}"#, ""), (r#"{"model":"a","fallbacks":"b"}"#, "b"),
+        // An adviser of Anthropic's, a tool of OpenAI's that draws, OpenRouter's helpers with helpers of their own.
+        (r#"{"model":"a","tools":[{"name":"t"},{"type":"advisor","model":"b"},{"type":"image_generation","model":"c"}]}"#, "b c"),
+        (r#"{"model":"a","tools":[{"type":"openrouter:subagent","parameters":{"model":"b","tools":[{"type":"openrouter:fusion","parameters":{"analysis_models":["c","d"],"model":"b"}}]}}]}"#, "b c d"),
+        (r#"{"model":"a","plugins":[{"id":"fusion","analysis_models":["b"],"model":"c"},{"id":"switchyard-router","judge_model":"d"}]}"#, "b c d"),
+        // OpenAI: who watches, and who draws an SVG. Groq: who answers and who thinks. Together and Mistral: who watches.
+        (r#"{"model":"a","moderation":{"model":"b","policy":{"input":{"mode":"block"}}},"svg":{"model":"c"}}"#, "b c"),
+        (r#"{"model":"a","tools":[{"type":"image_generation","output_format":"svg","svg":{"model":"b"}}]}"#, "b"),
+        (r#"{"model":"a","compound_custom":{"models":{"answering_model":"b","reasoning_model":null},"tools":{"enabled_tools":["c"]}}}"#, "b"),
+        (r#"{"model":"a","safety_model":"b","guardrails":[{"moderation_llm_v2":{"model_name":"c"}}]}"#, "b c"),
+        // LiteLLM: a list for each model, and one for all of them.
+        (r#"{"model":"a","fallbacks":[{"a":["b"]},{"*":["c"]}],"context_window_fallbacks":[{"a":["d"]}]}"#, "b c d"),
+        // Whoever reads keys in any case finds these.
+        (r#"{"model":"a","Tools":[{"Model":"b"}],"FALLBACKS":[{"model":"c"}]}"#, "b c"),
+        // What only narrows a choice, and what a user or a schema calls a model, is none.
+        (r#"{"model":"a","plugins":[{"id":"auto-router","allowed_models":["b/*"],"excluded_models":["c"]}],"metadata":{"model":"d"}}"#, ""),
+        (r#"{"model":"a","messages":[{"role":"assistant","content":[{"type":"tool_use","name":"Task","input":{"model":"opus"}}]}]}"#, ""),
+        (r#"{"model":"a","tools":[{"name":"Task","input_schema":{"properties":{"model":{"enum":["opus"]}}},"input_examples":[{"model":"opus"}]}]}"#, ""),
+        (r#"{"model":"a","tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"model":{"type":"string","default":"opus"}},"model":{"type":"string"}}}]}"#, ""),
+        (r#"{"model":"a","tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"model":{"default":"opus"}},"examples":[{"model":"opus"}]}}}]}"#, ""),
+        (r#"{"model":"a","response_format":{"type":"json_schema","json_schema":{"schema":{"properties":{"model":true},"required":["model"]}}},"prompt":{"id":"p","variables":{"model":"opus"}}}"#, ""),
+        (r#"{"model":"a","documents":[{"source":{"data":{"model":"Golf"}}}],"trace":{"model":"opus"},"client_metadata":{"model":"opus"},"input":[{"model":"opus"}]}"#, ""),
+        // Only a text can be a name.
+        (r#"{"model":"a","models":[7,null,["b"]],"safety_model":null,"tools":[{"use_own_model":true}]}"#, ""),
+    ]
+    for r in rows {
+        let got = read_body(.Messages, .None, JSON, "", r.0)
+        if std.text.join(got.others, " ") != r.1 || got.trouble != "" { let _ = dbg("${r.0}: ${got.others} ${got.trouble}") }
+        assert got.model == .Some("a") && got.trouble == "" && std.text.join(got.others, " ") == r.1
+    }
+    // A text that could be read as another name counts at every one of them.
+    for body in [r#"{"model":"a","fallbacks":["b\"c"]}"#, r#"{"model":"a","models":["b\\c"]}"#, r#"{"model":"a","plugins":[{"judge_model":"b\u0000"}]}"#, r#"{"model":"a","svg":{"model":""}}"#] {
+        assert read_body(.Messages, .None, JSON, "", body).trouble == "a model in the body is not a plain name"
+    }
+}
+
+/// The other models in a body with `inside` behind `key`, at the top and in a tool.
+priv fn named_behind(key: str, inside: str) -> Vec<str> {
+    let at_top = read_body(.Messages, .None, JSON, "", "{\"model\":\"a\",\"$key\":$inside}")
+    let in_tool = read_body(.Messages, .None, JSON, "", "{\"model\":\"a\",\"tools\":[{\"$key\":[$inside]}]}")
+    assert at_top.trouble == "" && in_tool.trouble == "" && at_top.others == in_tool.others
+    at_top.others
+}
+
+test "what people put into a request as their own names no model" {
+    let inside = r#"{"type":"x","deeper":[{"model":"b"}],"model":"c"}"#
+    for key in [
+        "messages", "input", "contents", "system", "prompt", "documents", "metadata", "client_metadata", "trace",
+        "properties", "input_schema", "examples", "input_examples", "Messages", "METADATA",
+    ] { assert named_behind(key, inside).is_empty() }
+    // Nobody has told us about these, so what they name counts.
+    for key in ["message", "inputs", "xprompt", "meta_data", "metadata2", "schema", "x", "tracE_", "parameters", "settings"] { assert named_behind(key, inside) == ["b", "c"] }
+    // Which keys sound like a model, and which only nearly.
+    for key in ["models", "judge_model", "analysis_models", "model_name", "judge_model_name", "Safety_Model", "fallbacks", "content_policy_fallbacks"] {
+        assert named_behind(key, "\"b\"") == ["b"]
+    }
+    for key in ["remodel", "model2", "supermodels", "model_names", "models_name", "allowed_models", "excluded_model", "fallback", "name", "l", "s"] { assert named_behind(key, "\"b\"").is_empty() }
+}
+
+test "a form names other models too" {
+    // As OpenAI's manual writes the one that draws an SVG, and as other frameworks write such fields.
+    let fields = [("svg[model]", "b"), ("svg.model", "c"), ("models[]", "d"), ("models[1]", "e"), ("safety_model", "f"), ("svg[reasoning][effort]", "high"), ("allowed_models[]", "g")]
+    let parts: Vec<(str, str, str)> = [("model", "", "gpt-image-3"), ("image", "a.png", "PNG")]
+    for f in fields { parts.push((f.0.clone(), "", f.1.clone())) }
+    let got = read_body(.ImagesEdit, .None, FORM, "", form("----x7", parts))
+    assert got.model == .Some("gpt-image-3") && got.trouble == "" && got.others == ["b", "c", "d", "e", "f"]
+    parts.push(("svg[model]", "", "two\r\nlines"))
+    assert read_body(.ImagesEdit, .None, FORM, "", form("----x7", parts)).trouble == "a model in the body is not a plain name"
+}
+
+test "a call to Gemini has its model in the path, and the body may only repeat it" {
+    let asked: Option<str> = .Some("gemini-3.8-pro")
+    let same = read_body(.Gemini, asked, JSON, "", r#"{"model":"models/gemini-3.8-pro","contents":[]}"#)
+    assert same.model is .None && same.others.is_empty() && same.trouble == "" && stands(r#"{"model":"models/gemini-3.8-pro","contents":[]}"#, same) == ["\"models/gemini-3.8-pro\""]
+    // Another name has to be allowed as well.
+    let other = read_body(.Gemini, asked, JSON, "", r#"{"model":"models/dear","contents":[]}"#)
+    assert other.others == ["dear"] && other.places.is_empty()
+    let batch = read_body(.GeminiOther, asked, JSON, "", r#"{"requests":[{"model":"models/gemini-3.8-pro"},{"model":"models/dear"},{"model":"models/dear"}]}"#)
+    assert batch.others == ["dear"] && batch.places.list.len() == 1
+    // Counting tokens may carry the whole request inside.
+    let inner = r#"{"generateContentRequest":{"model":"models/gemini-3.8-pro","contents":[{"model":"models/dear"}]}}"#
+    assert stands(inner, read_body(.GeminiOther, asked, JSON, "", inner)) == ["\"models/gemini-3.8-pro\""]
+    // Nothing named, nothing wrong.
+    for body in [r#"{"contents":[]}"#, ""] { assert read_body(.GeminiOther, asked, JSON, "", body).trouble == "" }
+    // A body that we cannot read may name anything. Go reads the first value and passes over the rest.
+    for body in [r#"{"model":"a","model":"b"}"#, r#"{"Model":"models/dear"}"#, r#"{"model":"models/dear"} x"#, "{"] {
+        assert read_body(.Gemini, asked, JSON, "", body).trouble != ""
+    }
+    assert read_body(.Gemini, asked, JSON, "gzip", r#"{"model":"models/dear"}"#).trouble == "the body is compressed"
+}
+
+test "what the header lines say about a body counts" {
+    let body = r#"{"model":"a","tools":[{"type":"image_generation"}]}"#
+    for (lines, trouble, others) in [
+        ("", "", ""), ("content-type: application/json\r\n", "", ""), ("Content-Type: text/plain;charset=UTF-8\r\nContent-Encoding: identity\r\n", "", ""),
+        // Of two lines the provider may believe the other one.
+        ("content-encoding: identity\r\ncontent-encoding: br\r\n", "the header content-encoding comes twice", ""),
+        // Azure reads the model that draws from here.
+        ("x-ms-oai-image-generation-deployment: gpt-image-3\r\nX-MS-OAI-Image-Generation-Deployment: dear\r\n", "", "gpt-image-3 dear"),
+    ] {
+        let req = asked_with("/v1/responses", lines, body)
+        let got = read_request(req, route("POST", "/v1/responses")?)
+        assert got.trouble == trouble && std.text.join(got.others, " ") == others
+        assert (got.model is .None) == (trouble != "") && got.places.is_empty() == (trouble != "")
+    }
+    // JSON goes on with one type of ours. A form cannot, for the type holds its boundary.
+    let twice = "content-type: application/json\r\nContent-Type: multipart/form-data; boundary=\"----x7\"\r\n"
+    let json = read_request(asked_with("/v1/responses", twice, body), route("POST", "/v1/responses")?)
+    assert json.as_json && json.trouble == "" && json.model == .Some("a")
+    let edit = route("POST", "/v1/images/edits")?
+    for lines in [twice, "content-type: multipart/form-data; boundary=\"----x7\"\r\ncontent-type: multipart/form-data; boundary=\"----x7\"\r\n"] {
+        let got = read_request(asked_with("/v1/images/edits", lines, form("----x7", [("model", "", "gpt-image-3")])), edit)
+        assert !got.as_json && got.trouble == "the header content-type comes twice" && got.model is .None && got.places.is_empty()
+    }
+}
+
+priv fn read_edit(kind: str, body: str) -> Body { read_body(.ImagesEdit, .None, kind, "", body) }
+
+test "forms that could be read in two ways name no model" {
+    let file = ("image", "a.png", "PNG")
+    let model = ("model", "", "gpt-image-3")
+    let good = std.text.from_utf8_lossy(form("----x7", [file.clone(), model.clone()]))
+    assert read_edit(FORM, good).model == .Some("gpt-image-3")
+    // Names of files that are not ASCII come like this, from Python for one.
+    assert read_edit(FORM, good.replace("filename=\"a.png\"", "filename*=utf-8''%D0%B0.png")).model == .Some("gpt-image-3")
+    // One form, many small changes, and none of them leaves a model that somebody else may read differently.
+    for body in [
+        "text in front\r\n$good", "\r\n$good", "${good}text behind", good.replace("\r\n", "\n"), good.replace("--\r\n", "\r\n"),
+        good[..good.len() - 20].clone(), good.replace("; name=\"model\"", ""), good.replace("name=\"model\"", "name=\"model\"; name=\"x\""),
+        good.replace("name=\"model\"", "name=\"mo\\del\""), good.replace("form-data; name=\"model\"", "attachment; name=\"model\""),
+        good.replace("name=\"model\"", "name=\"model\"; filename=\"m\""), good.replace("\"model\"\r\n", "\"model\"\r\nContent-Disposition: form-data; name=\"x\"\r\n"),
+        // Some believe the longer spelling of a name more than the plain one.
+        good.replace("name=\"model\"", "name=\"model\"; name*=utf-8''size"), good.replace("name=\"model\"", "name=\"model\"; name*0=si; name*1=ze"),
+        // A second field that .NET or PHP takes for the first one.
+        good.replace("--\r\n", "\r\nContent-Disposition: form-data; name=\"Model\"\r\n\r\ndear\r\n------x7--\r\n"),
+        good.replace("--\r\n", "\r\nContent-Disposition: form-data; name=\"model[]\"\r\n\r\ndear\r\n------x7--\r\n"),
+        good.replace("gpt-image-3", "gpt\r\nimage"), good.replace("gpt-image-3", ""), std.text.from_utf8_lossy(form("----x7", [model.clone(), file.clone(), model.clone()])),
+    ] {
+        assert body != good && read_edit(FORM, body).model is .None && read_edit(FORM, body).trouble != ""
+    }
+    for kind in ["multipart/form-data", "multipart/form-data; boundary=", "multipart/form-data; boundary=other", "multipart/form-data; boundary=a; boundary=----x7", "$FORM; boundary=\"x\\\"\"", "$FORM; charset=utf-7"] {
+        assert read_edit(kind, good).model is .None
+    }
+}
+
+test "a drawn form is read as it was put together" {
+    let named = 0u64
+    for seed in 0..6_000u64 {
+        let t = std.tape.fresh(seed)
+        let boundary = ["x", "----WebKitFormBoundary7", "a-b", "--"][t.pick(4)].clone()
+        let bits = ["\r\n", "--", "$boundary", "-", "\r", "\n", "model", "a", ": ", "\u{ff}", "\""]
+        let parts: Vec<(str, str, str)> = []
+        let (models, files, last) = (0u64, 0u64, "")
+        for _ in 0..t.pick(6) {
+            let value = ""
+            for _ in 0..t.pick(7) { value.push(bits[t.pick(bits.len())]) }
+            // The one thing that a value cannot hold is the line that ends it, not even right behind the header.
+            let whole: [u8] = "\r\n$value\r\n--$boundary"
+            if std.bytes.find(whole, 0, whole.len(), "\r\n--$boundary") != value.len() + 2 { continue }
+            let kind = t.pick(4)
+            if kind == 0 {
+                files += value.len()
+                parts.push(("image", "a.png", value))
+            } else if kind == 1 {
+                last = "m${t.pick(9)}"
+                models += 1
+                parts.push(("model", "", last.clone()))
+            } else {
+                parts.push((["prompt", "size", "image[]"][t.pick(3)].clone(), "", value))
+            }
+        }
+        // A form without any part ends where it begins.
+        let body = form(boundary, parts)
+        let got = read_body(.ImagesEdit, .None, "multipart/form-data; boundary=\"$boundary\"", "", body)
+        assert got.text_bytes == body.len() - files
+        assert got.model == (if models == 1 { Option.Some(last.clone()) } else { .None })
+        assert got.trouble == (if models == 1 { "" } else if models == 0 { "the body names no model" } else { "the body names a model twice" })
+        if models == 1 {
+            named += 1
+            assert stands(body, got) == [last.clone()]
+            assert_renamed(body, got.places, ["x", "openai/gpt-image-3", "m"])
+        }
+    }
+    assert named > 1_000
+}
+
+test "no body and no type can break the reader" {
+    let types = [JSON, FORM, "multipart/form-data; boundary=x", "multipart/form-data;boundary", "multipart/form-data; boundary=\"", ";;=;", "multipart/form-data; =x; boundary=x", ""]
+    let pieces = [
+        "{", "}", "\"model\"", ":", "\"", "\\", ",", "[", "]", "--x", "\r\n", "------x7", "\r\n\r\n", "Content-Disposition: form-data; name=\"model\"",
+        "content-disposition:", "name=", ";", "filename", "--", "m", "1e9", "null", "\"models\":[", "\"tools\":[{", "\u{ff}",
+        "\"fallbacks\":[", "\"requests\":[{", "\"parameters\":{", "\"models/m\"", "\"Model\"", "charset=", "[]",
+    ]
+    let families = [ix.core.Family.Messages, .ImagesEdit, .Gemini, .ImagesEdit]
+    for seed in 0..40_000u64 {
+        let t = std.tape.fresh(seed)
+        let body = std.bytes.Bytes.new()
+        for _ in 0..t.pick(24) { if t.pick(9) == 0 { body.push_byte(t.pick(256).to_u8()) } else { body.push_str(pieces[t.pick(pieces.len())]) } }
+        let kind = types[t.pick(types.len())].clone()
+        if t.pick(3) == 0 { kind.push(pieces[t.pick(pieces.len())]) }
+        let got = read_body(families[t.pick(4)], [Option<str>.None, .Some("m")][t.pick(2)].clone(), kind, ["", "", "identity", "br"][t.pick(4)], body)
+        assert got.text_bytes <= body.len()
+        // A model and a trouble never come together.
+        assert got.model is .None || (got.trouble == "" && got.places.list.len() == 1)
+        assert_renamed(body.into_vec(), got.places, ["x", "models/a longer name \"é\"", ""])
+    }
+}

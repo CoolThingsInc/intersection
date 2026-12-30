@@ -1,0 +1,9 @@
+ix.example.com {
+	# Browsers that have been here come back over HTTPS only. This holds for every port of the name: leave it out if
+	# something else on it speaks plain HTTP.
+	header Strict-Transport-Security max-age=31536000
+	reverse_proxy 127.0.0.1:8080 {
+		# Every piece of an answer goes on at once.
+		flush_interval -1
+	}
+}

@@ -1,0 +1,79 @@
+/// What `ix doctor` looks at and what it makes of it. Every check is two functions: one gathers facts, the other
+/// judges them. The judging ones ask nobody, so each defect can be shown to them in a test.
+namespace ix.doctor
+
+@derive(Copy, Eq, Show)
+pub enum Level {
+    Fine
+    /// It works, and will not for ever.
+    Soon
+    /// Something does not work, or data is in danger.
+    Broken
+    /// Could not be looked at. Says why.
+    Unknown
+}
+
+pub fn Level.word(l: Level) -> str { match l { .Fine => "ok", .Soon => "soon", .Broken => "broken", .Unknown => "unknown" } }
+
+/// What one check came to.
+@derive(Eq, Show)
+pub struct Finding {
+    /// The same in every version, for scripts.
+    pub check: str
+    pub level: Level
+    /// What was seen, with its numbers and names.
+    pub seen: str
+    /// What to do about it. Empty when there is nothing to do.
+    pub fix: str = ""
+}
+
+fn fine(check: str, seen: str) -> Finding { Finding { check: check.clone(), level: .Fine, seen: seen.clone() } }
+fn soon(check: str, seen: str, fix: str) -> Finding { Finding { check: check.clone(), level: .Soon, seen: seen.clone(), fix: fix.clone() } }
+fn broken(check: str, seen: str, fix: str) -> Finding { Finding { check: check.clone(), level: .Broken, seen: seen.clone(), fix: fix.clone() } }
+fn unknown(check: str, seen: str, fix: str = "") -> Finding { Finding { check: check.clone(), level: .Unknown, seen: seen.clone(), fix: fix.clone() } }
+
+/// Status for scripts: 0 nothing to do, 1 something is broken, 3 nothing is, but something will be. Status 2 is
+/// left to settings that nobody can start with.
+pub fn status_of(all: Vec<Finding>) -> u8 {
+    if all.any({ f => f.level is .Broken }) { 1 } else if all.any({ f => f.level is .Soon }) { 3 } else { 0 }
+}
+
+priv const WORD: u64 = 9
+priv const NAME: u64 = 13
+
+/// One finding for a person: a line, and below it what to do.
+pub fn Finding.text(f: Finding, p: ix.look.Paper) -> str {
+    let tone: ix.look.Tone = match f.level { .Fine => .Good, .Soon => .Uneasy, .Broken => .Bad, .Unknown => .Quiet }
+    let out = ix.look.Sheet.on(p)
+    let head = "${p.tint(ix.look.fit(f.level.word(), WORD), tone)}${p.tint(ix.look.fit(f.check, NAME), .Strong)}"
+    out.beside(head, WORD + NAME, f.seen, if f.level is .Unknown { .Quiet } else { .Plain })
+    if f.fix != "" { out.beside("${ix.look.fit("", WORD)}${ix.look.fit("  do this", NAME)}", WORD + NAME, f.fix, .Plain) }
+    out.text().trim_end()
+}
+
+/// The last line: how it stands as a whole.
+pub fn verdict(all: Vec<Finding>, p: ix.look.Paper) -> str {
+    let (bad, near, dark) = (all.count({ f => f.level is .Broken }), all.count({ f => f.level is .Soon }), all.count({ f => f.level is .Unknown }))
+    let parts: Vec<str> = []
+    if bad > 0 { parts.push("$bad to repair") }
+    if near > 0 { parts.push("$near to look at soon") }
+    if dark > 0 { parts.push("$dark not looked at") }
+    let out = ix.look.Sheet.on(p)
+    if parts.is_empty() { out.say("All ${all.len()} checks are fine.", .Good) }
+    else { out.say("Of ${all.len()} checks: ${std.text.join(parts, ", ")}.", if bad > 0 { .Bad } else { .Uneasy }) }
+    out.text().trim_end()
+}
+
+/// For scripts.
+@derive(std.Json)
+priv struct Printed { status: str, findings: Vec<Row> }
+
+@derive(std.Json)
+priv struct Row { check: str, status: str, seen: str, fix: Option<str> }
+
+pub fn json(all: Vec<Finding>) -> str {
+    let status = match status_of(all) { 0 => "ok", 1 => "broken", _ => "soon" }
+    std.json.encode_pretty(Printed {
+        status, findings: [Row { check: f.check.clone(), status: f.level.word(), seen: f.seen.clone(), fix: if f.fix == "" { .None } else { .Some(f.fix.clone()) } } for f in all],
+    })
+}

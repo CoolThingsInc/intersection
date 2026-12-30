@@ -1,0 +1,120 @@
+namespace ix.access
+
+priv fn first_owner() -> FirstOwner { FirstOwner { name: "Alice", email: "alice@example.com", password: "kept" } }
+
+/// Tries to become the first owner with a code.
+priv fn claim(code: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno } {
+    try {
+        let _ = sql.tx_write(|mut tx: sql.Tx| create_owner(mut tx, author_of("server"), code, first_owner())?)?
+        "owner"
+    } catch { ix.store.Refused.NotAllowed { why } => why.clone(), _ => ? }
+}
+
+test "the first owner needs the newest code from the log, and it works once" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(ix.store.migrations())?
+        let wrong = "This is not the code from the log. It changes with every start; `ix setup` prints a new one."
+        let old = offer_setup(NOW)?.get()?
+        assert old.len() == 16
+        let code = offer_setup(NOW)?.get()?
+        assert claim("")? == wrong && claim(old)? == wrong && claim("0000000000000000")? == wrong
+        // Somebody is here already, but no owner. The link that lets them in does not make them one.
+        let _ = sql"INSERT INTO person(id, name, email, role, created_ms) VALUES('per_bob', 'Bob', 'bob@example.com', 'member', 1)".exec()?
+        let (link, _) = offer_link(author_of("server"), "bob@example.com")?
+        assert claim(link)? == wrong && spent(code, NOW)? == "refused" && spent(link, NOW)? == "per_bob"
+        // As people type it from a screen.
+        let typed = "${std.text.lower(code[..4])}-${code[4..8]} ${code[8..]}"
+        assert claim(typed)? == "owner"
+        assert claim(code)? == "This installation already has an owner. Sign in, or ask them for an invitation."
+        assert offer_setup(NOW)? is .None
+        assert sql"SELECT role || ' ' || email || ' ' || password FROM person WHERE id <> 'per_bob'".scalar<str>()? == "owner alice@example.com kept"
+        // The code itself is nowhere.
+        assert sql"SELECT count(*) FROM one_time".scalar<i64>()? == 0
+    }
+}
+
+test "the setup code waits as long as it takes, and a link for one person ten minutes" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(ix.store.migrations())?
+        let _ = offer_setup(1)?
+        assert sql"SELECT count(*) FROM one_time WHERE expires_ms > ${NOW + 400 * DAY_MS}".scalar<i64>()? == 1
+    }
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        turn_page()?
+        let by = author_of("server")
+        let (first, whose) = offer_link(by, " Bob@Example.com ")?
+        assert whose == "Bob (member)"
+        let (code, _) = offer_link(by, "bob@example.com")?
+        let (late, _) = offer_link(by, "ann@example.com")?
+        // A second link for the same person replaces the first. One for somebody else does not.
+        assert spent(first, NOW)? == "refused" && spent(code, NOW + 599_999)? == "per_bob" && spent(code, NOW + 1)? == "refused" && spent(late, NOW + 600_000)? == "refused"
+        assert deeds()? == ["server make_link per_bob {}", "server make_link per_bob {}", "server make_link per_ann {}"]
+
+        let nobody: Option<(str, str)> = try offer_link(by, "nobody@example.com")
+        assert nobody is .None
+        let _ = sql"UPDATE person SET active = 0 WHERE id = 'per_bob'".exec()?
+        let suspended: Option<(str, str)> = try offer_link(by, "bob@example.com")
+        assert suspended is .None
+    }
+}
+
+priv fn spent(code: str, at: i64) -> str needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    sql.tx_write(|mut tx: sql.Tx| spend_link(mut tx, code, at)?) catch { ix.store.Refused.NotAllowed { .. } => "refused", _ => ? }
+}
+
+priv fn invited(by: str, email: str, role: ix.core.Role) -> (str, str) needs { sql.Db, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno } {
+    let code = ix.store.new_code()?
+    let id = sql.tx_write(|mut tx: sql.Tx| create_invite(mut tx, author_of(by), email, role, code)?)?
+    (id, code)
+}
+
+priv fn opened(code: str, at: i64) -> str needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let i = sql.tx_write(|mut tx: sql.Tx| invite_of(mut tx, code, at)?) catch { ix.store.Refused.NotFound { .. } => return "refused", _ => ? }
+    "${i.made_by}: ${i.email} ${i.role}"
+}
+
+test "an invitation works once, for a week, and only while its author could write it again" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        turn_page()?
+        let (id, code) = invited("per_ann", "new@example.com", .Member)?
+        assert opened(code, NOW)? == "Ann: new@example.com member" && opened(std.text.lower(code), NOW)? != "refused"
+        assert opened(code, NOW + INVITE_MS - 1)? != "refused" && opened(code, NOW + INVITE_MS)? == "refused" && opened("nonsense", NOW)? == "refused"
+        assert invites(NOW)? == [Invite { id: id.clone(), email: "new@example.com", role: "member", created_by: "Ann", expires_at: "2026-12-31T09:02:11.204Z" }]
+        assert deeds()? == ["per_ann invite $id {\"email\":[null,\"new@example.com\"],\"role\":[null,\"member\"]}"]
+
+        // The second one for the same address replaces the first.
+        let (_, again) = invited("per_alice", "new@example.com", .Admin)?
+        assert opened(code, NOW)? == "refused" && opened(again, NOW)? == "Alice: new@example.com admin" && invites(NOW)?.len() == 1
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let i = invite_of(mut tx, again, NOW)?
+            spend_invite(mut tx, i.id, "per_new", NOW)?
+        })?
+        assert opened(again, NOW)? == "refused" && invites(NOW)? == []
+
+        // Ann is suspended or no longer an admin: what she has sent out opens nothing.
+        let (gone, by_ann) = invited("per_ann", "x@example.com", .Viewer)?
+        let _ = sql"UPDATE person SET active = 0 WHERE id = 'per_ann'".exec()?
+        assert opened(by_ann, NOW)? == "refused" && invites(NOW)? == []
+        let _ = sql"UPDATE person SET active = 1, role = 'member' WHERE id = 'per_ann'".exec()?
+        assert opened(by_ann, NOW)? == "refused"
+        let _ = sql"UPDATE person SET role = 'admin' WHERE id = 'per_ann'".exec()?
+        assert opened(by_ann, NOW)? != "refused"
+        sql.tx_write(|mut tx: sql.Tx| delete_invite(mut tx, author_of("per_alice"), gone, true)?)?
+        assert opened(by_ann, NOW)? == "refused"
+
+        let here: Option<(str, str)> = try invited("per_alice", "bob@example.com", .Member)
+        assert here is .None
+    }
+}
+
+test "an invitation is found by the address that a provider has confirmed" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        let _ = invited("per_alice", "new@example.com", .Viewer)?
+        assert sql.tx { mut tx => invite_for(mut tx, "new@example.com", NOW)? }? is .Some(i) && i.role == "viewer"
+        assert sql.tx { mut tx => invite_for(mut tx, "new@example.com", NOW + INVITE_MS)? }? is .None
+        assert sql.tx { mut tx => invite_for(mut tx, "other@example.com", NOW)? }? is .None
+    }
+}

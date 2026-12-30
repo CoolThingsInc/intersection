@@ -1,0 +1,108 @@
+namespace ix.translate
+
+priv fn told_to_chat(from: ix.core.Family, body: str, key: str) -> str fails { std.json.Bad, Untranslatable } {
+    let out = ask(from, .Chat, body, Able { model: "glm-5.1", efforts: ["low", "high"] })?
+    let at = std.json.Cursor.new(out.body)
+    if at.opt_field(key)? is .Some(v) { std.text.from_utf8_lossy(v.raw()?) } else { "" }
+}
+
+/// What a client hears of these events: the data of each, and whether it was all.
+priv fn chat_heard(to: ix.core.Family, events: str, cut: u64) -> (Vec<str>, bool) fails { std.json.Bad, TooLong } {
+    let wire = std.text.join(["data: ${l.trim()}\n\n" for l in events.split("\n") if !l.trim().is_empty()], "")
+    let raw: [u8] = wire
+    let a = Answer.new(to, .Chat, true, [Named { flat: "exec", name: "exec" }, Named { flat: "many__spawn", name: "spawn", space: "many" }], 7)
+    let out = std.bytes.Bytes.new()
+    let whole = false
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(at + cut, raw.len())
+        whole = a.feed(200, raw[at..end], end == raw.len(), mut out)?
+        at = end
+    }
+    let got = out.into_str_lossy()
+    ([l["data: ".len()..].clone() for l in got.split("\n") if l.starts_with("data: ")], whole)
+}
+
+test "a conversation of Codex as Chat has it: one word of the program first, pictures behind the answers of tools" {
+    let body = r#"{"model":"m","stream":true,"store":false,"max_output_tokens":9,"reasoning":{"effort":"medium"},"input":[{"role":"developer","content":"Be brief."},{"role":"developer","content":"Be kind."},{"role":"user","content":[{"type":"input_text","text":"Look"},{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]},{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Hm"}],"encrypted_content":"ix1.signed.ix1.words.reasoning_content"},{"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"gAAA"},{"role":"assistant","content":[{"type":"output_text","text":"I look."}]},{"type":"function_call","call_id":"a","name":"exec","arguments":"{\"b\": 1.0}"},{"type":"function_call","call_id":"b","namespace":"many","name":"spawn","arguments":""},{"type":"function_call_output","call_id":"a","output":[{"type":"input_image","image_url":"https://x/y.png"}]},{"type":"function_call_output","call_id":"b","output":"done"},{"role":"developer","content":"It is night."},{"role":"user","content":"And?"}]}"#
+    std.test.assert_eq("messages", told_to_chat(.Responses, body, "messages")?, r#"[{"role":"system","content":"Be brief.\n\nBe kind."},{"role":"user","content":[{"type":"text","text":"Look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,QUJD"}}]},{"role":"assistant","content":"I look.","reasoning_content":"Hm","tool_calls":[{"id":"a","type":"function","function":{"name":"exec","arguments":"{\"b\": 1.0}"}},{"id":"b","type":"function","function":{"name":"many__spawn","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"A picture, see below."},{"role":"tool","tool_call_id":"b","content":"done"},{"role":"user","content":[{"type":"text","text":"This is what the tool has shown:"},{"type":"image_url","image_url":{"url":"https://x/y.png"}}]},{"role":"user","content":"<system-reminder>\nIt is night.\n</system-reminder>"},{"role":"user","content":"And?"}]"#)
+    assert told_to_chat(.Responses, body, "stream_options")? == r#"{"include_usage":true}"# && told_to_chat(.Responses, body, "max_tokens")? == "9" && told_to_chat(.Responses, body, "reasoning_effort")? == "\"high\"" && told_to_chat(.Responses, body, "store")? == ""
+}
+
+test "a conversation of Claude Code as Chat has it, and its thoughts go back to the field they came from" {
+    let body = r#"{"model":"m","max_tokens":50,"system":[{"type":"text","text":"Be brief."}],"tools":[{"name":"Read","description":"Reads","input_schema":{"type":"object"}},{"type":"web_search_20260209","name":"web_search"}],"tool_choice":{"type":"any","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"Hm","signature":"ix1.words.reasoning"},{"type":"thinking","thinking":"x","signature":"Eq"},{"type":"tool_use","id":"t","name":"Read","input":{"p":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","is_error":true,"content":"gone"}]}]}"#
+    std.test.assert_eq("messages", told_to_chat(.Messages, body, "messages")?, r#"[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"},{"role":"assistant","content":null,"reasoning":"Hm","tool_calls":[{"id":"t","type":"function","function":{"name":"Read","arguments":"{\"p\":1}"}}]},{"role":"tool","tool_call_id":"t","content":"The tool failed.\ngone"}]"#)
+    assert told_to_chat(.Messages, body, "tools")? == r#"[{"type":"function","function":{"name":"Read","description":"Reads","parameters":{"type":"object"}}}]"#
+    assert told_to_chat(.Messages, body, "tool_choice")? == "\"required\"" && told_to_chat(.Messages, body, "parallel_tool_calls")? == "false" && ask(.Messages, .Chat, body, Able { model: "g" })?.dropped == ["web_search"]
+    // Nobody else can use them.
+    assert !std.text.from_utf8_lossy(ask(.Messages, .Responses, body, Able { model: "g" })?.body).contains("words")
+    let codex = r#"{"input":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"ix1.signed.ix1.words.reasoning"},{"role":"user","content":"Hi"}],"tools":[{"type":"function","name":"f"}]}"#
+    assert !std.text.from_utf8_lossy(ask(.Responses, .Messages, codex, Able { model: "g" })?.body).contains("words")
+}
+
+test "the longest answer has the name that the model knows" {
+    for (model, field) in [("glm-5.1", "max_tokens"), ("openai/gpt-6-luna", "max_completion_tokens"), ("gpt-oss-120b", "max_tokens"), ("gpt-4o", "max_tokens"), ("o4-mini", "max_completion_tokens")] {
+        let out = ask(.Responses, .Chat, "{\"input\":\"Hi\",\"max_output_tokens\":9}", Able { model: model.clone() })?
+        assert std.text.from_utf8_lossy(out.body).contains("\"$field\":9")
+    }
+    let body = r#"{"input":"Hi","reasoning":{"effort":"high"},"tools":[{"type":"function","name":"f"}]}"#
+    for (model, effort) in [("gpt-6-luna", "none"), ("glm-5.1", "high")] {
+        let out = ask(.Responses, .Chat, body, Able { model: model.clone(), efforts: ["none", "low", "high"] })?
+        assert std.text.from_utf8_lossy(out.body).contains("\"reasoning_effort\":\"$effort\"") && out.dropped.is_empty() == (effort == "high")
+    }
+}
+
+/// Two calls whose pieces come mixed, thoughts, and numbers in a piece of their own.
+priv const MIXED: str = r#"
+{"id":"c1","model":"glm-5.1","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+{"id":"c1","model":"glm-5.1","choices":[{"index":0,"delta":{"reasoning_content":"H"}}]}
+{"id":"c1","model":"glm-5.1","choices":[{"index":0,"delta":{"reasoning_content":"m"}}]}
+{"id":"c1","model":"glm-5.1","choices":[{"index":0,"delta":{"content":"Да"}}]}
+{"id":"c1","model":"glm-5.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"exec","arguments":""}}]}}]}
+{"id":"c1","model":"glm-5.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"type":"function","function":{"name":"many__spawn","arguments":"{\"b\":"}}]}}]}
+{"id":"c1","model":"glm-5.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":1}"}}]}}]}
+{"id":"c1","model":"glm-5.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]}}]}
+{"id":"c1","model":"glm-5.1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+{"id":"c1","model":"glm-5.1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":90},"completion_tokens_details":{"reasoning_tokens":5}}}
+"#
+
+test "an answer of Chat as Claude Code hears it, wherever the stream is cut and whether or not it says that this was all" {
+    let want: Vec<str> = [
+        r#"{"type":"message_start","message":{"id":"msg_c1","type":"message","role":"assistant","model":"glm-5.1","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"output_tokens_details":{"thinking_tokens":0}}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#, r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"H"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"m"}}"#, r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"ix1.words.reasoning_content"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#, r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#, r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Да"}}"#,
+        r#"{"type":"content_block_stop","index":1}"#, r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"a","name":"exec","input":{}}}"#, r#"{"type":"ping"}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}"#, r#"{"type":"ping"}"#, r#"{"type":"content_block_stop","index":2}"#,
+        r#"{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"call_c1_1","name":"many__spawn","input":{}}}"#, r#"{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"b\":2}"}}"#,
+        r#"{"type":"content_block_stop","index":3}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":90,"output_tokens":20,"output_tokens_details":{"thinking_tokens":5}}}"#,
+        r#"{"type":"message_stop"}"#,
+    ]
+    for cut in [1u64, 3, 64, 1_000_000] {
+        for end in ["", "[DONE]"] {
+            let (got, whole) = chat_heard(.Messages, "$MIXED$end", cut)?
+            assert got == want && whole
+        }
+    }
+    let (half, whole) = chat_heard(.Messages, "{\"id\":\"c\",\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}", 9)?
+    assert !whole && !half.any({ l => l.contains("message_stop") })
+}
+
+test "the same answer as Codex hears it" {
+    let (got, whole) = chat_heard(.Responses, "$MIXED[DONE]", 5)?
+    let end = std.json.Cursor.new(got[got.len() - 1]).field("response")?
+    assert whole && word(end, "status")? == "completed"
+    std.test.assert_eq("output", text_of(end.field("output")?)?, r#"[{"type":"reasoning","id":"rs_c1_0","summary":[{"type":"summary_text","text":"Hm"}],"encrypted_content":"ix1.signed.ix1.words.reasoning_content"},{"type":"message","id":"msg_c1_1","status":"completed","role":"assistant","content":[{"type":"output_text","annotations":[],"text":"Да"}]},{"type":"function_call","id":"fc_c1_2","call_id":"a","status":"completed","name":"exec","arguments":"{\"a\":1}"},{"type":"function_call","id":"fc_c1_3","call_id":"call_c1_1","status":"completed","name":"spawn","namespace":"many","arguments":"{\"b\":2}"}]"#)
+    let (failed, over) = chat_heard(.Responses, "{\"id\":\"c\",\"choices\":[]}\n{\"error\":{\"message\":\"This model's maximum context length is 9\"}}", 50)?
+    assert over && failed[failed.len() - 1].contains(r#""code":"context_length_exceeded""#)
+}
+
+test "a whole answer of Chat, and errors that the programs understand" {
+    let body = r#"{"id":"c1","model":"g","choices":[{"message":{"role":"assistant","content":"Hi","reasoning":"Hm","tool_calls":[{"id":"a","type":"function","function":{"name":"exec","arguments":"{\"a\":1}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#
+    std.test.assert_eq("whole", chat_to_message(body)?, r#"{"id":"msg_c1","type":"message","role":"assistant","model":"g","content":[{"type":"thinking","thinking":"Hm","signature":"ix1.words.reasoning"},{"type":"text","text":"Hi"},{"type":"tool_use","id":"a","name":"exec","input":{"a":1}}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":2,"output_tokens_details":{"thinking_tokens":0}}}"#)
+    let long = r#"{"error":{"message":"Please reduce the length: the maximum context length is 9 tokens","code":400}}"#
+    assert error_to_messages(400, long).contains("prompt is too long: Please") && error_of_chat(400, long).contains(r#""code":"context_length_exceeded""#)
+    let other = r#"{"error":{"message":"No","type":"x","code":"y"}}"#
+    assert error_of_chat(400, other) == other && error_of_chat(502, "<html>").contains("server_error")
+}

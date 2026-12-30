@@ -1,0 +1,7 @@
+/// What a gateway thinks of a newer price list: `tools/publish-prices.ts`.
+Package {
+    name: "prices"
+    src: "src"
+    entry: "prices.main"
+    deps: [Dep { name: "ix", source: .Path { path: "../../ix" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+}

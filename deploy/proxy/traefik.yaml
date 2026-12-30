@@ -1,0 +1,28 @@
+# A file for Traefik's file provider. The entry point also needs time to receive large requests:
+#   --entrypoints.websecure.transport.respondingtimeouts.readtimeout=10m
+http:
+  middlewares:
+    # Browsers that have been here come back over HTTPS only. This holds for every port of the name: leave it out if
+    # something else on it speaks plain HTTP.
+    https-only:
+      headers:
+        stsSeconds: 31536000
+  routers:
+    intersection:
+      rule: Host(`ix.example.com`)
+      entryPoints: [websecure]
+      middlewares: [https-only]
+      service: intersection
+      tls:
+        certResolver: le
+  services:
+    intersection:
+      loadBalancer:
+        servers:
+          - url: http://127.0.0.1:8080
+        # A copy that is about to stop says so here.
+        healthCheck:
+          path: /healthz
+          interval: 1s
+          # There is only one copy most of the time. A slow answer on a busy computer must not take it away.
+          timeout: 30s

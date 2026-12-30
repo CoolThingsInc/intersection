@@ -1,0 +1,65 @@
+namespace ix.dev
+
+/// 24 December 2026.
+priv const MIDNIGHT: i64 = 1_798_070_400_000
+
+priv fn made(id: str, name: str, person: Option<str>, project: Option<str>) -> Made {
+    Made { id: id.clone(), name: name.clone(), secret: "ix_…", device: "dev_$id", person: person.clone(), project: project.clone() }
+}
+
+test "at any time of day one key is near its limit and one has used it up" {
+    provide { std.sys.Host } {
+        let book = ix.price.Book.read(std.sys.Fs.read("config/prices.json")?, std.sys.Fs.read("config/prices.override.json")?)?
+        // Limits begin anew at midnight, and then the hour before counts for yesterday.
+        for minutes in [2i64, 20, 61, 700, 1_439] {
+            let now_ms = MIDNIGHT + minutes * 60_000
+            provide { sql.sqlite.Memory } {
+                ix.store.migrate()?
+                let accounts: Map<str, str> = Map.new()
+                for (name, id) in [("anthropic/Main", "acc_a"), ("openai/Main", "acc_m"), ("openai/Old", "acc_o")] { accounts.insert(name.clone(), id.clone()) }
+                let c = Company {
+                    fine: made("key_a", "Alice's laptop", .Some("alice"), .None), near: made("key_n", "Support bot", .None, .Some("support")),
+                    empty: made("key_e", "Search indexer", .None, .Some("search")), accounts,
+                }
+                write_hour(c, book, now_ms)?
+                let today = ix.desk.Calendar.utc().window(.Day, now_ms)
+                let near = ix.store.spent_in(.Key, "key_n", today)?.cost / (NEAR_LIMIT_USD * ix.core.PICO_PER_USD / 100)
+                let empty = ix.store.spent_in(.Key, "key_e", today)?.cost / (EMPTY_LIMIT_USD * ix.core.PICO_PER_USD / 100)
+                std.test.assert_eq("$minutes minutes: $near % and $empty %", near >= 90 && near < 100 && empty >= 100, true)
+
+                let all = ix.look.past(ix.look.Wanted {}, 10_000)?
+                assert all.len() > 200
+                for r in all { std.test.assert_eq("${r.id} from ${r.started_ms - now_ms} to ${(r.ended_ms ?? 0) - now_ms}", r.started_ms >= now_ms - HOUR_MS && (r.ended_ms ?? 0) <= now_ms, true) }
+                // Two minutes after midnight there was no time for it yet.
+                assert minutes < 20 || all.any({ r => r.reason == .Some("budget_exceeded") })
+                assert all.any({ r => r.reason == .Some("key_not_found") })
+                // Coming back within the hour adds nothing.
+                write_hour(c, book, now_ms + 60_000)?
+                assert ix.look.past(ix.look.Wanted {}, 10_000)?.len() == all.len()
+            }
+        }
+    }
+}
+
+test "any path can be a word for a shell" {
+    assert quoted("/tmp/a b") == "'/tmp/a b'" && quoted("it's $$HOME") == "'it'\\''s $$HOME'" && quoted("") == "''"
+}
+
+test "a home is not made in a folder that somebody else can change" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let kept = Home { folder: dir.join("kept")?, assets: "", port: 1, provider: 2 }
+        kept.prepare()?
+        // The next one goes on in it.
+        kept.prepare()?
+        // The folder for temporary files is open to everybody, and anybody can guess the name.
+        std.sys.Fs.create_dir_mode(dir.join("open")?, 0o755)?
+        std.sys.Fs.create_dir_mode(dir.join("elsewhere")?, 0o700)?
+        std.sys.Fs.symlink("elsewhere", dir.join("link")?)?
+        for name in ["open", "link"] {
+            let planted = Home { folder: dir.join(name)?, ..kept.clone() }
+            std.test.assert_eq("$name is taken", (try planted.prepare()) is .Ok(_) || std.sys.Fs.exists(planted.data())?, false)
+        }
+    }
+}

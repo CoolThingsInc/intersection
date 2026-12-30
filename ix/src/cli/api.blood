@@ -1,0 +1,7 @@
+namespace ix.cli
+
+/// For tools and for the reference in the documentation.
+pub fn api() -> u8 needs { std.sys.Stdio } {
+    print(ix.manage.openapi())
+    0
+}

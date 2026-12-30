@@ -1,0 +1,89 @@
+namespace ix.translate
+
+priv fn claude() -> Able { Able { model: "claude-opus-5-6", efforts: ["low", "medium", "high", "xhigh", "max"], most: .Some(128_000) } }
+
+priv fn asked_of(body: str, key: str, to: Able) -> str fails { std.json.Bad, Untranslatable } {
+    let at = std.json.Cursor.new(responses_to_messages(body, to)?.body)
+    if at.opt_field(key)? is .Some(v) { std.text.from_utf8_lossy(v.raw()?) } else { "" }
+}
+
+priv fn why_not(body: str) -> str {
+    try {
+        let _ = responses_to_messages(body, claude())?
+        ""
+    } catch {
+        Untranslatable { what } => what,
+        std.json.Bad { .. } => "broken",
+    }
+}
+
+priv const TOOLS: str = r#""tools":[{"type":"function","name":"exec","description":"Runs","strict":false,"parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}},{"type":"custom","name":"apply_patch","description":"Edits.","format":{"type":"grammar","syntax":"lark","definition":"start: x"}},{"type":"tool_search","execution":"client","description":"Finds","parameters":{"type":"object"}},{"type":"web_search"}]"#
+
+test "a conversation of Codex, turn by turn" {
+    let body = r#"{"model":"m","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"Be brief."}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"cwd"}]},{"type":"message","role":"user","content":"Fix it"},{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Hm"}],"encrypted_content":"ix1.signed.Eq/+="},{"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"ix1.hidden.zz"},{"type":"reasoning","id":"rs_3","summary":[],"encrypted_content":"gAAA"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"I look."}]},{"type":"function_call","call_id":"c1","name":"exec","arguments":"{\"cmd\": \"ls\"}"},{"type":"custom_tool_call","call_id":"c2","name":"apply_patch","input":"*** Begin\n\"x\""},{"type":"function_call_output","call_id":"c1","output":"a.py"},{"type":"message","role":"developer","content":"It is night."},{"type":"custom_tool_call_output","call_id":"c2","output":[{"type":"input_text","text":"done"},{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]}],"#
+    assert asked_of("$body$TOOLS}", "system", claude())? == r#"[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral"}}]"#
+    // The results stand before everything else, and both ends are marked for the cache.
+    assert asked_of("$body$TOOLS}", "messages", claude())? == r#"[{"role":"user","content":[{"type":"text","text":"cwd"},{"type":"text","text":"Fix it","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"thinking","thinking":"Hm","signature":"Eq/+="},{"type":"redacted_thinking","data":"zz"},{"type":"text","text":"I look."},{"type":"tool_use","id":"c1","name":"exec","input":{"cmd": "ls"}},{"type":"tool_use","id":"c2","name":"apply_patch","input":{"input":"*** Begin\n\"x\""}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"a.py"},{"type":"tool_result","tool_use_id":"c2","content":[{"type":"text","text":"done"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]},{"type":"text","text":"<system-reminder>\nIt is night.\n</system-reminder>","cache_control":{"type":"ephemeral"}}]}]"#
+}
+
+test "tools get one name each, and what only OpenAI has stays behind" {
+    let body = "{\"model\":\"m\",\"input\":\"Hi\",$TOOLS}"
+    let turned = responses_to_messages(body, claude())?
+    assert turned.dropped == ["web_search"] && turned.names.map({ n => n.flat.clone() }) == ["exec", "apply_patch", "tool_search"]
+    assert asked_of(body, "tools", claude())? == r#"[{"name":"exec","description":"Runs","input_schema":{"type":"object","properties":{"cmd":{"type":"string"}}}},{"name":"apply_patch","description":"Edits.\n\nPut the whole text into the field `input`. It has to follow this grammar (lark):\n\nstart: x","input_schema":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"],"additionalProperties":false}},{"name":"tool_search","description":"Finds","input_schema":{"type":"object"}}]"#
+}
+
+test "tools that a search has brought wait behind the others until it names them" {
+    let found = r#"{"type":"tool_search_call","call_id":"s","arguments":{"query":"agent"}},{"type":"tool_search_output","call_id":"s","tools":[{"type":"namespace","name":"many","tools":[{"type":"function","name":"spawn","parameters":{"type":"object"}}]}]}"#
+    let body = "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"Go\"},$found,$found,{\"type\":\"function_call\",\"call_id\":\"c\",\"namespace\":\"many\",\"name\":\"spawn\",\"arguments\":\"\"}],$TOOLS}"
+    assert asked_of(body, "tools", claude())?.ends_with(r#",{"name":"many__spawn","input_schema":{"type":"object"},"defer_loading":true}]"#)
+    let said = asked_of(body, "messages", claude())?
+    assert said.contains(r#"{"type":"tool_use","id":"s","name":"tool_search","input":{"query":"agent"}}"#) && said.contains(r#""content":[{"type":"tool_reference","tool_name":"many__spawn"}]"#)
+    assert said.contains(r#"{"type":"tool_use","id":"c","name":"many__spawn","input":{}}"#)
+    assert responses_to_messages(body, claude())?.names.filter({ n => n.space == "many" && n.name == "spawn" }).len() == 1
+}
+
+test "a summary is asked for without tools: the calls stay, the thoughts go" {
+    let body = r#"{"model":"m","tools":[],"tool_choice":"auto","input":[{"role":"user","content":"Go"},{"type":"reasoning","id":"r","summary":[],"encrypted_content":"ix1.signed.Eq"},{"type":"function_call","call_id":"c","name":"exec","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":"x"},{"role":"user","content":"Sum it up"}]}"#
+    assert asked_of(body, "tools", claude())? == r#"[{"name":"exec","input_schema":{"type":"object"}}]"# && asked_of(body, "tool_choice", claude())? == r#"{"type":"none"}"#
+    assert !asked_of(body, "messages", claude())?.contains("thinking")
+    assert asked_of(r#"{"model":"m","tools":[],"input":"Hi"}"#, "tools", claude())? == ""
+}
+
+test "tools inside the conversation count as tools, and thoughts from before them are let go" {
+    let more = r#"{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"},{"type":"image_generation"}]}]}"#
+    let thought = r#"{"type":"reasoning","id":"r","summary":[],"encrypted_content":"ix1.signed.Eq"},{"role":"assistant","content":"Yes"}"#
+    let first = "{\"input\":[$more,{\"role\":\"developer\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hi\"},$thought]}"
+    let turned = responses_to_messages(first, claude())?
+    assert turned.names.map({ n => n.flat.clone() }) == ["functions__exec"] && turned.dropped == ["image_generation"]
+    assert asked_of(first, "tools", claude())?.contains("functions__exec") && asked_of(first, "messages", claude())?.contains("thinking") && asked_of(first, "system", claude())?.contains("Be brief.")
+    let later = "{\"input\":[{\"role\":\"user\",\"content\":\"Hi\"},$thought,$more,{\"role\":\"user\",\"content\":\"Go\"}],$TOOLS}"
+    assert !asked_of(later, "messages", claude())?.contains("thinking")
+    let chat = ask(.Responses, .Chat, first, Able { model: "g" })?
+    assert chat.names.map({ n => n.flat.clone() }) == ["functions__exec"] && chat.dropped == ["image_generation"]
+}
+
+test "how hard to think, how long to speak and in what form" {
+    let old = Able { model: "claude-sonnet-4-5", most: .Some(64_000) }
+    for (more, key, new, before) in [
+        ("", "max_tokens", "128000", "64000"), (r#","max_output_tokens":500"#, "max_tokens", "500", "500"), (r#","max_output_tokens":900000"#, "max_tokens", "128000", "64000"),
+        (r#","reasoning":{"effort":"minimal"}"#, "output_config", r#"{"effort":"low"}"#, ""), ("", "thinking", r#"{"type":"adaptive","display":"omitted"}"#, ""),
+        (r#","reasoning":{"effort":"high","summary":"auto"}"#, "thinking", r#"{"type":"adaptive","display":"summarized"}"#, ""),
+        (r#","text":{"format":{"type":"json_schema","name":"n","schema":{"type":"object"}}}"#, "output_config", r#"{"format":{"type":"json_schema","schema":{"type":"object"}}}"#, r#"{"format":{"type":"json_schema","schema":{"type":"object"}}}"#),
+        (r#","temperature":0.5"#, "temperature", "", "0.5"), (r#","stream":true"#, "stream", "true", "true"),
+        (r#","tools":[{"type":"function","name":"f"}],"parallel_tool_calls":false"#, "tool_choice", r#"{"type":"auto","disable_parallel_tool_use":true}"#, r#"{"type":"auto","disable_parallel_tool_use":true}"#),
+        (r#","tools":[{"type":"function","name":"f"}],"tool_choice":"required""#, "tool_choice", r#"{"type":"any"}"#, r#"{"type":"any"}"#),
+        (r#","tools":[{"type":"function","name":"f"}],"tool_choice":{"type":"function","name":"f"}"#, "tool_choice", r#"{"type":"tool","name":"f"}"#, r#"{"type":"tool","name":"f"}"#),
+    ] {
+        let body = "{\"model\":\"m\",\"input\":\"Hi\"$more}"
+        assert asked_of(body, key, claude())? == new && asked_of(body, key, old)? == before
+    }
+}
+
+test "what would become another request is refused by its name" {
+    for (more, what) in [
+        (r#""input":"x","previous_response_id":"r""#, "previous_response_id"), (r#""input":"x","previous_response_id":null"#, ""), (r#""input":[{"type":"item_reference","id":"x"}]"#, "an item of the type item_reference"),
+        (r#""input":[{"role":"user","content":[{"type":"input_image","file_id":"file-1"}]}]"#, "an image that lies in the files of OpenAI"), (r#""input":[{"role":"user","content":[{"type":"input_audio"}]}]"#, "a part of the type input_audio"),
+        (r#""input":"x","tools":[{"type":"web_search"},{"type":"function","name":"f"}],"tool_choice":{"type":"web_search"}"#, "the tool web_search"), (r#""input":"#, "broken"),
+    ] { assert why_not("{\"model\":\"m\",$more}") == what }
+}

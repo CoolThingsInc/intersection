@@ -1,0 +1,191 @@
+namespace ix.desk
+
+/// Three makers, a reseller that is recommended for Chat only, and a cloud that also has a format of its own.
+priv const KNOWN: str = r#"{"fetched": "2026-12-24",
+  "lists": {"anthropic": [{"model": "claude", "in": 3}], "openai": [{"model": "gpt", "in": 1}], "google": [{"model": "gem", "in": 1}]},
+  "models": {
+    "anthropic/claude": {"makes": "text", "context": 200000}, "openai/gpt": {"makes": "text"}, "openai/gpt-old": {"makes": "text"}, "google/gem": {"makes": "text"},
+    "openai/embed": {"makes": "embedding"}, "openai/draw": {"makes": "image"}, "google/paint": {"makes": "text image"}, "openai/hear": {"makes": "text"},
+    "openai/open": {"makes": "text"}, "studio/film": {"makes": "video"}, "amazon/nova": {"makes": "text"}, "jina/sort": {"makes": ""}
+  },
+  "offers": {
+    "anthropic": {"maker": "anthropic", "models": [{"model": "claude", "speaks": "messages chat"}]},
+    "openai": {"maker": "openai", "models": [
+      {"model": "gpt", "speaks": "responses chat"}, {"model": "gpt-old", "speaks": "chat responses"}, {"model": "embed", "speaks": "embeddings"},
+      {"model": "draw", "speaks": "images responses"}, {"model": "hear", "speaks": ""}
+    ]},
+    "google": {"maker": "google", "models": [{"model": "gem", "speaks": "gemini chat"}, {"model": "paint", "speaks": "gemini images"}]},
+    "router": {"models": [
+      {"model": "anthropic/claude", "speaks": "chat messages responses"}, {"model": "openai/gpt", "speaks": "chat messages responses"},
+      {"model": "openai/open", "speaks": "chat messages responses"}, {"model": "studio/film", "speaks": ""}, {"model": "own", "speaks": "chat"},
+      {"model": "jina/sort", "speaks": ""}
+    ]},
+    "cloud": {"models": [
+      {"model": "a.claude-v1:0", "is": "anthropic/claude", "speaks": ""}, {"model": "o.gpt", "is": "openai/gpt", "speaks": "responses"},
+      {"model": "a.nova", "is": "amazon/nova", "speaks": ""}, {"model": "gpt-pro", "is": "openai/gpt", "speaks": "responses"}
+    ]}
+  }
+}"#
+
+priv fn makers_book() -> ix.price.Book fails { ix.price.BadPrices } { ix.price.Book.read(KNOWN, "{}")? }
+
+/// `list: formats; rule format, rule format`
+priv fn spoken(text: str) -> ix.core.Provider {
+    let halves = text.split("; ")
+    let at = std.text.find(halves[0], ": ") ?? 0
+    let speaks: str = halves[0][at + 2..].clone()
+    let native: Vec<ix.core.FormatRule> = []
+    if halves.len() > 1 {
+        for r in halves[1].split(", ") {
+            let words = r.split(" ")
+            native.push(ix.core.FormatRule { models: words[0].clone(), format: words[1].clone() })
+        }
+    }
+    ix.core.Provider { id: "p", billing: .Billed, prices: halves[0][..at].clone(), formats: speaks.split(" "), native }
+}
+
+/// `responses maker, of messages responses chat`
+priv fn how(p: ix.core.Provider, model: str, said: str, b: ix.price.Book) -> str {
+    let a = about_model(p, model, said, b)
+    if a.native is .Some(n) { "${n.format} ${n.from.word()}, of ${std.text.join(a.formats, " ")}" } else { "none" }
+}
+
+priv const GATEWAY: str = "maker: messages responses chat gemini images"
+
+test "a model is asked in the format that it was made for, wherever it stands" {
+    let b = makers_book()?
+    for (p, model, said, want) in [
+        // A gateway to subscriptions, and any other that has models of several makers.
+        (GATEWAY, "claude", "", "messages maker, of messages responses chat gemini"),
+        (GATEWAY, "gpt", "", "responses maker, of messages responses chat gemini"),
+        (GATEWAY, "gem", "", "gemini maker, of messages responses chat gemini"),
+        (GATEWAY, "gpt-old", "", "chat maker, of messages responses chat gemini"),
+        (GATEWAY, "claude-next", "anthropic", "messages maker, of messages responses chat gemini"),
+        (GATEWAY, "copilot/gpt", "copilot", "responses maker, of messages responses chat gemini"),
+        (GATEWAY, "my-own", "", "chat common, of messages responses chat gemini images"),
+        // It only draws, and this one also writes.
+        (GATEWAY, "draw", "", "images maker, of responses images"),
+        (GATEWAY, "paint", "", "gemini maker, of messages responses chat gemini images"),
+        // A gateway that does not speak what the model needs.
+        (GATEWAY, "embed", "", "none"), (GATEWAY, "hear", "", "none"), (GATEWAY, "film", "", "none"),
+        (": chat", "claude", "", "chat maker, of chat"), (": responses gemini", "claude", "", "responses common, of responses gemini"),
+        (": embeddings chat", "embed", "", "embeddings maker, of embeddings"),
+        // The catalogue recommends Chat for everything at a reseller. The maker knows better.
+        ("router: messages responses chat", "anthropic/claude", "", "messages maker, of messages responses chat"),
+        ("router: messages responses chat", "openai/gpt", "", "responses maker, of messages responses chat"),
+        ("router: responses chat", "anthropic/claude", "", "chat list, of responses chat"),
+        // Its maker does not serve it, so what the reseller recommends counts.
+        ("router: messages responses chat", "openai/open", "", "chat list, of messages responses chat"),
+        ("router: messages responses chat", "studio/film", "", "none"), ("router: messages responses chat", "jina/sort", "", "none"),
+        ("router: messages", "own", "", "none"),
+        // The catalogue knows only the cloud's own format there.
+        ("cloud: messages responses chat", "a.claude-v1:0", "", "messages maker, of messages responses chat"),
+        ("cloud: messages responses chat", "o.gpt", "", "responses maker, of responses"), ("cloud: messages chat", "o.gpt", "", "none"),
+        ("cloud: messages responses chat", "a.nova", "", "chat common, of messages responses chat"),
+        // One's own server.
+        (": messages responses chat embeddings", "llama-5:70b", "library", "chat common, of messages responses chat embeddings"),
+        (": messages responses", "llama-5:70b", "", "messages common, of messages responses"),
+        // The owner says it.
+        ("azure: responses chat; prod-chat responses", "prod-chat", "", "responses owner, of responses chat"),
+        ("azure: responses chat; prod-chat responses", "prod-mini", "", "chat common, of responses chat"),
+        ("maker: messages responses chat; claude chat, cl* responses", "claude", "", "chat owner, of messages responses chat"),
+        ("maker: messages responses chat; cl* responses, claude chat", "claude", "", "responses owner, of messages responses chat"),
+        // Also against the catalogue. But never in a format that the provider does not speak any more.
+        ("maker: messages chat; hear chat", "hear", "", "chat owner, of chat"),
+        ("maker: messages chat; claude responses", "claude", "", "messages maker, of messages chat"),
+    ] { std.test.assert_eq("$model at $p", how(spoken(p), model, said, b), want) }
+}
+
+/// Written out for the few patterns that are drawn below: a whole name, or what stands behind its slash.
+priv fn fits(pattern: str, model: str) -> bool {
+    let parts = model.split("/")
+    let bare = parts[parts.len() - 1].clone()
+    match pattern { "*" => true, "g*" => model.starts_with("g") || bare.starts_with("g"), _ => pattern == model || pattern == bare }
+}
+
+test "nobody is offered an embedding, a voice or a film to talk to" {
+    provide { std.sys.Host } {
+        let b = ix.price.Book.read(std.sys.Fs.read_text("config/prices.json")?, std.sys.Fs.read_text("config/prices.override.json")?)?
+        for (model, said) in [
+            ("text-embedding-3-small", ""), ("openai/text-embedding-ada-002", ""), ("gemini-embedding-001", ""), ("whisper-1", ""), ("gpt-4o-transcribe", ""), ("tts-1", "openai"),
+            ("gpt-realtime", ""), ("omni-moderation-latest", ""), ("veo-3.1-generate-preview", ""), ("rerank-v4.0-pro", ""),
+        ] { std.test.assert_eq("$model at a gateway that only talks", how(spoken("maker: messages responses chat"), model, said, b), "none") }
+        for (list, model) in [("openrouter", "openai/text-embedding-3-small"), ("azure", "text-embedding-3-small"), ("openai", "whisper-1")] {
+            std.test.assert_eq("$model at $list", how(spoken("$list: responses chat"), model, "", b), "none")
+        }
+        std.test.assert_eq("where it belongs", how(spoken("maker: responses chat embeddings"), "text-embedding-3-small", "", b), "embeddings maker, of embeddings")
+    }
+}
+
+test "whatever is known, the answer is a format that the provider speaks" {
+    let b = makers_book()?
+    let all = ["messages", "responses", "chat", "embeddings", "images", "gemini"]
+    let models = ["claude", "gpt", "gem", "embed", "draw", "hear", "film", "x/claude", "claude-high", "openai/new", "own", "a.nova", "", "/", "gpt("]
+    verify.property(.{ name: "formats", seed: 61, trials: 4000 }) { mut t =>
+        let formats = [f.clone() for f in all if t.bool()]
+        let native = t.vec(3) { mut t => ix.core.FormatRule { models: ["claude", "*", "g*", "x"][t.pick(4)].clone(), format: all[t.pick(6)].clone() } }
+        let p = ix.core.Provider { id: "p", billing: .Billed, prices: ["", "maker", "router", "cloud", "openai"][t.pick(5)].clone(), formats: formats.clone(), native: native.clone() }
+        let (model, said) = (models[t.pick(15)].clone(), ["", "anthropic", "openai", "system"][t.pick(4)].clone())
+        let a = about_model(p, model, said, b)
+        let ruled = ""
+        for r in native { if ruled == "" && formats.contains(r.format) && fits(r.models, model) { ruled = r.format.clone() } }
+        if !a.formats.all({ f => formats.contains(f) }) { return false }
+        let .Some(n) = a.native else { return a.formats.is_empty() && ruled == "" }
+        a.formats.contains(n.format) && (n.from is .Owner) == (ruled != "") && (ruled == "" || n.format == ruled)
+    }
+}
+
+/// Models on the lists of providers, `name place place`, and aliases, `name provider/model provider/model`.
+priv fn fill(mut r: Rules, models: str, aliases: str) {
+    for row in models.split(", ") {
+        let words = row.split(" ")
+        for place in words[1..] { r.directory.providers[std.num.parse_u64(place) ?? 0].models.push(words[0].clone()) }
+    }
+    for row in aliases.split(", ") {
+        let words = row.split(" ")
+        r.directory.aliases.insert(words[0].clone(), [
+            AliasTarget { provider: w[..std.text.find(w, "/") ?? 0].clone(), model: w[(std.text.find(w, "/") ?? 0) + 1..].clone() } for w in words[1..]
+        ])
+    }
+}
+
+test "a key sees every model that it may name, with its format, and an alias by its first open target" {
+    let b = makers_book()?
+    let r = rules()
+    for (at, prices, formats) in [(0u64, "maker", "messages responses chat"), (1, "anthropic", "messages chat"), (2, "", "gemini chat")] {
+        r.directory.providers[at].provider.prices = prices.clone()
+        r.directory.providers[at].provider.formats = formats.split(" ")
+        r.directory.providers[at].models = []
+    }
+    fill(mut r, "claude 0 1, gpt 0, hear 0, own 2", "best gemini/own openai/gpt, deaf openai/hear, fast openai/gpt anthropic/claude, gone nobody/gpt")
+    for (key, models, want) in [
+        ("all of it", "*", "best: gemini/own chat common of gemini chat messages responses | fast: openai/gpt responses maker of messages responses chat"),
+        ("nothing", "", ""),
+        // The name of an alias opens all that is behind it, and one of its targets opens the alias for that one.
+        ("an alias by its name", "fast", "fast: openai/gpt responses maker of messages responses chat"),
+        ("an alias by one target", "anthropic/*", "fast: anthropic/claude messages maker of messages chat"),
+    ] {
+        let k: KeyEntry = (r.directory.keys.get_cloned("mine") ?? continue)
+        k.access.models = .Some([m.clone() for m in models.split(" ") if m != ""])
+        let open = r.directory.open_to(r.directory.bounds(k), b)
+        let aliases = ["${o.model}: ${o.target.provider}/${o.target.model} ${o.native.format} ${o.native.from.word()} of ${std.text.join(o.formats, " ")}" for o in open if o.provider == ""]
+        std.test.assert_eq("a key for $key", std.text.join(aliases, " | "), want)
+    }
+    let all: KeyEntry = r.directory.keys.get_cloned("mine") ?? return
+    let models = ["${o.provider}/${o.model} ${o.native.format}" for o in r.directory.open_to(r.directory.bounds(all), b) if o.provider != ""]
+    // `hear` has no format of ours, so nobody can ask for it.
+    assert models == ["openai/claude messages", "openai/gpt responses", "anthropic/claude messages", "gemini/own chat"]
+}
+
+test "a line of the list has the price of what answers" {
+    let r = rules()
+    r.directory.providers[0].provider.prices = "openai"
+    r.directory.providers[1].provider.prices = "maker"
+    fill(mut r, "gpt 0, claude 1, own 2", "fast anthropic/claude")
+    let lines = [
+        "${l.open.provider}/${l.open.model} ${if l.price is .Some(p) { p.input ?? -1 } else { -1 }}"
+        for l in r.sight_of("mine").list_for("mine", makers_book()?, NOW) if " fast gpt claude own ".contains(" ${l.open.model} ")
+    ]
+    assert lines == ["/fast 3", "openai/gpt 1", "anthropic/claude 3", "gemini/own -1"]
+    assert r.sight_of("nobody").list_for("nobody", makers_book()?, NOW).is_empty()
+}

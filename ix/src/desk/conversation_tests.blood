@@ -1,0 +1,39 @@
+namespace ix.desk
+
+test "the last ones are remembered, no answer is wrong, and the memory has an end" (seed: u64) {
+    let dice = std.rand.seeded(seed)
+    let c = Conversations { half: 3, ..Conversations.new() }
+    // The slow obvious version: a list, the one used last at the end. One that is forgotten keeps its place,
+    // because it took room when it was used.
+    let list: Vec<(str, Option<str>)> = []
+    for _ in 0..200 {
+        // Two keys may well use the same session.
+        let (key, session) = ("k${dice.below(2)}", "s${dice.below(5)}")
+        let who = "$key/$session"
+        let at = list.find_index({ x => x.0 == who })
+        let project = "p${dice.below(3)}"
+        match dice.below(5) {
+            0 => {
+                c.names(key, session, .None)
+                if at is .Some(i) { list[i].1 = .None }
+            },
+            1 => {
+                c.names(key, session, .Some(project.clone()))
+                if at is .Some(i) { let _ = list.remove(i)? }
+                list.push((who, .Some(project)))
+            },
+            _ => {
+                let told = c.project_of(key, session)
+                let known: Option<str> = if at is .Some(i) { list[i].1.clone() } else { .None }
+                if told is .Some(_) { assert told == known }
+                if at is .Some(i) {
+                    // No more others were used since than one half holds: it must still be there.
+                    if list.len() - i - 1 <= 3 { assert told == known }
+                    list[i].1 = told.clone()
+                    if told is .Some(_) { let one = list.remove(i)?; list.push(one) }
+                }
+            },
+        }
+        assert c.young.len() <= 3 && c.old.len() <= 3
+    }
+}

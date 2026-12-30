@@ -1,0 +1,235 @@
+/// `GET /overview`: the first screen. What needs somebody, the numbers of a period beside those of the one before,
+/// who spends most and what is running.
+namespace ix.manage
+
+@derive(std.Json, ix.openapi.Described)
+pub struct Overview {
+    from: str
+    to: str
+    /// One of `hour` or `day`. What a point of `series` stands for.
+    step: str
+    /// The most important first, without what the caller has hidden.
+    attention: Vec<Attention>
+    /// What the caller has hidden and what still stands.
+    hidden: Vec<Attention>
+    total: Sums
+    /// The same stretch before this one. `null`: there was nothing yet.
+    before: Option<Sums>
+    /// Points without requests are there too.
+    series: Vec<Moment>
+    top: Tops
+    running: Running
+    /// For somebody who sees only their own.
+    mine: Option<Mine>
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Moment {
+    /// When its hour or day begins.
+    at: str
+    cost_nusd: i64
+    requests: i64
+    failed: i64
+    first_token_ms: Option<Spread>
+}
+
+/// The first five of each by cost, by requests, by failures and by the wait for the first word, so up to twenty. The most
+/// expensive come first, and last, without an `id`, what belongs to none of them.
+@derive(std.Json, ix.openapi.Described)
+priv struct Tops {
+    project: Vec<Top>
+    person: Vec<Top>
+    key: Vec<Top>
+    model: Vec<Top>
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Top {
+    id: Option<str>
+    name: Option<str>
+    cost_nusd: i64
+    requests: i64
+    failed: i64
+    first_token_ms: Option<Spread>
+}
+
+/// What the first of a list can be found by.
+@derive(Copy)
+priv enum Rank { Wait, Failures, Requests, Cost }
+
+priv fn Top.worth(t: Top, by: Rank) -> i64 {
+    match by {
+        .Wait => if t.first_token_ms is .Some(s) { s.p50 } else { 0 },
+        .Failures => t.failed,
+        .Requests => t.requests,
+        .Cost => t.cost_nusd,
+    }
+}
+
+/// Requests that are running now.
+@derive(std.Json, ix.openapi.Described)
+priv struct Running {
+    count: i64
+    /// Those that have been running the longest.
+    items: Vec<Line>
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Mine {
+    limits: Vec<Limit>
+    keys: Vec<Key>
+    projects: Vec<Project>
+    /// Their last requests.
+    latest: Vec<Line>
+}
+
+priv const FEW: u64 = 5
+priv const MOST_PROJECTS: u64 = 50
+
+pub fn overview(a: About, h: Here, actor: ix.access.Actor, sight: ix.store.Sight, query: str) -> Overview
+    needs { ix.desk.Rest, sql.Db, std.sys.Fs } fails { sql.Error, ix.store.Refused }
+{
+    let length: i64 = match value(http.Form.parse(query), "period") ?? "30d" {
+        "today" => 1,
+        "7d" => 7,
+        "30d" => 30,
+        _ => fail ix.store.Refused.Invalid { why: "period must be today, 7d or 30d." },
+    }
+    let today = h.calendar.day_number(h.now_ms)
+    let first = today - length + 1
+    let everybody = ix.store.Portion {}
+
+    // Points of the chart: hours of today, or days.
+    let points: Vec<i64> = []
+    if length == 1 {
+        let at = h.calendar.day(today).start_ms
+        while at <= h.now_ms {
+            points.push(at)
+            at += 3_600_000
+        }
+    } else { for day in first..today + 1 { points.push(h.calendar.day(day).start_ms) } }
+
+    let total = Sum.new()
+    let sorts: Vec<Sum> = Vec.from_fn(points.len()) { _ => Sum.new() }
+    for r in ix.store.day_sums(first, today, .Day, .Nothing, everybody, sight)? {
+        total.take(r)
+        if length > 1 { sorts[(r.day - first).to_u64()].take(r) }
+    }
+    if length == 1 {
+        for x in ix.store.hours(points[0], h.now_ms, everybody, sight)? {
+            let i = x.hour.to_u64()
+            if i < sorts.len() { sorts[i].all.add(ix.core.Billing.Billed.number(), x.cost, x.requests, x.failed, 0) }
+        }
+        for n in 0..points.len() {
+            let end = if n + 1 < points.len() { points[n + 1] } else { h.now_ms }
+            for x in ix.store.answers(points[n], end, sorts[n].all.requests, everybody, sight)? { sorts[n].speeds.add(x.first_token_us, x.done_us, x.output) }
+        }
+    }
+    let series: Vec<Moment> = []
+    for n in 0..points.len() {
+        let s = sorts[n].shown()
+        series.push(Moment { at: instant_text(points[n]), cost_nusd: s.cost_nusd, requests: s.requests, failed: s.failed, first_token_ms: s.first_token_ms })
+    }
+
+    let all = sight is .All
+    let names = ix.store.names()?
+    let now_running: i64 = 0
+    for r in ix.store.running(sight)? { now_running += r.requests }
+    let needs = halves(a, h, actor, sight)?
+    Overview {
+        from: day_text(first), to: day_text(today), step: if length == 1 { "hour" } else { "day" }, attention: needs.shown.clone(), hidden: needs.hidden.clone(),
+        total: total.shown(), before: period_before(h, first, length, sight)?, series,
+        top: if all { tops(first, today, names)? } else { Tops { project: [], person: [], key: [], model: [] } },
+        running: Running { count: now_running, items: [line(r, names) for r in ix.store.longest_running(FEW.to_i64(), sight)?] },
+        mine: if all { .None } else { .Some(mine(h, actor, sight, names)?) },
+    }
+}
+
+priv fn day_text(day: i64) -> str { std.time.format_date(std.time.civil_from_days(day)) }
+
+/// The same stretch before `first`, until the same time of its last day: a morning is not compared with a whole day.
+priv fn period_before(h: Here, first: i64, length: i64, sight: ix.store.Sight) -> Option<Sums> needs { sql.Db } fails { sql.Error } {
+    let everybody = ix.store.Portion {}
+    let last = first - 1
+    // Where the requests of that day are gone, the day can only count as a whole.
+    let split = length < h.settings.request_days
+    let t = Sum.new()
+    for r in ix.store.day_sums(first - length, if split { last - 1 } else { last }, .Nothing, .Nothing, everybody, sight)? { t.take(r) }
+    if split {
+        let start_ms = h.calendar.day(last).start_ms
+        let until_ms = start_ms + (h.now_ms - h.calendar.day(last + length).start_ms)
+        let (whole, part) = (Tally {}, Tally {})
+        for r in ix.store.day_sums(last, last, .Nothing, .Nothing, everybody, sight)? { whole.take(r) }
+        for r in ix.store.request_sums(start_ms, until_ms, everybody, sight)? {
+            t.take(r)
+            part.take(r)
+        }
+        // Requests do not say what the cache saved, but it goes by what was read from it.
+        if whole.cache_read > 0 {
+            let share = std.f64.min(part.cache_read.to_f64() / whole.cache_read.to_f64(), 1.0)
+            t.all.saved = t.all.saved.saturating_add(std.f64.round(whole.saved.to_f64() * share).to_i64())
+        }
+        for x in ix.store.answers(start_ms, until_ms, part.requests, everybody, sight)? { t.speeds.add(x.first_token_us, x.done_us, x.output) }
+    }
+    if t.all.requests == 0 { .None } else { .Some(t.shown()) }
+}
+
+priv fn tops(first: i64, last: i64, names: ix.store.Names) -> Tops needs { sql.Db } fails { sql.Error } {
+    let everybody = ix.store.Portion {}
+    let keys = ix.store.day_sums(first, last, .Key, .Nothing, everybody, .All)?
+    Tops {
+        project: top(ix.store.day_sums(first, last, .Project, .Nothing, everybody, .All)?) { id => (id.clone(), names.projects.get_cloned(id) ?? id.clone()) },
+        person: top(keys) { key =>
+            let id = names.person_with(key)
+            (id.clone(), names.people.get_cloned(id) ?? id)
+        },
+        key: top(keys) { id => (id.clone(), names.key_name(id)) },
+        model: top(ix.store.day_sums(first, last, .Model, .Nothing, everybody, .All)?) { id => (id.clone(), id.clone()) },
+    }
+}
+
+/// Whoever is among the first by any [[Rank]], and last what belongs to nobody. `called` turns the group of a row into ID and name.
+priv fn top(rows: Vec<ix.store.SumRow>, called: |str| -> (str, str)) -> Vec<Top> {
+    let piles: Map<str, Sum> = Map.new()
+    let known: Map<str, str> = Map.new()
+    for r in rows {
+        let (id, name) = called(r.one)
+        let at = piles.ensure(id.clone(), Sum.new())
+        let sums = piles.values_view_mut()
+        sums[at].take(r)
+        known.insert(id, name)
+    }
+    let (all, nobody): (Vec<Top>, Vec<Top>) = ([], [])
+    for (id, pile) in piles.into_entries() {
+        let s = pile.shown()
+        let t = Top { id: .None, name: .None, cost_nusd: s.cost_nusd, requests: s.requests, failed: s.failed, first_token_ms: s.first_token_ms }
+        if id == "" { nobody.push(t) } else { all.push(Top { id: .Some(id.clone()), name: known.get_cloned(id), ..t }) }
+    }
+    let first: Set<str> = Set.new()
+    // The last one leaves them in its order.
+    for by in [Rank.Wait, Rank.Failures, Rank.Requests, Rank.Cost] {
+        all.sort_by_key(|t| (-t.worth(by), t.id.clone() ?? ""))
+        for i in 0..std.num.min(FEW, all.len()) {
+            if all[i].worth(by) > 0 { let _ = first.insert(all[i].id.clone() ?? "") }
+        }
+    }
+    let out = [t.clone() for t in all if first.contains(t.id.clone() ?? "")]
+    out.append_move(nobody)
+    out
+}
+
+/// What one person needs from the gateway: how much is left, what is connected, what went wrong.
+priv fn mine(h: Here, actor: ix.access.Actor, sight: ix.store.Sight, names: ix.store.Names) -> Mine needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let (keys, running) = (ix.store.keys(sight)?, ix.store.running(sight)?)
+    let limits: Vec<Limit> = []
+    for l in ix.store.limits(.Person, actor.person, h.settings, h.now_ms)? { if gauge(h, l)? is .Some(g) { limits.push(g.shown.clone()) } }
+    let shown: Vec<Key> = []
+    if standing(h, ix.core.OwnerKind.Person.number(), actor.person)? is .Some(owner) { for k in keys { shown.push(key_view(h, k, owner, running)?) } }
+    let projects: Vec<Project> = []
+    for p in ix.store.projects(sight)? {
+        if projects.len() == MOST_PROJECTS { break }
+        projects.push(project_view(h, p, sight, keys, running)?)
+    }
+    let latest = [line(r, names) for r in ix.store.journal(ix.store.JournalFilter { limit: FEW.to_i64() }, sight)?]
+    Mine { limits, keys: shown, projects, latest }
+}

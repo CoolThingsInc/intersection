@@ -1,0 +1,113 @@
+namespace ix.cli
+
+/// A setup file is a page or two; whatever is larger is something else.
+priv const MOST_FILE_BYTES: u64 = 4_194_304
+
+/// Brings the installation to what `file` says, `-` for stdin. Status 0: it is so now. 1: nothing was applied.
+/// 2: the settings are wrong. 3: it is applied, but not everybody has their new role yet.
+pub fn apply(file: str, yes: bool) -> u8 needs { std.sys.Host } {
+    let .Some(config) = settings("apply") else { return 2 }
+    try { bring_to(file, yes, config)? } catch { e => refuse("apply", "${database(config)}: ${std.text.show(e)}. Nothing was applied.") }
+}
+
+priv fn bring_to(file: str, yes: bool, config: ix.core.Config) -> u8 needs { std.sys.Host } fails { sql.Error } {
+    let by = ix.store.Author { actor: "ix apply", now_ms: now_ms() }
+    try {
+        let wanted = ix.apply.read(setup_text(file)?)?
+        provide { sql.sqlite.Open(database(config), ix.store.options()) } {
+            check_or_make_tables(config)?
+            let lines = if yes { ix.apply.apply(by, wanted, config.assets, .None)? } else { ix.apply.preview(by, wanted, config.assets)? }
+            if lines.is_empty() {
+                if yes { give_out_roles(by.now_ms)? }
+                print("Nothing to change.")
+                return 0
+            }
+            print(ix.apply.told(lines))
+            if !yes {
+                if !agreed("Apply?", "Look at the difference, then run it again with --yes.") { return 1 }
+                let _ = ix.apply.apply(by, wanted, config.assets, .Some(lines))?
+            }
+            give_out_roles(by.now_ms)?
+        }
+        print("Applied. A running gateway takes it over within a second.")
+        0
+    } catch {
+        ix.apply.BadFile { why } => refuse("apply", "$file, $why Nothing was applied."),
+        ix.apply.NotApplied { why } => refuse("apply", "$file, $why Nothing was applied."),
+        Unfinished { why } => {
+            let _ = refuse("apply", "the settings in $file are applied, but not everybody has their new role yet: $why. A running gateway gives out the rest within a minute. Without one, run the same again with --yes.")
+            3
+        },
+        Unsuited { why } => refuse("apply", why),
+        std.sys.IoError { path, kind } => refuse("apply", "cannot read $path: $kind"),
+        std.os.Errno { .. } => refuse("apply", "the system gives no random numbers. Nothing was applied."),
+        _ => ?,
+    }
+}
+
+/// Everything in the file is applied, and some people still wait for their role: why.
+priv struct Unfinished { why: str }
+
+priv fn give_out_roles(now_ms: i64) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { Unfinished } {
+    ix.access.settle_everybody(now_ms) catch { e => fail Unfinished { why: std.text.show(e) } }
+}
+
+priv fn setup_text(file: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = if file == "-" { std.sys.Stdio.read_all_bytes(MOST_FILE_BYTES)? } else { std.sys.Fs.read_regular_bounded(file, MOST_FILE_BYTES)? }
+    bytes.into_vec()
+}
+
+/// Prints the setup of this installation as a file for `ix apply`. The same setup gives the same bytes.
+pub fn export() -> u8 needs { std.sys.Host } {
+    let .Some(config) = settings("export") else { return 2 }
+    let path = database(config)
+    // Opening makes a missing file, and an export of nothing would look like one of an empty installation.
+    if !(std.sys.Fs.exists(path) ?? false) { return refuse("export", "there is no database at $path") }
+    let done = try {
+        provide { sql.sqlite.Open(path, ix.store.options()) } {
+            check_to_read("export", config)?
+            ix.apply.export(sql.tx { mut tx => ix.apply.look(tx)? }?)
+        }
+    } catch {
+        Unsuited { why } => return refuse("export", why),
+        e => return refuse("export", "$path: ${std.text.show(e)}"),
+    }
+    print(ix.apply.write(done.file).trim_end())
+    if !done.kept.is_empty() {
+        std.sys.Stdio.eprintln("Typed in the console, so not in the file. Before it goes to another installation, say there where they are, like \"env:NAME\":")
+        for place in done.kept { std.sys.Stdio.eprintln("  $place") }
+    }
+    0
+}
+
+fn database(config: ix.core.Config) -> str { std.path.join(config.data, "ix.db") }
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+fn refuse(command: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ix $command: $why")
+    1
+}
+
+/// Asks a person at a terminal. Where there is nobody to answer, `otherwise` says how to go on.
+fn agreed(question: str, otherwise: str) -> bool needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.eprintln("Nothing was changed. $otherwise")
+        return false
+    }
+    let answer = std.text.lower(answer_to("$question [y/N] "))
+    if answer == "y" || answer == "yes" { return true }
+    std.sys.Stdio.eprintln("Nothing was changed.")
+    false
+}
+
+/// One line from the terminal, empty at the end of input.
+fn answer_to(question: str) -> str needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(question)
+    let line = std.bytes.Bytes.new()
+    while line.len() < 4096 {
+        let got = std.sys.Stdio.read_in_max(mut line, 1) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 || line.view_of()[line.len() - 1] == '\n' { break }
+    }
+    std.text.from_utf8_lossy(line.view_of()).trim()
+}

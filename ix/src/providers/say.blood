@@ -1,0 +1,71 @@
+/// What a person is told about an account that does not work: what has happened, and what to do about it.
+namespace ix.providers
+
+/// Nobody has answered.
+fn silence(a: Access, e: ix.egress.EgressError) -> str {
+    let host = a.host()
+    match e {
+        .Refused { why } => "Our way out does not take this address: $why",
+        .NoAnswer { cause, why } => match cause {
+            // It names the proxy, and the host comes first.
+            .Proxy => "$host cannot be reached: ${why[(std.text.find(why, "the proxy") ?? 0)..]}. Check IX_PROXY and the settings of the provider.",
+            .NoName => "There is no address $host. Check the spelling.${if host.contains(".") { "" } else { " A name without a dot is known only inside one network, so both containers have to be in it." }}",
+            .Nobody => if is_here(host) {
+                "Nothing answers at $host. Inside a container, localhost is the container itself: use the name of the other container, or host.docker.internal for the computer they run on."
+            } else {
+                "Nothing answers at $host. Check the address and the port, and whether a firewall lets this gateway out."
+            },
+            .BadCertificate => "The certificate of $host is not trusted here, or it is for another name. For a certificate authority of your own, set IX_CA_FILE.",
+            .NoTls => "$host does not speak HTTPS. If it is inside your network, write http:// in front of it.",
+            .TooLate => "$host took the call and did not answer in time. Check the port, and http or https. If it is still loading a model, try again.",
+            .NoToken => "$why.",
+            .Broken => "$host closed the connection without an answer. Check the port, and http or https.",
+        },
+    }
+}
+
+priv fn is_here(host: str) -> bool {
+    for name in ["localhost", "127.", "[::1]", "0.0.0.0"] { if host.starts_with(name) { return true } }
+    false
+}
+
+/// The provider has answered, but not with what was asked for. `model`: who was asked, or empty.
+fn refusal(name: str, a: Access, model: str, reply: ix.egress.Reply, now_ms: i64) -> str {
+    let raw: [u8] = reply.body
+    let words = Words.of(raw)
+    let own = if words.says.is_empty() { "" } else { ix.words.clip(words.says, 200) }
+    match fault_of(a.kind, reply.status, |field| reply.header(field), raw, now_ms) {
+        // The cloud names the right that is missing, and nobody could guess it.
+        .Key if ix.egress.is_grant(a.secret) => "$name does not let these credentials in${quoted(own)}",
+        .Key => if a.secret.is_empty() { "$name wants a key." } else { "$name does not accept this key. Check that it was copied whole, and that nobody has withdrawn it." },
+        .Money => "There is no money left at $name, or a spend limit set there is reached. The key itself is right.",
+        .Place => "$name does not serve the country that this gateway calls from. The key is not to blame.",
+        .Limit { wait_s } => "The key is right, but $name asks to slow down. Try again in ${if wait_s == 0 { "a minute" } else { ix.words.span(wait_s) }}.",
+        .Away { .. } => "$name is overloaded at the moment. Try again in a minute.",
+        .NotHere | .Missing | .Request if is_missing(reply) && first_byte(raw) == '<' => stranger(a, reply),
+        .Missing if !model.is_empty() => "The key is right, but $name does not have $model for it${quoted(own)}",
+        .NotHere if !model.is_empty() => "The key is right, but $name does not let it use $model${quoted(own)}",
+        .NotHere | .Missing | .Request => "$name answered ${reply.status}${if own.is_empty() { " and did not say why." } else { quoted(own) }}",
+    }
+}
+
+/// Somebody else's sentence behind ours.
+priv fn quoted(own: str) -> str {
+    if own.is_empty() { return "." }
+    let text = if own.ends_with(".") { own[..own.len() - 1].clone() } else { own.clone() }
+    ": \"$text\"."
+}
+
+/// What answers there is something, but no API that we know.
+fn stranger(a: Access, reply: ix.egress.Reply) -> str {
+    if first_byte(reply.body) == '<' {
+        return "${a.host()} answers with a web page, not with an API. An API often has an address of its own, such as api.example.com, or a path such as /api."
+    }
+    "${a.host()} answers, but speaks none of the formats that we know. Take the address that its manual calls the base URL."
+}
+
+/// A field of the answer by its name in small letters.
+fn ix.egress.Reply.header(r: ix.egress.Reply, name: str) -> Option<str> {
+    for h in r.headers { if h.0.eq_ignore_ascii_case(name) { return .Some(h.1.clone()) } }
+    .None
+}

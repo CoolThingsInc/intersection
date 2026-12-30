@@ -1,0 +1,74 @@
+/// What this SCIM server says about itself: `ServiceProviderConfig`, `ResourceTypes` and `Schemas`, RFC 7643,
+/// chapters 5 to 7. Written out as they are sent. Attributes that we do not keep are not named.
+namespace ix.access.scim
+
+/// The document at an address, `.None` when there is none.
+pub fn about(kind: str, id: str) -> Option<str> {
+    match (kind, id) {
+        ("ServiceProviderConfig", "") => .Some(CONFIG),
+        ("ResourceTypes", "") => .Some(list_of([USER_TYPE, GROUP_TYPE])),
+        ("ResourceTypes", "User") => .Some(USER_TYPE),
+        ("ResourceTypes", "Group") => .Some(GROUP_TYPE),
+        ("Schemas", "") => .Some(list_of([USER_SCHEMA, GROUP_SCHEMA])),
+        ("Schemas", "urn:ietf:params:scim:schemas:core:2.0:User") => .Some(USER_SCHEMA),
+        ("Schemas", "urn:ietf:params:scim:schemas:core:2.0:Group") => .Some(GROUP_SCHEMA),
+        _ => .None,
+    }
+}
+
+priv fn list_of(docs: Vec<str>) -> str {
+    let n = docs.len()
+    "{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:ListResponse\"],\"totalResults\":$n,\"startIndex\":1,\"itemsPerPage\":$n,\"Resources\":[${std.text.join(docs, ",")}]}"
+}
+
+priv const CONFIG: str = """
+    {"schemas":["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],"patch":{"supported":true},
+    "bulk":{"supported":false,"maxOperations":0,"maxPayloadSize":0},"filter":{"supported":true,"maxResults":200},
+    "changePassword":{"supported":false},"sort":{"supported":false},"etag":{"supported":false},
+    "authenticationSchemes":[{"type":"oauthbearertoken","name":"Bearer token","description":"A SCIM token made in the console, under Settings, API tokens","primary":true}],
+    "meta":{"resourceType":"ServiceProviderConfig","location":"/scim/v2/ServiceProviderConfig"}}
+    """
+
+priv const USER_TYPE: str = """
+    {"schemas":["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],"id":"User","name":"User","endpoint":"/Users",
+    "description":"Somebody who may use the gateway","schema":"urn:ietf:params:scim:schemas:core:2.0:User",
+    "meta":{"resourceType":"ResourceType","location":"/scim/v2/ResourceTypes/User"}}
+    """
+
+priv const GROUP_TYPE: str = """
+    {"schemas":["urn:ietf:params:scim:schemas:core:2.0:ResourceType"],"id":"Group","name":"Group","endpoint":"/Groups",
+    "description":"A group that rules can give a role or a project to","schema":"urn:ietf:params:scim:schemas:core:2.0:Group",
+    "meta":{"resourceType":"ResourceType","location":"/scim/v2/ResourceTypes/Group"}}
+    """
+
+priv const USER_SCHEMA: str = """
+    {"schemas":["urn:ietf:params:scim:schemas:core:2.0:Schema"],"id":"urn:ietf:params:scim:schemas:core:2.0:User","name":"User",
+    "description":"Somebody who may use the gateway","attributes":[
+    {"name":"userName","type":"string","multiValued":false,"description":"The name in the directory","required":true,"caseExact":false,"mutability":"readWrite","returned":"default","uniqueness":"server"},
+    {"name":"name","type":"complex","multiValued":false,"description":"The name in parts","required":false,"mutability":"readWrite","returned":"default","uniqueness":"none","subAttributes":[
+    {"name":"formatted","type":"string","multiValued":false,"description":"The whole name","required":false,"caseExact":false,"mutability":"readWrite","returned":"default","uniqueness":"none"},
+    {"name":"givenName","type":"string","multiValued":false,"description":"The first name","required":false,"caseExact":false,"mutability":"readWrite","returned":"default","uniqueness":"none"},
+    {"name":"familyName","type":"string","multiValued":false,"description":"The last name","required":false,"caseExact":false,"mutability":"readWrite","returned":"default","uniqueness":"none"}]},
+    {"name":"displayName","type":"string","multiValued":false,"description":"The name shown in the console, at most 60 characters","required":false,"caseExact":false,"mutability":"readWrite","returned":"default","uniqueness":"none"},
+    {"name":"emails","type":"complex","multiValued":true,"description":"The address people sign in with. One is kept, the primary one","required":false,"mutability":"readWrite","returned":"default","uniqueness":"server","subAttributes":[
+    {"name":"value","type":"string","multiValued":false,"description":"The address","required":false,"caseExact":false,"mutability":"readWrite","returned":"default","uniqueness":"server"},
+    {"name":"type","type":"string","multiValued":false,"description":"Always work","required":false,"caseExact":false,"canonicalValues":["work"],"mutability":"readWrite","returned":"default","uniqueness":"none"},
+    {"name":"primary","type":"boolean","multiValued":false,"description":"Always true","required":false,"mutability":"readWrite","returned":"default"}]},
+    {"name":"active","type":"boolean","multiValued":false,"description":"False suspends: no sign-in, no key works, running answers end","required":false,"mutability":"readWrite","returned":"default"},
+    {"name":"externalId","type":"string","multiValued":false,"description":"The directory's own number","required":false,"caseExact":true,"mutability":"readWrite","returned":"default","uniqueness":"none"},
+    {"name":"groups","type":"complex","multiValued":true,"description":"Changed through the groups themselves","required":false,"mutability":"readOnly","returned":"default","subAttributes":[
+    {"name":"value","type":"string","multiValued":false,"description":"The ID of the group","required":false,"caseExact":true,"mutability":"readOnly","returned":"default","uniqueness":"none"},
+    {"name":"display","type":"string","multiValued":false,"description":"The name of the group","required":false,"caseExact":false,"mutability":"readOnly","returned":"default","uniqueness":"none"}]}],
+    "meta":{"resourceType":"Schema","location":"/scim/v2/Schemas/urn:ietf:params:scim:schemas:core:2.0:User"}}
+    """
+
+priv const GROUP_SCHEMA: str = """
+    {"schemas":["urn:ietf:params:scim:schemas:core:2.0:Schema"],"id":"urn:ietf:params:scim:schemas:core:2.0:Group","name":"Group",
+    "description":"A group that rules can give a role or a project to","attributes":[
+    {"name":"displayName","type":"string","multiValued":false,"description":"The name that rules go by","required":true,"caseExact":false,"mutability":"readWrite","returned":"default","uniqueness":"server"},
+    {"name":"externalId","type":"string","multiValued":false,"description":"The directory's own number. Rules can go by it too","required":false,"caseExact":true,"mutability":"readWrite","returned":"default","uniqueness":"none"},
+    {"name":"members","type":"complex","multiValued":true,"description":"People in the group. Groups inside groups are passed over","required":false,"mutability":"readWrite","returned":"default","subAttributes":[
+    {"name":"value","type":"string","multiValued":false,"description":"The ID of the person","required":false,"caseExact":true,"mutability":"immutable","returned":"default","uniqueness":"none"},
+    {"name":"display","type":"string","multiValued":false,"description":"The name of the person","required":false,"caseExact":false,"mutability":"readOnly","returned":"default","uniqueness":"none"}]}],
+    "meta":{"resourceType":"Schema","location":"/scim/v2/Schemas/urn:ietf:params:scim:schemas:core:2.0:Group"}}
+    """

@@ -1,0 +1,277 @@
+namespace ix.price
+
+/// Two makers, a cloud that also has a format of its own, and a reseller with names of its own.
+priv const SMALL: str = r#"{
+  "fetched": "2026-12-24", "providers": "anthropic openai groq", "makers": {"open-ai": "openai"},
+  "lists": {
+    "anthropic": [{"model": "claude-3", "in": 3, "out": 15}, {"model": "claude-1", "in": 8, "out": 24}],
+    "openai": [{"model": "gpt-9", "in": 1, "out": 2}, {"model": "gpt-9-2026-01-02", "in": 5, "out": 6}, {"model": "CLAUDE-3", "in": 7, "out": 7}],
+    "router": [{"model": "anthropic/claude-3", "in": 4, "out": 16}]
+  },
+  "models": {
+    "anthropic/claude-3": {"context": 200000, "output": 64000, "reads": "text image", "makes": "text", "reasons": true, "effort": "low high", "tools": true, "family": "claude", "released": "2026-10"},
+    "openai/gpt-9": {"context": 400000, "reads": "text", "makes": "text", "reasons": false, "effort": ""},
+    "openai/gpt-9-2026-01-02": {"context": 1000, "reads": "text", "makes": "text"},
+    "openai/open-9b": {"context": 131072, "reads": "text", "makes": "text"},
+    "openai/voice": {"reads": "text", "makes": "audio"},
+    "openai/shared": {"makes": "text"},
+    "other/shared": {"makes": "text"}
+  },
+  "offers": {
+    "anthropic": {"maker": "anthropic", "models": [{"model": "claude-3", "speaks": "messages chat"}]},
+    "openai": {"maker": "openai", "models": [
+      {"model": "gpt-9", "speaks": "responses chat"}, {"model": "gpt-9-2026-01-02", "speaks": "responses"}, {"model": "voice", "speaks": ""}, {"model": "shared", "speaks": "chat"},
+      {"model": "gpt-latest", "is": "openai/gpt-9", "speaks": "chat"}, {"model": "CLAUDE-3", "is": "anthropic/claude-3", "speaks": "chat"}
+    ]},
+    "router": {"models": [
+      {"model": "anthropic/claude-3", "speaks": "chat messages", "output": 32000, "effort": ""}, {"model": "x/9b", "is": "openai/open-9b", "speaks": "chat"},
+      {"model": "x/own", "speaks": "chat", "context": 5}
+    ]},
+    "cloud": {"models": [{"model": "acme.claude-3-v1:0", "is": "anthropic/claude-3", "speaks": ""}]}
+  }
+}"#
+
+priv fn words(formats: Option<Vec<str>>) -> str { if formats is .Some(all) { "[${std.text.join(all, " ")}]" } else { "?" } }
+
+test "what is known of a model comes from the entry of its provider, then from its name" {
+    let book = Book.read(SMALL.clone(), "{}")?
+    for (list, model, said, want) in [
+        // At its maker's, and at somebody who offers it otherwise.
+        ("anthropic", "claude-3", "", "anthropic [messages chat] [messages chat] -"),
+        ("router", "anthropic/claude-3", "", "anthropic [chat messages] [messages chat] -"),
+        ("cloud", "acme.claude-3-v1:0", "", "anthropic [] [messages chat] -"),
+        // Behind a gateway that the catalogue does not know, however it writes the name.
+        ("maker", "claude-3", "", "anthropic ? [messages chat] -"),
+        ("", "Copilot/Claude-3", "copilot", "anthropic ? [messages chat] -"),
+        ("", "claude-3(low)", "", "anthropic ? [messages chat] -"),
+        ("", "claude-3-high", "", "anthropic ? [messages chat] -"),
+        ("", "claude-3-thinking", "", "anthropic ? [messages chat] -"),
+        // The catalogue knows better than the provider.
+        ("", "claude-3", "openai", "anthropic ? [messages chat] -"),
+        ("", "gpt-latest", "", "openai ? [responses chat] -"), ("openai", "gpt-latest", "", "openai [chat] [responses chat] -"),
+        // One maker runs a model of the other.
+        ("openai", "CLAUDE-3", "", "anthropic [chat] [messages chat] -"),
+        // Its maker does not serve it, so what he does with others says nothing.
+        ("", "open-9b", "", "openai ? ? -"),
+        ("router", "x/9b", "", "openai [chat] ? -"),
+        // Too new for the catalogue, and only the provider says whose it is.
+        ("", "claude-4", "anthropic", "anthropic ? ? messages"),
+        ("", "gpt-10", "Open-AI", "openai ? ? responses"),
+        ("", "openai/gpt-10", "", "openai ? ? responses"),
+        // It has a price at its maker's and nothing else.
+        ("", "claude-1", "", "anthropic ? ? messages"),
+        // A name proves nothing, and nobody else says anything.
+        ("", "claude-4", "", "- ? ? -"), ("", "claude-3-medium", "", "- ? ? -"), ("", "gpt-9-thinking", "", "- ? ? -"),
+        ("", "my-own", "system", "- ? ? -"), ("router", "x/own", "", "- [chat] ? -"),
+        // Two makers use this name.
+        ("", "shared", "", "- ? ? -"), ("", "openai/shared", "", "openai ? [chat] -"), ("", "Other/Shared", "", "other ? ? -"), ("", "shared", "openai", "openai ? [chat] -"),
+        ("openai", "voice", "", "openai [] [] -"), ("", "voice", "", "openai ? [] -"),
+    ] {
+        let l = book.look(list, model, said)
+        std.test.assert_eq("$list $model", "${l.maker ?? "-"} ${words(l.here)} ${words(l.at_maker)} ${l.usual ?? "-"}", want)
+    }
+}
+
+test "a card has what this provider offers, and the rest from the model itself" {
+    let book = Book.read(SMALL.clone(), "{}")?
+    let full = Card {
+        context_tokens: .Some(200_000), output_tokens: .Some(64_000), reads: .Some(["text", "image"]), makes: .Some(["text"]), reasons: .Some(true),
+        effort: .Some(["low", "high"]), tools: .Some(true), family: .Some("claude"), released: .Some("2026-10"), at_maker: .Some("claude-3"),
+    }
+    std.test.assert_eq("behind a gateway", book.look("", "x/claude-3", "").card, full)
+    std.test.assert_eq("at a reseller", book.look("router", "anthropic/claude-3", "").card, Card { output_tokens: .Some(32_000), effort: .None, ..full })
+    std.test.assert_eq("nobody knows it", book.look("", "my-own", "anthropic").card, Card {})
+    std.test.assert_eq("its own day has a card of its own", book.look("openai", "gpt-9-2026-01-02", "").card.context_tokens, Option.Some(1000i64))
+    std.test.assert_eq("without a day it is the usual one", book.look("", "gpt-9", "").card.context_tokens, Option.Some(400_000i64))
+}
+
+test "a word of a provider names a maker only when it is right wherever that can be checked" {
+    let book = Book.read(SMALL.clone(), "{}")?
+    for (what, rows, want) in [
+        ("a gateway that tells the truth", "claude-3 anthropic, claude-4 anthropic, gpt-9 openai, gpt-10 openai", "anthropic=anthropic openai=openai"),
+        ("LiteLLM writes the same on everything", "claude-3 openai, gpt-9 openai, my-own openai", ""),
+        ("also when it cannot be caught", "gpt-9 openai, my-own openai", ""),
+        ("one word is wrong, the other is right", "claude-3 openai, gpt-9 openai, claude-4 anthropic, x/claude-3 anthropic", "anthropic=anthropic"),
+        ("one maker for one model and nothing else", "claude-3 anthropic, gpt-9 , my-own ", "anthropic=anthropic"),
+        ("all of one maker, who is not everybody's habit", "claude-3 anthropic, claude-4 anthropic", "anthropic=anthropic"),
+        ("nothing to check it by", "claude-4 anthropic, gpt-10 openai", ""),
+        ("words that name nobody", "claude-3 system, gpt-9 acme-inc, my-own library, claude-4 copilot", ""),
+        ("other spellings", "gpt-9 Open-AI, gpt-10 Open-AI, claude-3 anthropic", "Open-AI=openai anthropic=anthropic"),
+        ("nothing at all", "", ""),
+    ] {
+        let list: Vec<(str, str)> = []
+        for r in rows.split(", ") {
+            let at = std.text.find(r, " ") ?? continue
+            list.push((r[..at].clone(), r[at + 1..].clone()))
+        }
+        let found = book.owners(list)
+        let got = ["$word=${found.get_cloned(word) ?? ""}" for word in found.keys()]
+        got.sort()
+        std.test.assert_eq(what, std.text.join(got, " "), want)
+    }
+}
+
+priv const NOON: i64 = 1_798_113_600_000
+
+priv fn price_in(b: Book, list: str, model: str) -> Option<Prices> {
+    if b.search(list, model, Terms { tier: "standard", zone: "", at_ms: NOON }, 0) is .Some(f) { .Some(f.price) } else { .None }
+}
+
+test "in the list we ship a price by the maker is his own, and no model passes for another one with an effort" {
+    provide { std.sys.Host } {
+        let book = Book.read(std.sys.Fs.read_text("config/prices.json")?, std.sys.Fs.read_text("config/prices.override.json")?)?
+        let c: view Catalogue = book.catalogue
+        let checked: u64 = 0
+        for m in c.makers {
+            let list = book.lists.get_view(m.list) ?? continue
+            for model in list.models.keys_view() {
+                // Some makers run a few models of others too.
+                if book.look(m.list, model, "").maker != .Some(m.word.clone()) { continue }
+                // Two makers have a `tts-1`. The bare name is nobody's.
+                if book.look("", model, "").maker is .None { continue }
+                let own = price_in(book, m.list, model)
+                std.test.assert_eq("${m.list}/$model by its maker: ${price_in(book, MAKER, model)} and not $own", price_in(book, MAKER, model), own)
+                std.test.assert_eq("somebody/$model", price_in(book, MAKER, "somebody/$model"), own)
+                checked += 1
+            }
+        }
+        std.test.assert_eq("$checked models", checked > 250, true)
+        for list in c.offers.keys_view() {
+            let all = c.offers.get_view(list) ?? continue
+            for model in all.keys_view() {
+                if c.find(model) is .Some(found) {
+                    let is_it = !(found.1 is .Suffix) || all.get_cloned(model) is .Some(o) && o.known == found.0
+                    std.test.assert_eq("$list/$model passes for ${c.known[found.0.to_u64()].name}", is_it, true)
+                    // What a provider says of a model and what its name says are never two makers.
+                    let (named, listed) = (book.look("", model, "").maker, book.look(list, model, "").maker)
+                    std.test.assert_eq("$list/$model: $named by name, $listed on the list", named, listed)
+                }
+            }
+        }
+    }
+}
+
+priv struct Drawn { maker: str, name: str, tokens: i64 }
+
+/// The rule word by word: a name that one maker uses is his. One that several use, or nobody, is that of the maker who
+/// stands before it.
+priv fn slow_maker(all: [Drawn], asked: str) -> Option<str> {
+    let makers: Vec<str> = []
+    for m in all { if ix.wire.common_name(m.name) == ix.wire.common_name(asked) && !makers.contains(m.maker) { makers.push(m.maker.clone()) } }
+    if makers.len() == 1 { return .Some(makers[0].clone()) }
+    for m in all { if asked.starts_with("${m.maker}/") { return .Some(m.maker.clone()) } }
+    .None
+}
+
+test "whose a model is does not depend on the order of the list" {
+    let names = ["m", "m-1", "M.1", "m-1-2026-01-02", "m-1-2026-05-06", "n", "n-20260102", "m-high"]
+    verify.property(.{ name: "makers", seed: 53, trials: 3000 }) { mut t =>
+        let all: Vec<Drawn> = []
+        for i in 0..t.pick(9) {
+            let d = Drawn { maker: ["a", "b", "c"][t.pick(3)].clone(), name: names[t.pick(8)].clone(), tokens: i.to_i64() + 1 }
+            if !all.any({ o => o.maker == d.maker && o.name == d.name }) { all.push(d) }
+        }
+        let rows = ["'${d.maker}/${d.name}': {'context': ${d.tokens}}" for d in all]
+        let book = Book.read(json("{'fetched': '2026-12-24', 'lists': {'x': [{'model': 'm', 'in': 1}]}, 'models': {${std.text.join(rows, ", ")}}}"), "{}") catch { BadPrices { .. } => return false }
+        let asked = "${["", "a/", "b/", "z/"][t.pick(4)]}${names[t.pick(8)]}"
+        let l = book.look("", asked, "")
+        let who = slow_maker(all, asked)
+        if l.maker != who { return false }
+        // Of several that differ in their date only, the one without a date speaks for all.
+        let own = [d.clone() for d in all if d.maker == (who ?? "") && ix.wire.common_name(d.name) == ix.wire.common_name(asked)]
+        let plain = [d.tokens for d in own if dateless(d.name) == d.name.len()]
+        let may: Vec<i64> = if plain.is_empty() { [d.tokens for d in own] } else { plain }
+        if l.card.context_tokens is .Some(n) { may.contains(n) } else { may.is_empty() }
+    }
+}
+
+/// So that a drawn list can be read here: with one kind of quotation marks less.
+priv fn json(text: str) -> str { text.replace("'", "\"") }
+
+priv fn odd(mut t: std.Tape) -> str { ODD[t.pick(20)].clone() }
+
+priv fn comma(at: u64) -> str { if at > 0 { ", " } else { "" } }
+
+/// Everything that has ever broken a parser of names.
+priv const ODD: [str; 20] = [
+    "", "/", "//", "a/", "/a", "a", "A/B", "a/b", "a/b/c", "a/b.1", "a/b-1-2026-01-02", "-", "(", ")", "()", "a(", "a/b(high)", "a/b-high", "b-thinking", "ü/é-max",
+]
+
+test "a list full of nonsense gives a book that still answers" {
+    verify.property(.{ name: "odd", seed: 54, trials: 3000 }) { mut t =>
+        let says = ["", "messages chat", "chat", "chat  chat ", "what-is-this", "text pdf", "low high max", "2026-01"]
+        let numbers = ["0", "-1", "7", "9223372036854775807", "1000000"]
+        let text = "{'fetched': '2026-12-24', 'later': {'x': [1]}, 'providers': '${odd(mut t)}', 'makers': {"
+        for i in 0..t.pick(3) { text.push("${comma(i)}'${odd(mut t)}$i': '${odd(mut t)}'") }
+        text.push("}, 'lists': {'l': [{'model': 'a', 'in': 1}, {'model': 'b-1', 'in': 2}], '': [{'model': 'b', 'in': 3}]}, 'models': {")
+        let used: Vec<str> = []
+        for i in 0..t.pick(6) {
+            let id = odd(mut t)
+            if used.contains(id) { continue }
+            text.push("${comma(used.len())}'$id': {'context': ${numbers[t.pick(5)]}, 'reads': '${says[t.pick(8)]}', 'makes': '${says[t.pick(8)]}', 'effort': '${says[t.pick(8)]}', 'new': $i, 'reasons': ${t.bool()}}")
+            used.push(id)
+        }
+        text.push("}, 'offers': {")
+        for i in 0..t.pick(4) {
+            text.push("${comma(i)}'${["l", "", "k", "a/b"][i]}': {'maker': '${odd(mut t)}', 'models': [")
+            for j in 0..t.pick(4) {
+                let means: str = if t.bool() { ", 'is': '${odd(mut t)}'" } else { "" }
+                text.push("${comma(j)}{'model': '${odd(mut t)}', 'speaks': '${says[t.pick(8)]}', 'output': ${numbers[t.pick(5)]}$means}")
+            }
+            text.push("]}")
+        }
+        text.push("}}")
+        text = json(text)
+        let book = Book.read(text, json("{'makers': {'zz': 'a'}}")) catch { BadPrices { .. } => return false }
+        // The same once more on top of itself, as a newer list comes.
+        let later = book.renew(text.replace("2026-12-24", "2026-12-25"), book, NOON + 86_400_000) catch { BadPrices { .. } => return false }
+        let .Some(newer) = later else { return false }
+        for b in [book, newer.book] {
+            for _ in 0..6 {
+                let (list, name, said) = (["l", "", "k", "maker"][t.pick(4)].clone(), ODD[t.pick(20)].clone(), ODD[t.pick(20)].clone())
+                let l = b.look(list, name, said)
+                if l.maker == .Some("") || (l.card.context_tokens ?? 1) <= 0 || (l.card.output_tokens ?? 1) <= 0 { return false }
+                let _ = b.owners([(name.clone(), said.clone()), (said.clone(), name.clone())])
+                let _ = price_in(b, list, name)
+            }
+        }
+        true
+    }
+}
+
+test "the releases of a family go back in time, and an edition belongs to the model whose name it carries on" {
+    let rows = [
+        ("sol-6", "2026-09-22"), ("sol-6-1", "2026-09-29"), ("sol-6-2", "2026-11-17"), ("sol-6-2-20261117", "2026-11-17"), ("sol-6-2-healthcare", "2026-11-24"),
+        ("sol-6-1-healthcare-ja", "2026-11-24"), ("sol-5", "2025-01"), ("sol-7", ""), ("astra-9", "2026-12-24"),
+    ]
+    let models = ["\"openai/${r.0}\": {\"family\": \"${if r.0.starts_with("sol") { "gpt-sol" } else { "gpt-astra" }}\", \"released\": \"${r.1}\"}" for r in rows]
+    let offers = ["{\"model\": \"${r.0}\", \"speaks\": \"responses\"}" for r in rows if r.0 != "sol-5"]
+    let book = Book.read("{\"fetched\": \"2026-12-25\", \"lists\": {}, \"models\": {${std.text.join(models, ", ")}}, \"offers\": {\"openai\": {\"maker\": \"openai\", \"models\": [${std.text.join(offers, ", ")}]}}}", "{}")?
+    let told = ["${r.day} ${std.text.join(r.names, " ")}${if r.is_served { "" } else { " (gone)" }}" for r in book.releases("gpt-sol")]
+    assert told == ["2026-11-17 sol-6-2 sol-6-2-healthcare", "2026-09-29 sol-6-1 sol-6-1-healthcare-ja", "2026-09-22 sol-6", "2025-01 sol-5 (gone)"]
+    assert book.releases("").is_empty() && book.releases("gpt-luna").is_empty()
+}
+
+test "a newer list keeps what only the older one knew" {
+    let old = Book.read(SMALL.clone(), "{}")?
+    let newer = r#"{"fetched": "2026-12-25", "providers": "anthropic", "lists": {
+        "anthropic": [{"model": "claude-4", "in": 3, "out": 15}, {"model": "claude-3", "in": 3, "out": 15}], "openai": [{"model": "gpt-9", "in": 1, "out": 2}], "router": [{"model": "anthropic/claude-3", "in": 4, "out": 16}]
+    }, "models": {"anthropic/claude-3": {"context": 300000, "makes": "text"}, "anthropic/claude-4": {"context": 500000, "makes": "text"}},
+    "offers": {"anthropic": {"maker": "anthropic", "models": [{"model": "claude-3", "speaks": "chat"}, {"model": "claude-4", "speaks": "messages"}]}}}"#
+    let .Some(after) = old.renew(newer, old, NOON + 86_400_000)? else { assert false; return }
+    let book = after.book
+    for (list, model, tokens, maker, at_maker) in [
+        ("", "claude-3", 300_000i64, "anthropic", "[chat]"), ("", "claude-4", 500_000, "anthropic", "[messages]"),
+        ("", "gpt-9", 400_000, "openai", "[responses chat]"), ("openai", "gpt-9-2026-01-02", 1000, "openai", "[responses]"),
+        ("router", "x/9b", 131_072, "openai", "?"), ("", "open-9b", 131_072, "openai", "?"),
+    ] {
+        let l = book.look(list, model, "")
+        std.test.assert_eq("$list $model", (l.card.context_tokens ?? 0, l.maker ?? "", words(l.at_maker)), (tokens, maker.clone(), at_maker.clone()))
+    }
+    std.test.assert_eq("the reseller's own answer", words(book.look("router", "anthropic/claude-3", "").here), "[chat messages]")
+    // One written before there were facts leaves them alone.
+    let bare = r#"{"source": "x", "fetched": "2026-12-25", "lists": {"anthropic": [{"model": "claude-3", "in": 3, "out": 15}], "openai": [{"model": "gpt-9", "in": 1, "out": 2}], "router": [{"model": "anthropic/claude-3", "in": 4, "out": 16}]}}"#
+    let .Some(kept) = old.renew(bare, old, NOON + 86_400_000)? else { assert false; return }
+    std.test.assert_eq("facts stay", kept.book.look("", "claude-3", "").card, old.look("", "claude-3", "").card)
+    assert kept.book.has_provider("groq") && !book.has_provider("groq") && !old.has_provider("nobody")
+}

@@ -1,0 +1,115 @@
+namespace ix.providers
+
+/// How the last attempt to get a newer price list went. Kept in the data folder, beside the list.
+@derive(Eq, Show, std.Json)
+priv struct PriceNews {
+    /// 0: nobody has asked yet.
+    asked_ms: i64 = 0
+    /// Why it brought nothing, for a person. Empty: it went well, also when there was nothing newer.
+    error: str = ""
+    /// Models whose new price is hard to believe, in words. They keep the old one until a later list agrees with it.
+    held: Vec<str> = []
+}
+
+/// The last list that was good.
+priv const COPY: str = "prices.json"
+priv const NEWS: str = "prices.news.json"
+priv const PRICES_MS: u64 = 20_000
+priv const HOUR_MS: i64 = 3_600_000
+/// Prices older than this are worth a word.
+priv const OLD_MS: i64 = 30 * DAY_MS
+
+/// The prices to start with: those that came with the program and, when it is newer, the last good list that was
+/// fetched. Fails only on the program's own files.
+pub fn price_book(c: ix.core.Config, now_ms: i64) -> ix.price.Book needs { std.sys.Fs } fails { ix.price.BadPrices } {
+    let book = shipped_book(c)?
+    let copy = std.sys.Fs.read(std.path.join(c.data, COPY)) catch { std.sys.IoError { .. } => return book }
+    let renewed = book.renew(copy, book, now_ms) catch { ix.price.BadPrices { .. } => return book }
+    if renewed is .Some(r) { r.book.clone() } else { book }
+}
+
+priv fn shipped_book(c: ix.core.Config) -> ix.price.Book needs { std.sys.Fs } fails { ix.price.BadPrices } {
+    ix.price.Book.read(shipped(c, "prices.json")?, shipped(c, "prices.override.json")?)?
+}
+
+priv fn shipped(c: ix.core.Config, name: str) -> Vec<u8> needs { std.sys.Fs } fails { ix.price.BadPrices } {
+    let path = std.path.join(c.assets, "config/$name")
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail ix.price.BadPrices { why: "cannot read $path: ${kind.message()}" } }
+}
+
+priv fn price_news(data: str) -> PriceNews needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(std.path.join(data, NEWS)) catch { std.sys.IoError { .. } => return PriceNews {} }
+    std.json.decode_bytes<PriceNews>(raw) ?? PriceNews {}
+}
+
+/// The price list.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct PricesShown {
+    /// The day that the list in force is from: `2026-12-24`.
+    pub at: str
+    /// It is older than a month.
+    pub old: bool
+    /// When a newer one was last asked for.
+    pub asked_at: Option<str>
+    /// Why it did not come. `null`: it did.
+    pub error: Option<str>
+    /// Prices of a new list that look like a mistake and are not used: `openai/gpt-6.3-astra: input from $3 to $0.10 for a million tokens`.
+    pub held: Vec<str>
+}
+
+/// `GET /prices`, and a line for `ix doctor`. `data`: the data folder.
+pub fn prices_shown(book: ix.price.Book, data: str, now_ms: i64) -> PricesShown needs { std.sys.Fs } {
+    let n = price_news(data)
+    PricesShown {
+        // The day of an instant is its beginning.
+        at: instant(book.fetched_ms)[..10].clone(), old: now_ms.saturating_sub(book.fetched_ms) > OLD_MS,
+        asked_at: if n.asked_ms == 0 { .None } else { .Some(instant(n.asked_ms)) }, error: if n.error.is_empty() { .None } else { .Some(n.error) }, held: n.held,
+    }
+}
+
+/// Once a day, and an hour after an attempt that brought nothing.
+fn is_due(n: PriceNews, now_ms: i64) -> bool {
+    // A clock that was set back must not stop it for years.
+    let age = now_ms.saturating_sub(n.asked_ms)
+    age < 0 || age >= (if n.error.is_empty() { DAY_MS } else { HOUR_MS })
+}
+
+/// Asks for a newer list when it is time. `.Some`: put this book in force. Whatever goes wrong, the old prices stay.
+pub fn renew_prices(c: ix.core.Config, book: ix.price.Book, now_ms: i64) -> Option<ix.price.Book> needs { ix.egress.Egress, std.sys.Fs } {
+    let news = price_news(c.data)
+    if c.prices_url.is_empty() || !is_due(news, now_ms) { return .None }
+    news.asked_ms = now_ms
+    news.error = ""
+    let out: Option<ix.price.Book> = .None
+    match (try fetched(c.prices_url)) {
+        .Err(NoPrices { why }) => news.error = why,
+        // Once a day the shipped list is read again, and nobody has to keep it in memory for that.
+        .Ok(raw) => match (try { book.renew(raw, shipped_book(c)?, now_ms)? }) {
+            .Err(ix.price.BadPrices { why }) => news.error = "The list at ${host_of(c.prices_url)} was not taken: $why.",
+            .Ok(.None) => (),
+            .Ok(.Some(r)) => {
+                news.held = r.held.clone()
+                // Without the copy a restart would go back to the older prices. That is no reason to keep them now.
+                std.sys.Fs.write_atomic(std.path.join(c.data, COPY), raw) catch { e => news.error = "The prices are in force, but ${e.path} cannot be written: ${e.kind.message()}." }
+                out = .Some(r.book.clone())
+            },
+        },
+    }
+    std.sys.Fs.write_atomic(std.path.join(c.data, NEWS), std.json.encode(news)) ?? ()
+    out
+}
+
+priv fn host_of(url: str) -> str { Access { kind: .Compatible, address: url.clone() }.host() }
+
+priv struct NoPrices { why: str }
+
+priv fn fetched(url: str) -> Vec<u8> needs { ix.egress.Egress } fails { NoPrices } {
+    let (address, path) = ix.core.split_address(url)
+    let a = Access { kind: .Compatible, address }
+    let reply = a.call("GET", path, "", PRICES_MS) catch {
+        Unheard.Silence { why } => fail NoPrices { why: silence(a, why) },
+        Unheard.Answer { reply } => reply,
+    }
+    if reply.status != 200 { fail NoPrices { why: "There is no price list at $url (${reply.status})." } }
+    reply.body
+}

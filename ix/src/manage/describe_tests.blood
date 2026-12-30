@@ -1,0 +1,238 @@
+namespace ix.manage
+
+/// What is wrong with `value` by the schema `s`. Knows as much of JSON Schema as we print, and calls a field that the
+/// schema does not have wrong too: then the description has fallen behind.
+priv fn unfit(value: std.json.Value, s: std.json.Value, all: std.json.Value, at: str) -> Option<str> {
+    if s.get_view("$$ref") is .Some(r) {
+        let name: str = (r.as_str() ?? "").replace("#/components/schemas/", "")
+        let .Some(target) = all.get_view(name) else { return .Some("$at: there is no schema $name") }
+        return unfit(value, target, all, at)
+    }
+    for key in ["anyOf", "oneOf"] {
+        if s.get_view(key) is .Some(.List { items }) {
+            let last: Option<str> = .Some("$at: nothing to choose from")
+            for i in 0..items.len() {
+                last = unfit(value, items[i], all, at)
+                if last is .None { return .None }
+            }
+            return last
+        }
+    }
+    if s.get_view("const") is .Some(c) { return if c.as_str() == value.as_str() { .None } else { .Some("$at: not ${c.as_str() ?? ""}") } }
+    if s.get_view("enum") is .Some(.List { items }) {
+        for i in 0..items.len() { if items[i].as_str() == value.as_str() { return .None } }
+        return .Some("$at: \"${value.as_str() ?? "?"}\" is not among the words")
+    }
+    let .Some(kinds) = s.get_view("type") else { return .None }
+    let ok = if kinds is .List { items } { is_a(value, items[0]) || is_a(value, items[1]) } else { is_a(value, kinds) }
+    if !ok { return .Some("$at: ${value.encode()} is not ${kinds.encode()}") }
+    if value.as_str() is .Some(text) && s.get_view("format") is .Some(format) {
+        let whole = if format.as_str() == .Some("date") { "${text}T00:00:00Z" } else { text }
+        if (try std.time.parse_rfc3339(whole)).ok() is .None { return .Some("$at: $text is no ${format.as_str() ?? ""}") }
+    }
+    if value is .List { items } && s.get_view("items") is .Some(each) {
+        for i in 0..items.len() { if unfit(items[i], each, all, "$at[$i]") is .Some(why) { return .Some(why) } }
+    }
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let place = "$at.${keys[i]}"
+            let trouble: Option<str> = if s.get_view("properties") is .Some(fields) {
+                let .Some(shape) = fields.get_view(keys[i]) else { return .Some("$place is not described") }
+                unfit(values[i], shape, all, place)
+            } else if s.get_view("additionalProperties") is .Some(each) { unfit(values[i], each, all, place) } else { .None }
+            if trouble is .Some(why) { return .Some(why) }
+        }
+        if s.get_view("required") is .Some(.List { items }) {
+            for i in 0..items.len() {
+                let name = items[i].as_str() ?? ""
+                if value.get_view(name) is .None { return .Some("$at.$name is missing") }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_a(value: std.json.Value, kind: std.json.Value) -> bool {
+    match kind.as_str() ?? "" {
+        "string" => value is .Str { .. },
+        "boolean" => value is .Bool { .. },
+        "null" => value is .Null,
+        "integer" => value.as_i64() is .Some(_),
+        "number" => value.as_f64() is .Some(_),
+        "array" => value is .List { .. },
+        _ => value is .Object { .. },
+    }
+}
+
+/// What is wrong with the example of one field. A text without one says nothing to a reader.
+priv fn unshown(s: std.json.Value, all: std.json.Value, at: str) -> Option<str> {
+    if s.get_view("example") is .Some(like) { return unfit(like, s, all, at) }
+    let plain = s.get_view("$$ref") is .None && s.get_view("anyOf") is .None && s.get_view("enum") is .None && s.get_view("const") is .None
+    if plain && s.encode().contains("\"string\"") && !s.encode().contains("\"enum\"") { .Some("$at has no example") } else { .None }
+}
+
+test "the description holds together" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(openapi())?
+        assert openapi() == openapi()
+        let (b, routes) = described()
+        fine(if b.clashes.is_empty() { .None } else { .Some("Two types of one name: ${std.text.join(b.clashes, "; ")}") })
+        let schemas = doc.get("components")?.get("schemas")?
+        // Every reference leads somewhere.
+        for part in openapi().split("\"#/components/schemas/")[1..] {
+            let name: str = part[..std.text.find(part, "\"")?].clone()
+            assert schemas.get_view(name) is .Some(_)
+        }
+        let ids: Set<str> = Set.new()
+        let tags = [t.name.clone() for t in cover().tags]
+        for r in routes {
+            assert ids.insert(r.op.id.clone()) && tags.contains(r.op.tag)
+            // What answers nothing says so, and what changes something and answers it is no 204.
+            assert (r.op.status == 204) == (r.op.gives is .None && r.op.gives_type == "")
+            for q in r.query.split(" ") { assert q == "" || cover().parameters.any({ p => p.name == q || p.name.ends_with("/$q") }) }
+            // A body has an example, and it is one.
+            assert (r.op.takes is .None) == (r.op.like == "")
+            if r.op.takes is .Some(schema) { fine(unfit(std.json.Value.parse(r.op.like)?, std.json.Value.parse(schema)?, schemas, r.op.id)) }
+        }
+        let bad: Vec<str> = []
+        if schemas is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if values[i].get_view("properties") is .Some(.Object { keys: names, values: fields }) {
+                    for k in 0..names.len() { if unshown(fields[k], schemas, "${keys[i]}.${names[k]}") is .Some(why) { bad.push(why) } }
+                }
+            }
+        }
+        fine(if bad.is_empty() { .None } else { .Some(std.text.join(bad, "\n")) })
+        // What nobody uses any more would stay in these tables for ever.
+        for (field, _) in EXAMPLES { if !field.contains(".") { assert openapi().contains("\"$field\":") } else { assert schemas.get_view(field.split(".")[0]) is .Some(_) } }
+    }
+}
+
+/// Nothing is wrong, or the test says what is.
+priv fn fine(trouble: Option<str>) needs { std.sys.Stdio } {
+    if trouble is .Some(why) { std.sys.Stdio.eprintln(why) }
+    assert trouble is .None
+}
+
+/// The words that the schema lists for a field.
+priv fn words_of(schemas: std.json.Value, of: str, field: str) -> Vec<str> fails { std.NotFound } {
+    let s = schemas.get(of)?.get("properties")?.get(field)?
+    if s.get_view("items") is .Some(_) { s = s.get("items")? }
+    let out: Vec<str> = []
+    // `null` may stand at the end.
+    if s.get("enum")? is .List { items } { for i in 0..items.len() { if items[i].as_str() is .Some(word) { out.push(word) } } }
+    out
+}
+
+test "words in comments are the words of the program" {
+    let schemas = std.json.Value.parse(openapi())?.get("components")?.get("schemas")?
+    let roles = [r.word() for r in ix.core.ROLES]
+    for of in ["Person", "PersonPatch", "Me", "SignedIn", "InviteInput", "Invite", "TokenInput", "Token", "SignIn", "SignInInput"] {
+        assert words_of(schemas, of, if of.starts_with("SignIn") { "default_role" } else { "role" })? == roles
+    }
+    assert words_of(schemas, "Me", "may")? == [p.word() for p in ix.core.PERMISSIONS]
+    assert words_of(schemas, "Key", "state")? == KEY_STATES.to_vec()
+    assert words_of(schemas, "Request", "status")? == [s.word() for s in STATUSES]
+    assert words_of(schemas, "Usage", "group")? == [g.0.clone() for g in GROUPS]
+    for of in ["Channel", "ChannelInput", "ChannelPatch"] { assert words_of(schemas, of, "events")? == [k.0.clone() for k in ix.notify.KINDS] }
+    let kinds = words_of(schemas, "Provider", "kind")?
+    let billing = words_of(schemas, "Provider", "billing")?
+    assert kinds.all({ k => ix.core.Kind.from_word(k) is .Some(_) }) && billing.all({ b => ix.core.Billing.from_word(b) is .Some(_) })
+    provide { std.sys.Host } {
+        for p in ix.providers.presets(".")? {
+            assert kinds.contains(p.kind) && billing.contains(p.billing) && words_of(schemas, "Preset", "secret")?.contains(p.secret)
+            for f in p.formats { assert words_of(schemas, "Preset", "formats")?.contains(f) }
+        }
+    }
+    for of in ["Limit", "LimitInput"] {
+        assert words_of(schemas, of, "period")? == [p.word() for p in ix.core.PERIODS]
+        assert words_of(schemas, of, "unit")? == [u.word() for u in ix.core.UNITS]
+    }
+    let found = [m.word() for m in [ix.core.PriceMatch.Own, ix.core.PriceMatch.Exact, ix.core.PriceMatch.Alias, ix.core.PriceMatch.Suffix, ix.core.PriceMatch.Date,
+        ix.core.PriceMatch.Asked, ix.core.PriceMatch.SameAs, ix.core.PriceMatch.Provider, ix.core.PriceMatch.Free, ix.core.PriceMatch.Missing]]
+    assert words_of(schemas, "RequestPrice", "match")? == found
+}
+
+/// The company of the examples as it is called in these tests.
+priv const HERE: [(str, str); 4] = [("per_01JF8Q", "per_bob"), ("key_01JFX3", "key_bob"), ("acc_01JFX7", "acc_1"), ("ixr_01JFX4", "bad1")]
+
+/// Goes through the reference as a reader would: every call with its own example, first what makes something, then what
+/// looks, then what takes away, the last one first.
+test "every example works, and every answer has the shape that the description promises" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        let tired: Vec<ix.desk.Resting> = [ix.desk.Resting { account: "acc_1", trouble: .Refused, since_ms: NOW - 60_000, until_ms: NOW, provider: "openai", name: "Main" }]
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, Tired(tired),
+        } {
+            fresh()?
+            company()?
+            let h = here(about, NOW)?
+            let ops: Vec<ix.scribe.Op> = [.Finish { started: m.s.clone(), finished: m.f.clone() } for m in made(60)]
+            let _ = ix.store.write(ops, "one", h.calendar)?
+            let _ = sql"INSERT INTO provider_model(provider, model, seen_ms) VALUES('openai', 'gpt-5.5', 5), ('openai', 'text-embedding-3-small', 5)".exec()?
+            let _ = sql"INSERT INTO account(id, provider, name, secret, tail, weight, enabled, created_ms) VALUES('acc_1', 'openai', 'Main', x'01', 'x7Qp', 1, 1, 1)".exec()?
+            let _ = sql"UPDATE provider SET formats = '[\"responses\",\"embeddings\"]' WHERE id = 'openai'".exec()?
+            for i in 0..6 { insert(Entry { id: "bad$i", at_ms: NOW - 1000 * i.to_i64(), state: 2, reason: .Some("provider_unreachable"), status: .None, details: .Some("{\"limit\":null,\"value\":\"x\"}") })? }
+            let schemas = std.json.Value.parse(openapi())?.get("components")?.get("schemas")?
+            let (_, routes) = described()
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let (channel, device, line): (str, str, str) = ("", "", "")
+                let order: Vec<u64> = []
+                for i in 0..routes.len() { if !(routes[i].method is .Get | .Delete) { order.push(i) } }
+                for i in 0..routes.len() { if routes[i].method is .Get { order.push(i) } }
+                for i in 0..routes.len() { if routes[routes.len() - 1 - i].method is .Delete { order.push(routes.len() - 1 - i) } }
+                let asked: u64 = 0
+                for i in order {
+                    let r = routes[i]
+                    // Those of `ix.access` need sessions, which its own tests have. Copies need the program that copies, and nothing is recorded here.
+                    if i >= RULED.to_u64() || r.op.id is "listBackups" | "createBackup" | "getRequestText" { continue }
+                    let path = r.path.clone()
+                    let before = ""
+                    for part in ix.openapi.shown_path(r.path).split("/") {
+                        if !part.starts_with("{") { before = part.clone(); continue }
+                        let known = "$before/${part[1..part.len() - 1]}"
+                        let p = parameters().find({ p => p.name == known }) ?? ix.openapi.Parameter { name: "", schema: "", about: "", like: "?" }
+                        path = path.replace(part, p.like).replace("*${part[1..part.len() - 1]}", p.like)
+                    }
+                    // What the examples made a moment ago goes away again: the project that has no keys, the provider that nothing leads to.
+                    if r.op.id == "deleteProject" { path = "/api/projects/acme-shop" }
+                    if r.op.id == "deleteProvider" { path = "/api/providers/groq" }
+                    let query: str = if r.op.id == "getUsage" { "?from=2026-12-01&to=2026-12-24&group=model" } else if r.op.id == "listRequestGroups" { "?group=session" } else { "" }
+                    let body = r.op.like.clone()
+                    for (there, here) in HERE {
+                        path = path.replace(there, here)
+                        body = body.replace(there, here)
+                    }
+                    let reply = ask(s, "alice", r.method, "${path.replace("chn_01JF9C", channel).replace("dev_01JFX5", device).replace("con_01JFX6", line)}$query", body)
+                    let said = reply.body_text()?
+                    if reply.status != r.op.status { std.sys.Stdio.eprintln("${http.method_name(r.method)} $path $body\n  ${reply.status}: $said") }
+                    assert reply.status == r.op.status
+                    asked += 1
+                    let .Some(schema) = r.op.gives else { continue }
+                    let answer = std.json.Value.parse(said)?
+                    fine(unfit(answer, std.json.Value.parse(schema)?, schemas, r.op.id))
+                    if r.op.id == "createChannel" { channel = answer.get("id")?.as_str() ?? "" }
+                    if r.op.id == "addDevice" { device = answer.get("device")?.get("id")?.as_str() ?? "" }
+                    if r.op.id == "connectKey" { line = answer.get("id")?.as_str() ?? "" }
+                }
+                assert asked == RULED.to_u64() - 3
+                // Somebody who sees only their own gets an overview with their part.
+                let mine = std.json.Value.parse(ask(s, "bob", .Get, "/api/overview", "").body_text()?)?
+                fine(unfit(mine, schemas.get("Overview")?, schemas, "mine"))
+                assert !(mine.get("mine")? is .Null)
+                fine(unfit(std.json.Value.parse(ask(s, "alice", .Post, "/api/keys", "{}").body_text()?)?, schemas.get("Error")?, schemas, "error"))
+
+                // The table that describes the query is the one that the server goes by.
+                assert told(ask(s, "vic", .Get, "/api/requests?projct=support", ""))? == "400 {\"error\":{\"code\":\"invalid\",\"message\":\"There is no parameter \\\"projct\\\" here. It takes status, key, person, project, provider, model, from, to, group, of, sort, limit, cursor.\"}}"
+                assert told(ask(s, "alice", .Get, "/api/tokens?search=x", ""))?.starts_with("400 ")
+                assert told(ask(s, "vic", .Get, "/api/state?x=1", ""))? == "400 {\"error\":{\"code\":\"invalid\",\"message\":\"This call takes no parameters.\"}}"
+            }
+        }
+    }
+}

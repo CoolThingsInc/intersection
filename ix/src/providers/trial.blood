@@ -1,0 +1,295 @@
+namespace ix.providers
+
+/// An account to try, saved or not.
+pub struct Trial {
+    /// The name stands in the sentences, billing and price list say what has a price. Without formats the address
+    /// is somebody's own, and the trial finds out what it speaks.
+    pub provider: ix.core.Provider
+    pub address: str
+    /// Empty: this server asks for none.
+    pub secret: str = ""
+    /// What the account may be asked for: `ix.desk.AccountEntry.models`.
+    pub models: Option<Vec<str>> = .None
+    /// Ask a model for a few tokens too.
+    pub answer: bool = false
+    /// Whom to ask first: `Preset.ask`.
+    pub ask: Vec<str> = []
+    /// What the owner has set, by the model's name.
+    pub own_prices: Map<str, ix.price.Custom> = Map.new()
+    /// `ix.egress.Destination.proxy`.
+    pub proxy: str = ""
+}
+
+/// How a trial went.
+@derive(std.Json, ix.openapi.Described)
+pub struct Outcome {
+    pub ok: bool
+    /// What is wrong and what to do about it, ready to be shown. `null`: nothing is.
+    pub message: Option<str>
+    /// How many of those on its list the account may use.
+    pub models: u64
+    /// How many of them have a price.
+    pub priced: u64
+    /// Any of `messages`, `responses`, `chat`, `embeddings`, `images`, `speech`, `transcriptions`, `rerank` or `gemini`. What works.
+    pub formats: Vec<str>
+    /// Formats that do not stand below the address. To be saved with the provider.
+    pub paths: Map<str, str>
+    /// Who has answered. `null`: nobody was asked.
+    pub model: Option<str>
+    /// How long the answer took, or else the list.
+    pub ms: u64
+}
+
+/// A model that says nothing after so long may still be loading, but nobody waits longer for a button.
+priv const ANSWER_MS: u64 = 45_000
+priv const LOOK_MS: u64 = 10_000
+/// So many models are asked at most, when one after the other is closed, busy or gone.
+priv const MOST_ASKED: u64 = 3
+
+/// Nothing could even be asked.
+fn failed(t: Trial, why: str) -> Outcome {
+    let o = Outcome {
+        ok: false, message: .Some(why.clone()), models: 0, priced: 0, formats: t.provider.formats.clone(), paths: Map.new(), model: .None, ms: 0,
+    }
+    for p in t.provider.paths { o.paths.insert(p.0.clone(), p.1.clone()) }
+    o
+}
+
+/// Tries an account: its list of models, and an answer when that is wanted or when the list proves nothing.
+pub fn try_account(t: Trial, book: ix.price.Book, now_ms: i64) -> Outcome needs { ix.egress.Egress, std.sys.Clock } {
+    let o = failed(t, "")
+    let why = flaw_of(t.secret)
+    if why is .None { why = run_trial(t, book, now_ms, mut o) }
+    o.ok = why is .None
+    o.message = why
+    o
+}
+
+/// What is wrong, for a person. `.None`: nothing is.
+priv fn run_trial(t: Trial, book: ix.price.Book, now_ms: i64, mut o: Outcome) -> Option<str> needs { ix.egress.Egress, std.sys.Clock } {
+    let name = t.provider.name
+    let a = Access { kind: t.provider.kind, address: t.address.clone(), paths: t.provider.paths.clone(), secret: t.secret.clone(), headers: t.provider.headers.clone(), proxy: t.proxy.clone() }
+    let started = std.sys.Clock.now()
+    let has_list = false
+    let names: Vec<str> = []
+    match (try models_of(a)) {
+        .Ok(found) => { names = found.names; has_list = true },
+        .Err(.Answer { reply }) => if !is_missing(reply) { return .Some(if reply.status == 200 { stranger(a, reply) } else { refusal(name, a, "", reply, now_ms) }) },
+        .Err(.Silence { why }) => return .Some(silence(a, why)),
+    }
+    if o.formats.is_empty() {
+        match (try find_formats(mut a)) {
+            .Ok(formats) => o.formats = formats,
+            .Err(.Answer { reply }) => return .Some(refusal(name, a, "", reply, now_ms)),
+            .Err(.Silence { why }) => return .Some(silence(a, why)),
+        }
+        if o.formats.is_empty() { return .Some("${a.host()} answers, but speaks none of the formats that we know. Take the address that its manual calls the base URL.") }
+        for p in a.paths { o.paths.insert(p.0.clone(), p.1.clone()) }
+        // A list below an address that has no version.
+        if !has_list && (try models_of(a)) is .Ok(found) { names = found.names; has_list = true }
+    }
+    let listed = names.clone()
+    names = [n.clone() for n in listed if t.may(n)]
+    o.models = names.len()
+    o.ms = millis_since(started)
+    let to = ix.core.Target {
+        provider: t.provider.id.clone(), account: "", kind: t.provider.kind, billing: t.provider.billing, prices: t.provider.prices.clone(),
+        zone: (t.provider.zone ?? "").clone(),
+    }
+    for n in names { if book.knows(to, n, t.own_prices.get_cloned(n), now_ms) { o.priced += 1 } }
+    // An account that may use none of them is asked for an answer in any case: its owner can know more than the list.
+    if !t.answer && !names.is_empty() && (t.secret.is_empty() || !is_open(a)) { return .None }
+
+    let asked = whom_to_ask(t, names, usual_prices(book, now_ms), book, now_ms)
+    if asked.is_empty() && names.is_empty() && !listed.is_empty() {
+        let example = if listed.find({ n => trade(book, t.provider.prices, n) is .Writes }) is .Some(n) { n.clone() } else { listed[0].clone() }
+        return .Some("$name has no model that the list of this account lets through. It writes them like $example.")
+    }
+    let trouble: Option<str> = .None
+    for model in asked {
+        let asked = std.sys.Clock.now()
+        let reply = a.ask(o.formats, model) catch {
+            Unheard.Silence { why } => return .Some(silence(a, why)),
+            Unheard.Answer { reply } => reply,
+        }
+        if is_answer(reply) {
+            o.model = .Some(model.clone())
+            o.ms = millis_since(asked)
+            return .None
+        }
+        let why = refusal(name, a, model, reply, now_ms)
+        // Every model needs the key, the money and the country. Anything else may be about this one alone. The best of them
+        // stands in the sentence.
+        if fault_of(a.kind, reply.status, |field| reply.header(field), reply.body, now_ms) is .Key | .Money | .Place { return .Some(why) }
+        if trouble is .None { trouble = .Some(why) }
+    }
+    trouble
+}
+
+priv fn millis_since(at_ns: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(at_ns) / 1_000_000 }
+
+/// Nothing stands at this path, which says nothing about the account.
+priv fn is_missing(r: ix.egress.Reply) -> bool { r.status == 404 || r.status == 405 || r.status == 501 }
+
+/// Whether everybody gets the list. Then it proves nothing about the key: OpenRouter and NVIDIA do that. Asked with
+/// a key that cannot be right, because some, like OpenCode, check a key only when there is one.
+priv fn is_open(a: Access) -> bool needs { ix.egress.Egress } {
+    let stranger = Access { secret: "intersection-asks-who-checks-keys", ..a.clone() }
+    let .Ok(reply) = (try stranger.call("GET", stranger.list_path(""), "", LOOK_MS)) else { return false }
+    reply.status == 200
+}
+
+fn Trial.may(t: Trial, model: str) -> bool { if t.models is .Some(patterns) { ix.wire.serves(patterns, model) } else { true } }
+
+fn whom_to_ask(t: Trial, names: Vec<str>, usual: Map<str, i64>, book: ix.price.Book, now_ms: i64) -> Vec<str> {
+    let out = best_first(t, names, usual, book, now_ms)
+    out.truncate(MOST_ASKED)
+    out
+}
+
+/// Models worth a question, the best first: those of the preset, then the cheapest that can chat. `names`: what the account
+/// may use of its provider's list. When that is nothing, whatever its owner has written out in full. `usual`: from
+/// [[usual_prices]].
+fn best_first(t: Trial, names: Vec<str>, usual: Map<str, i64>, book: ix.price.Book, now_ms: i64) -> Vec<str> {
+    let out = [m.clone() for m in t.ask if if names.is_empty() { t.may(m) } else { names.contains(m) }]
+    let rest: Vec<(Trade, bool, i64, str)> = []
+    for n in if names.is_empty() { t.models.clone() ?? [] } else { names.clone() } {
+        let does = trade(book, t.provider.prices, n)
+        if n.contains("*") || out.contains(n) || does is .Else { continue }
+        let price = book.shown(t.provider, n, t.own_prices.get_cloned(n), now_ms)
+        let own: Option<i64> = if price is .Some(p) && p.output is .Some(answer) { .Some((p.input ?? 0).saturating_add(answer)) } else { .None }
+        // What costs nothing says nothing about the money that is left, so it comes last where others cost.
+        let is_gift = !(t.provider.billing is .Free) && (own == .Some(0) || n.ends_with(GIFT))
+        let sum = if own is .Some(x) && x > 0 { x } else { usual.get_cloned(usual_name(n)) ?? std.i64.MAX }
+        rest.push((does, is_gift, sum, n.clone()))
+    }
+    rest.sort()
+    for r in rest { out.push(r.3.clone()) }
+    out
+}
+
+/// What a model is good for, those first that are worth a question.
+@derive(Copy, Eq, Ord)
+enum Trade {
+    /// It answers in words, or nobody says otherwise.
+    Writes
+    /// Nobody knows it, and its name speaks of another trade.
+    Doubtful
+    /// It answers in something else, or in no format of ours.
+    Else
+}
+
+/// Only the order of questions goes by these: a wrong guess costs one question more.
+priv const OTHER_TRADES: [str; 8] = ["embed", "bge-", "rerank", "guard", "moderation", "whisper", "tts", "image"]
+
+/// `prices`: the list of its provider.
+fn trade(book: ix.price.Book, prices: str, model: str) -> Trade {
+    let l = book.look(prices, model, "")
+    if l.here is .None && l.at_maker is .None && l.card.makes is .None {
+        let name = std.text.ascii_lower_str(model)
+        return if OTHER_TRADES.any({ w => name.contains(w) }) { .Doubtful } else { .Writes }
+    }
+    let has_way = !(l.here.clone() ?? []).is_empty() || !(l.at_maker.clone() ?? []).is_empty() || l.here is .None && l.at_maker is .None
+    if has_way && (l.card.makes ?? []).contains("text") { .Writes } else { .Else }
+}
+
+/// What a token in and one out cost at the cheapest vendor of each model, by [[usual_name]]. Where everything is free, this
+/// tells a small model from a large one, and one that people still use from one that nobody sells any more.
+pub fn usual_prices(book: ix.price.Book, now_ms: i64) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    book.each_price(now_ms) { model, sum =>
+        let name = usual_name(model)
+        if sum > 0 && sum < (out.get_cloned(name) ?? std.i64.MAX) { out.insert(name, sum) }
+    }
+    out
+}
+
+/// OpenRouter gives some models away under a name of their own: `google/gemma-3-4b-it:free`.
+priv const GIFT: str = ":free"
+
+pub fn usual_name(model: str) -> str { ix.wire.common_name(if model.ends_with(GIFT) { model[..model.len() - GIFT.len()] } else { model }) }
+
+/// A question for a few tokens, in the format that the most models speak.
+priv fn Access.ask(a: Access, formats: Vec<str>, model: str) -> ix.egress.Reply needs { ix.egress.Egress } fails { Unheard } {
+    if a.kind is .Vertex { return a.ask_vertex(model)? }
+    let m = std.json.encode(model)
+    let hello = r#"[{"role":"user","content":"Say hi."}]"#
+    // OpenAI's newer models know only the longer word, and most other vendors only the shorter one.
+    let limit = if a.kind is .OpenAi | .Azure { "max_completion_tokens" } else { "max_tokens" }
+    let (path, body): (str, str) = if formats.contains("chat") {
+        ("/v1/chat/completions", "{\"model\":$m,\"$limit\":16,\"messages\":$hello}")
+    } else if formats.contains("messages") {
+        ("/v1/messages", "{\"model\":$m,\"max_tokens\":16,\"messages\":$hello}")
+    } else if formats.contains("responses") {
+        ("/v1/responses", "{\"model\":$m,\"max_output_tokens\":16,\"input\":\"Say hi.\"}")
+    } else {
+        ("/v1beta/models/$model:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Say hi.\"}]}],\"generationConfig\":{\"maxOutputTokens\":16}}")
+    }
+    a.call("POST", a.path("POST", path), body, ANSWER_MS)?
+}
+
+priv fn Access.ask_vertex(a: Access, model: str) -> ix.egress.Reply needs { ix.egress.Egress } fails { Unheard } {
+    let claude = ix.wire.vertex_speaks("messages", model)
+    let ours = if claude { "/v1/messages" } else { "/v1/chat/completions" }
+    let .Ok(route) = (try ix.wire.route("POST", ours)) else { fail Unheard.Answer { reply: ix.egress.Reply { status: 404, headers: [], body: [] } } }
+    let named = std.json.encode(ix.wire.vertex_name(route.family, model))
+    let raw: [u8] = "{\"model\":$named,\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say hi.\"}]}"
+    let body = ix.wire.vertex_body(route.family, raw.to_vec(), "")
+    a.call("POST", ix.wire.vertex_target(ix.core.prefix_of(a.kind, a.address), route, model, false), std.text.from_utf8_lossy(body), ANSWER_MS)?
+}
+
+/// OpenRouter can send an error under 200. And a model that thinks before it speaks may have found sixteen tokens
+/// too few: then the key, the money and the model are all in order.
+priv fn is_answer(r: ix.egress.Reply) -> bool {
+    if r.status == 400 { return Words.of(r.body).says.starts_with("Could not finish the message because max_tokens") }
+    if r.status != 200 { return false }
+    let whole = std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => return false }
+    whole.is_object() && (whole.get_view("error") is .None || (whole.get_view("error") is .Some(e) && e.is_null()))
+}
+
+/// What an address speaks, found with empty requests. They cost nothing, because nobody can answer them. Whatever
+/// does not stand below the address with our version goes into `a.paths`.
+fn find_formats(mut a: Access) -> Vec<str> needs { ix.egress.Egress } fails { Unheard } {
+    let prefix = ix.core.prefix_of(a.kind, a.address)
+    let found: Vec<str> = []
+    for call in ["/chat/completions", "/responses", "/embeddings", "/images/generations", "/audio/speech", "/audio/transcriptions", "/rerank"] {
+        if a.speaks(a.path("POST", "/v1$call"))? { found.push(named(call)) }
+    }
+    if found.is_empty() {
+        // DeepInfra and Perplexity have no version there.
+        for call in ["/chat/completions", "/responses", "/embeddings", "/images/generations"] {
+            if a.speaks("$prefix$call")? {
+                found.push(named(call))
+                a.paths.push((named(call), "$prefix${if call == "/images/generations" { "/images" } else { call }}"))
+            }
+        }
+        if !found.is_empty() { a.paths.push(("models", "$prefix/models")) }
+    }
+    if a.speaks(a.path("POST", "/v1/messages"))? {
+        found.push("messages")
+    } else {
+        // Many keep Anthropic's format beside OpenAI's: `/api/paas/v4` and `/api/anthropic/v1/messages` at Z.ai.
+        let above = prefix
+        loop {
+            if a.speaks("$above/anthropic/v1/messages")? {
+                found.push("messages")
+                a.paths.push(("messages", "$above/anthropic/v1/messages"))
+                break
+            }
+            let slash = std.bytes.rfind_byte(above, '/') ?? break
+            above = above[..slash].clone()
+        }
+    }
+    [f.clone() for f in ["messages", "responses", "chat", "embeddings", "images", "speech", "transcriptions", "rerank"] if found.contains(f)]
+}
+
+priv fn named(call: str) -> str { if call == "/chat/completions" { "chat" } else if call == "/images/generations" { "images" } else if call.starts_with("/audio/") { call["/audio/".len()..].clone() } else { call[1..].clone() } }
+
+/// Whether somebody reads requests at `path`. LM Studio answers 200 to every path, and nobody can really answer an
+/// empty request, so that counts as no.
+priv fn Access.speaks(a: Access, path: str) -> bool needs { ix.egress.Egress } fails { Unheard } {
+    let r = a.call("POST", path, "{}", LOOK_MS)?
+    if r.status == 401 || r.status == 403 { fail Unheard.Answer { reply: r } }
+    if r.status == 404 { return Words.of(r.body).says.contains("odel") }
+    r.status >= 400 && r.status != 405 && r.status != 501
+}

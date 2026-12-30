@@ -1,0 +1,38 @@
+namespace ix.core
+
+// The database, the API and the desk all hold it like this. A field that only a
+// newer version knows makes it unreadable, and then it opens nothing: it may restrict further.
+
+/// What may be used.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct Access {
+    /// `null`: all providers, also one that is added later. A list opens only what it names. An empty one opens none.
+    pub providers: Option<Vec<OpenProvider>> = .None
+    /// `openai/*`, `*:free`, `gpt-6.3-astra` at any open provider, or the name of an alias. `*` is any run of characters.
+    /// `!*opus*` closes what it names, whatever else is on the list, and a list of nothing else opens the rest. `null`: all
+    /// models. An empty list: none.
+    pub models: Option<Vec<str>> = .None
+}
+
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct OpenProvider {
+    /// ID of the provider.
+    pub id: str
+    /// IDs of its accounts. `null`: all of them, also one that is added later. The list cannot be empty.
+    pub accounts: Option<Vec<str>> = .None
+}
+
+/// Whether it restricts nothing.
+pub fn Access.is_open(a: Access) -> bool { a.providers is .None && a.models is .None }
+
+pub fn Access.opens_provider(a: Access, id: str) -> bool {
+    if a.providers is .Some(list) { list.any({ p => p.id == id }) } else { true }
+}
+
+pub fn Access.opens_account(a: Access, provider: str, account: str) -> bool {
+    let .Some(list) = a.providers else { return true }
+    for p in list { if p.id == provider { return if p.accounts is .Some(ids) { ids.contains(account) } else { true } } }
+    false
+}

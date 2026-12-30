@@ -1,0 +1,305 @@
+/// What a collector gets: OTLP as JSON, in which ids are hexadecimal and whole numbers are texts. The fields of a
+/// request have the names of the GenAI conventions, and names with `ix.` where those have none.
+namespace ix.telemetry
+
+/// Recorded text is cut here: collectors refuse a body of some megabytes.
+const MOST_TEXT: u64 = 65_536
+priv const MOST_HEADERS: u64 = 4_096
+/// Fields that we fill in, and `x-egress-to`, which would send the batch to another place.
+priv const OURS: [str; 6] = ["content-type", "content-length", "transfer-encoding", "connection", "host", "x-egress-to"]
+/// To a provider the gateway is a client.
+priv const CLIENT: i64 = 3
+priv const FAILED: i64 = 2
+priv const INFO: i64 = 9
+
+/// What the ids in a request are called.
+struct Names {
+    journal: ix.store.Names
+    kinds: Map<str, ix.core.Kind>
+}
+
+/// The recorded text of a request, if it may leave.
+struct Texts {
+    asked: Option<ix.tape.Text> = .None
+    answered: Option<ix.tape.Text> = .None
+}
+
+/// The body for a list of [[span_of]].
+fn traces(installation: str, spans: [str]) -> str {
+    wrapped(Levels { resources: "resourceSpans", scopes: "scopeSpans", things: "spans" }, installation, spans)
+}
+
+/// The body for a list of [[deed_of]].
+fn logs(installation: str, records: [str]) -> str {
+    wrapped(Levels { resources: "resourceLogs", scopes: "scopeLogs", things: "logRecords" }, installation, records)
+}
+
+/// What the levels of a body are called.
+priv struct Levels { resources: str, scopes: str, things: str }
+
+priv fn wrapped(l: Levels, installation: str, all: [str]) -> str {
+    let w = std.json.Writer.new()
+    w.array({ mut a =>
+        text(mut a, "service.name", "intersection")
+        text(mut a, "service.namespace", installation)
+        text(mut a, "service.version", ix.build.VERSION)
+    })
+    let list = std.text.join(all.to_vec(), ",")
+    "{\"${l.resources}\":[{\"resource\":{\"attributes\":${w.finish()}},\"${l.scopes}\":[{\"scope\":{\"name\":\"intersection\"},\"${l.things}\":[$list]}]}]}"
+}
+
+/// One request as a span.
+fn span_of(p: Span, names: Names, texts: Texts) -> str {
+    let s = p.started
+    let f = p.finished
+    let at = Place.of(s.id, s.trace)
+    let model = model_of(s, f)
+    let title = std.text.trim("${operation(s.family)} ${said(model) ?? ""}")
+    let from_ns = s.at_ms.saturating_mul(1_000_000)
+    let w = std.json.Writer.with_capacity(2_048)
+    w.object({ mut o =>
+        o.field_str("traceId", at.trace)
+        o.field_str("spanId", at.span)
+        if !at.parent.is_empty() { o.field_str("parentSpanId", at.parent) }
+        o.field_str("name", title)
+        o.field_i64("kind", CLIENT)
+        o.field_str("startTimeUnixNano", "$from_ns")
+        o.field_str("endTimeUnixNano", "${from_ns.saturating_add(f.marks.done.saturating_mul(1_000).to_i64())}")
+        o.field_array("attributes", { mut a => describe(mut a, s, f, model, names, texts) })
+        if f.state is .Failed | .Interrupted {
+            o.field_object("status", { mut t =>
+                t.field_i64("code", FAILED)
+                if f.reason is .Some(r) { t.field_str("message", r.code()) }
+            })
+        }
+    })
+    w.finish()
+}
+
+priv fn describe(mut a: std.json.Writer, s: ix.core.Started, f: ix.core.Finished, model: str, names: Names, texts: Texts) {
+    let provider = answered_by(s, f)
+    text(mut a, "gen_ai.operation.name", operation(s.family))
+    text(mut a, "gen_ai.provider.name", vendor(provider, names.kinds.get_cloned(provider)))
+    text(mut a, "gen_ai.request.model", model)
+    text(mut a, "gen_ai.response.model", f.served_model)
+    text(mut a, "gen_ai.conversation.id", s.session)
+    if s.stream {
+        truth(mut a, "gen_ai.request.stream", true)
+        if f.marks.first_token > 0 { real(mut a, "gen_ai.response.time_to_first_chunk", f.marks.first_token.to_f64() / 1e6) }
+    }
+    if said(f.stop_reason) is .Some(why) { only(mut a, "gen_ai.response.finish_reasons", why) }
+    if f.bill is .Some(b) {
+        spend(mut a, b)
+        text(mut a, "ix.billing", billed_by(s, f).word())
+    }
+    if f.reason is .Some(r) { text(mut a, "error.type", r.code()) }
+    if f.http_status > 0 { whole(mut a, "http.response.status_code", f.http_status.to_i64()) }
+    text(mut a, "user.id", s.person ?? "")
+    text(mut a, "ix.request.id", s.id)
+    text(mut a, "ix.status", f.state.word())
+    text(mut a, "ix.key.name", names.journal.key_name(s.key))
+    if s.project is .Some(project) { text(mut a, "ix.project.name", names.journal.owner_name(ix.core.OwnerKind.Project.number(), project)) }
+    text(mut a, "ix.provider.id", provider)
+    text(mut a, "ix.provider.request_id", f.provider_request_id)
+    text(mut a, "ix.model.asked", s.asked)
+    text(mut a, "ix.client", s.client)
+    let retries = attempts_of(f).len()
+    if retries > 0 { whole(mut a, "ix.retries", retries.to_i64()) }
+    // The GenAI conventions want text taken apart into messages. These two names take it as it was sent, and
+    // Langfuse, Phoenix and others show it.
+    if texts.asked is .Some(t) { recorded(mut a, "input", t) }
+    if texts.answered is .Some(t) { recorded(mut a, "output", t) }
+}
+
+/// The conventions count cached tokens and pictures as input too. What the provider has not told is left out: a
+/// zero would look like an answer.
+priv fn spend(mut a: std.json.Writer, b: ix.core.Bill) {
+    if b.usage is .Final | .Partial {
+        let t = b.tokens
+        let written = t.cache_write_short.saturating_add(t.cache_write_long)
+        whole(mut a, "gen_ai.usage.input_tokens", t.input.saturating_add(t.cache_read).saturating_add(written).saturating_add(t.image_input).saturating_add(t.audio_input))
+        whole(mut a, "gen_ai.usage.output_tokens", t.output.saturating_add(t.image_output).saturating_add(t.audio_output))
+        let parts: [(str, i64); 7] = [
+            ("gen_ai.usage.cache_read.input_tokens", t.cache_read), ("gen_ai.usage.cache_write.input_tokens", written),
+            ("gen_ai.usage.image.input_tokens", t.image_input), ("gen_ai.usage.reasoning.output_tokens", t.reasoning),
+            ("gen_ai.usage.image.output_tokens", t.image_output), ("gen_ai.usage.audio.input_tokens", t.audio_input),
+            ("gen_ai.usage.audio.output_tokens", t.audio_output),
+        ]
+        for (key, n) in parts { if n > 0 { whole(mut a, key, n) } }
+    }
+    // Not in the conventions yet, but Langfuse and others know it. Without it they reckon with prices of their own.
+    if b.cost is .Some(cost) { real(mut a, "gen_ai.usage.cost", dollars(cost)) }
+    if b.tier != "standard" { text(mut a, "gen_ai.response.service_tier", b.tier) }
+}
+
+/// Pictures and compressed answers stay in the journal.
+priv fn recorded(mut a: std.json.Writer, side: str, t: ix.tape.Text) {
+    let kind: str = t.content_type.split(";").get_cloned(0) ?? ""
+    if !t.content_encoding.is_empty() || !(kind == "application/json" || kind.starts_with("text/")) { return }
+    passage(mut a, "$side.value", std.text.from_utf8_lossy(t.bytes.view_of()[..std.num.min(t.bytes.len(), MOST_TEXT)]))
+    text(mut a, "$side.mime_type", kind)
+}
+
+/// One line of the audit log as a log record. `tokens`: the names of the API's tokens.
+fn deed_of(l: ix.store.AuditLine, names: ix.store.Names, tokens: Map<str, str>) -> str {
+    let person = ix.core.OwnerKind.Person.number()
+    let who = if l.actor.is_empty() { "ix" } else if l.actor.starts_with("token:") { tokens.get_cloned(l.actor[6..]) ?? l.actor.clone() }
+        else { names.owner_name(person, l.actor) }
+    let target = match l.target_kind {
+        "key" => names.key_name(l.target),
+        "person" => names.owner_name(person, l.target),
+        "project" => names.owner_name(ix.core.OwnerKind.Project.number(), l.target),
+        _ => l.target.clone(),
+    }
+    let at = "${l.at_ms.saturating_mul(1_000_000)}"
+    let w = std.json.Writer.new()
+    w.object({ mut o =>
+        o.field_str("timeUnixNano", at)
+        o.field_str("observedTimeUnixNano", at)
+        o.field_i64("severityNumber", INFO)
+        o.field_str("severityText", "INFO")
+        o.field_str("eventName", "ix.audit")
+        o.field_object("body", { mut b => b.field_str("stringValue", std.text.trim("$who: ${l.action} ${l.target_kind} $target")) })
+        o.field_array("attributes", { mut a =>
+            // Sent twice, a line is still known by its number.
+            whole(mut a, "ix.audit.id", l.id)
+            text(mut a, "ix.audit.actor", l.actor)
+            text(mut a, "ix.audit.action", l.action)
+            text(mut a, "ix.audit.target_kind", l.target_kind)
+            text(mut a, "ix.audit.target", l.target)
+            passage(mut a, "ix.audit.changes", l.changes)
+            text(mut a, "client.address", l.ip)
+        })
+    })
+    w.finish()
+}
+
+// The kinds of attributes.
+
+/// A name. Many come from programs and can have any length.
+priv fn text(mut a: std.json.Writer, key: str, value: str) { if said(value) is .Some(name) { passage(mut a, key, name) } }
+
+/// A text as long as it is, unless it is empty.
+priv fn passage(mut a: std.json.Writer, key: str, value: str) {
+    if value.is_empty() { return }
+    a.object({ mut o =>
+        o.field_str("key", key)
+        o.field_object("value", { mut v => v.field_str("stringValue", value) })
+    })
+}
+
+priv fn whole(mut a: std.json.Writer, key: str, n: i64) {
+    a.object({ mut o =>
+        o.field_str("key", key)
+        o.field_object("value", { mut v => v.field_str("intValue", "$n") })
+    })
+}
+
+priv fn real(mut a: std.json.Writer, key: str, x: f64) {
+    a.object({ mut o =>
+        o.field_str("key", key)
+        o.field_object("value", { mut v => v.field_f64("doubleValue", x) })
+    })
+}
+
+priv fn truth(mut a: std.json.Writer, key: str, b: bool) {
+    a.object({ mut o =>
+        o.field_str("key", key)
+        o.field_object("value", { mut v => v.field_bool("boolValue", b) })
+    })
+}
+
+/// A list with one text in it.
+priv fn only(mut a: std.json.Writer, key: str, value: str) {
+    a.object({ mut o =>
+        o.field_str("key", key)
+        o.field_object("value", { mut v =>
+            v.field_object("arrayValue", { mut l => l.field_array("values", { mut all => all.object({ mut one => one.field_str("stringValue", value) }) }) })
+        })
+    })
+}
+
+priv fn operation(f: ix.core.Family) -> str {
+    match f {
+        .Messages | .Responses | .Compact | .Chat => "chat",
+        .Gemini | .ImagesGenerate | .ImagesEdit => "generate_content",
+        .Embeddings => "embeddings",
+        .Speech | .Transcribe | .Rerank | .CountTokens | .GeminiOther | .Models => f.word(),
+    }
+}
+
+/// The conventions have names of their own for some providers.
+priv fn vendor(id: str, kind: Option<ix.core.Kind>) -> str {
+    match kind {
+        .Some(.Anthropic) => "anthropic",
+        .Some(.OpenAi) => "openai",
+        .Some(.Azure) => "azure.ai.openai",
+        .Some(.Gemini) => "gcp.gemini",
+        _ => match id { "xai" => "x_ai", "moonshot" => "moonshot_ai", _ => id.clone() },
+    }
+}
+
+/// The trace a span belongs to, the span itself, and the span of the program that sent the request.
+@derive(Eq, Show)
+struct Place { trace: str, span: str, parent: str = "" }
+
+/// Our ids come from the number of the request, so a batch that is sent twice is not two traces.
+fn Place.of(id: str, traceparent: str) -> Place {
+    let own = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(id)))
+    let (trace, parent) = caller(traceparent) ?? (own[..32].clone(), "")
+    Place { trace, span: own[32..48].clone(), parent }
+}
+
+/// Trace and span out of `00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01`. A later version may add
+/// something behind it. Rules: https://www.w3.org/TR/trace-context/#traceparent-header
+priv fn caller(traceparent: str) -> Option<(str, str)> {
+    let t: [u8] = traceparent
+    if t.len() < 55 { return .None }
+    for i in 0..55 {
+        let is_gap = i == 2 || i == 35 || i == 52
+        if is_gap && t[i] != '-' || !is_gap && !(std.text.is_ascii_digit(t[i]) || t[i] >= 'a' && t[i] <= 'f') { return .None }
+    }
+    if traceparent.starts_with("ff") || t.len() > 55 && (traceparent.starts_with("00") || t[55] != '-') { return .None }
+    let (trace, span): (str, str) = (traceparent[3..35].clone(), traceparent[36..52].clone())
+    if is_zero(trace) || is_zero(span) { .None } else { .Some((trace, span)) }
+}
+
+priv fn is_zero(digits: [u8]) -> bool {
+    for d in digits { if d != '0' { return false } }
+    true
+}
+
+/// Why header fields cannot be used, in a sentence for a person. Never repeats a value: it is a secret.
+@derive(Eq, Show)
+pub struct BadHeaders { pub why: str }
+
+/// Header fields in the way every OpenTelemetry program takes them in `OTEL_EXPORTER_OTLP_HEADERS`, because that is
+/// what a collector's manual shows: `authorization=Basic%20cGs6c2s=,x-scope-orgid=1`. `name: value` will do too.
+pub fn headers(typed: str) -> Vec<(str, str)> fails { BadHeaders } {
+    if typed.len() > MOST_HEADERS { fail BadHeaders { why: "The header fields are longer than $MOST_HEADERS characters." } }
+    let out: Vec<(str, str)> = []
+    for piece in typed.split(",") {
+        let field = piece.trim()
+        if field.is_empty() { continue }
+        let bytes: [u8] = field
+        let cut = std.num.min(std.bytes.find_byte(bytes, 0, bytes.len(), '='), std.bytes.find_byte(bytes, 0, bytes.len(), ':'))
+        let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[..cut]).trim())
+        if cut == bytes.len() || !is_field_name(name) { fail BadHeaders { why: "Write header fields as name=value, with a comma between two of them." } }
+        if OURS.to_vec().contains(name) { fail BadHeaders { why: "The header field $name is ours to fill in." } }
+        let value: str = ""
+        std.enc.push_percent_decode_lossy(mut value, std.text.from_utf8_lossy(bytes[cut + 1..]).trim())
+        if !is_field_value(value) { fail BadHeaders { why: "The value of $name is empty or has a character that no header field can hold." } }
+        out.push((name, value))
+    }
+    out
+}
+
+priv fn is_field_name(name: [u8]) -> bool {
+    for b in name { if !(std.text.is_ascii_alnum(b) || b is '-' | '_' | '.') { return false } }
+    !name.is_empty()
+}
+
+priv fn is_field_value(value: [u8]) -> bool {
+    for b in value { if b < ' ' || b > '~' { return false } }
+    !value.is_empty()
+}

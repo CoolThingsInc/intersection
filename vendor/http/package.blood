@@ -1,0 +1,9 @@
+/// `pkg/http` of Blood 0.0.20 with our changes: README.md.
+Package {
+    name: "http"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "ossl", source: .Path { path: "../ossl" }, caps: [.Fs, .Net], allow_ffi: true }
+    ]
+}

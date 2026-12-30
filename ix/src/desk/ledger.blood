@@ -1,0 +1,321 @@
+/// What the limits have counted. The database holds the truth. Here is its last word about the current
+/// window of every limit, and beside it what this process has charged and not written yet.
+/// No clock and no I/O: every call is told the time.
+namespace ix.desk
+
+/// Money and tokens, of one charge or of a sum. Never negative.
+@derive(Copy, Eq, Show, Default)
+pub struct Amount {
+    /// Picodollars.
+    pub cost: i64 = 0
+    pub tokens: i64 = 0
+}
+
+/// Stops at the top of the range: a limit that high has been reached long before.
+pub fn Amount.plus(a: Amount, b: Amount) -> Amount {
+    Amount { cost: a.cost.saturating_add(b.cost), tokens: a.tokens.saturating_add(b.tokens) }
+}
+
+/// What is left of `a` without `b`, never less than nothing.
+pub fn Amount.minus(a: Amount, b: Amount) -> Amount {
+    Amount { cost: std.num.max(0, a.cost.saturating_sub(b.cost)), tokens: std.num.max(0, a.tokens.saturating_sub(b.tokens)) }
+}
+
+/// Requests are not among them: they have only limits of a minute, and those count in [[Beat]].
+pub fn Amount.of(a: Amount, unit: ix.core.Unit) -> i64 { match unit { .Money => a.cost, .Tokens => a.tokens, .Requests => 0 } }
+
+/// What one owner spent in one hour: a row of the `spend` table, or what a request adds to it.
+@derive(Eq, Show)
+pub struct Spent {
+    pub scope: ix.core.Scope
+    pub subject: str
+    /// Start of the hour in which the request was accepted, whenever it ended.
+    pub hour_ms: i64
+    pub amount: Amount
+    /// Empty: everything. `openai/gpt-…`: what one model used. `@per_…`: what one person used in a project.
+    pub part: str = ""
+}
+
+/// What requests cost their owners. Every admission looks here for its key, person and project, so they are found by name
+/// and not in a list that grows with the number of keys at work. An owner has one row, or two around the full hour.
+pub struct Sums { priv of: Map<(ix.core.Scope, str), Vec<Spent>> }
+
+pub fn Sums.new() -> Sums { Sums { of: Map.new() } }
+
+pub fn Sums.rows(s: Sums) -> Vec<Spent> {
+    let out: Vec<Spent> = []
+    for rows in s.of.values_view() { for r in rows { out.push(r.clone()) } }
+    out
+}
+
+/// Adds `x` to the row of the same owner and hour.
+pub fn Sums.add(mut s: Sums, x: Spent) {
+    let i = s.of.ensure_default((x.scope, x.subject.clone()))
+    s.of.with_value_mut(i) { mut rows => add_to(mut rows, x) }
+}
+
+priv fn add_to(mut rows: Vec<Spent>, x: Spent) {
+    match rows.find_index({ r => r.hour_ms == x.hour_ms && r.part == x.part }) {
+        .Some(i) => rows[i].amount = rows[i].amount.plus(x.amount),
+        .None => rows.push(x.clone()),
+    }
+}
+
+/// Takes away what [[Sums.add]] has added.
+priv fn Sums.take(mut s: Sums, x: Spent) {
+    let owner = (x.scope, x.subject.clone())
+    let .Some(i) = s.of.index_of_opt(owner) else { return }
+    s.of.with_value_mut(i) { mut rows => take_from(mut rows, x) }
+    if s.of.values_view()[i].is_empty() { let _ = s.of.remove(owner) }
+}
+
+priv fn take_from(mut rows: Vec<Spent>, x: Spent) {
+    // Another time zone set meanwhile can move the hour by thirty minutes. The owner is still the same.
+    let i = rows.find_index({ r => r.hour_ms == x.hour_ms && r.part == x.part }) ?? rows.find_index({ r => r.part == x.part }) ?? return
+    let left = rows[i].amount.minus(x.amount)
+    if left == (Amount {}) { let _ = rows.try_remove(i) } else { rows[i].amount = left }
+}
+
+/// The most that one request can add: $10,000, and as many tokens. The numbers come from a provider,
+/// and an absurd one must not break the sums of everybody else.
+pub const MAX_CHARGE: i64 = 10_000 * ix.core.PICO_PER_USD
+
+/// A foreign number as the ledger takes it.
+pub fn sane(n: i64) -> i64 { std.num.clamp(n, 0, MAX_CHARGE) }
+
+/// What a finished request adds: the full amount to its key, to its person and to its project. When the project pays alone,
+/// only to that.
+pub fn charges(s: ix.core.Started, f: ix.core.Finished, calendar: Calendar) -> Vec<Spent> {
+    let .Some(bill) = f.bill else { return [] }
+    let model = "${if f.provider == "" { s.provider } else { f.provider }}/${if f.model == "" { s.model } else { f.model }}"
+    shares(s.key, s.person, s.project, s.pays_alone, model, s.at_ms, Amount { cost: sane(bill.charge_cost), tokens: sane(bill.charge_tokens) }, calendar)
+}
+
+/// `model`: with its provider in front.
+pub fn shares(key: str, person: Option<str>, project: Option<str>, alone: bool, model: str, at_ms: i64, amount: Amount, calendar: Calendar) -> Vec<Spent> {
+    if amount == (Amount {}) { return [] }
+    let hour_ms = calendar.hour_start(at_ms)
+    let owners: Vec<(ix.core.Scope, str)> = if alone { [] } else { [(.Key, key.clone())] }
+    if !alone && person is .Some(id) { owners.push((.Person, id.clone())) }
+    if project is .Some(id) { owners.push((.Project, id.clone())) }
+    let out: Vec<Spent> = []
+    for (scope, subject) in owners {
+        out.push(Spent { scope, subject: subject.clone(), hour_ms, amount })
+        out.push(Spent { scope, subject: subject.clone(), hour_ms, amount, part: model.clone() })
+    }
+    if project is .Some(id) && person is .Some(who) { out.push(Spent { scope: .Project, subject: id.clone(), hour_ms, amount, part: "@$who" }) }
+    out
+}
+
+/// One limit at work.
+@derive(Eq, Show)
+pub struct Gauge {
+    pub scope: ix.core.Scope
+    pub subject: str
+    pub limit: ix.core.Limit
+    /// The window that `stored` belongs to.
+    pub window: Window
+    /// Spent in it according to the database, picodollars or tokens. Of a minute: the requests that other processes began.
+    pub stored: i64 = 0
+    /// The same for each person, when the limit is one for each.
+    pub by_person: Vec<(str, i64)> = []
+}
+
+/// Whether a limit on `only` counts what this model used. `model`: with its provider in front.
+pub fn within(only: str, model: str) -> bool {
+    let slash = model.find("/") ?? return false
+    ix.wire.allows([only.clone()], model[..slash].clone(), model[slash + 1..].clone())
+}
+
+/// Whether what was spent on `part` belongs here. `person`: whose part is asked for, where each has one.
+priv fn Gauge.counts(g: Gauge, part: str, person: str) -> bool {
+    if !(g.limit.each is .No) { return part.starts_with("@") && part[1..] == person }
+    if g.limit.only == "" { return part == "" }
+    part != "" && !part.starts_with("@") && within(g.limit.only, part)
+}
+
+/// Every limit of the directory. Which window it is in and what was spent there, the database says next.
+pub fn Directory.gauges(d: Directory) -> Vec<Gauge> {
+    let out: Vec<Gauge> = []
+    for k in d.keys.values_view() { add_gauges(mut out, .Key, k.id, k.limits) }
+    for p in d.people.values_view() { add_gauges(mut out, .Person, p.id, p.limits) }
+    for p in d.projects.values_view() { add_gauges(mut out, .Project, p.id, ix.core.parted(p.limits, if p.members is .Some(list) { list.len() } else { 0 })) }
+    out
+}
+
+priv fn add_gauges(mut out: Vec<Gauge>, scope: ix.core.Scope, id: str, limits: Vec<ix.core.Limit>) {
+    for l in limits { out.push(Gauge { scope, subject: id.clone(), limit: l.clone(), window: Window { start_ms: 0, end_ms: 0 } }) }
+}
+
+/// The amount in force. A raised one holds until the end of the window it was set in.
+pub fn in_force(l: ix.core.Limit, now_ms: i64) -> i64 {
+    if l.raised_to is .Some(to) && now_ms < l.raised_until_ms { std.num.max(to, l.amount) } else { l.amount }
+}
+
+/// How a limit stands.
+@derive(Eq, Show)
+pub struct Standing {
+    pub unit: ix.core.Unit
+    /// The amount in force.
+    pub amount: i64
+    pub used: i64
+    pub period: ix.core.Period
+    pub resets_ms: i64
+    /// As in the limit.
+    pub only: str = ""
+    pub each: bool = false
+}
+
+/// Every limit, arranged by its owner, in the order they are checked: money, tokens, requests.
+pub struct Gauges {
+    priv keys: Map<str, Vec<Gauge>>
+    priv people: Map<str, Vec<Gauge>>
+    priv projects: Map<str, Vec<Gauge>>
+}
+
+pub fn Gauges.of(rows: Vec<Gauge>) -> Gauges {
+    let out = Gauges { keys: Map.new(), people: Map.new(), projects: Map.new() }
+    for unit in ix.core.UNITS {
+        for g in rows {
+            if g.limit.unit != unit { continue }
+            match g.scope {
+                .Key => out.keys.push_entry(g.subject.clone(), g.clone()),
+                .Person => out.people.push_entry(g.subject.clone(), g.clone()),
+                .Project => out.projects.push_entry(g.subject.clone(), g.clone()),
+            }
+        }
+    }
+    out
+}
+
+/// What this process let in for an owner in one minute, and the tokens of the answers that ended in it.
+@derive(Copy, Eq, Show, Default)
+priv struct Beat {
+    minute_ms: i64 = 0
+    requests: i64 = 0
+    tokens: i64 = 0
+}
+
+pub struct Ledger {
+    priv gauges: Gauges
+    /// Charged and not written yet: a few rows, or none. Kept for owners without a limit too, because
+    /// one that is set in the next second has to count them.
+    priv unwritten: Sums
+    /// Only of owners with a limit for a minute. It is not in the database: by the time it is read there, it is over.
+    priv beats: Map<(ix.core.Scope, str), Beat>
+}
+
+pub fn Ledger.new() -> Ledger { Ledger { gauges: Gauges.of([]), unwritten: Sums.new(), beats: Map.new() } }
+
+/// Counts for the minute that holds `now_ms`: a request when it is let in, tokens when their answer is over. An answer can
+/// take longer than the minute in which it began, and no limit would see it there.
+pub fn Ledger.beat(mut l: Ledger, scope: ix.core.Scope, id: str, requests: i64, tokens: i64, now_ms: i64) {
+    let .Some(gauges) = l.gauges.of_owner(scope, id) else { return }
+    if !gauges.any({ g => g.limit.period is .Minute }) { return }
+    let minute_ms = minute_of(now_ms).start_ms
+    let i = l.beats.ensure_default((scope, id.clone()))
+    l.beats.with_value_mut(i) { mut b =>
+        if b.minute_ms != minute_ms { b = Beat { minute_ms } }
+        b.requests = b.requests.saturating_add(requests)
+        b.tokens = b.tokens.saturating_add(tokens)
+    }
+}
+
+/// A request has ended here. It counts from this moment, written or not.
+pub fn Ledger.charge(mut l: Ledger, s: Spent) { l.unwritten.add(s) }
+
+/// The records behind `queued` are in the database. `counted` is what they added there: less, when it
+/// already had some of them.
+pub fn Ledger.settle(mut l: Ledger, queued: Sums, counted: Sums) {
+    for s in queued.rows() { l.unwritten.take(s) }
+    for s in counted.rows() {
+        match s.scope {
+            .Key => count(mut l.gauges.keys, s),
+            .Person => count(mut l.gauges.people, s),
+            .Project => count(mut l.gauges.projects, s),
+        }
+    }
+}
+
+/// The same when the database has just been read: `fresh` already holds what was written. The old
+/// gauges end up in `fresh`, so that a caller with a lock can let go of them after it.
+pub fn Ledger.renew(mut l: Ledger, queued: Sums, mut fresh: Gauges) {
+    for s in queued.rows() { l.unwritten.take(s) }
+    std.mem.swap(mut l.gauges, mut fresh)
+}
+
+priv fn count(mut gauges: Map<str, Vec<Gauge>>, s: Spent) {
+    let .Some(i) = gauges.index_of_opt(s.subject) else { return }
+    gauges.with_value_mut(i) { mut of_owner =>
+        for g in mut of_owner {
+            if g.limit.period is .Minute || !g.window.holds(s.hour_ms) { continue }
+            let amount = s.amount.of(g.limit.unit)
+            if !(g.limit.each is .No) {
+                if s.part.starts_with("@") { add_person(mut g.by_person, s.part[1..].clone(), amount) }
+            } else if g.counts(s.part, "") { g.stored = g.stored.saturating_add(amount) }
+        }
+    }
+}
+
+priv fn add_person(mut all: Vec<(str, i64)>, person: str, amount: i64) {
+    match all.find_index({ x => x.0 == person }) {
+        .Some(i) => all[i].1 = all[i].1.saturating_add(amount),
+        .None => all.push((person.clone(), amount)),
+    }
+}
+
+/// The first limit of an owner that has no room left, in the order of [[Gauges]]. Not those on some models only. `person`:
+/// who is calling, for limits that each person has. Nobody, when a project calls with its own key.
+pub fn Ledger.reached(l: Ledger, calendar: Calendar, scope: ix.core.Scope, id: str, now_ms: i64, person: Option<str> = .None) -> Option<Standing> {
+    let .Some(gauges) = l.gauges.of_owner(scope, id) else { return .None }
+    for g in gauges.view_of() {
+        if g.limit.only != "" || !(g.limit.each is .No) && person is .None { continue }
+        let s = l.standing(calendar, g, person ?? "", now_ms)
+        if s.used >= s.amount { return .Some(s) }
+    }
+    .None
+}
+
+/// The first limit on some models that has no room left for one of these. They have their provider in front.
+pub fn Ledger.reached_by(l: Ledger, calendar: Calendar, scope: ix.core.Scope, id: str, models: Vec<str>, now_ms: i64) -> Option<Standing> {
+    let .Some(gauges) = l.gauges.of_owner(scope, id) else { return .None }
+    for g in gauges.view_of() {
+        if g.limit.only == "" || !models.any({ m => within(g.limit.only, m) }) { continue }
+        let s = l.standing(calendar, g, "", now_ms)
+        if s.used >= s.amount { return .Some(s) }
+    }
+    .None
+}
+
+/// How one limit of the owner stands. `.None`: there is none. Not for those that each person has.
+pub fn Ledger.state_of(l: Ledger, calendar: Calendar, scope: ix.core.Scope, id: str, limit: ix.core.Limit, now_ms: i64) -> Option<Standing> {
+    let .Some(gauges) = l.gauges.of_owner(scope, id) else { return .None }
+    for g in gauges.view_of() { if g.limit.is(limit) { return .Some(l.standing(calendar, g, "", now_ms)) } }
+    .None
+}
+
+priv fn Gauges.of_owner(g: Gauges, scope: ix.core.Scope, id: str) -> Option<view Vec<Gauge>> {
+    match scope { .Key => g.keys.get_view(id), .Person => g.people.get_view(id), .Project => g.projects.get_view(id) }
+}
+
+priv fn Ledger.standing(l: Ledger, calendar: Calendar, g: Gauge, person: str, now_ms: i64) -> Standing {
+    if g.limit.period is .Minute { return l.this_minute(g, now_ms) }
+    // A window that is over holds nothing. The database is asked about the new one within a second.
+    let over = now_ms >= g.window.end_ms
+    let w = if over { calendar.window(g.limit.period, now_ms) } else { g.window }
+    let each = !(g.limit.each is .No)
+    let used: i64 = if over { 0 } else if !each { g.stored } else if g.by_person.find({ x => x.0 == person }) is .Some(x) { x.1 } else { 0 }
+    if l.unwritten.of.get_view((g.scope, g.subject.clone())) is .Some(rows) {
+        for s in rows[..] { if w.holds(s.hour_ms) && g.counts(s.part, person) { used = used.saturating_add(s.amount.of(g.limit.unit)) } }
+    }
+    Standing { unit: g.limit.unit, amount: in_force(g.limit, now_ms), used, period: g.limit.period, resets_ms: w.end_ms, only: g.limit.only.clone(), each }
+}
+
+priv fn Ledger.this_minute(l: Ledger, g: Gauge, now_ms: i64) -> Standing {
+    let w = minute_of(now_ms)
+    let used: i64 = if g.window == w { g.stored } else { 0 }
+    if l.beats.get_view((g.scope, g.subject.clone())) is .Some(b) && b.minute_ms == w.start_ms {
+        used = used.saturating_add(match g.limit.unit { .Requests => b.requests, .Tokens => b.tokens, .Money => 0 })
+    }
+    Standing { unit: g.limit.unit, amount: in_force(g.limit, now_ms), used, period: .Minute, resets_ms: w.end_ms }
+}

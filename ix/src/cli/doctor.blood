@@ -1,0 +1,189 @@
+namespace ix.cli
+
+/// Looks at everything that has ever broken an installation and says what to do. It changes nothing, spends no
+/// money, and works beside a running gateway as well as without one. Status 0: nothing to do. 1: something is
+/// broken. 2: the settings are wrong, so nothing else could be looked at. 3: nothing is broken, but will be.
+pub fn doctor(json: bool, program: str) -> u8
+    needs { std.sys.Host, ix.disk.DiskCalls, ossl.Native, ix.egress.Egress }
+{
+    std.sys.Process.ignore_sigpipe()
+    let v = Visit { json, paper: ix.look.paper() }
+    let config = match (try ix.config.from_env()) {
+        .Ok(c) => c,
+        .Err(e) => {
+            v.note(ix.doctor.Finding {
+                check: "settings", level: .Broken, seen: "The gateway does not start like this: ${e.why}.", fix: "Correct the variables of the container. ix config prints every setting there is.",
+            })
+            v.end()
+            return 2
+        },
+    }
+    // Without this no certificate is believed, and every provider would look broken.
+    ix.egress.trust(config) catch { ix.config.BadConfig { why } => v.note(ix.doctor.Finding {
+        check: "settings", level: .Broken, seen: "The gateway does not start like this: $why.", fix: "IX_CA_FILE must name a PEM file with certificates that the gateway can read.",
+    }) }
+    v.look_at_folder(config)
+    let path = database(config)
+    let place = ix.backup.Place { data: config.data.clone(), sqlite: beside(program, "sqlite3") }
+    let copies = ix.backup.copies(config.data) ?? []
+    let newest = copies.find({ c => c.whole })
+    let copy: Option<str> = if newest is .Some(c) { .Some("${place.folder()}/${c.name}") } else { .None }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        v.note(ix.doctor.Finding {
+            check: "database", level: .Broken, seen: "There is no database at $path.",
+            fix: "The first start of the gateway makes it. If yours is somewhere else, IX_DATA must name its folder.",
+        })
+        v.note(ix.doctor.judge_port(config.listen, ix.doctor.listen("http://127.0.0.1:${config.listen}"), [], now_ms()))
+        v.end()
+        return ix.doctor.status_of(v.all)
+    }
+    let size = weigh(path)
+    let reading = ix.doctor.read_through(place.sqlite, path)
+    let trouble: Option<str> = try {
+        provide { ix.store.Look(path) } {
+            let tables = ix.store.schema()?
+            v.note(ix.doctor.judge_database(path, size, reading, .Some(tables), copy))
+            // The rest asks for columns that older tables may lack.
+            if !(tables is .Older { .. } | .Empty) {
+                v.note(ix.doctor.judge_backup(copies, ix.store.first_person_ms()?, now_ms()))
+                v.look_inside(config)?
+            }
+        }
+        .None
+    } catch { e => .Some("${std.text.show(e)}") }
+    if trouble is .Some(why) {
+        if !v.all.any({ f => f.check == "database" }) { v.note(ix.doctor.judge_database(path, size, reading, .None, copy)) }
+        else { v.note(ix.doctor.Finding { check: "database", level: .Broken, seen: "Reading $path stopped in the middle: $why.", fix: "Run this again. If it stays, put a copy in its place: ix restore ${copy ?? "FILE"}." }) }
+    }
+    v.end()
+    ix.doctor.status_of(v.all)
+}
+
+/// The findings so far. A person sees each at once, because some checks wait for somebody far away.
+struct Visit {
+    json: bool
+    paper: ix.look.Paper
+    all: Vec<ix.doctor.Finding> = []
+}
+
+fn Visit.note(mut v: Visit, f: ix.doctor.Finding) needs { std.sys.Stdio } {
+    if !v.json { print(f.text(v.paper)) }
+    v.all.push(f.clone())
+}
+
+fn Visit.end(v: Visit) needs { std.sys.Stdio } { print(if v.json { ix.doctor.json(v.all) } else { "\n${ix.doctor.verdict(v.all, v.paper)}" }) }
+
+/// The database with what lies beside it.
+priv fn weigh(path: str) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for tail in ["", "-wal", "-shm"] { if (try std.sys.Fs.stat("$path$tail")) is .Ok(s) { sum += s.len } }
+    sum
+}
+
+priv fn Visit.look_at_folder(mut v: Visit, config: ix.core.Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, ix.disk.DiskCalls } {
+    let probe = "${config.data}/.doctor-${std.sys.Process.pid()}"
+    let trouble: Option<str> = match (try std.sys.Fs.write(probe, [])) {
+        .Ok(()) => { std.sys.Fs.remove(probe) ?? (); .None },
+        .Err(e) => .Some(e.kind.message()),
+    }
+    v.note(ix.doctor.judge_data(config.data, trouble, std.os.current_euid() ?? 0))
+    if is_open(config.data) {
+        let open = [name.clone() for name in ["ix.db", "ix.db-wal", "ix.db-shm", "backups"] if is_open("${config.data}/$name")]
+        if ix.doctor.judge_privacy(config.data, open) is .Some(f) { v.note(f) }
+    }
+    if ix.disk.volume_of(config.data) is .Some(volume) {
+        v.note(ix.doctor.judge_disk(config.data, volume.kind))
+        v.note(ix.doctor.judge_space(volume, weigh(database(config))))
+    }
+}
+
+/// Everything that the database leads to.
+priv fn Visit.look_inside(mut v: Visit, config: ix.core.Config) needs { sql.Db, std.sys.Host, ossl.Native, ix.egress.Egress } fails { sql.Error } {
+    let set = ix.settings.load()?
+    let public = (if set.public_url == "" { config.public_url } else { set.public_url }).clone()
+    if (try ix.desk.Calendar.load(config.assets, set.time_zone)) is .Err(_) {
+        v.note(ix.doctor.Finding { check: "settings", level: .Broken, seen: "There is no time zone \"${set.time_zone}\", so days and limits begin by UTC.", fix: "Choose another one in the console, under Settings." })
+    }
+    let key = v.look_at_key(config.secret_key_file)?
+
+    let instances = ix.store.instances()?
+    let here = ix.doctor.listen("http://127.0.0.1:${config.listen}")
+    v.note(ix.doctor.judge_port(config.listen, here, instances, now_ms()))
+    if ix.doctor.judge_leavers(instances, ix.store.running_by_instance()?, now_ms()) is .Some(f) { v.note(f) }
+    if ix.doctor.judge_journal(instances, now_ms()) is .Some(f) { v.note(f) }
+    // Without a gateway its address cannot lead to it, and saying so twice helps nobody.
+    if here is .Events { .. } { for f in ix.doctor.judge_address(public, here, ix.doctor.listen(public)) { v.note(f) } }
+
+    let book = match (try ix.providers.price_book(config, now_ms())) {
+        .Ok(b) => b,
+        .Err(e) => {
+            v.note(ix.doctor.Finding { check: "prices", level: .Broken, seen: "${e.why}. A gateway does not start without it.", fix: "IX_ASSETS must name the folder app that came with this version." })
+            ix.price.Book.none()
+        },
+    }
+    // A command has no key to open secrets with when the file is gone. Those that lie elsewhere it can still read.
+    let known = ix.providers.presets(config.assets) ?? []
+    if key is .Some(k) { provide { ix.vault.Vault.Live(k) } { v.look_at_accounts(known, book)? } } else { provide { ix.vault.Vault.Plain } { v.look_at_accounts(known, book)? } }
+    let told = v.look_at_sign_in()?
+    v.note(ix.doctor.judge_clock(told, ix.store.newest_request_ms()?, now_ms()))
+    if book.fetched_ms > 0 {
+        let day = now_ms() / 86_400_000 - 7
+        let unpriced = [("${u.provider}/${u.model}", u.requests) for u in ix.store.unpriced_models(day)?]
+        for f in ix.doctor.judge_prices(ix.providers.prices_shown(book, config.data, now_ms()), set.fresh_prices && !config.prices_url.is_empty(), unpriced) { v.note(f) }
+    }
+    for c in ix.store.silent_channels()? { v.note(ix.doctor.judge_message(c)) }
+    if set.otlp_error != "" { v.note(ix.doctor.judge_collector(set.otlp_error)) }
+}
+
+/// Whether anybody but its owner may do something with it.
+priv fn is_open(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(s) && s.mode & 0o077 != 0 }
+
+priv fn Visit.look_at_key(mut v: Visit, path: str) -> Option<ix.vault.Key> needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    let (key, trouble): (Option<ix.vault.Key>, Option<str>) = match (try ix.vault.read_key(path)) { .Ok(k) => (k, .None), .Err(e) => (.None, .Some(e.why)) }
+    let there = std.sys.Fs.exists(path) ?? false
+    let misfit: Option<str> = if key is .Some(k) { ix.vault.misfit(k, path)? } else { .None }
+    v.note(ix.doctor.judge_key(path: path.clone(), there: there, trouble: trouble, misfit: misfit, sealed: ix.store.sealed_secrets()?, open_to_others: is_open(path)))
+    key
+}
+
+/// Tries every account that is turned on. It asks for the list of models and spends nothing.
+priv fn Visit.look_at_accounts(mut v: Visit, known: Vec<ix.providers.Preset>, book: ix.price.Book)
+    needs { sql.Db, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error }
+{
+    let names = ix.store.account_names()?
+    let rows = ix.store.call_rows(.None)?
+    for p in sql.tx({ mut tx => ix.store.providers(tx)? })? {
+        if !p.enabled { continue }
+        let tried: Vec<(str, ix.providers.Outcome)> = []
+        for r in rows {
+            if r.provider != p.id { continue }
+            if ix.providers.try_saved(p.id, .Some(r.account.clone()), false, known, book, now_ms())? is .Some(o) { tried.push((names.get_cloned(r.account) ?? r.account.clone(), o)) }
+        }
+        if tried.is_empty() { v.note(ix.doctor.judge_empty_provider(p.name)) }
+        let well = tried.count({ t => t.1.ok })
+        for (name, o) in tried { v.note(ix.doctor.judge_account(p.name, name, o, well)) }
+    }
+}
+
+/// Asks every sign-in provider for its description. Returns what somebody outside says about the time.
+priv fn Visit.look_at_sign_in(mut v: Visit) -> Option<(str, i64)>
+    needs { sql.Db, ix.egress.Egress, std.sys.Clock, std.sys.Stdio } fails { sql.Error }
+{
+    let told: Option<(str, i64)> = .None
+    for s in sql.tx({ mut tx => ix.store.sign_ins(tx)? })? {
+        if !s.enabled { continue }
+        let (address, path) = ix.core.split_address(s.issuer)
+        let reply = try ix.egress.Egress.ask(ix.egress.Destination { id: "doctor", address }, "GET", "$path/.well-known/openid-configuration", [], [], 10_000)
+        if reply is .Ok(r) && ix.doctor.ahead(r.headers, now_ms()) is .Some(ms) { told = .Some((s.name.clone(), ms)) }
+        v.note(ix.doctor.judge_issuer(s.name, s.issuer, reply))
+    }
+    if told is .Some(_) { return told }
+    // Anybody with a web server tells the time, whatever else he answers.
+    for p in sql.tx({ mut tx => ix.store.providers(tx)? })? {
+        if !p.enabled { continue }
+        let (address, _) = ix.core.split_address(p.address)
+        let reply = try ix.egress.Egress.ask(ix.egress.Destination { id: "doctor", address }, "GET", "/", [], [], 5_000)
+        if reply is .Ok(r) && ix.doctor.ahead(r.headers, now_ms()) is .Some(ms) { return .Some((p.name.clone(), ms)) }
+    }
+    .None
+}

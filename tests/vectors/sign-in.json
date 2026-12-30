@@ -1,0 +1,216 @@
+{
+ "about": "What sign-in providers say, from their own documents and documentation. The documents were fetched on 2026-12-24 and cut to the fields we read. Client IDs are ours; the times and the nonce are added by the test.",
+ "cases": [
+  {
+   "name": "Google",
+   "from": "https://developers.google.com/identity/openid-connect/openid-connect",
+   "document": "{\"issuer\":\"https://accounts.google.com\",\"authorization_endpoint\":\"https://accounts.google.com/o/oauth2/v2/auth\",\"token_endpoint\":\"https://oauth2.googleapis.com/token\",\"userinfo_endpoint\":\"https://openidconnect.googleapis.com/v1/userinfo\",\"jwks_uri\":\"https://www.googleapis.com/oauth2/v3/certs\",\"token_endpoint_auth_methods_supported\":[\"client_secret_post\",\"client_secret_basic\"],\"code_challenge_methods_supported\":[\"plain\",\"S256\"],\"authorization_response_iss_parameter_supported\":true}",
+   "groups_claim": "groups",
+   "token": "{\"iss\":\"https://accounts.google.com\",\"azp\":\"client-1\",\"aud\":\"client-1\",\"sub\":\"10769150350006150715113082367\",\"at_hash\":\"HK6E_P6Dh8Y93mRNtsDB1Q\",\"hd\":\"example.com\",\"email\":\"jsmith@example.com\",\"email_verified\":\"true\"}",
+   "info": "",
+   "came": {
+    "subject": "10769150350006150715113082367",
+    "name": "jsmith",
+    "email": "jsmith@example.com",
+    "vouch": "Yes",
+    "hosted": "example.com",
+    "groups": [],
+    "left_out": false
+   }
+  },
+  {
+   "name": "Microsoft Entra",
+   "from": "https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference",
+   "document": "{\"issuer\":\"https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0\",\"authorization_endpoint\":\"https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/oauth2/v2.0/authorize\",\"token_endpoint\":\"https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/oauth2/v2.0/token\",\"userinfo_endpoint\":\"https://graph.microsoft.com/oidc/userinfo\",\"jwks_uri\":\"https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/discovery/v2.0/keys\",\"token_endpoint_auth_methods_supported\":[\"client_secret_post\",\"private_key_jwt\",\"client_secret_basic\",\"self_signed_tls_client_auth\"]}",
+   "groups_claim": "groups",
+   "token": "{\"iss\":\"https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0\",\"aud\":\"client-1\",\"sub\":\"AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ\",\"oid\":\"690222be-ff1a-4d56-abd1-7e4f7d38e474\",\"tid\":\"72f988bf-86f1-41af-91ab-2d7cd011db47\",\"name\":\"Abe Lincoln\",\"preferred_username\":\"AbeLi@contoso.com\",\"email\":\"AbeLi@contoso.com\",\"xms_edov\":true,\"groups\":[\"8aa1a0c0-c4c3-4bc0-b4a5-2ef676900159\"],\"ver\":\"2.0\"}",
+   "info": "{\"sub\":\"AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ\",\"name\":\"Abe Lincoln\",\"email\":\"AbeLi@contoso.com\"}",
+   "came": {
+    "subject": "AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ",
+    "name": "Abe Lincoln",
+    "email": "abeli@contoso.com",
+    "vouch": "Yes",
+    "hosted": "",
+    "groups": [
+     "8aa1a0c0-c4c3-4bc0-b4a5-2ef676900159"
+    ],
+    "left_out": false
+   }
+  },
+  {
+   "name": "Microsoft Entra, more than 200 groups, no word about the address",
+   "from": "https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference#groups-overage-claim",
+   "document": "{\"issuer\":\"https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0\",\"authorization_endpoint\":\"https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/oauth2/v2.0/authorize\",\"token_endpoint\":\"https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/oauth2/v2.0/token\",\"userinfo_endpoint\":\"https://graph.microsoft.com/oidc/userinfo\",\"jwks_uri\":\"https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/discovery/v2.0/keys\",\"token_endpoint_auth_methods_supported\":[\"client_secret_post\",\"private_key_jwt\",\"client_secret_basic\",\"self_signed_tls_client_auth\"]}",
+   "groups_claim": "groups",
+   "token": "{\"iss\":\"https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0\",\"aud\":\"client-1\",\"sub\":\"B\",\"name\":\"Abe Lincoln\",\"email\":\"AbeLi@contoso.com\",\"_claim_names\":{\"groups\":\"src1\"},\"_claim_sources\":{\"src1\":{\"endpoint\":\"https://graph.microsoft.com/v1.0/users/690222be/getMemberObjects\"}}}",
+   "info": "",
+   "came": {
+    "subject": "B",
+    "name": "Abe Lincoln",
+    "email": "abeli@contoso.com",
+    "vouch": "Silent",
+    "hosted": "",
+    "groups": [],
+    "left_out": true
+   }
+  },
+  {
+   "name": "Okta",
+   "from": "https://developer.okta.com/docs/api/openapi/okta-oauth/guides/overview/",
+   "document": "{\"issuer\":\"https://okta.okta.com\",\"authorization_endpoint\":\"https://okta.okta.com/oauth2/v1/authorize\",\"token_endpoint\":\"https://okta.okta.com/oauth2/v1/token\",\"userinfo_endpoint\":\"https://okta.okta.com/oauth2/v1/userinfo\",\"jwks_uri\":\"https://okta.okta.com/oauth2/v1/keys\",\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\",\"client_secret_jwt\",\"private_key_jwt\",\"none\",\"spiffe_jwt\"],\"code_challenge_methods_supported\":[\"S256\"]}",
+   "groups_claim": "groups",
+   "token": "{\"ver\":1,\"sub\":\"00uid4BxXw6I6TV4m0g3\",\"iss\":\"https://okta.okta.com\",\"aud\":\"client-1\",\"amr\":[\"pwd\"],\"jti\":\"ID.4eAWJOCMB3SX8XewDfVR\",\"at_hash\":\"cpqKfdQA5eH891Ff5oJr_Q\",\"name\":\"John Doe\",\"nickname\":\"Jimmy\",\"preferred_username\":\"john.doe@example.com\",\"given_name\":\"John\",\"middle_name\":\"James\",\"family_name\":\"Doe\",\"profile\":\"https://example.com/john.doe\",\"updated_at\":1311280970,\"email\":\"john.doe@example.com\",\"email_verified\":true,\"address\":{\"street_address\":\"123 Hollywood Blvd.\",\"locality\":\"Los Angeles\"},\"phone_number\":\"+1 (425) 555-1212\",\"groups\":[\"Everyone\",\"IT\"]}",
+   "info": "",
+   "came": {
+    "subject": "00uid4BxXw6I6TV4m0g3",
+    "name": "John Doe",
+    "email": "john.doe@example.com",
+    "vouch": "Yes",
+    "hosted": "",
+    "groups": [
+     "Everyone",
+     "IT"
+    ],
+    "left_out": false
+   }
+  },
+  {
+   "name": "Okta, name and address only in the second answer",
+   "from": "https://developer.okta.com/docs/api/openapi/okta-oauth/guides/overview/",
+   "document": "{\"issuer\":\"https://okta.okta.com\",\"authorization_endpoint\":\"https://okta.okta.com/oauth2/v1/authorize\",\"token_endpoint\":\"https://okta.okta.com/oauth2/v1/token\",\"userinfo_endpoint\":\"https://okta.okta.com/oauth2/v1/userinfo\",\"jwks_uri\":\"https://okta.okta.com/oauth2/v1/keys\",\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\",\"client_secret_jwt\",\"private_key_jwt\",\"none\",\"spiffe_jwt\"],\"code_challenge_methods_supported\":[\"S256\"]}",
+   "groups_claim": "groups",
+   "token": "{\"ver\":1,\"sub\":\"00uid4BxXw6I6TV4m0g3\",\"iss\":\"https://okta.okta.com\",\"aud\":\"client-1\"}",
+   "info": "{\"sub\":\"00uid4BxXw6I6TV4m0g3\",\"name\":\"John Doe\",\"preferred_username\":\"john.doe@example.com\",\"email\":\"john.doe@example.com\",\"email_verified\":true,\"groups\":[\"Everyone\",\"IT\"]}",
+   "came": {
+    "subject": "00uid4BxXw6I6TV4m0g3",
+    "name": "John Doe",
+    "email": "john.doe@example.com",
+    "vouch": "Yes",
+    "hosted": "",
+    "groups": [
+     "Everyone",
+     "IT"
+    ],
+    "left_out": false
+   }
+  },
+  {
+   "name": "Keycloak, groups with their full path",
+   "from": "https://github.com/keycloak/keycloak/blob/main/services/src/main/java/org/keycloak/protocol/oidc/mappers/GroupMembershipMapper.java",
+   "document": "{\"issuer\":\"https://sso.redhat.com/auth/realms/redhat-external\",\"authorization_endpoint\":\"https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/auth\",\"token_endpoint\":\"https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token\",\"userinfo_endpoint\":\"https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/userinfo\",\"jwks_uri\":\"https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/certs\",\"token_endpoint_auth_methods_supported\":[\"private_key_jwt\",\"client_secret_basic\",\"client_secret_post\",\"tls_client_auth\",\"client_secret_jwt\"],\"code_challenge_methods_supported\":[\"plain\",\"S256\"],\"authorization_response_iss_parameter_supported\":true}",
+   "groups_claim": "groups",
+   "token": "{\"iss\":\"https://sso.redhat.com/auth/realms/redhat-external\",\"aud\":[\"client-1\",\"account\"],\"azp\":\"client-1\",\"sub\":\"f:1c2d:babs\",\"typ\":\"ID\",\"email_verified\":true,\"name\":\"Babs Jensen\",\"groups\":[\"/top/level1/level2\",\"/staff\"],\"preferred_username\":\"babs\",\"given_name\":\"Babs\",\"family_name\":\"Jensen\",\"email\":\"babs@example.com\"}",
+   "info": "",
+   "came": {
+    "subject": "f:1c2d:babs",
+    "name": "Babs Jensen",
+    "email": "babs@example.com",
+    "vouch": "Yes",
+    "hosted": "",
+    "groups": [
+     "/top/level1/level2",
+     "/staff"
+    ],
+    "left_out": false
+   }
+  },
+  {
+   "name": "Keycloak, roles of a client whose name has dots",
+   "from": "https://www.keycloak.org/docs/latest/server_admin/#_protocol-mappers",
+   "document": "{\"issuer\":\"https://sso.redhat.com/auth/realms/redhat-external\",\"authorization_endpoint\":\"https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/auth\",\"token_endpoint\":\"https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token\",\"userinfo_endpoint\":\"https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/userinfo\",\"jwks_uri\":\"https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/certs\",\"token_endpoint_auth_methods_supported\":[\"private_key_jwt\",\"client_secret_basic\",\"client_secret_post\",\"tls_client_auth\",\"client_secret_jwt\"],\"code_challenge_methods_supported\":[\"plain\",\"S256\"],\"authorization_response_iss_parameter_supported\":true}",
+   "groups_claim": "resource_access.gw.example.com.roles",
+   "token": "{\"iss\":\"https://sso.redhat.com/auth/realms/redhat-external\",\"aud\":\"client-1\",\"azp\":\"client-1\",\"sub\":\"c\",\"email_verified\":false,\"preferred_username\":\"babs\",\"email\":\"babs@example.com\",\"realm_access\":{\"roles\":[\"offline_access\"]},\"resource_access\":{\"account\":{\"roles\":[\"manage-account\"]},\"gw.example.com\":{\"roles\":[\"llm-admin\"]}}}",
+   "info": "",
+   "came": {
+    "subject": "c",
+    "name": "babs",
+    "email": "babs@example.com",
+    "vouch": "No",
+    "hosted": "",
+    "groups": [
+     "llm-admin"
+    ],
+    "left_out": false
+   }
+  },
+  {
+   "name": "ZITADEL",
+   "from": "https://zitadel.com/docs/guides/integrate/retrieve-user-roles",
+   "document": "{\"issuer\":\"https://zitadel.cloud\",\"authorization_endpoint\":\"https://zitadel.cloud/oauth/v2/authorize\",\"token_endpoint\":\"https://zitadel.cloud/oauth/v2/token\",\"userinfo_endpoint\":\"https://zitadel.cloud/oidc/v1/userinfo\",\"jwks_uri\":\"https://zitadel.cloud/oauth/v2/keys\",\"token_endpoint_auth_methods_supported\":[\"none\",\"client_secret_basic\",\"client_secret_post\",\"private_key_jwt\"],\"code_challenge_methods_supported\":[\"S256\"]}",
+   "groups_claim": "urn:zitadel:iam:org:project:roles",
+   "token": "{\"iss\":\"https://zitadel.cloud\",\"aud\":[\"client-1\",\"223281986649719041\"],\"azp\":\"client-1\",\"sub\":\"223427827918176513\"}",
+   "info": "{\"email\":\"david.wallace@dundermifflin.com\",\"email_verified\":true,\"family_name\":\"Wallace\",\"gender\":\"male\",\"given_name\":\"David\",\"locale\":\"en\",\"name\":\"David Wallace\",\"nickname\":\"David\",\"preferred_username\":\"david.wallace\",\"sub\":\"223427827918176513\",\"updated_at\":1689669364,\"urn:zitadel:iam:org:project:roles\":{\"cfo\":{\"223281939119866113\":\"corporate.user-authorizations-io8epz.zitadel.cloud\"},\"corporate member\":{\"223279178798072065\":\"org-a.user-authorizations-io8epz.zitadel.cloud\",\"223279223391912193\":\"org-b.user-authorizations-io8epz.zitadel.cloud\"}}}",
+   "came": {
+    "subject": "223427827918176513",
+    "name": "David Wallace",
+    "email": "david.wallace@dundermifflin.com",
+    "vouch": "Yes",
+    "hosted": "",
+    "groups": [
+     "cfo",
+     "corporate member"
+    ],
+    "left_out": false
+   }
+  },
+  {
+   "name": "authentik",
+   "from": "https://github.com/goauthentik/authentik/blob/main/blueprints/system/providers-oauth2.yaml",
+   "document": "{\"issuer\":\"https://authentik.company/application/o/gateway/\",\"authorization_endpoint\":\"https://authentik.company/application/o/authorize/\",\"token_endpoint\":\"https://authentik.company/application/o/token/\",\"userinfo_endpoint\":\"https://authentik.company/application/o/userinfo/\",\"jwks_uri\":\"https://authentik.company/application/o/gateway/jwks/\",\"token_endpoint_auth_methods_supported\":[\"client_secret_post\",\"client_secret_basic\"]}",
+   "groups_claim": "groups",
+   "token": "{\"iss\":\"https://authentik.company/application/o/gateway/\",\"aud\":\"client-1\",\"sub\":\"5e8f\",\"email\":\"alice@example.com\",\"email_verified\":false,\"name\":\"Alice\",\"preferred_username\":\"alice\",\"nickname\":\"alice\",\"groups\":[\"authentik Admins\",\"support\"]}",
+   "info": "",
+   "came": {
+    "subject": "5e8f",
+    "name": "Alice",
+    "email": "alice@example.com",
+    "vouch": "No",
+    "hosted": "",
+    "groups": [
+     "authentik Admins",
+     "support"
+    ],
+    "left_out": false
+   }
+  },
+  {
+   "name": "Auth0, groups under an address",
+   "from": "https://auth0.com/docs/secure/tokens/id-tokens/id-token-structure",
+   "document": "{\"issuer\":\"https://auth0.auth0.com/\",\"authorization_endpoint\":\"https://auth0.auth0.com/authorize\",\"token_endpoint\":\"https://auth0.auth0.com/oauth/token\",\"userinfo_endpoint\":\"https://auth0.auth0.com/userinfo\",\"jwks_uri\":\"https://auth0.auth0.com/.well-known/jwks.json\",\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\",\"private_key_jwt\",\"none\"],\"code_challenge_methods_supported\":[\"S256\",\"plain\"],\"authorization_response_iss_parameter_supported\":true}",
+   "groups_claim": "https://example.com/groups",
+   "token": "{\"iss\":\"https://auth0.auth0.com/\",\"sub\":\"auth0|123456\",\"aud\":\"client-1\",\"name\":\"Jane Doe\",\"given_name\":\"Jane\",\"family_name\":\"Doe\",\"gender\":\"female\",\"birthdate\":\"0000-10-31\",\"email\":\"janedoe@example.com\",\"picture\":\"http://example.com/janedoe/me.jpg\",\"https://example.com/groups\":\"support\"}",
+   "info": "",
+   "came": {
+    "subject": "auth0|123456",
+    "name": "Jane Doe",
+    "email": "janedoe@example.com",
+    "vouch": "Silent",
+    "hosted": "",
+    "groups": [
+     "support"
+    ],
+    "left_out": false
+   }
+  },
+  {
+   "name": "GitLab",
+   "from": "https://docs.gitlab.com/integration/openid_connect_provider/",
+   "document": "{\"issuer\":\"https://gitlab.com\",\"authorization_endpoint\":\"https://gitlab.com/oauth/authorize\",\"token_endpoint\":\"https://gitlab.com/oauth/token\",\"userinfo_endpoint\":\"https://gitlab.com/oauth/userinfo\",\"jwks_uri\":\"https://gitlab.com/oauth/discovery/keys\",\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\"],\"code_challenge_methods_supported\":[\"plain\",\"S256\"]}",
+   "groups_claim": "groups_direct",
+   "token": "{\"iss\":\"https://gitlab.com\",\"sub\":\"1\",\"aud\":\"client-1\",\"name\":\"Sam\",\"nickname\":\"sam\",\"preferred_username\":\"sam\",\"email\":\"sam@example.com\",\"email_verified\":true,\"groups_direct\":[\"acme\",\"acme/gateway\"]}",
+   "info": "{\"sub\":\"1\",\"name\":\"Sam\",\"email\":\"sam@example.com\",\"email_verified\":true,\"groups\":[\"acme\",\"acme/gateway\",\"acme/other\"]}",
+   "came": {
+    "subject": "1",
+    "name": "Sam",
+    "email": "sam@example.com",
+    "vouch": "Yes",
+    "hosted": "",
+    "groups": [
+     "acme",
+     "acme/gateway"
+    ],
+    "left_out": false
+   }
+  }
+ ]
+}

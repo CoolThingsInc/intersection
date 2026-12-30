@@ -1,0 +1,109 @@
+/// How fast answers came, kept beside the sums of a day: how many of them fell on each step of a scale. A step is ten
+/// percent above the one before. A median read back from it lies in the right step, and when hundreds of answers stand
+/// behind it, it is off by one percent.
+///
+/// As text: `57 3 0 1`, three answers on step 57, none on 58 and one on 59. Rows of `day` are kept for ever and copied
+/// every hour, and neighbours are nearly always filled, so this is the short way to write them: 80 bytes for both scales
+/// of ten answers, 170 for three hundred.
+namespace ix.store
+
+@derive(Eq, Show)
+pub struct Steps { priv counts: Vec<i64> }
+
+pub fn Steps.new() -> Steps { Steps { counts: [] } }
+
+/// Natural logarithm of 1.1.
+priv const LN_STEP: f64 = 0.0953101798043249
+/// Two days in milliseconds. Nothing we measure is above it.
+priv const TOP: u64 = 200
+
+pub fn Steps.add(mut s: Steps, value: i64) {
+    let step: u64 = if value <= 1 { 0 } else { std.num.min((std.f64.ln(value.to_f64()) / LN_STEP).to_u64(), TOP) }
+    s.put(step, 1)
+}
+
+priv fn Steps.put(mut s: Steps, step: u64, count: i64) {
+    while s.counts.len() <= step { s.counts.push(0) }
+    s.counts[step] = s.counts[step].saturating_add(count)
+}
+
+/// Adds what [[Steps.text]] wrote, any number of them with `;` between. What it cannot have written is left out: it comes
+/// from a file.
+pub fn Steps.read(mut s: Steps, text: str) {
+    for piece in text.split(";") {
+        let words = piece.split(" ")
+        let first = std.num.parse_u64(words[0]) ?? continue
+        for i in 1..words.len() {
+            let step = first.saturating_add(i - 1)
+            let count = std.num.parse_u64(words[i]) ?? break
+            if step > TOP || count > std.u32.MAX.to_u64() { break }
+            if count > 0 { s.put(step, count.to_i64()) }
+        }
+    }
+}
+
+/// Empty: no answers.
+pub fn Steps.text(s: Steps) -> str {
+    let first: u64 = 0
+    while first < s.counts.len() && s.counts[first] == 0 { first += 1 }
+    if first == s.counts.len() { return "" }
+    let out: str = "$first"
+    for step in first..s.counts.len() { out.push(" ${s.counts[step]}") }
+    out
+}
+
+/// Which end of the numbers is the bad one.
+@derive(Copy)
+pub enum Bad { Long, Low }
+
+/// The middle one, and the one that five in a hundred are worse than. `.None`: there are none.
+pub fn Steps.spread(s: Steps, bad: Bad) -> Option<(i64, i64)> {
+    let n: i64 = 0
+    for c in s.counts { n = n.saturating_add(c) }
+    if n == 0 { return .None }
+    let worst = rank(n, 95)
+    .Some((s.nth(rank(n, 50)), s.nth(match bad { .Long => worst, .Low => n - 1 - worst })))
+}
+
+/// Place of the smallest of `n` values that `share` percent of them do not exceed, from 0. `n` is above 0.
+priv fn rank(n: i64, share: i64) -> i64 { n / 100 * share + (n % 100 * share + 99) / 100 - 1 }
+
+/// Those on one step are taken to stand on it at even distances.
+priv fn Steps.nth(s: Steps, place: i64) -> i64 {
+    let before: i64 = 0
+    for step in 0..s.counts.len() {
+        let here = s.counts[step]
+        if place - before < here {
+            let part = ((place - before).to_f64() + 0.5) / here.to_f64()
+            return std.f64.round(std.f64.exp((step.to_f64() + part) * LN_STEP)).to_i64()
+        }
+        before = before.saturating_add(here)
+    }
+    0
+}
+
+/// Both scales of a group of answers: milliseconds to the first token, and tokens in a second after it.
+@derive(Eq, Show)
+pub struct Speeds {
+    pub first_token: Steps
+    pub pace: Steps
+}
+
+pub fn Speeds.new() -> Speeds { Speeds { first_token: Steps.new(), pace: Steps.new() } }
+
+/// Shorter answers come in one piece, and what they show is the network and not the model.
+priv const SHORTEST_US: i64 = 100_000
+
+/// One answer that came as a stream. The times are counted from the request.
+pub fn Speeds.add(mut s: Speeds, first_token_us: i64, done_us: i64, output: i64) {
+    if first_token_us <= 0 { return }
+    s.first_token.add(first_token_us / 1000)
+    let rest_us = done_us.saturating_sub(first_token_us)
+    if rest_us >= SHORTEST_US && output > 0 { s.pace.add(output.saturating_mul(1_000_000) / rest_us) }
+}
+
+/// What a row of `day` says.
+pub fn Speeds.read(mut s: Speeds, first_token: str, pace: str) {
+    s.first_token.read(first_token)
+    s.pace.read(pace)
+}

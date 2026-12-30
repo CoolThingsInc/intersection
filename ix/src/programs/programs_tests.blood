@@ -1,0 +1,362 @@
+namespace ix.programs
+
+/// What the catalogue says about a model.
+priv struct Facts {
+    maker: str = ""
+    family: str = ""
+    /// The day it came out.
+    day: str = ""
+    /// What its maker calls it.
+    known: str = ""
+    /// In dollars for a million tokens in and one out.
+    price: Option<i64> = .None
+    turn: u64 = 99
+    window: Option<i64> = .None
+    /// Empty: only the one it was made for.
+    formats: str = ""
+}
+
+/// `id` without a slash is an alias.
+priv fn model(id: str, native: str, f: Facts) -> Model {
+    let slash = (try id.find("/")).ok()
+    Model {
+        id: id.clone(), provider: if slash is .Some(at) { id[..at].clone() } else { "" }, name: if slash is .Some(at) { id[at + 1..].clone() } else { id.clone() },
+        formats: if f.formats == "" { [native.clone()] } else { f.formats.split(" ") }, native: native.clone(), maker: f.maker.clone(), turn: f.turn,
+        price: if f.price is .Some(dollars) { .Some(dollars * 1_000_000) } else { .None },
+        card: ix.price.Card { family: some(f.family), released: some(f.day), at_maker: some(f.known), context_tokens: f.window },
+    }
+}
+
+priv fn some(word: str) -> Option<str> { if word == "" { .None } else { .Some(word.clone()) } }
+
+/// Two makers with a line of their own each, a reseller, and a machine with a model that nobody sells.
+priv fn everything() -> Vec<Model> {
+    let out: Vec<Model> = []
+    for (id, family, day, known, price, turn) in [
+        ("anthropic/claude-haiku-5-5", "claude-haiku", "2026-10-07", "claude-haiku-5-5", 1i64, 0u64), ("anthropic/claude-opus-5-5", "claude-opus", "2026-09-22", "claude-opus-5-5", 24, 5),
+        ("anthropic/claude-opus-5-6", "claude-opus", "2026-12-21", "claude-opus-5-6", 24, 6), ("anthropic/claude-sonnet-5-6", "claude-sonnet", "2026-12-21", "claude-sonnet-5-6", 12, 7),
+    ] { out.push(model(id, "messages", maker: "anthropic", family: family.clone(), day: day.clone(), known: known.clone(), price: .Some(price), turn: turn, window: .Some(1_000_000))) }
+    for (id, family, day, known, price, turn) in [
+        ("openai/gpt-6-luna", "gpt-luna", "2026-09-22", "gpt-6-luna", 1i64, 1u64), ("openai/gpt-6-sol", "gpt-sol", "2026-09-22", "gpt-6-sol", 12, 8),
+        ("openai/gpt-6.1-sol", "gpt-sol", "2026-09-29", "gpt-6.1-sol", 12, 8), ("openai/gpt-6.2-sol", "gpt-sol", "2026-11-17", "gpt-6.2-sol", 12, 8),
+        ("openai/gpt-6.3-astra", "gpt-astra", "2026-12-11", "gpt-6.3-astra", 48, 9),
+    ] { out.push(model(id, "responses", maker: "openai", family: family.clone(), day: day.clone(), known: known.clone(), price: .Some(price), turn: turn, window: .Some(400_000), formats: "responses chat")) }
+    let any = "messages responses chat"
+    out.push(model("openrouter/anthropic/claude-opus-5.6", "messages", maker: "anthropic", family: "claude-opus", day: "2026-12-21", known: "claude-opus-5-6", price: .Some(24), turn: 3, formats: any.clone()))
+    out.push(model("openrouter/moonshotai/kimi-k3", "chat", maker: "moonshotai", family: "kimi", day: "2026-11-30", known: "kimi-k3", price: .Some(5), turn: 2, window: .Some(256_000), formats: any.clone()))
+    out.push(model("gpu/qwen3-coder", "chat", window: .Some(131_072), turn: 4, formats: any.clone()))
+    out
+}
+
+/// What the catalogue has of the families above, and of them only.
+priv fn releases() -> Map<str, Vec<ix.price.Release>> {
+    let out: Map<str, Vec<ix.price.Release>> = Map.new()
+    for (family, days) in [
+        ("claude-opus", "2026-12-21 claude-opus-5-6,2026-09-22 claude-opus-5-5"), ("claude-sonnet", "2026-12-21 claude-sonnet-5-6"), ("claude-haiku", "2026-10-07 claude-haiku-5-5"),
+        ("gpt-sol", "2026-11-17 gpt-6-2-sol,2026-09-29 gpt-6-1-sol,2026-09-22 gpt-6-sol,2026-07-09 gpt-5-6-sol"),
+        ("gpt-astra", "2026-12-11 gpt-6-3-astra gpt-6-3-astra-healthcare"),
+    ] {
+        let all: Vec<ix.price.Release> = []
+        for one in days.split(",") { all.push(ix.price.Release { day: one.split(" ")[0].clone(), names: one.split(" ").view_of()[1..].to_vec(), is_served: true }) }
+        out.insert(family.clone(), all)
+    }
+    out
+}
+
+/// A key that may use what `ids` say. `*`: everything.
+priv fn kit(ids: str) -> Kit {
+    let all = everything()
+    let models = if ids == "*" { all.clone() } else { all.filter({ m => ids.split(" ").contains(m.id) }) }
+    let at = Place { name: "Acme", public_url: "https://gw.example.com", assets: "", scripts: ["codex", "vim"] }
+    Kit { programs: programs_of(at.scripts), at, key: "Laptop", name: "acme", models, spoken: ["messages", "responses", "chat"], releases: releases() }
+}
+
+priv fn of(id: str) -> Program { programs_of(["vim"]).find({ p => p.id == id }) ?? KNOWN[0].clone() }
+
+priv fn told_to(id: str, k: Kit, c: Chosen) -> ProgramAccess fails { std.NotFound } { k.access(c).programs.get(id)? }
+
+priv fn chosen(json: str) -> Chosen { Chosen.read(.Some(json.clone())) }
+
+/// `ready on default model=…`: only what is not left to the program.
+priv fn line(k: Kit, c: Chosen, id: str) -> str {
+    let p = of(id)
+    let s = if p.format == "" { k.settled(c, p) } else { k.uses(c, p) }
+    let out = "${k.state(p).word()} ${if s.on { "on" } else { "off" }}${if s.how == "" { "" } else { " ${s.how}" }}"
+    for m in s.models { if m.1 is .Some(name) { out.push(" ${m.0}=$name") } }
+    out
+}
+
+test "every program is on that has a model, and takes its own where the key has it" {
+    let cases: [(str, str, str, str); 8] = [
+        ("*", "ready on", "ready on default", "ready on own"),
+        // It would ask for Opus and Sonnet by itself, and be refused.
+        ("anthropic/claude-haiku-5-5", "ready on opus=claude-haiku-5-5 sonnet=claude-haiku-5-5", "needs_model off default", "ready on own"),
+        ("anthropic/claude-opus-5-5 anthropic/claude-haiku-5-5 openai/gpt-6-luna", "ready on opus=claude-opus-5-5 sonnet=claude-opus-5-5", "ready on default model=gpt-6-luna", "ready on own"),
+        // The newest Opus is there, so the older one is not missed.
+        ("openrouter/anthropic/claude-opus-5.6", "ready on sonnet=claude-opus-5-6 haiku=claude-opus-5-6", "needs_model off default", "ready on own"),
+        // A reseller has the newest Sol only. Codex goes on asking for an older one for a while.
+        ("openai/gpt-6.2-sol openai/gpt-6.1-sol openai/gpt-6-luna", "needs_model off", "ready on default model=gpt-6.2-sol", "ready on own"),
+        ("openai/gpt-6.2-sol openai/gpt-6.1-sol openai/gpt-6-sol", "needs_model off", "ready on default", "ready on own"),
+        ("gpu/qwen3-coder", "needs_model off", "needs_model off default", "ready on own"),
+        ("", "no_model off", "no_model off default", "no_model off own"),
+    ]
+    for (ids, claude, codex, omp) in cases {
+        let k = kit(ids)
+        for (id, want) in [("claude-code", claude.clone()), ("codex", codex.clone()), ("omp", omp.clone()), ("opencode", omp.clone()), ("vim", omp.clone())] {
+            std.test.assert_eq("$id, $ids", line(k, Chosen.nothing(), id), want)
+        }
+    }
+}
+
+test "a program that has nothing of its own works with the one that somebody chooses, for everything" {
+    let k = kit("gpu/qwen3-coder openrouter/moonshotai/kimi-k3")
+    let c = chosen(r#"{"programs":{"claude-code":{"model":"gpu/qwen3-coder","haiku":"kimi-k3"},"codex":{"model":"kimi-k3","on":false}}}"#)
+    assert line(k, c, "claude-code") == "needs_model on model=gpu/qwen3-coder opus=gpu/qwen3-coder sonnet=gpu/qwen3-coder haiku=kimi-k3"
+    assert line(k, c, "codex") == "needs_model off default model=kimi-k3"
+    let a = told_to("claude-code", k, c)?
+    assert a.context == .Some(.Some(131_072)) && a.foreign == .Some(true) && a.trial == .Some("gpu/qwen3-coder")
+    assert told_to("codex", k, c)?.context == .Some(.Some(256_000))
+    // The choice is kept as it was made. What stands in is nobody's choice.
+    assert std.json.encode(k.setup(c)).starts_with(r#"{"name":"acme","programs":{"claude-code":{"on":true,"model":"gpu/qwen3-coder","opus":null,"sonnet":null,"haiku":"kimi-k3"},"codex""#)
+
+    // One real Claude among them, and the program's own knowledge holds.
+    let mixed = told_to("claude-code", kit("*"), chosen(r#"{"programs":{"claude-code":{"haiku":"gpu/qwen3-coder"}}}"#))?
+    assert mixed.context == .Some(.Some(131_072)) && mixed.foreign == .Some(false)
+    assert told_to("claude-code", kit("*"), Chosen.nothing())?.context == .Some(.None)
+}
+
+test "a program is told what it has a use for, and nothing else" {
+    let c = chosen(r#"{"programs":{"omp":{"fast":"gpt-6-luna"},"vim":{"how":"in-a-tab","model":"kimi-k3"}}}"#)
+    for (id, want) in [
+        ("claude-code", r#"{"on":true,"state":"ready","why":null,"url":"https://gw.example.com","try":"claude-haiku-5-5","model":null,"opus":null,"sonnet":null,"haiku":null,"context":null,"foreign":false}"#),
+        ("codex", r#"{"on":true,"state":"ready","why":null,"url":"https://gw.example.com/v1","how":"default","try":"gpt-6-luna","model":null,"context":null}"#),
+        ("omp", r#"{"on":true,"state":"ready","why":null,"url":"https://gw.example.com/v1","messages_url":"https://gw.example.com","gemini_url":"https://gw.example.com/v1beta","how":"own","try":"anthropic/claude-haiku-5-5","model":null,"fast":"openai/gpt-6-luna","offer":"anthropic/claude-opus-5-6","instead":{"providers":["anthropic","openai"],"try":"anthropic/claude-haiku-5-5","model":null,"fast":"openai/gpt-6-luna","offer":"anthropic/claude-opus-5-6"}}"#),
+        // Nobody here has heard of it. Whoever wrote its file knows what the way means.
+        ("vim", r#"{"on":true,"state":"ready","why":null,"url":"https://gw.example.com/v1","messages_url":"https://gw.example.com/v1","gemini_url":"https://gw.example.com/v1beta","how":"in-a-tab","try":"anthropic/claude-haiku-5-5","model":"openrouter/moonshotai/kimi-k3","offer":"anthropic/claude-opus-5-6","instead":{"providers":["anthropic","openai"],"try":"anthropic/claude-haiku-5-5","model":null,"offer":"anthropic/claude-opus-5-6"}}"#),
+    ] { std.test.assert_eq(id, std.json.encode(told_to(id, kit("*"), c)?), want) }
+    let fits = kit("*").fits(c)
+    assert std.json.encode(fits.get("codex")?) == r#"{"state":"ready","why":null,"uses":{"model":null}}"#
+    assert std.json.encode(fits.get("vim")?) == r#"{"state":"ready","why":null,"instead":["anthropic","openai"]}"#
+    // What is set up there now may be more than this installation can set up.
+    assert std.json.encode(c.as_told().programs.get("vim")?) == r#"{"on":false,"how":"in-a-tab","model":"kimi-k3"}"#
+}
+
+test "a model that only its owner knows is taken for what its format says" {
+    let k = Kit { models: [model("azure/prod-claude", "messages", window: .Some(64_000))], ..kit("*") }
+    assert line(k, Chosen.nothing(), "claude-code") == "ready on opus=azure/prod-claude sonnet=azure/prod-claude haiku=azure/prod-claude"
+    let a = told_to("claude-code", k, Chosen.nothing())?
+    assert a.context == .Some(.None) && a.foreign == .Some(false) && k.homes().is_empty()
+}
+
+/// What comes of a change, or why it is refused.
+priv fn changed(k: Kit, was: str, given: str) -> str fails { std.json.Bad, ix.store.Refused } {
+    let part = std.json.Value.parse(given)?
+    try { k.change(chosen(was), part, ix.price.Book.none())?.text() } catch { ix.store.Refused.Invalid { why } => why.clone(), _ => ? }
+}
+
+priv const ASKED: str = r#"{"programs":{"codex":{"on":true,"how":"asked"}}}"#
+
+test "an alias is one more name, and what programs know goes before it" {
+    let fast = Model { id: "fast", name: "fast", provider: "", ..model("anthropic/claude-haiku-5-5", "messages", maker: "anthropic", family: "claude-haiku", day: "2026-10-07", known: "claude-haiku-5-5", turn: 0, window: .Some(200_000)) }
+    // Behind the alias is the newest Haiku, but Claude Code asks for Haiku and not for the alias.
+    let only = Kit { models: [fast.clone()], ..kit("*") }
+    assert line(only, Chosen.nothing(), "claude-code") == "ready on opus=fast sonnet=fast haiku=fast"
+    // By this name it cannot know the window, though the model is one of its own.
+    let claude = told_to("claude-code", only, Chosen.nothing())?
+    assert claude.context == .Some(.Some(200_000)) && claude.foreign == .Some(false)
+    let a = told_to("opencode", only, Chosen.nothing())?
+    assert a.trial == .Some("fast") && a.offer == .Some(.Some("fast")) && a.instead is .Some(.None)
+    let both = Kit { models: [fast, kit("anthropic/claude-haiku-5-5").models[0].clone()], ..kit("*") }
+    assert line(both, Chosen.nothing(), "claude-code") == "ready on opus=claude-haiku-5-5 sonnet=claude-haiku-5-5"
+    assert told_to("claude-code", both, chosen(r#"{"programs":{"claude-code":{"model":"fast"}}}"#))?.model == .Some(.Some("fast"))
+}
+
+test "a change is laid over the choice, or refused with the name of the field" {
+    let cases: [(str, str, str, str); 29] = [
+        ("*", "{}", ASKED, ASKED), ("*", ASKED, "{}", ASKED), ("*", ASKED, r#"{"programs":{"codex":{"how":null}}}"#, r#"{"programs":{"codex":{"on":true}}}"#),
+        ("*", ASKED, r#"{"name":"acme-2","programs":{"omp":{"fast":"gpt-6-luna"}}}"#, r#"{"name":"acme-2","programs":{"codex":{"on":true,"how":"asked"},"omp":{"fast":"gpt-6-luna"}}}"#),
+        ("*", r#"{"name":"acme-2"}"#, r#"{"name":null}"#, "{}"),
+        // A newer version has written more than this one knows.
+        ("*", r#"{"programs":{"zed":{"on":true}},"theme":1}"#, ASKED, r#"{"theme":1,"programs":{"zed":{"on":true},"codex":{"on":true,"how":"asked"}}}"#),
+        ("*", "{}", r#"{"programs":{"zed":{"on":true}}}"#, "There is no program \"zed\" here."),
+        ("*", "{}", r#"{"programs":{"codex":{"fast":null}}}"#, "There is no field setup.programs.codex.fast here."),
+        ("*", "{}", r#"{"programs":{"claude-code":{"how":"own"}}}"#, "There is no field setup.programs.claude-code.how here."),
+        ("*", "{}", r#"{"programs":{"codex":{"on":true},"codex":{"on":false}}}"#, "The field setup.programs.codex is given twice."),
+        ("*", "{}", r#"{"programs":{"vim":{"on":true,"how":"in-a-tab"}}}"#, r#"{"programs":{"vim":{"on":true,"how":"in-a-tab"}}}"#),
+        ("*", "{}", r#"{"programs":{"vim":{"how":"In 2 tabs"}}}"#, "The field setup.programs.vim.how must be one word of lowercase Latin letters and hyphens, at most 20."),
+        ("*", "{}", r#"{"programs":{"codex":{"how":"own"}}}"#, "The field setup.programs.codex.how must be default or asked."),
+        ("*", "{}", r#"{"programs":{"opencode":{"how":""}}}"#, "The field setup.programs.opencode.how must be own or instead."),
+        ("*", "{}", r#"{"programs":{"omp":{"model":"a b"}}}"#, "The field setup.programs.omp.model must be the name of a model."),
+        ("*", "{}", r#"{"programs":{"omp":{"model":"gpt-9"}}}"#, "The field setup.programs.omp.model names \"gpt-9\", and this key has no such model for omp."),
+        ("anthropic/claude-haiku-5-5", "{}", r#"{"programs":{"claude-code":{"opus":"claude-opus-5-6"}}}"#, "The field setup.programs.claude-code.opus names \"claude-opus-5-6\", and this key has no such model for Claude Code."),
+        ("*", "{}", r#"{"programs":{"codex":{"model":"anthropic/claude-opus-5-6"}}}"#, r#"{"programs":{"codex":{"model":"anthropic/claude-opus-5-6"}}}"#),
+        ("anthropic/claude-opus-5-6 gpu/qwen3-coder", "{}", r#"{"programs":{"codex":{"model":"anthropic/claude-opus-5-6"}}}"#, r#"{"programs":{"codex":{"model":"anthropic/claude-opus-5-6"}}}"#),
+        ("gpu/qwen3-coder", "{}", r#"{"programs":{"omp":{"how":"instead"}}}"#, "The field setup.programs.omp.how cannot be instead: this key has no model of Anthropic or OpenAI."),
+        ("*", "{}", r#"{"programs":{"omp":{"how":"instead","model":"kimi-k3"}}}"#, "The field setup.programs.omp.model names \"kimi-k3\". In the place of anthropic and openai omp only has models of these two."),
+        ("gpu/qwen3-coder", "{}", r#"{"programs":{"codex":{"on":true}}}"#, "The field setup.programs.codex.on cannot be true. No model of this key was made for Codex. Choose the one it should use."),
+        ("gpu/qwen3-coder", "{}", r#"{"programs":{"codex":{"on":true,"model":"qwen3-coder"}}}"#, r#"{"programs":{"codex":{"on":true,"model":"qwen3-coder"}}}"#),
+        // On, and then without the model that it needs.
+        ("gpu/qwen3-coder", r#"{"programs":{"codex":{"on":true,"model":"qwen3-coder"}}}"#, r#"{"programs":{"codex":{"model":null}}}"#, "The field setup.programs.codex.on cannot be true. No model of this key was made for Codex. Choose the one it should use."),
+        ("gpu/qwen3-coder", r#"{"programs":{"codex":{"on":true,"model":"qwen3-coder"}}}"#, r#"{"programs":{"codex":{"on":false,"model":null}}}"#, r#"{"programs":{"codex":{"on":false}}}"#),
+        ("", "{}", r#"{"programs":{"codex":{"on":true}}}"#, "The field setup.programs.codex.on cannot be true. Codex cannot work with any model that this key may use. The settings of the key can allow others."),
+        // What the key has lost since is not the fault of whoever changes something else.
+        ("gpu/qwen3-coder", ASKED, r#"{"programs":{"omp":{"on":false}}}"#, r#"{"programs":{"codex":{"on":true,"how":"asked"},"omp":{"on":false}}}"#),
+        ("*", "{}", r#"{"name":"Acme"}"#, "The field setup.name must be lowercase Latin letters, digits and single hyphens between them."),
+        ("*", "{}", r#"{"name":"ollama"}"#, "\"ollama\" is what Codex, omp or OpenCode calls a provider of its own. Choose another name."),
+    ]
+    for (ids, was, given, want) in cases { std.test.assert_eq("$ids: $was + $given", changed(kit(ids), was, given)?, want) }
+}
+
+test "the other way keeps what was chosen for the first" {
+    let k = kit("*")
+    let own = chosen(r#"{"programs":{"omp":{"model":"kimi-k3","fast":"claude-haiku-5-5"}}}"#)
+    let other = own.with(std.json.Value.parse(r#"{"programs":{"omp":{"how":"instead"}}}"#)?)
+    assert line(k, own, "omp") == "ready on own model=kimi-k3 fast=claude-haiku-5-5" && line(k, other, "omp") == "ready on instead fast=claude-haiku-5-5"
+    // Both ways are told, because the terminal can still change it.
+    let a = told_to("omp", k, own)?
+    assert a.model == .Some(.Some("openrouter/moonshotai/kimi-k3")) && a.fast == .Some(.Some("anthropic/claude-haiku-5-5")) && a.trial == .Some("anthropic/claude-haiku-5-5")
+    assert a.instead is .Some(.Some(b)) && b.providers == ["anthropic", "openai"] && b.model is .None && b.fast == .Some(.Some("anthropic/claude-haiku-5-5"))
+        && b.trial == .Some("anthropic/claude-haiku-5-5") && b.offer == .Some("anthropic/claude-opus-5-6")
+    // A key that has lost these models falls back by itself.
+    assert line(kit("gpu/qwen3-coder"), other, "omp") == "ready on own" && told_to("omp", kit("gpu/qwen3-coder"), other)?.instead is .Some(.None)
+    // Of a reseller's Claude the program knows the maker's name.
+    let resold = told_to("opencode", kit("openrouter/anthropic/claude-opus-5.6"), Chosen.nothing())?
+    assert resold.trial == .Some("openrouter/anthropic/claude-opus-5.6") && resold.offer == .Some(resold.trial.clone())
+    assert resold.instead is .Some(.Some(i)) && i.providers == ["anthropic"] && i.trial == .Some("anthropic/claude-opus-5-6") && i.offer == i.trial
+}
+
+test "a computer from before there was a choice goes on as it was" {
+    let c = Chosen.of_device(.None, ["claude-code", "omp"])
+    let k = kit("*")
+    assert line(k, c, "claude-code") == "ready on" && line(k, c, "codex") == "ready off default"
+    assert line(k, c, "omp") == "ready on instead" && line(k, c, "opencode") == "ready off instead"
+    // One that nothing is known about is like a new one.
+    assert line(k, Chosen.of_device(.None, []), "codex") == "ready on default"
+    assert line(k, Chosen.of_device(.Some(r#"{"programs":{"codex":{"on":false}}}"#), ["codex"]), "codex") == "ready off default"
+    // What lies there in pieces means nothing, and does not hurt.
+    for broken in ["", "[]", "{\"programs\":[]}", "{\"programs\":{\"codex\":7}}", "{", "null"] { assert line(k, chosen(broken), "codex") == "ready on default" }
+}
+
+test "the main model is the one that works the most here, then the newest big one, then the dearest that is not old" {
+    assert id(everything()) == "anthropic/claude-opus-5-6"
+    assert id([Model { work: if m.id == "openai/gpt-6-luna" { 5 } else { 0 }, ..m.clone() } for m in everything()]) == "openai/gpt-6-luna"
+    assert id(kit("openai/gpt-6-luna openai/gpt-6.3-astra openrouter/moonshotai/kimi-k3").models) == "openai/gpt-6.3-astra"
+    assert id(kit("openai/gpt-6-luna openai/gpt-6.1-sol gpu/qwen3-coder").models) == "openai/gpt-6.1-sol"
+    assert id(kit("gpu/qwen3-coder").models) == "gpu/qwen3-coder" && id([]) == ""
+    // Special versions come out on the same day, some models are beyond price, and what was dear years ago is old.
+    let others: Vec<Model> = [
+        model("openai/gpt-6.3-astra-healthcare", "responses", maker: "openai", family: "gpt-astra", day: "2026-12-11", known: "gpt-6.3-astra-healthcare"),
+        model("openai/gpt-6.3-astra", "responses", maker: "openai", family: "gpt-astra", day: "2026-12-11", known: "gpt-6.3-astra"),
+    ]
+    assert id(others) == "openai/gpt-6.3-astra"
+    let rest: Vec<Model> = [
+        model("x/old", "chat", day: "2024-04-09", price: .Some(40)), model("x/pro", "chat", day: "2026-12-01", price: .Some(210)), model("x/good", "chat", day: "2026-08", price: .Some(9)),
+        model("x/small", "chat", day: "2026-12-20", price: .Some(1)), model("x/unknown", "chat", turn: 1),
+    ]
+    assert id(rest) == "x/good" && id([rest[1].clone()]) == "x/pro"
+    // The program sends tools and long instructions with every question.
+    let weak: Vec<Model> = [
+        Model { card: ix.price.Card { tools: .Some(false) }, work: 9, ..model("x/no-tools", "chat", turn: 0) },
+        model("x/short", "chat", window: .Some(32_000), price: .Some(30), turn: 1), model("x/fine", "chat", turn: 5),
+    ]
+    assert id(weak) == "x/fine" && small_id(weak) == "x/fine"
+    assert small_id([weak[1].clone()]) == "x/short"
+}
+
+/// What `models` offer as the main one, and as the one to try with.
+priv fn id(models: Vec<Model>) -> str {
+    let k = Kit { models: models.clone(), ..kit("") }
+    if k.big(k.natives(of("omp"))) is .Some(m) { m.id.clone() } else { "" }
+}
+
+priv fn small_id(models: Vec<Model>) -> str {
+    let k = Kit { models: models.clone(), ..kit("") }
+    if k.small(k.natives(of("omp"))) is .Some(m) { m.id.clone() } else { "" }
+}
+
+test "the name comes from the installation unless some program has it already" {
+    let book = ix.price.Book.read("{\"source\":\"\",\"fetched\":\"2026-12-24\",\"providers\":\"groq mistral\",\"lists\":{}}", "{\"lists\":{}}")?
+    for (here, want) in [
+        ("Acme", "acme"), ("Acme's Gateway, Ltd.", "acme-s-gateway-ltd"), ("3M", "3m"), ("Groq", "intersection"), ("Ollama", "intersection"), ("OpenAI Codex", "intersection"),
+        ("Кооператив", "intersection"), ("42", "intersection"), ("", "intersection"), ("The Very Long Name of an Old and Honourable Company", "the-very-long-name-of-an-old-and-honoura"),
+        ("The Very Long Name Of An Old And Famous Company", "the-very-long-name-of-an-old-and-famous"),
+    ] { std.test.assert_eq(here, usual_name(here, book), want) }
+}
+
+test "why a program has nothing is told to whoever can change it" {
+    let unheard = "Acme does not know yet which models there are at OpenAI. Try again in a moment. If that does not help, https://gw.example.com/#providers shows why."
+    assert late("anthropic/claude-haiku-5-5").why(of("codex")) == .Some(unheard.clone()) && late("").nothing_yet() == .Some(unheard) && late("anthropic/claude-haiku-5-5").nothing_yet() is .None
+    assert kit("").why(of("claude-code")) == .Some("Claude Code cannot work with any model that this key may use. The settings of the key can allow others.")
+    // The list of the key is to blame, and that is said for each program.
+    assert kit("").nothing_yet() is .None
+    let new = Kit { models: [], spoken: [], ..kit("") }
+    assert new.nothing_yet() == .Some("Acme has no provider yet that these tools can work with. Add one at https://gw.example.com/#providers and try again.")
+    assert new.why(of("omp")) == .Some("No provider here has a model that omp can work with.")
+}
+
+/// The same key while a provider has not named its models.
+priv fn late(ids: str) -> Kit { Kit { silent: [("OpenAI", ["responses", "chat"])], ..kit(ids) } }
+
+/// Every name of a model in an answer: what is written, what is tried and what is offered.
+priv fn names(a: Access) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for p in a.programs.values() {
+        out.push(p.trial.clone())
+        for n in [p.model.clone(), p.opus.clone(), p.sonnet.clone(), p.haiku.clone(), p.fast.clone(), p.offer.clone()] { if n is .Some(m) { out.push(m.clone()) } }
+    }
+    out
+}
+
+/// The same for the other way.
+priv fn home_names(a: Access) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for p in a.programs.values() {
+        if p.instead is .Some(.Some(i)) { for n in [i.trial.clone(), i.model.clone(), i.fast.clone() ?? .None, i.offer.clone()] { out.push(n.clone()) } }
+    }
+    out
+}
+
+test "whatever is chosen, nothing is named that the key may not use, and what is on has a model" {
+    let ids = [m.id.clone() for m in everything()]
+    let words = ids.clone()
+    for w in ["claude-opus-5-6", "Claude-Haiku-5.5", "kimi-k3", "gpt-9", "", "a\"b", "own", "instead", "asked", "default", "acme", "ollama"] { words.push(w.clone()) }
+    let took: u64 = 0
+    verify.property(.{ name: "choices", seed: 25, trials: 2000 }) { mut t =>
+        let open: Vec<str> = []
+        for id in ids { if t.pick(3) == 0 { open.push(id.clone()) } }
+        let k = kit(std.text.join(open, " "))
+        let c = Chosen.nothing()
+        for _ in 0..3 {
+            let parts: Vec<str> = []
+            for p in k.programs {
+                if t.pick(2) == 0 { continue }
+                let fields: Vec<str> = []
+                for field in ["on", "how", "model", "opus", "haiku", "fast"] {
+                    if t.pick(if p.models.contains(field) || field is "on" | "how" { 3 } else { 20 }) != 0 { continue }
+                    let word = std.json.encode(words[t.pick(words.len())])
+                    fields.push("\"$field\":${if t.pick(6) == 0 { "null" } else if field == "on" { ["true", "false"][t.pick(2)] } else { word }}")
+                }
+                parts.push("\"${p.id}\":{${std.text.join(fields, ",")}}")
+            }
+            let given = std.json.Value.parse("{\"programs\":{${std.text.join(parts, ",")}}}")?
+            t.show("given", given.encode())
+            let before = std.json.encode(k.setup(c))
+            c = (try k.change(c, given, ix.price.Book.none())).ok() ?? c
+            for p in k.programs {
+                let s = k.settled(c, p)
+                assert !s.on || k.state(p) is .Ready || s.models[0].1 is .Some(_)
+                assert k.state(p) != .NoModel || !s.on
+            }
+            let after = std.json.encode(k.setup(c))
+            if before != after { took += 1 }
+            let a = k.access(c)
+            for n in names(a) { if n is .Some(name) { assert k.found(k.natives(of("omp")), name) is .Some(_) } }
+            for n in home_names(a) { if n is .Some(name) { assert k.models.any({ m => m.at_home() == .Some(name.clone()) }) } }
+            // What a computer sends back is what it was told, and changes nothing.
+            let back = Chosen.read(.Some(after.clone()))
+            assert std.json.encode(k.setup(back)) == after && std.json.encode(back.as_told()) == after
+        }
+        true
+    }
+    assert took > 300
+}

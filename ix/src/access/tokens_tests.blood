@@ -1,0 +1,98 @@
+namespace ix.access
+
+priv fn token(name: str, role: Option<ix.core.Role>, expires_ms: Option<i64>) -> (TokenRow, str)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno }
+{
+    let secret = ix.store.new_secret(TOKEN_PREFIX)?
+    let row = sql.tx_write(|mut tx: sql.Tx| create_token(mut tx, author_of("per_alice"), NewToken { name: name.clone(), role, expires_ms }, secret)?)?
+    (row, secret.text.clone())
+}
+
+test "a token opens until it expires or is deleted, and only its fingerprint is kept" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        turn_page()?
+        let (t, secret) = token("Terraform", .Some(.Admin), .Some(NOW + 1000))?
+        assert secret.starts_with("ixa_") && secret.len() == 47 && secret.ends_with(t.tail)
+        assert token_of(secret, NOW)? is .Some(f) && f.id == t.id && f.role == "admin"
+        assert token_of(secret, NOW + 1000)? is .None
+        assert token_of("${secret}x", NOW)? is .None && token_of("", NOW)? is .None && token_of("sk-ix-${secret[4..]}", NOW)? is .None
+        assert sql"SELECT count(*) FROM token WHERE sha256 = ${ix.core.Digest.of(secret).to_bytes()}".scalar<i64>()? == 1
+
+        // An expired one stays in the list: somebody will ask why their script stopped.
+        assert tokens()? == [Token {
+            id: t.id.clone(), name: "Terraform", tail: t.tail.clone(), role: .Some("admin"), scim: false,
+            expires_at: .Some("2026-12-24T09:02:12.204Z"), last_used_at: .Some("2026-12-24T09:02:11.204Z"), created_by: "Alice", created_by_left: false, orphaned: .None,
+        }]
+        let twin: Option<(TokenRow, str)> = try token("TERRAFORM", .Some(.Viewer), .None)
+        assert twin is .None
+        sql.tx_write(|mut tx: sql.Tx| delete_token(mut tx, author_of("per_alice"), t.id)?)?
+        assert token_of(secret, NOW)? is .None && tokens()? == []
+        assert deeds()? == [
+            "per_alice create ${t.id} {\"name\":[null,\"Terraform\"],\"role\":[null,\"admin\"],\"expires_at\":[null,\"2026-12-24T09:02:12.204Z\"]}",
+            "per_alice delete ${t.id} {\"name\":[\"Terraform\",null]}",
+        ]
+        // The name is free again.
+        let _ = token("Terraform", .None, .None)?
+        assert tokens()?[0].scim && tokens()?[0].role is .None
+    }
+}
+
+test "a token may nothing that its maker may not, whatever has become of their role" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        for given in ix.core.ROLES {
+            let (_, secret) = token(given.word(), .Some(given), .None)?
+            for maker in ix.core.ROLES {
+                let _ = sql"UPDATE person SET role = ${maker.word()} WHERE id = 'per_alice'".exec()?
+                let now = token_of(secret, NOW)?.get()?.works_as().get()?
+                for p in ix.core.PERMISSIONS {
+                    let both = given.may(p) && maker.may(p)
+                    // A token has no keys of its own, so that right is an empty one.
+                    if now.may(p) != both && !(p is .ManageOwn && now is .Member) { assert "${given.word()} by ${maker.word()} may ${p.word()}" == "" }
+                }
+            }
+            let _ = sql"UPDATE person SET active = 0 WHERE id = 'per_alice'".exec()?
+            assert token_of(secret, NOW)?.get()?.works_as() is .None
+            let _ = sql"UPDATE person SET active = 1, role = 'owner' WHERE id = 'per_alice'".exec()?
+        }
+        // One that no person has made opens nothing.
+        let _ = sql"UPDATE token SET created_by = 'token:tok_1'".exec()?
+        assert tokens()?.len() == 4 && !tokens()?.any({ t => !t.created_by_left })
+    }
+}
+
+/// Name, maker and reason of every token that owners are told of at this moment.
+priv fn told_of(at: i64) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join(["${t.name} ${t.maker} ${t.orphaned}" for t in orphans(at)?], ", ")
+}
+
+test "a token for a directory whose maker is no owner any more is told of, and goes on" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        let (_, secret) = token("Okta", .None, .None)?
+        let _ = token("Entra", .None, .Some(NOW + 1000))?
+        let _ = token("Terraform", .Some(.Owner), .None)?
+        let _ = sql"UPDATE token SET created_ms = 1 WHERE name = 'Okta'".exec()?
+        assert told_of(NOW)? == ""
+        for (change, why) in [("role = 'admin'", "demoted"), ("active = 0", "suspended"), ("deleted_ms = 5", "left")] {
+            let _ = sql"UPDATE person SET ${sql.frag(change)} WHERE id = 'per_alice'".exec()?
+            assert told_of(NOW)? == "Okta Alice $why, Entra Alice $why"
+            // One that has expired is no danger, and one that is not for a directory has stopped or become weaker by itself.
+            assert told_of(NOW + 1000)? == "Okta Alice $why" && [t.name.clone() for t in tokens()? if t.orphaned == .Some(why.clone())] == ["Okta", "Entra"]
+            assert token_of(secret, NOW)? is .Some(t) && t.role == FOR_SCIM
+        }
+    }
+}
+
+test "using a token is written down once a minute" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        let (_, secret) = token("CI", .Some(.Viewer), .None)?
+        let uses: Vec<(i64, i64)> = [(0, 0), (59_999, 0), (60_000, 60_000), (61_000, 60_000)]
+        for (at, noted) in uses {
+            let _ = token_of(secret, NOW + at)?
+            assert sql"SELECT last_used_ms FROM token".scalar<i64>()? == NOW + noted
+        }
+    }
+}

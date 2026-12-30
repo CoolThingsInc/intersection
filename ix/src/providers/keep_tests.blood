@@ -1,0 +1,636 @@
+namespace ix.providers
+
+priv const HOUR: i64 = 3_600_000
+
+/// Two providers with keys, one that never has a list, one of Azure, and one that is off.
+priv fn fill() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        INSERT INTO provider(id, name, kind, address, formats, paths, billing, prices, enabled, position, created_ms) VALUES
+            ('acme', 'Acme', 'compatible', 'https://api.acme.example', '["chat"]', '{}', 0, 'acme', 1, 1, 1),
+            ('bare', 'Bare', 'compatible', 'https://bare.example.com/openai/v1', '["chat"]', '{}', 0, '', 1, 2, 1),
+            ('azure', 'Azure', 'azure', 'https://acme.openai.azure.com/openai/v1', '["chat"]', '{}', 0, '', 1, 3, 1),
+            ('off', 'Off', 'compatible', 'https://off.example.com', '["chat"]', '{}', 0, '', 0, 4, 1);
+        INSERT INTO account(id, provider, name, secret, tail, enabled, created_ms) VALUES
+            ('a1', 'acme', 'Main', x'6b2d7269676874', '', 1, 1), ('a2', 'acme', 'Second', x'6b2d6f74686572', '', 1, 2),
+            ('b1', 'bare', 'Main', x'6b2d7269676874', '', 1, 1), ('z1', 'azure', 'Main', x'6b2d7269676874', '', 1, 1),
+            ('o1', 'off', 'Main', x'6b2d7269676874', '', 1, 1);
+        """)?
+}
+
+/// Requests of one day: the model, how many, and how many of them failed.
+priv fn use_model(day: i64, provider: str, model: str, requests: i64, failed: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO day(day, key, project, provider, model, client, billing, requests, failed, unpriced, cost, saved, tokens, input, cache_read, cache_write, output)
+        VALUES($day, 'k', '', $provider, $model, '', 0, $requests, $failed, 0, 0, 0, 0, 0, 0, 0, 0)
+        """.exec()?
+}
+
+@derive(sql.Row)
+priv struct Name { model: str }
+
+priv fn names(provider: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    [n.model.clone() for n in sql"SELECT model FROM provider_model WHERE provider = $provider ORDER BY model".query_as<Name>()?]
+}
+
+priv fn listed(models: Vec<str>) -> str { "{\"data\":[${std.text.join(["{\"id\":\"$m\"}" for m in models], ",")}]}" }
+
+/// What the two keys of Acme are shown.
+priv fn acme(first: str, second: str) -> Vec<Row> {
+    [
+        Row { call: "GET /v1/models", key: "authorization: Bearer k-right", body: first.clone() },
+        Row { call: "GET /v1/models", key: "authorization: Bearer k-other", body: second.clone() },
+    ]
+}
+
+/// One look: how many calls the providers have heard.
+priv fn round(mut p: Keeper, rows: Vec<Row>, silent: Option<ix.egress.Cause>, now_ms: i64) -> u64
+    needs { sql.Db, std.sys.Env, std.sys.Fs } fails { sql.Error }
+{
+    (calls(mut p, ix.price.Book.none(), rows, silent, now_ms)?).len()
+}
+
+/// One look, and what the providers have heard.
+priv fn calls(mut p: Keeper, book: ix.price.Book, rows: Vec<Row>, silent: Option<ix.egress.Cause>, now_ms: i64) -> Vec<str>
+    needs { sql.Db, std.sys.Env, std.sys.Fs } fails { sql.Error }
+{
+    let heard: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move heard)
+    provide { ix.vault.Vault.Plain, Vendor(rows, silent, heard) } { renew_lists(mut p, book, now_ms)? }
+    std.sync.Shared.with_mutex(heard, { mut v => v.clone() })
+}
+
+test "every six hours the list of all keys together, and no bad answer takes a model away" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        fill()?
+        let _ = sql"UPDATE provider SET enabled = 0 WHERE id <> 'acme'".exec()?
+        let p = Keeper.new()
+        let t0 = NOW
+        let full = acme(listed(["small", "large"]), listed(["small", "secret"]))
+        assert round(mut p, full, .None, t0)? == 2
+        assert names("acme")? == ["large", "secret", "small"] && ix.store.revision()? == 2
+        // Not due yet.
+        assert round(mut p, full, .None, t0 + 6 * HOUR - 1)? == 0
+        // Nothing new: the desk need not read its rules again.
+        assert round(mut p, full, .None, t0 + 6 * HOUR)? == 2 && ix.store.revision()? == 2
+        // A provider that is down, says nothing or speaks nonsense.
+        let t = t0 + 13 * HOUR
+        for (rows, silent) in [
+            (full, Option<ix.egress.Cause>.Some(.Nobody)), (acme(listed([]), listed([])), .None), (acme("<html>", "{"), .None),
+            ([Row { call: "GET /v1/models", status: 500 }, Row { call: "GET /v1/models", status: 401 }], .None),
+        ] {
+            assert round(mut p, rows, silent, t)? == 2
+            assert names("acme")? == ["large", "secret", "small"]
+            // It is left alone for a while.
+            assert round(mut p, rows, silent, t + 10 * 60_000 - 1)? == 0
+            t += 10 * 60_000
+        }
+        // One key fails: what only that key could see may still be there.
+        let half: Vec<Row> = [Row { call: "GET /v1/models", key: "authorization: Bearer k-right", body: listed(["small", "large", "new"]) }]
+        let silent: Vec<Row> = [half[0].clone(), Row { call: "GET /v1/models", status: 0 }]
+        assert round(mut p, silent, .None, t + 13 * HOUR)? == 2
+        assert names("acme")? == ["large", "new", "secret", "small"] && ix.store.revision()? == 3
+        assert round(mut p, half, .None, t + 20 * HOUR)? == 2
+        assert names("acme")? == ["large", "new", "secret", "small"] && ix.store.revision()? == 3
+        // Both answer, and two models are missing. One list without them is no proof, however old they are. The next one is.
+        let less = acme(listed(["small", "large"]), listed(["small"]))
+        assert round(mut p, less, .None, t + 27 * HOUR)? == 2
+        assert names("acme")? == ["large", "new", "secret", "small"]
+        assert round(mut p, less, .None, t + 33 * HOUR)? == 2
+        assert names("acme")? == ["large", "small"]
+        // The gateway was off for a week, and then a vendor has a bad day.
+        let q = Keeper.new()
+        assert round(mut q, acme(listed(["small"]), listed(["small"])), .None, t + 200 * HOUR)? == 2 && names("acme")? == ["large", "small"]
+        assert round(mut q, less, .None, t + 206 * HOUR)? == 2 && names("acme")? == ["large", "small"]
+    } }
+}
+
+test "a new key or address is asked at once" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        fill()?
+        let _ = sql"UPDATE provider SET enabled = 0 WHERE id <> 'acme'".exec()?
+        let p = Keeper.new()
+        assert round(mut p, [], .Some(.Nobody), NOW)? == 2 && round(mut p, [], .Some(.Nobody), NOW + 1)? == 0
+        let _ = sql"UPDATE account SET secret = x'6b2d6f74686572' WHERE id = 'a1'".exec()?
+        assert round(mut p, [], .Some(.Nobody), NOW + 2)? == 2 && round(mut p, [], .Some(.Nobody), NOW + 3)? == 0
+        let _ = sql"UPDATE provider SET address = 'https://api2.acme.example' WHERE id = 'acme'".exec()?
+        assert round(mut p, acme(listed(["small"]), listed(["small"])), .None, NOW + 4)? == 2 && names("acme")? == ["small"]
+        // Also when the list is fresh: the other key may be shown other models.
+        assert round(mut p, acme(listed(["small"]), listed(["small"])), .None, NOW + 5)? == 0
+        let _ = sql"INSERT INTO account(id, provider, name, secret, tail, enabled, created_ms) VALUES('a3', 'acme', 'Third', x'6b2d7269676874', '', 1, 3)".exec()?
+        assert round(mut p, acme(listed(["small", "large"]), listed(["small"])), .None, NOW + 6)? == 3 && names("acme")? == ["large", "small"]
+        assert round(mut p, [], .None, NOW + 7)? == 0
+    } }
+}
+
+/// As the console does it, or `ix apply`, which lets the accounts keep their keys.
+priv fn move_to(id: str, address: str, by_apply: bool) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let by = ix.store.Author { actor: "per_alice", now_ms: NOW }
+    sql.tx_write(|mut tx: sql.Tx| ix.store.change_provider(mut tx, by, id, ix.store.ProviderChange { address: .Some(address.clone()), keep_keys: by_apply })?)?
+}
+
+test "a provider that leads to another server offers nothing of the old one" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        fill()?
+        let today = NOW / 86_400_000
+        // Bare has no list, so it is known by its use.
+        for provider in ["acme", "bare"] { use_model(today, provider, "old", 5, 0)? }
+        let p = Keeper.new()
+        let _ = round(mut p, acme(listed(["old"]), listed(["old"])), .None, NOW)?
+        assert names("acme")? == ["old"] && names("bare")? == ["old"]
+        move_to("acme", "https://api.acme.example/v2", false)?
+        assert names("acme")? == ["old"]
+
+        move_to("acme", "https://other.example.com", false)?
+        move_to("bare", "https://new.example.com/openai/v1", true)?
+        assert names("acme")?.is_empty() && names("bare")?.is_empty() && ix.store.seen_models(today - 30)?.is_empty()
+        // The old server was still being asked.
+        sql.tx_write { mut tx => ix.store.put_models(mut tx, "acme", "https://api.acme.example/v2", ["old"], Map.new(), 0, NOW + 1)? }?
+        // And what has answered there says nothing about the new one.
+        let _ = round(mut p, [], .None, NOW + 2)?
+        assert names("acme")?.is_empty() && names("bare")?.is_empty()
+
+        let _ = sql"UPDATE account SET secret = x'6b2d7269676874', source = '' WHERE id = 'a1'".exec()?
+        let _ = round(mut p, acme(listed(["new"]), ""), .None, NOW + 3)?
+        use_model(today + 2, "bare", "new", 1, 0)?
+        let _ = round(mut p, [], .None, NOW + 60 * HOUR)?
+        assert names("acme")? == ["new"] && names("bare")? == ["new"]
+    } }
+}
+
+/// What is known about the one server of these tests: its formats, their places, and whether they are only assumed.
+@derive(sql.Row, Eq, Show)
+priv struct Known { formats: str, paths: str, untested: bool }
+
+priv fn known() -> Known needs { sql.Db } fails { sql.Error } {
+    sql"SELECT formats, paths, coalesce(found_ms = 0, 0) AS untested FROM provider WHERE id = 'gpu'".query_one<Known>()?
+}
+
+priv fn unknown() -> Known { Known { formats: "[\"chat\",\"embeddings\"]", paths: "{}", untested: true } }
+
+/// A server that was off when somebody saved it.
+priv fn save_unseen(address: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO provider(id, name, kind, address, formats, paths, billing, prices, enabled, position, created_ms, found_ms)
+        VALUES('gpu', 'Our GPU', 'compatible', $address, '["chat","embeddings"]', '{}', 2, '', 1, 1, 1, 0)
+        """.exec()?
+    let _ = sql"INSERT INTO account(id, provider, name, tail, enabled, created_ms) VALUES('g1', 'gpu', 'Main', '', 1, 1)".exec()?
+}
+
+priv fn reads(path: str) -> Row { Row { call: "POST $path", status: 400, body: "{}" } }
+
+test "a server that was off when it was saved is asked what it speaks as soon as it answers" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        save_unseen("http://gpu:8000")?
+        let p = Keeper.new()
+        // Off: one knock, and then it is left alone for a while.
+        assert calls(mut p, ix.price.Book.none(), [], .Some(.Nobody), NOW)? == ["GET http://gpu:8000/v1/models "] && known()? == unknown()
+        assert round(mut p, [], .Some(.Nobody), NOW + 10 * 60_000 - 1)? == 0
+        let on: Vec<Row> = [Row { call: "GET /v1/models", body: listed(["qwen"]) }, reads("/v1/chat/completions"), reads("/v1/messages")]
+        assert round(mut p, on, .None, NOW + 10 * 60_000)? == 9
+        assert known()? == Known { formats: "[\"messages\",\"chat\"]", paths: "{}", untested: false } && names("gpu")? == ["qwen"]
+        assert sql"SELECT actor || ' ' || action || ' ' || target || ' ' || changes FROM audit".scalar<str>()?
+            == "server change gpu {\"formats\":[[\"chat\",\"embeddings\"],[\"messages\",\"chat\"]]}"
+        // From now on it is one of many: its list, and no more questions.
+        assert calls(mut p, ix.price.Book.none(), on, .None, NOW + 10 * 60_001)? == ["GET http://gpu:8000/v1/models "]
+        assert round(mut p, on, .None, NOW + 10 * 60_002)? == 0 && round(mut p, on, .None, NOW + 7 * HOUR)? == 1
+    } }
+}
+
+test "formats and models in a place of their own are found there" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        save_unseen("http://gpu:8000/api")?
+        let p = Keeper.new()
+        let on: Vec<Row> = [Row { call: "GET /api/models", body: listed(["qwen"]) }, reads("/api/chat/completions")]
+        assert round(mut p, on, .None, NOW)? > 1 && names("gpu")?.is_empty()
+        assert known()? == Known { formats: "[\"chat\"]", paths: "{\"chat\":\"/api/chat/completions\",\"models\":\"/api/models\"}", untested: false }
+        assert calls(mut p, ix.price.Book.none(), on, .None, NOW + 1)? == ["GET http://gpu:8000/api/models "] && names("gpu")? == ["qwen"]
+    } }
+}
+
+test "a server that lets nobody in, or says yes to everything, stays untested" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        save_unseen("http://gpu:8000")?
+        let (closed, yes): (Vec<Row>, Vec<Row>) = ([], [])
+        for call in ["GET /v1/models", "POST /v1/chat/completions", "POST /v1/responses", "POST /v1/embeddings", "POST /v1/images/generations", "POST /v1/messages"] {
+            closed.push(Row { call: call.clone(), status: 401, body: "{}" })
+            yes.push(Row { call: call.clone(), body: "<html>" })
+        }
+        let p = Keeper.new()
+        let now = NOW
+        for rows in [closed, yes] {
+            assert round(mut p, rows, .None, now)? > 1 && known()? == unknown() && names("gpu")?.is_empty()
+            // Not for six hours: whoever has just installed it is waiting.
+            assert round(mut p, rows, .None, now + 10 * 60_000 - 1)? == 0
+            now += 10 * 60_000
+        }
+        assert sql"SELECT count(*) FROM audit".scalar<i64>()? == 0
+        // A list alone does not end the search.
+        let on: Vec<Row> = [Row { call: "GET /v1/models", body: listed(["qwen"]) }]
+        assert round(mut p, on, .None, now)? > 1 && names("gpu")? == ["qwen"] && known()? == unknown()
+        assert round(mut p, on, .None, now + 10 * 60_000)? > 1
+    } }
+}
+
+test "who has no list is known by what has answered" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        fill()?
+        let today = NOW / 86_400_000
+        for provider in ["bare", "azure"] {
+            use_model(today, provider, "works", 5, 1)?
+            use_model(today, provider, "never", 5, 5)?
+            use_model(today - 31, provider, "long-ago", 5, 0)?
+        }
+        let p = Keeper.new()
+        assert round(mut p, acme(listed(["small"]), listed(["small"])), .None, NOW)? == 4
+        assert names("bare")? == ["works"] && names("azure")? == ["works"] && names("off")?.is_empty()
+        assert round(mut p, [], .None, NOW + HOUR)? == 0
+        // Azure has one after all: what its owner has deployed, and not what could be.
+        let deployed: Vec<Row> = [
+            Row { call: "GET /openai/deployments?api-version=2023-03-15-preview", key: "api-key: k-right", body: listed(["our-gpt", "works"]) },
+            Row { call: "GET /openai/v1/models", body: listed(["everything"]) },
+        ]
+        assert round(mut p, deployed, .None, NOW + 7 * HOUR)? == 4 && names("azure")? == ["our-gpt", "works"]
+    } }
+}
+
+test "the catalogue says what a model costs, where from, and when it was seen" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        fill()?
+        let _ = sql"""
+            INSERT INTO provider_model(provider, model, seen_ms) VALUES
+                ('acme', 'small', 1798092000000), ('acme', 'text-embed', 1798092000000), ('acme', 'mine', 1798092000000),
+                ('acme', 'twin', 1798092000000), ('acme', 'unknown', 1798092000000), ('off', 'small', 1798092000000)
+            """.exec()?
+        let _ = sql"""
+            INSERT INTO price(model, same_as, rates, created_ms) VALUES ('acme/mine', NULL, '[{"in":7,"out":9}]', 1), ('acme/twin', 'acme/large', NULL, 1)
+            """.exec()?
+        use_model(NOW / 86_400_000, "bare", "deployed", 1, 0)?
+        let _ = sql"UPDATE provider SET billing = 2 WHERE id = 'bare'".exec()?
+        let book = ix.price.Book.read(PRICES, r#"{"lists":{}}"#)?
+        let got = [(m.id.clone(), m.price_from.clone(), if m.price is .Some(x) { (x.input_nusd, x.output_nusd) } else { (-1i64, -1i64) }) for m in catalogue(book, .None, .None, NOW)?]
+        assert got == [
+            ("acme/mine", .Some("own"), (7000i64, 9000i64)), ("acme/small", .Some("list"), (1000i64, 1000i64)),
+            ("acme/text-embed", .Some("list"), (1000i64, 0i64)), ("acme/twin", .Some("same_as"), (5000i64, 25_000i64)),
+            ("acme/unknown", .None, (-1i64, -1i64)), ("bare/deployed", .Some("free"), (0i64, 0i64)),
+        ]
+        let all = catalogue(book, .None, .None, NOW)?
+        assert all[1].seen_at == .Some("2026-12-24T06:00:00Z") && all[1].formats == ["chat"] && all[2].formats.is_empty()
+        // Nobody knows the first, and this provider has no format for the second.
+        assert all[1].native == .Some("chat") && all[1].native_from == .Some("common") && all[2].native is .None && all[2].native_from is .None
+        assert all[2].makes == .Some(["embedding"]) && all[1].makes is .None
+        assert all[3].same_as == .Some("acme/large") && all[5].seen_at is .None
+    } }
+}
+
+/// Three makers, each with a model of his own and a format that he recommends.
+priv const MAKERS: str = r#"{"fetched":"2026-12-24","lists":{"anthropic":[{"model":"claude-1","in":3,"out":15}],"openai":[{"model":"gpt-1","in":1,"out":2}],"google":[{"model":"gem-1","in":1,"out":2}]},
+    "models":{"anthropic/claude-1":{"makes":"text"},"openai/gpt-1":{"makes":"text"},"google/gem-1":{"makes":"text"}},
+    "offers":{"anthropic":{"maker":"anthropic","models":[{"model":"claude-1","speaks":"messages chat"}]},"openai":{"maker":"openai","models":[{"model":"gpt-1","speaks":"responses chat"}]},
+        "google":{"maker":"google","models":[{"model":"gem-1","speaks":"gemini chat"}]}}}"#
+
+/// `model:owner`, or a model without one.
+priv fn owned(rows: str) -> Vec<Row> {
+    let out: Vec<str> = []
+    for r in rows.split(" ") {
+        let at = std.text.find(r, ":") ?? r.len()
+        out.push(if at == r.len() { "{\"id\":\"$r\"}" } else { "{\"id\":\"${r[..at]}\",\"owned_by\":\"${r[at + 1..]}\"}" })
+    }
+    [Row { call: "GET /v1/models", body: "{\"data\":[${std.text.join(out, ",")}]}" }]
+}
+
+/// How each model of Acme is asked, whose it is, and what it costs.
+priv fn asked_how(book: ix.price.Book) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join([
+        "${m.name} ${m.native ?? "-"} ${m.native_from ?? "-"} ${m.maker ?? "-"} ${if m.price is .Some(p) { p.output_nusd / 1000 } else { -1 }}"
+        for m in catalogue(book, .Some("acme"), .None, NOW)?
+    ], ", ")
+}
+
+test "a gateway to others says whose its models are, and is believed where it can be" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        fill()?
+        let _ = sql"UPDATE provider SET enabled = 0 WHERE id <> 'acme'".exec()?
+        let _ = sql"DELETE FROM account WHERE id = 'a2'".exec()?
+        // Nobody has said whose prices apply.
+        let _ = sql"UPDATE provider SET formats = '[\"messages\",\"responses\",\"chat\"]', prices = '', open_prices = 1 WHERE id = 'acme'".exec()?
+        let book = ix.price.Book.read(MAKERS, "{}")?
+        let p = Keeper.new()
+        let _ = calls(mut p, book, owned("claude-1:anthropic claude-2:anthropic gpt-1:openai mine:system plain gem-1:google"), .None, NOW)?
+        std.test.assert_eq("three makers", asked_how(book)?,
+            "claude-1 messages maker anthropic 15, claude-2 messages maker anthropic -1, gem-1 chat maker google 2, gpt-1 responses maker openai 2, mine chat common - -1, plain chat common - -1")
+        assert sql"SELECT prices FROM provider WHERE id = 'acme' AND open_prices = 0".scalar<str>()? == "maker"
+        assert sql"SELECT changes FROM audit WHERE actor = 'server' AND target = 'acme'".scalar<str>()? == r#"{"prices":["","maker"]}"#
+        // The same again is nothing new.
+        let revision = ix.store.revision()?
+        let _ = calls(mut p, book, owned("claude-1:anthropic claude-2:anthropic gpt-1:openai mine:system plain gem-1:google"), .None, NOW + 6 * HOUR)?
+        assert ix.store.revision()? == revision
+        // LiteLLM writes one word on everything. What the catalogue knows stays as it was.
+        let _ = calls(mut p, book, owned("claude-1:openai claude-2:openai gpt-1:openai mine:openai"), .None, NOW + 12 * HOUR)?
+        std.test.assert_eq("one word for all", asked_how(book)?.contains("claude-1 messages maker anthropic 15, claude-2 chat common - -1"), true)
+        std.test.assert_eq("one word for all", asked_how(book)?.contains("mine chat common - -1"), true)
+        assert ix.store.revision()? > revision
+    } }
+}
+
+test "a server with models of one maker gets no prices by itself, and nobody's word is changed" {
+    provide { std.sys.Host } {
+        let book = ix.price.Book.read(MAKERS, "{}")?
+        // Whether the prices are open, what they are, the list, and what becomes of them.
+        for (open, prices, rows, want) in [
+            (true, "", "gpt-1:openai gpt-2:openai mine", ""), (true, "", "mine other:library", ""), (true, "", "claude-1 gpt-1", "maker"),
+            (true, "", "a/claude-1 vertex/gpt-1:vertex", "maker"), (false, "", "claude-1:anthropic gpt-1:openai", ""), (false, "openai", "claude-1 gpt-1", "openai"),
+        ] {
+            provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+                fill()?
+                let _ = sql"UPDATE provider SET enabled = 0 WHERE id <> 'acme'".exec()?
+                let _ = sql"UPDATE provider SET prices = $prices, open_prices = $open WHERE id = 'acme'".exec()?
+                let p = Keeper.new()
+                let _ = calls(mut p, book, owned(rows), .None, NOW)?
+                std.test.assert_eq("$rows, open: $open", sql"SELECT prices FROM provider WHERE id = 'acme' AND open_prices = 0".scalar<str>()?, want.clone())
+            }
+        }
+    }
+}
+
+/// `provider/model base maker` of every model, one to a line.
+priv fn offers(book: ix.price.Book, only: Option<str>) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join(["${m.id} ${m.base} ${m.maker ?? "-"}\n" for m in catalogue(book, only, .None, NOW)?], "")
+}
+
+priv const ACME: str = """
+    acme/Meta/llama-9 llama-9 meta
+    acme/a/twins-7 twins-7 a
+    acme/accounts/acme/models/deep deep zhipuai
+    acme/anthropic/Claude-Opus-5.6-20261101 claude-opus-5-6 anthropic
+    acme/here/only only -
+    acme/openai/gpt-oss-120b gpt-oss-120b openai
+    acme/openai/gpt-oss-120b:free gpt-oss-120b:free openai
+
+    """
+/// Who made its twins nobody can tell: there are two of this name.
+priv const BARE: str = """
+    bare/claude-opus-5-6 claude-opus-5-6 anthropic
+    bare/claude-opus-5-6-20261101 claude-opus-5-6 anthropic
+    bare/gpt-oss-120b gpt-oss-120b openai
+    bare/only only -
+    bare/twins-7 twins-7 -
+
+    """
+priv const AZURE: str = "azure/claude-opus-5.6 claude-opus-5-6 anthropic\n"
+
+test "all offers of one model go by one name, in the order in which they answer" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        fill()?
+        let _ = sql"""
+            INSERT INTO provider_model(provider, model, seen_ms) VALUES
+                ('acme', 'anthropic/Claude-Opus-5.6-20261101', 1), ('acme', 'openai/gpt-oss-120b', 1), ('acme', 'openai/gpt-oss-120b:free', 1),
+                ('acme', 'accounts/acme/models/deep', 1), ('acme', 'a/twins-7', 1), ('acme', 'Meta/llama-9', 1), ('acme', 'here/only', 1),
+                ('bare', 'claude-opus-5-6', 1), ('bare', 'claude-opus-5-6-20261101', 1), ('bare', 'gpt-oss-120b', 1), ('bare', 'twins-7', 1), ('bare', 'only', 1),
+                ('azure', 'claude-opus-5.6', 1), ('off', 'gpt-oss-120b', 1)
+            """.exec()?
+        let known = ["\"$m\":{}" for m in ["openai/gpt-oss-120b", "anthropic/claude-opus-5.6", "a/twins-7", "b/twins-7", "zhipuai/deep", "meta/llama-9"]]
+        let book = ix.price.Book.read("{\"fetched\":\"2026-12-24\",\"lists\":{\"x\":[{\"model\":\"x\",\"in\":1}]},\"models\":{${std.text.join(known, ",")}}}", "{}")?
+        std.test.assert_eq("all", offers(book, .None)?, "$ACME$BARE$AZURE")
+        // Whoever answers first says how it is spelled.
+        let _ = sql"UPDATE provider SET position = 4 - position".exec()?
+        std.test.assert_eq("the other way round", offers(book, .None)?, "$AZURE$BARE$ACME".replace(" claude-opus-5-6 ", " claude-opus-5.6 "))
+        let _ = sql"UPDATE provider SET position = 4 - position".exec()?
+
+        // Closed to every account: nobody can ask for it. But who changes the lists of the accounts has to find it.
+        let _ = sql"UPDATE account SET models = '[\"*:free\"]' WHERE provider = 'acme'".exec()?
+        std.test.assert_eq("only free ones", offers(book, .None)?, "acme/openai/gpt-oss-120b:free gpt-oss-120b:free openai\n$BARE$AZURE")
+        std.test.assert_eq("to choose from", offers(book, .Some("acme"))?, ACME)
+        std.test.assert_eq("of one that is off", offers(book, .Some("off"))?, "off/gpt-oss-120b gpt-oss-120b openai\n")
+        std.test.assert_eq("of nobody", offers(book, .Some("nobody"))?, "")
+        let _ = sql"UPDATE account SET enabled = 0 WHERE provider = 'bare'".exec()?
+        std.test.assert_eq("without an account", offers(book, .None)?.contains("bare/"), false)
+    } }
+}
+
+test "how fast a model begins is the middle of a week at this address" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        fill()?
+        let today = NOW / 86_400_000
+        // Step 57 is about 240 ms, step 67 about 620, step 77 about 1600.
+        for (day, provider, model, steps) in [
+            (today, "acme", "openai/fast", "57 1"), (today - 6, "acme", "openai/fast", "57 1"), (today - 1, "acme", "openai/fast", "67 9"),
+            (today - 9, "acme", "openai/fast", "77 900"), (today, "acme", "quiet", ""), (today, "bare", "openai/fast", "77 1"), (today, "bare", "torn", "x 9"),
+        ] {
+            use_model(day, provider, model, 1, 0)?
+            let _ = sql"UPDATE day SET first_token = $steps WHERE day = $day AND provider = $provider AND model = $model".exec()?
+        }
+        let speeds = ix.store.first_tokens(today - 7)?
+        assert speeds.len() == 2 && speeds.get_cloned("acme/openai/fast") is .Some(ms) && ms > 580 && ms < 660
+        assert speeds.get_cloned("bare/openai/fast") is .Some(ms) && ms > 1500 && ms < 1750
+        let shown = [(m.id.clone(), m.first_token_ms) for m in catalogue(ix.price.Book.none(), .None, .None, NOW)?]
+        assert shown == [("acme/openai/fast", speeds.get_cloned("acme/openai/fast")), ("acme/quiet", .None), ("bare/openai/fast", speeds.get_cloned("bare/openai/fast")), ("bare/torn", .None)]
+        // Another server is another speed.
+        let _ = sql"UPDATE provider SET moved_ms = $NOW".exec()?
+        assert ix.store.first_tokens(today - 7)?.is_empty()
+    } }
+}
+
+test "an account that is saved is tried with its own key and the owner's prices" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        fill()?
+        let _ = sql"""
+            INSERT INTO price(model, same_as, rates, created_ms) VALUES('acme/unheard-of', NULL, '[{"in":7}]', 1)
+            """.exec()?
+        let _ = sql"INSERT INTO account(id, provider, name, source, tail, enabled, created_ms) VALUES('a3', 'acme', 'Outside', 'env:TEST_NOWHERE', '', 0, 3)".exec()?
+        let book = ix.price.Book.read(PRICES, r#"{"lists":{}}"#)?
+        let heard: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move heard)
+        provide { ix.vault.Vault.Plain, Vendor(usual(), .None, heard) } {
+            assert try_saved("acme", .None, false, [], book, NOW)? is .Some(o) && o.ok && o.models == 4 && o.priced == 4
+            assert try_saved("acme", .Some("a2"), false, [], book, NOW)? is .Some(o) && o.message is .Some(m) && m.starts_with("Acme does not accept this key")
+            // Each account with its own list, and a new one never with that of another.
+            let _ = sql"UPDATE account SET models = '[\"*arge\"]' WHERE id = 'a1'".exec()?
+            assert try_saved("acme", .Some("a1"), true, [], book, NOW)? is .Some(o) && o.models == 1 && o.model == .Some("large")
+            assert try_new_key("acme", "k-right", .None, true, [], book, NOW)? is .Some(o) && o.models == 4 && o.model == .Some("small")
+            assert try_new_key("acme", "k-right", .Some(["guard*", "large"]), true, [], book, NOW)? is .Some(o) && o.models == 2 && o.model == .Some("large")
+            assert try_saved("acme", .Some("a3"), false, [], book, NOW)? is .Some(o) && o.message == .Some("The variable TEST_NOWHERE is not set.")
+            assert try_saved("acme", .Some("b1"), false, [], book, NOW)? is .None && try_saved("nobody", .None, false, [], book, NOW)? is .None
+            // Off, but a person wants to know before switching it on.
+            assert try_saved("off", .None, false, [], book, NOW)? is .Some(o) && o.ok
+            let typed = trial("https://api.acme.example", .Compatible, ["chat"])
+            typed.secret = "env:TEST_NOWHERE"
+            assert try_typed(typed, book, NOW).message == .Some("The variable TEST_NOWHERE is not set.")
+        }
+    } }
+}
+
+test "a new computer is tried with what has a price, the provider's own small model first" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()) } {
+        fill()?
+        // The owner has put a server of their own first. It costs nothing, and no price list has its model.
+        let _ = sql"UPDATE provider SET billing = 2, position = 0 WHERE id = 'bare'".exec()?
+        let list = r#"{"model":"tiny","in":0},{"model":"text-embed","in":1},{"model":"small","in":1,"out":1},{"model":"claude-haiku-5-5","in":2,"out":2},{"model":"large","in":5,"out":25}"#
+        let book = ix.price.Book.read("{\"source\":\"\",\"fetched\":\"2026-12-24\",\"lists\":{\"acme\":[$list]}}", r#"{"lists":{}}"#)?
+        let cases: [(str, str); 5] = [
+            ("bare/deployed acme/another-makers acme/large acme/small acme/text-embed", "acme/small acme/large bare/deployed acme/another-makers acme/text-embed"),
+            ("bare/deployed", "bare/deployed"), ("acme/large acme/another-makers", "acme/large acme/another-makers"), ("acme/text-embed", "acme/text-embed"), ("", ""),
+        ]
+        for (open, want) in cases { std.test.assert_eq("among $open", in_order(open, book)?, want) }
+        // The preset of Anthropic names one, though another is cheaper.
+        let _ = sql"UPDATE provider SET id = 'anthropic' WHERE id = 'acme'".exec()?
+        let _ = sql"UPDATE account SET provider = 'anthropic' WHERE provider = 'acme'".exec()?
+        assert in_order("anthropic/small anthropic/claude-haiku-5-5", book)? == "anthropic/claude-haiku-5-5 anthropic/small"
+    } }
+}
+
+priv fn in_order(open: str, book: ix.price.Book) -> str needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let pairs: Vec<(str, str)> = []
+    for id in open.split(" ") { if id != "" { pairs.push((id.split("/")[0].clone(), id.split("/")[1].clone())) } }
+    let out = ["${x.0}/${x.1}" for x in in_order_to_try(ix.store.load_directory(NOW)?, pairs, ".", book, NOW)?]
+    std.text.join(out, " ")
+}
+
+/// A price list of this day with one price.
+priv fn day_of(day: str, price: i64) -> str {
+    "{\"source\":\"\",\"fetched\":\"$day\",\"lists\":{\"acme\":[{\"model\":\"small\",\"in\":$price},{\"model\":\"large\",\"in\":5},{\"model\":\"huge\",\"in\":9}]}}"
+}
+
+priv fn price_of(b: ix.price.Book) -> Option<i64> { b.shown(provider(.Compatible, ["chat"]), "small", .None, NOW)?.input }
+
+/// What a version of the program brings into `folder`, with an empty data folder.
+priv fn installed(folder: str, prices: str) -> ix.core.Config needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/data")?
+    std.sys.Fs.make_dir_all("$folder/config")?
+    std.sys.Fs.write("$folder/config/prices.json", std.bytes.of_str(prices))?
+    std.sys.Fs.write("$folder/config/prices.override.json", std.bytes.of_str(r#"{"lists":{}}"#))?
+    ix.core.Config { data: "$folder/data", assets: folder.clone(), prices_url: "https://mirror.example.com/llm/prices.json", ..ix.core.Config {} }
+}
+
+test "newer prices come once a day, survive a restart, and nothing bad gets in" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = installed(dir.path(), day_of("2026-12-20", 1))?
+        let old = price_book(c, NOW)?
+        assert price_of(old) == .Some(1)
+        // What the mirror sends, what it costs then, and what the owner reads.
+        let rows: Vec<(u16, str, Option<i64>, str)> = [
+            (404, "", .None, "There is no price list at https://mirror.example.com/llm/prices.json (404)."),
+            (200, "<html>", .None, "The list at mirror.example.com was not taken: "),
+            (200, day_of("2027-06-01", 2), .None, "The list at mirror.example.com was not taken: "),
+            (200, day_of("2026-12-20", 2), .None, ""),
+            (200, day_of("2026-12-24", 2), .Some(2), ""),
+        ]
+        let now = NOW
+        for r in rows {
+            let heard: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move heard)
+            provide { Vendor([Row { call: "GET /llm/prices.json", status: r.0, body: r.1.clone() }], .None, heard) } {
+                let got = renew_prices(c, old, now)
+                let price: Option<i64> = if got is .Some(b) { price_of(b) } else { .None }
+                std.test.assert_eq("price after ${r.0} ${r.1}", price, r.2)
+                let news = price_news(c.data)
+                std.test.assert_eq("news after ${r.0} ${r.1}", news.asked_ms == now && news.error.starts_with(r.3) && news.error.is_empty() == r.3.is_empty(), true)
+                // Asked again only when it is time: in an hour after trouble, else tomorrow.
+                assert renew_prices(c, old, now + HOUR - 1) is .None && price_news(c.data).asked_ms == now
+                now += if r.3.is_empty() { 24 * HOUR } else { HOUR }
+            }
+        }
+        assert price_of(price_book(c, now)?) == .Some(2)
+        // A newer version of the program brings newer prices of its own.
+        std.sys.Fs.write(std.path.join(dir.path(), "config/prices.json"), std.bytes.of_str(day_of("2026-12-26", 3)))?
+        assert price_of(price_book(c, now)?) == .Some(3)
+        // Whatever lies in the folder, the program starts.
+        std.sys.Fs.write(std.path.join(c.data, "prices.json"), std.bytes.of_str("{"))?
+        std.sys.Fs.write(std.path.join(c.data, "prices.news.json"), std.bytes.of_str("{"))?
+        assert price_of(price_book(c, now)?) == .Some(3) && price_news(c.data) == PriceNews {}
+        // Switched off.
+        let alone = ix.core.Config { prices_url: "", ..c.clone() }
+        provide { ix.egress.Egress.Nowhere } { assert renew_prices(alone, old, now + 100 * HOUR) is .None && price_news(c.data).asked_ms == 0 }
+    }
+}
+
+test "a price that goes up ninefold every day stays near the one that came with the program" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = installed(dir.path(), day_of("2026-12-20", 1))?
+        let book = price_book(c, NOW)?
+        let now = NOW
+        for (day, sent, price, held) in [
+            ("2026-12-21", 9i64, 9i64, ""),
+            ("2026-12-22", 81, 9, "acme/small: input from $$0.000001 to $$0.000081 for a million tokens since this version came out"),
+            // Within reach again, it counts again.
+            ("2026-12-23", 8, 8, ""),
+        ] {
+            let heard: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+            defer std.sync.Shared.release_mutex(move heard)
+            provide { Vendor([Row { call: "GET /llm/prices.json", body: day_of(day, sent) }], .None, heard) } {
+                if renew_prices(c, book, now) is .Some(newer) { book = newer.clone() }
+            }
+            std.test.assert_eq("price after $day", price_of(book), .Some(price))
+            std.test.assert_eq("held after $day", std.text.join(price_news(c.data).held, ", "), held.clone())
+            now += 24 * HOUR
+        }
+    }
+}
+
+/// The loop of a gateway with one vendor and one mirror of the prices.
+priv fn keep(stop: std.sync.Channel<bool>, office: ix.desk.Office, c: ix.core.Config, heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let rows = acme(listed(["small"]), listed(["small"]))
+    rows.push(Row { call: "GET /llm/prices.json", body: day_of("2026-12-24", 2) })
+    provide { ix.vault.Vault.Plain, Vendor(rows, .None, heard) } { run(stop, office, c) }
+}
+
+/// Somebody else in the middle of writing, as the scribe is whenever people use the gateway.
+priv fn write_slowly(path: str, begun: std.sync.Channel<bool>) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try {
+        provide { sql.sqlite.Open(path, ix.store.options()) } {
+            sql.tx_write { mut tx =>
+                ix.store.bump(mut tx)?
+                begun.close()
+                std.sys.Clock.sleep(std.time.millis(300))
+            }?
+        }
+    }
+}
+
+test "beside a running gateway lists and prices come by themselves, and it ends when told" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let c = installed(dir.path(), day_of("2026-12-20", 1))?
+        let path = std.path.join(c.data, "ix.db")
+        provide { sql.sqlite.Open(path, ix.store.options()) } {
+            ix.store.migrate()?
+            fill()?
+        }
+        let office = ix.desk.Office.new(price_book(c, NOW)?)
+        defer office.release()
+        let stop: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer stop.release()
+        let heard: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move heard)
+        let price: Option<i64> = .None
+        let begun: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer begun.release()
+        provide { std.tasks.PoolTasks, std.sys.Env.Snapshot } {
+            scope {
+                let other = fork { write_slowly(path, begun) }
+                let _ = begun.recv_timeout(5_000_000_000)
+                let keeper = fork { keep(stop, office, c, heard) }
+                for _ in 0..100 {
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    let now = office.prices()
+                    price = now.with { b => price_of(b) }
+                    now.release()
+                    if price == .Some(2) { break }
+                }
+                stop.close()
+                keeper.join_ok()
+                other.join_ok()
+            }
+        }
+        assert price == .Some(2)
+        // It waited for the other one and did not begin anew: each key has asked for its list once.
+        assert std.sync.Shared.with_mutex(heard, { mut v => v.count({ x => x.contains("api.acme.example") }) }) == 2
+        provide { sql.sqlite.Open(path, ix.store.options()) } { assert names("acme")? == ["small"] }
+    }
+}

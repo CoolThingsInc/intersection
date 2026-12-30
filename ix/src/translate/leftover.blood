@@ -1,0 +1,71 @@
+/// Thoughts that a translation has brought into a conversation stay there when it goes on with a model that needs none.
+/// Only their maker can read them, and any other one refuses the request because of them. So they are taken out, and this
+/// is the only thing that is ever taken out of a request in its provider's own format.
+namespace ix.translate
+
+/// `.None`: there are none in it, and it goes out as it is.
+pub fn without_ours(body: [u8]) -> Option<Vec<u8>> {
+    if std.bytes.find(body, 0, body.len(), MARK) == body.len() { return .None }
+    try { cleaned(body)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cleaned(body: [u8]) -> Option<Vec<u8>> fails { std.json.Bad } {
+    let ask = std.json.Cursor.new(body)
+    while ask.next_field()? is .Some(f) {
+        let in_items = f.key_eq("input")
+        if !in_items && !f.key_eq("messages") { continue }
+        if !(f.value.kind()? is .Array) { return .None }
+        let raw = f.value.raw()?
+        let left = if in_items { kept_items(raw)? } else { kept_messages(raw)? }
+        let len = raw.len()
+        // The reader stands right behind the value.
+        let to = ask.offset()
+        let .Some(list) = left else { return .None }
+        let out = std.bytes.Bytes.with_capacity(body.len())
+        out.push_bytes(body[..to - len])
+        out.push_str(list)
+        out.push_bytes(body[to..])
+        return .Some(out.into_vec())
+    }
+    .None
+}
+
+priv fn is_ours(item: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(item.kind()? is .Object) { return false }
+    let field = match word(item, "type")? {
+        "reasoning" => "encrypted_content",
+        "thinking" => "signature",
+        "redacted_thinking" => "data",
+        _ => return false,
+    }
+    word(item, field)?.starts_with(MARK)
+}
+
+/// `.None`: nothing in the list was ours.
+priv fn kept_items(list: [u8]) -> Option<str> fails { std.json.Bad } {
+    let at = std.json.Cursor.new(list)
+    let kept: Vec<str> = []
+    let all = true
+    while at.next_elem()? is .Some(item) { if is_ours(item)? { all = false } else { kept.push(text_of(item)?) } }
+    if all { .None } else { .Some("[${std.text.join(kept, ",")}]") }
+}
+
+priv fn kept_messages(list: [u8]) -> Option<str> fails { std.json.Bad } {
+    let at = std.json.Cursor.new(list)
+    let kept: Vec<str> = []
+    let all = true
+    while at.next_elem()? is .Some(m) {
+        let whole = text_of(m)?
+        if m.opt_field("content")? is .Some(content) && content.kind()? is .Array {
+            let raw = text_of(content)?
+            if kept_items(raw)? is .Some(left) {
+                all = false
+                // Nothing was said but thoughts.
+                if left == "[]" { continue }
+                whole = "{\"role\":${quoted(word(m, "role")?)},\"content\":$left}"
+            }
+        }
+        kept.push(whole)
+    }
+    if all { .None } else { .Some("[${std.text.join(kept, ",")}]") }
+}

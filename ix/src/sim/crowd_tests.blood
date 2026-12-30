@@ -1,0 +1,311 @@
+namespace ix.sim
+
+// The head of a request takes a place at the gateway, and its body takes room as it arrives. After a play a crowd
+// comes, and it has to find as many places and as much room as before the play.
+
+/// What everybody is promised: a person with all their keys, or one key of a project, may have a quarter of the places
+/// for requests to models, and one address an eighth of those for the console. The room for bodies is shared out in the same
+/// way.
+fn of_holder(size: ix.gate.Size) -> u64 { size.running / 4 }
+fn of_address(size: ix.gate.Size) -> u64 { std.num.max(1, size.visits / 8) }
+
+/// Who calls: one of five with the key of a project that no scene uses, one of two with a key of the same person, a visitor
+/// of the console with an address of his own, or one of many who share the first half of a long address, as everybody at one
+/// place does.
+@derive(Copy, Eq, Show)
+enum Who { Key { n: u64 }, Own { n: u64 }, Visitor { n: u64 }, Neighbour { n: u64 } }
+
+/// The keys that the crowd brings: first those of projects, then those of the one person.
+const PROJECT_KEYS: u64 = 5
+const OWN_KEYS: u64 = 2
+
+fn Who.has_key(w: Who) -> bool { w is .Key { .. } | .Own { .. } }
+
+fn Who.shares_with(a: Who, b: Who) -> bool { a == b || (a is .Own { .. } && b is .Own { .. }) }
+
+/// So many callers, each of whom sends this much of a body and never its end.
+@derive(Copy, Eq, Show)
+struct Group { who: Who, number: u64 = 1, bytes: u64 = 0 }
+
+/// Everybody `inside` has to be let in. Those `outside` come after them, one by one: whoever brings no byte finds no
+/// place, and whoever brings some has a place but finds no room.
+@derive(Eq, Show)
+struct Wave {
+    name: str
+    inside: Vec<Group>
+    outside: Vec<Group> = []
+    /// It calls in the very moment in which the last wave hangs up, so nobody can say who finds a place.
+    rushes: bool = false
+}
+
+/// One body fills the room to the last byte: that finds everything that a play has left behind. In a narrow room also what
+/// a key, a person, the visitors and one address may hold. Then every place is taken, given back at once, and taken again.
+fn waves_for(script: Script) -> Vec<Wave> {
+    if !script.lobby.is_empty() { return [] }
+    let size = script.size
+    let (room, own, near) = (size.bodies, of_holder(size), of_address(size))
+    let byte: Vec<Group> = [Group { who: .Key { n: 1 }, bytes: 1 }, Group { who: .Visitor { n: 0 }, bytes: 1 }]
+    let out: Vec<Wave> = [Wave { name: "the whole room for one body", inside: [Group { who: .Key { n: 0 }, bytes: room }], outside: byte }]
+    if room < MUCH {
+        let quarter = room / 4
+        let bit = quarter / 8
+        // Whoever has to hear that there is no room needs a place first.
+        if own >= 3 {
+            out.push(Wave {
+                name: "the room of one key", inside: [Group { who: .Key { n: 0 }, number: 2, bytes: quarter / 2 }], outside: [Group { who: .Key { n: 0 }, bytes: 1 }],
+            })
+            out.push(Wave {
+                name: "the room of one person", inside: [Group { who: .Own { n }, bytes: quarter / 2 } for n in 0..OWN_KEYS], outside: [Group { who: .Own { n: 0 }, bytes: 1 }],
+            })
+        }
+        if size.running > 4 {
+            out.push(Wave {
+                name: "the room of four keys", inside: [Group { who: .Key { n }, bytes: quarter } for n in 0..4u64],
+                outside: [Group { who: .Key { n: 4 }, bytes: 1 }, Group { who: .Visitor { n: 0 }, bytes: 1 }],
+            })
+        }
+        if size.visits > 8 {
+            out.push(Wave {
+                name: "the room of the visitors", inside: [Group { who: .Visitor { n }, bytes: bit } for n in 0..8u64],
+                outside: [Group { who: .Visitor { n: 8 }, bytes: 1 }],
+            })
+        }
+        if near >= 3 {
+            out.push(Wave {
+                name: "the room of one address", inside: [Group { who: .Neighbour { n: 0 }, bytes: bit / 2 }, Group { who: .Neighbour { n: 1 }, bytes: bit / 2 }],
+                outside: [Group { who: .Neighbour { n: 2 }, bytes: 1 }],
+            })
+        }
+    }
+    let everybody: Vec<Group> = [Group { who: .Key { n }, number: own } for n in 0..size.running / own]
+    for n in 0..size.visits / near { everybody.push(Group { who: .Visitor { n }, number: near }) }
+    let nobody: Vec<Group> = [Group { who: .Key { n: 0 } }, Group { who: .Key { n: 4 } }, Group { who: .Visitor { n: 0 } }, Group { who: .Visitor { n: 99 } }]
+    out.push(Wave { name: "the places of one key", inside: [Group { who: .Key { n: 0 }, number: own }], outside: [Group { who: .Key { n: 0 } }] })
+    out.push(Wave {
+        name: "the places of one person", inside: [Group { who: .Own { n: 0 }, number: own - own / 2 }, Group { who: .Own { n: 1 }, number: own / 2 }],
+        outside: [Group { who: .Own { n } } for n in 0..OWN_KEYS],
+    })
+    out.push(Wave {
+        name: "the places of one address", inside: [Group { who: .Neighbour { n } } for n in 0..near], outside: [Group { who: .Neighbour { n: 99 } }],
+    })
+    out.push(Wave { name: "the places", inside: everybody.clone(), outside: nobody.clone() })
+    out.push(Wave { name: "the rush", inside: everybody.clone(), rushes: true })
+    out.push(Wave { name: "the places after the rush", inside: move everybody, outside: move nobody })
+    out
+}
+
+/// Keeps a connection and remembers what it heard.
+struct Caller { who: Who, bytes: u64, fd: std.os.Fd, link: u64, rx: std.bytes.Bytes }
+
+fn call_with(who: Who, bytes: u64, words: str) -> Option<Caller> needs { std.sys.Net, Links } {
+    let fd = (try std.sys.Net.connect(std.sys.SocketAddr.localhost(GATEWAY), .None)).ok() ?? return .None
+    let link = Links.calls(1_000_000)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let one = Caller { who, bytes, fd, link, rx: std.bytes.Bytes.new() }
+    one.say(words)
+    .Some(one)
+}
+
+fn Caller.say(c: Caller, words: [u8]) needs { std.sys.Net } {
+    let at: u64 = 0
+    // The network may take a part, or nothing at all for no reason.
+    for _ in 0..1_000u64 {
+        if at == words.len() { return }
+        at += (try std.sys.Net.send_from(c.fd, std.bytes.Bytes.from_vec(std.slice.to_vec(words[at..])), 0)).ok() ?? 0
+    }
+}
+
+/// `keys`: how many the scenes have. The crowd's come behind them.
+fn announce(who: Who, bytes: u64, keys: u64) -> str {
+    let (path, pass, address) = match who {
+        .Key { n } => ("/alpha/v1/messages", "X-Api-Key: ${secret_of(keys + n)}\r\n", CROWD),
+        .Own { n } => ("/alpha/v1/messages", "X-Api-Key: ${secret_of(keys + PROJECT_KEYS + n)}\r\n", CROWD),
+        .Visitor { n } => ("/api/requests", "", "10.1.1.$n"),
+        .Neighbour { n } => ("/api/requests", "", "2001:db8:0:1::${n + 1}"),
+    }
+    "POST $path HTTP/1.1\r\nHost: llm.sim\r\n${pass}X-Forwarded-For: $address\r\nContent-Type: application/json\r\nContent-Length: ${bytes + 1}\r\nExpect: 100-continue\r\n\r\n"
+}
+
+/// Where the crowd's requests to models come from.
+const CROWD: str = "10.1.0.1"
+
+/// It was told to go on.
+fn Caller.is_in(c: Caller) -> bool { std.bytes.starts_with(c.rx, "HTTP/1.1 100") }
+
+/// The status of its answer. 0: it has not all come yet.
+fn Caller.status(c: Caller) -> u16 { if read_message(c.rx.view_of(), false) is .Some(m) && m.whole { m.status() } else { 0 } }
+
+fn Caller.listen(mut c: Caller) needs { std.sys.Net, Links } {
+    if (try std.sys.Net.recv_upto(c.fd, mut c.rx, 65_536)) is .Ok(n) { Links.took(c.link, n) }
+}
+
+fn Caller.hang_up(move c: Caller) needs { std.sys.Net, Links } {
+    let Caller { fd, link, .. } = move c
+    Links.let_go(link)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// A listener takes 128 calls at once.
+const PORTION: u64 = 100
+
+/// How long the gateway may take to notice something, and longer than that.
+const MOMENT: u64 = 100 * MS
+
+/// What a wave is doing.
+@derive(Copy, Eq, Show)
+enum Step {
+    /// Everybody inside calls and waits for a word.
+    Calling
+    /// Their bytes are on the way.
+    Filling
+    /// The same for those outside.
+    Knocking
+    Pushing
+}
+
+/// One wave after the other.
+struct Inspection {
+    waves: Vec<Wave> = []
+    keys: u64 = 0
+    at: u64 = 0
+    step: Step = .Calling
+    callers: Vec<Caller> = []
+    /// The next thing happens at this moment, and what goes on now has to be over at that one.
+    goes_ns: u64 = 0
+    late_ns: u64 = 0
+    /// Lines that the journal should have about the crowd: one for every request to a model.
+    lines: u64 = 0
+    bad: Vec<str> = []
+}
+
+fn Inspection.begin(mut n: Inspection, move waves: Vec<Wave>, keys: u64, at: u64) {
+    n.waves = move waves
+    n.keys = keys
+    n.goes_ns = at
+    n.late_ns = at + 5_000 * MS
+}
+
+fn Inspection.is_over(n: Inspection) -> bool { n.at >= n.waves.len() }
+
+priv fn size(groups: Vec<Group>) -> u64 { groups.fold(0u64, { a, g => a + g.number }) }
+
+/// How many may be here in this step.
+priv fn Inspection.expected(n: Inspection) -> u64 {
+    let first = size(n.waves[n.at].inside)
+    if n.step is .Calling | .Filling { first } else { first + size(n.waves[n.at].outside) }
+}
+
+fn Inspection.turn(mut n: Inspection, now: u64) needs { std.sys.Net, Links } {
+    // A step may be over at once, and a wave that rushes in comes in the same turn.
+    for _ in 0..4u64 {
+        if n.is_over() || now < n.goes_ns { return }
+        for c in mut n.callers { c.listen() }
+        let first = size(n.waves[n.at].inside)
+        for _ in 0..PORTION {
+            if n.callers.len() >= n.expected() { break }
+            let who = n.waves[n.at].caller(n.callers.len())
+            if call_with(who.who, who.bytes, announce(who.who, who.bytes, n.keys)) is .Some(c) { n.callers.push(move c) } else { break }
+            if who.who.has_key() { n.lines += 1 }
+        }
+        let has_answer = n.callers.len() == n.expected() && n.callers.all({ c => c.is_in() || c.status() > 0 })
+        match n.step {
+            .Calling | .Knocking => {
+                if !has_answer && now < n.late_ns { return }
+                let from = if n.step is .Calling { 0u64 } else { first }
+                let brings = false
+                for i in from..n.callers.len() {
+                    let c: view Caller = n.callers[i]
+                    if c.bytes == 0 || !c.is_in() || c.status() > 0 { continue }
+                    brings = true
+                    let body = std.bytes.Bytes.new()
+                    body.resize(c.bytes, 'x')
+                    c.say(body)
+                }
+                n.step = if n.step is .Calling { .Filling } else { .Pushing }
+                n.goes_ns = if brings { now + MOMENT } else { now }
+                if n.waves[n.at].rushes { n.next_wave(now) }
+            },
+            .Filling => {
+                n.step = .Knocking
+                n.late_ns = now + 5_000 * MS
+            },
+            .Pushing => {
+                // The network may have said «not now» for no reason, or given half an answer.
+                for _ in 0..40u64 { for i in first..n.callers.len() { n.callers[i].listen() } }
+                n.count(first)
+                n.next_wave(now)
+            },
+        }
+    }
+}
+
+/// Everybody hangs up at once.
+priv fn Inspection.next_wave(mut n: Inspection, now: u64) needs { std.sys.Net, Links } {
+    let gone: Vec<Caller> = std.mem.replace(mut n.callers, [])
+    for c in move gone { c.hang_up() }
+    n.at += 1
+    n.step = .Calling
+    n.goes_ns = if !n.is_over() && n.waves[n.at].rushes { now } else { now + MOMENT }
+    n.late_ns = n.goes_ns + 5_000 * MS
+}
+
+/// The `i`th to call.
+priv fn Wave.caller(w: Wave, i: u64) -> Group {
+    let first = size(w.inside)
+    if i < first { nth(w.inside, i) } else { nth(w.outside, i - first) }
+}
+
+priv fn nth(groups: Vec<Group>, i: u64) -> Group {
+    let left = i
+    for g in groups {
+        if left < g.number { return Group { who: g.who, bytes: g.bytes } }
+        left -= g.number
+    }
+    Group { who: .Visitor { n: 0 } }
+}
+
+/// What somebody without a place has heard, if it was wrong. `is_share`: whoever shares with him has taken what he misses.
+priv fn Caller.misled(c: Caller, is_share: bool) -> Option<str> {
+    let m = read_message(c.rx.view_of(), false) ?? return .Some("nothing whole")
+    let blamed: Vec<str> = [x.clone() for x in [ITS_KEY, ITS_PERSON] if holds(m.body, x)]
+    let to_blame: Vec<str> = if !is_share { [] } else if c.who is .Own { .. } { [ITS_PERSON] } else { [ITS_KEY] }
+    // A disk that is behind is to blame before anybody else.
+    let is_right = m.field("x-ix-reason") == .Some("busy") && (holds(m.body, SLOW_DISK) || blamed == to_blame)
+    if is_right { .None } else { .Some(std.text.from_utf8_lossy(m.body)) }
+}
+
+/// What the present wave has shown.
+priv fn Inspection.count(mut n: Inspection, first: u64) {
+    let name = n.waves[n.at].name.clone()
+    let turned: Vec<str> = []
+    for i in 0..n.callers.len() {
+        let c: view Caller = n.callers[i]
+        let (who, status) = (c.who, c.status())
+        if i < first {
+            if status > 0 { turned.push("$who heard $status") } else if !c.is_in() { turned.push("$who heard nothing") }
+        } else if status == 0 {
+            n.bad.push("$name: one more was let in, $who with ${c.bytes} bytes")
+        } else if status != 503 {
+            n.bad.push("$name: $who, for whom there was nothing left, heard $status")
+        } else if who.has_key() && c.misled(n.callers[0..first].any({ x => x.who.shares_with(who) })) is .Some(words) {
+            n.bad.push("$name: $who found nothing left and heard: $words")
+        } else if c.bytes > 0 && !c.is_in() {
+            n.bad.push("$name: $who had brought nothing yet and found no place")
+        }
+    }
+    if !turned.is_empty() { n.bad.push("$name: ${turned.len()} of $first were turned away: ${turned[0]}") }
+    if n.callers.len() < first { n.bad.push("$name: only ${n.callers.len()} of $first got through") }
+}
+
+fn Inspection.next_due(n: Inspection, now: u64) -> Option<u64> needs { std.sys.Net } {
+    if n.is_over() { return .None }
+    if now < n.goes_ns { return .Some(n.goes_ns) }
+    if n.callers.len() < n.expected() || n.step is .Filling | .Pushing { return .Some(now) }
+    for c in n.callers { if (try std.sys.Net.readable(c.fd)) is .Ok(k) && k > 0 { return .Some(now) } }
+    .Some(n.late_ns)
+}
+
+fn Inspection.close(move n: Inspection) needs { std.sys.Net, Links } {
+    let Inspection { callers, .. } = move n
+    for c in move callers { c.hang_up() }
+}

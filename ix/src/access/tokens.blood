@@ -1,0 +1,157 @@
+/// Tokens for programs: `ixa_…` opens the API in one role, or SCIM and nothing else.
+namespace ix.access
+
+pub const TOKEN_PREFIX: str = "ixa_"
+/// What stands in place of a role when a token is for a directory. No role has this name, so such a token cannot
+/// open the API by mistake.
+pub const FOR_SCIM: str = "scim"
+
+/// The use of a token is written down no more often than this.
+priv const TOKEN_TOUCH_MS: i64 = 60_000
+
+@derive(sql.Row, Eq, Show)
+pub struct TokenRow {
+    pub id: str
+    pub name: str
+    pub tail: str
+    pub role: str
+    pub expires_ms: Option<i64>
+    pub last_used_ms: Option<i64>
+    /// The person who has made it, and their name.
+    pub maker_id: str
+    pub maker: str
+    /// Their role now. Empty: they are suspended or gone.
+    pub maker_role: str
+    /// Why they could not make a token now: `left`, `suspended` or `demoted`. Empty: they could.
+    pub orphaned: str
+}
+
+/// How every query for a [[TokenRow]] begins.
+priv const TOKENS: str = """
+    SELECT t.id, t.name, t.tail, t.role, t.expires_ms, t.last_used_ms, coalesce(p.id, '') AS maker_id, coalesce(p.name, '') AS maker,
+        CASE WHEN p.active = 1 AND p.deleted_ms IS NULL THEN p.role ELSE '' END AS maker_role,
+        CASE WHEN p.deleted_ms IS NOT NULL THEN 'left' WHEN p.active = 0 THEN 'suspended' WHEN p.role <> 'owner' THEN 'demoted' ELSE '' END AS orphaned
+    FROM token t LEFT JOIN person p ON p.id = t.created_by
+    """
+
+/// The living token behind a secret.
+pub fn token_of(secret: str, now_ms: i64) -> Option<TokenRow> needs { sql.Db } fails { sql.Error } {
+    if !secret.starts_with(TOKEN_PREFIX) || secret.len() > 100 { return .None }
+    let digest = ix.core.Digest.of(secret).to_bytes()
+    let found = sql"""
+        ${sql.frag(TOKENS)} WHERE t.sha256 = $digest AND t.deleted_ms IS NULL AND (t.expires_ms IS NULL OR t.expires_ms > $now_ms)
+        """.query_opt<TokenRow>()?
+    if found is .Some(t) && (t.last_used_ms ?? 0) <= now_ms.saturating_sub(TOKEN_TOUCH_MS) {
+        // Not worth failing a call for.
+        let _ = (try sql"UPDATE token SET last_used_ms = $now_ms WHERE id = ${t.id}".exec()).is_ok()
+    }
+    found
+}
+
+/// What a token may do in the API now: never more than whoever made it could do themselves at this moment, or people
+/// who have left would go on through their scripts. `.None`: nothing.
+pub fn TokenRow.works_as(t: TokenRow) -> Option<ix.core.Role> {
+    let given = ix.core.Role.from_word(t.role) ?? return .None
+    let maker = ix.core.Role.from_word(t.maker_role) ?? return .None
+    if is_within(given, maker) { return .Some(given) }
+    if is_within(maker, given) { return .Some(maker) }
+    // A viewer and a member each may something that the other may not. A token has nothing of its own, so as a member
+    // it sees and changes nothing.
+    .Some(.Member)
+}
+
+/// Whether `a` may nothing that `b` may not.
+priv fn is_within(a: ix.core.Role, b: ix.core.Role) -> bool {
+    for p in ix.core.PERMISSIONS { if a.may(p) && !b.may(p) { return false } }
+    true
+}
+
+/// An API token.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct Token {
+    pub id: str
+    pub name: str
+    /// The last four characters of its secret.
+    pub tail: str
+    /// One of `owner`, `admin`, `member` or `viewer`. What it may do: never more than whoever made it may now. `null`: only what `scim` allows.
+    pub role: Option<str>
+    /// It may bring people and groups from a directory.
+    pub scim: bool
+    /// `null`: never.
+    pub expires_at: Option<str>
+    pub last_used_at: Option<str>
+    /// Name of who has made it.
+    pub created_by: str
+    /// They are suspended or gone. Their tokens have stopped with them, except those for a directory.
+    pub created_by_left: bool
+    /// One of `left`, `suspended` or `demoted`. What became of the owner who has made this token for a directory. It goes on working and they still know it, so replace it. `null`: nothing, or the token is not for a directory.
+    pub orphaned: Option<str>
+}
+
+pub fn TokenRow.shown(t: TokenRow) -> Token {
+    let scim = t.role == FOR_SCIM
+    let role = if t.works_as() is .Some(now) { now.word() } else { t.role.clone() }
+    Token {
+        id: t.id.clone(), name: t.name.clone(), tail: t.tail.clone(), role: if scim { .None } else { .Some(role) }, scim,
+        expires_at: moment_opt(t.expires_ms), last_used_at: moment_opt(t.last_used_ms), created_by: t.maker.clone(), created_by_left: t.maker_role == "",
+        orphaned: if scim && t.orphaned != "" { .Some(t.orphaned.clone()) } else { .None },
+    }
+}
+
+/// Expired ones too: an owner has to see why a script stopped working.
+pub fn tokens() -> Vec<Token> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"${sql.frag(TOKENS)} WHERE t.deleted_ms IS NULL ORDER BY t.created_ms, t.id".query_as<TokenRow>()?
+    [t.shown() for t in rows]
+}
+
+/// Tokens for a directory that work and whose maker is no owner here any more. They have to go on, or the directory
+/// could not remove that very person. But whoever made one still knows it, and it can do nearly what an owner can.
+pub fn orphans(now_ms: i64) -> Vec<TokenRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        ${sql.frag(TOKENS)} WHERE t.role = $FOR_SCIM AND t.deleted_ms IS NULL AND (t.expires_ms IS NULL OR t.expires_ms > $now_ms)
+        ORDER BY t.created_ms, t.id
+        """.query_as<TokenRow>()?
+    [t.clone() for t in rows if t.orphaned != ""]
+}
+
+priv fn token_by_id(mut tx: sql.Tx, id: str) -> TokenRow needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    tx.query_opt<TokenRow>(sql"${sql.frag(TOKENS)} WHERE t.id = $id AND t.deleted_ms IS NULL")?
+        ?? fail ix.store.Refused.NotFound { why: "There is no token \"$id\"." }
+}
+
+pub struct NewToken {
+    pub name: str
+    /// `.None`: for SCIM.
+    pub role: Option<ix.core.Role>
+    pub expires_ms: Option<i64> = .None
+}
+
+/// `by`: a person. Whoever has made a token answers for it.
+pub fn create_token(mut tx: sql.Tx, by: ix.store.Author, t: NewToken, secret: ix.store.Secret) -> TokenRow
+    needs { sql.Db, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno }
+{
+    for other in tx.query_as<Word>(sql"SELECT name AS text FROM token WHERE deleted_ms IS NULL")? {
+        if std.text.eq_fold(other.text, t.name) { fail ix.store.Refused.NameTaken { why: "There is already a token named ${other.text}." } }
+    }
+    let id = ix.store.new_id("tok_", by.now_ms)?
+    let role = if t.role is .Some(r) { r.word() } else { FOR_SCIM }
+    let _ = tx.exec(sql"""
+        INSERT INTO token(id, name, sha256, tail, role, created_by, created_ms, expires_ms)
+        VALUES($id, ${t.name}, ${secret.digest.to_bytes()}, ${secret.tail}, $role, ${by.actor}, ${by.now_ms}, ${t.expires_ms})
+        """)?
+    let d = ix.store.Diff.new()
+    d.json("name", "null", std.json.encode(t.name))
+    d.json("role", "null", std.json.encode(role))
+    d.time("expires_at", .None, t.expires_ms)
+    ix.store.audit(mut tx, by, action: "create", kind: "token", target: id.clone(), changes: d.done())?
+    token_by_id(mut tx, id)?
+}
+
+/// It opens nothing from the next call on. The row stays for the audit log, without the fingerprint.
+pub fn delete_token(mut tx: sql.Tx, by: ix.store.Author, id: str) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let name = token_by_id(mut tx, id)?.name
+    let _ = tx.exec(sql"UPDATE token SET deleted_ms = ${by.now_ms}, sha256 = NULL WHERE id = $id")?
+    let d = ix.store.Diff.new()
+    d.json("name", std.json.encode(name), "null")
+    ix.store.audit(mut tx, by, action: "delete", kind: "token", target: id.clone(), changes: d.done())?
+}

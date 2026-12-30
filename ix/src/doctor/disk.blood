@@ -1,0 +1,54 @@
+namespace ix.doctor
+
+priv const NETWORK: [str; 18] = [
+    "nfs", "nfs4", "cifs", "smb2", "smb3", "smbfs", "afpfs", "webdav", "ceph", "glusterfs", "lustre", "beegfs", "gpfs", "fuse.glusterfs", "fuse.sshfs",
+    "fuse.s3fs", "fuse.rclone", "fuse.gcsfuse",
+]
+/// How Docker on a Mac or on Windows shows a folder of the computer it runs on.
+priv const SHARED: [str; 8] = ["virtiofs", "fuse.grpcfuse", "osxfs", "fakeowner", "9p", "vboxsf", "fuse.vmhgfs-fuse", "prl_fs"]
+
+priv fn is_among(list: [str], word: str) -> bool { list.any({ x => x == word }) }
+
+/// Whether a database can live there.
+pub fn judge_disk(folder: str, kind: str) -> Finding {
+    if is_among(NETWORK, kind) {
+        return broken("disk", "$folder is on a network drive ($kind). A database there gets damaged sooner or later, because two computers do not see each other's locks in time.",
+            "Put the data folder on a disk of this computer. Copies may go to the network drive: ix backup FILE.")
+    }
+    if kind == "overlay" || kind == "aufs" {
+        return broken("disk", "$folder is inside the container. The next upgrade throws it away, with every key and every request.",
+            "Stop the container, copy the folder out with docker cp, and start again with a volume: -v intersection:$folder.")
+    }
+    if kind == "tmpfs" || kind == "ramfs" {
+        return broken("disk", "$folder is in memory only ($kind). Everything in it is gone after a restart.", "Put the data folder on a disk.")
+    }
+    if is_among(SHARED, kind) {
+        return soon("disk", "$folder is a folder of the computer around the container ($kind). Its locks are slow and not always kept.",
+            "For more than a trial take a named volume: -v intersection:$folder.")
+    }
+    fine("disk", if kind == "" { "$folder is on a disk of this computer, as far as one can tell" } else { "$folder is on $kind, a disk of this computer" })
+}
+
+priv const MB: u64 = 1 << 20
+priv const GB: u64 = 1 << 30
+
+/// `database`: the size of its files together. A copy needs as much again.
+pub fn judge_space(v: ix.disk.Volume, database: u64) -> Finding {
+    let fewer = if v.is_low() { ". Refused requests are only counted now and no longer kept" } else { "" }
+    let seen = "${ix.words.size(v.free)} of ${ix.words.size(v.size)} are free, the database takes ${ix.words.size(database)}$fewer"
+    let where_to = "Make room, or move the data folder to a larger disk. Old copies are in backups, recorded texts in captures; how long requests are kept is in the settings of the console."
+    if v.free < 200 * MB || v.free < database.saturating_mul(2) {
+        return broken("space", "$seen. Without room the gateway stops: it answers nobody whose request it cannot write down.", where_to)
+    }
+    if v.free < 2 * GB || v.free < database.saturating_mul(6) { return soon("space", seen, where_to) }
+    fine("space", seen)
+}
+
+/// Whether this program may write where the gateway writes. `me`: the user it runs as.
+pub fn judge_data(folder: str, trouble: Option<str>, me: u32) -> Finding {
+    if trouble is .Some(why) {
+        return broken("data", "This program runs as user $me and cannot write to $folder: $why.",
+            "The folder must belong to that user: chown -R $me FOLDER, where FOLDER is what is mounted at $folder.")
+    }
+    fine("data", "$folder can be written to by user $me")
+}

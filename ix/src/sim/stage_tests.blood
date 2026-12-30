@@ -1,0 +1,772 @@
+namespace ix.sim
+
+const MS: u64 = 1_000_000
+const GATEWAY: u16 = 8080
+/// Longer than any promise of the gateway. Whoever is still busy then never ends.
+const CURFEW: u64 = 3 * 3_600_000 * MS
+
+/// Our end of a connection with the gateway.
+struct End {
+    fd: Option<std.os.Fd> = .None
+    link: u64 = 0
+    /// Nothing has passed on this connection before.
+    is_fresh: bool = false
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// Bytes of `tx` allowed out so far, and in the end.
+    open_to: u64 = 0
+    upto: u64 = 0
+    /// Not before these moments.
+    says_ns: u64 = 0
+    hears_ns: u64 = 0
+    /// When the first byte went out and came in, and when the last one did.
+    began_ns: Option<u64> = .None
+    heard_from_ns: Option<u64> = .None
+    said_ns: u64 = 0
+    got_ns: u64 = 0
+}
+
+/// A connection the gateway kept open after its answer, waiting for the next request.
+struct Spare { fd: std.os.Fd, link: u64 }
+
+struct Client {
+    scene: u64
+    end: End = End {}
+    calls_ns: u64 = 0
+    done: bool = false
+    /// When the last byte of the head left, and of the whole request.
+    head_ns: Option<u64> = .None
+    /// How much of the body had left after each piece, and when.
+    log: Vec<(u64, u64)> = []
+    /// When the head of the answer was there.
+    first_ns: Option<u64> = .None
+    asked_ns: Option<u64> = .None
+    /// It gave up, the answer reached its end, the gateway broke off, nobody took the call.
+    left_ns: Option<u64> = .None
+    heard_ns: Option<u64> = .None
+    lost_ns: Option<u64> = .None
+    /// Since when it does not read, and since when nothing more fits into its connection.
+    deaf_ns: Option<u64> = .None
+    full_ns: Option<u64> = .None
+    /// How much it had heard when it fell asleep the last time, and how often it did.
+    slept_at: u64 = 0
+    naps: u64 = 0
+    refused: bool = false
+    /// The whole answer, once it is there, and when its last byte came.
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    got_ns: u64 = 0
+    again: Again = .Unasked
+}
+
+/// Whether the connection served another request after a whole answer.
+@derive(Copy, Eq, Show)
+enum Again { Unasked, Waiting { since_ns: u64 }, Served, SaidClose, Dead { status: u16, gone: bool } }
+
+/// One request on a provider's connection. The next one on the same connection is another entry.
+struct Server {
+    /// Called on the console's port.
+    is_console: bool = false
+    line: u64
+    scene: Option<u64> = .None
+    /// Which of the scene's accounts it is.
+    account: u64 = 0
+    met_ns: u64
+    end: End
+    done: bool = false
+    answering: bool = false
+    /// The request's length on the wire. 0 until all of it is there.
+    asked_len: u64 = 0
+    /// When the bytes that make the answer complete have left, and how many of the wire's bytes that is.
+    told_ns: Option<u64> = .None
+    told_at: u64 = 0
+    /// It said all it wanted, broke off, or saw the gateway close.
+    finished_ns: Option<u64> = .None
+    broke_ns: Option<u64> = .None
+    let_go_ns: Option<u64> = .None
+    /// It closed the idle connection by itself, or the next request came on it.
+    quit_ns: Option<u64> = .None
+    passed_on: bool = false
+    /// The next request came before this answer had ended.
+    rushed: bool = false
+}
+
+/// What really happened to one request.
+struct Truth {
+    client: ClientTruth
+    /// One entry per connection on which a provider met this request.
+    servers: Vec<ServerTruth>
+    stopped_ns: Option<u64>
+    /// When a provider closed an idle connection into which the gateway had just sent something, for the
+    /// whole run. Nobody knows what became of those bytes.
+    fumbles: Vec<u64>
+}
+
+fn Truth.of_account(t: Truth, n: u64) -> Option<view ServerTruth> {
+    for i in 0..t.servers.len() { if t.servers[i].account == n { return t.servers.get_view(i) } }
+    .None
+}
+
+/// The account that was asked last.
+fn Truth.last(t: Truth) -> Option<view ServerTruth> { t.servers.get_view(t.servers.len().saturating_sub(1)) }
+
+struct ClientTruth {
+    called: bool
+    calls_ns: u64
+    is_fresh: bool
+    heard_from_ns: Option<u64>
+    log: Vec<(u64, u64)>
+    head_ns: Option<u64>
+    first_ns: Option<u64>
+    asked_ns: Option<u64>
+    /// When its last byte left.
+    said_ns: u64
+    left_ns: Option<u64>
+    heard_ns: Option<u64>
+    lost_ns: Option<u64>
+    deaf_ns: Option<u64>
+    full_ns: Option<u64>
+    refused: bool
+    sent: u64
+    got_ns: u64
+    rx: std.bytes.Bytes
+    again: Again
+}
+
+struct ServerTruth {
+    is_console: bool
+    account: u64
+    line: u64
+    met_ns: u64
+    rx: std.bytes.Bytes
+    /// Bytes of the answer it sent, and when the first and the last of them left.
+    sent: u64
+    began_ns: Option<u64>
+    said_ns: u64
+    told_ns: Option<u64>
+    finished_ns: Option<u64>
+    broke_ns: Option<u64>
+    let_go_ns: Option<u64>
+    quit_ns: Option<u64>
+    passed_on: bool
+    rushed: bool
+    /// All of the request had arrived, and bytes that nobody read came after it.
+    got_all: bool
+    wasted: bool
+}
+
+/// Where the providers or the console listen.
+struct Door { fd: std.os.Fd, is_console: bool }
+
+struct Theatre {
+    script: Script
+    start_ns: Option<u64> = .None
+    doors: Vec<Door>
+    crowd: Vec<Spare> = []
+    /// How many of the crowd have come.
+    came: u64 = 0
+    lobby: Lobby
+    /// `begin` was called.
+    is_inspected: bool = false
+    inspection: Inspection = Inspection {}
+    clients: Vec<Client>
+    servers: Vec<Server>
+    /// How many connections the gateway has opened.
+    lines: u64 = 0
+    spare: Option<Spare> = .None
+    tape: std.Tape
+    stopped_ns: Vec<Option<u64>>
+    revoked_ns: Option<u64> = .None
+    leave: Leave = Leave {}
+    /// Turns without the clock moving: a loop that spins would never end.
+    last_ns: u64 = 0
+    still: u64 = 0
+    stuck: Option<str> = .None
+}
+
+/// When the gateway said that it is leaving, when it was told to go, and when it had gone.
+@derive(Copy)
+struct Leave { warned_ns: Option<u64> = .None, closed_ns: Option<u64> = .None, left_ns: Option<u64> = .None }
+
+/// What the console and the system want from the gateway at one moment.
+struct Orders { cuts: Vec<ix.core.Cut> = [], warns: bool = false, closes: bool = false }
+
+const PATIENCE_TURNS: u64 = 100_000
+
+/// Plays the clients, the providers and the person at the console between two waits of the reactor.
+shareable service Stage {
+    fn turn()
+    fn next_due() -> Option<u64>
+    /// Everybody has what he wanted. Connections to providers may still be waiting for the next request.
+    fn is_over() -> bool
+    /// Nothing is open any more.
+    fn is_empty() -> bool
+    fn gateway_left()
+    fn orders() -> Orders
+    /// Why the run had to be stopped; `.None` when it ended by itself.
+    fn trouble() -> Option<str>
+    fn truth(scene: u64) -> Truth
+    fn revoked_ns() -> Option<u64>
+    fn leave() -> Leave
+    /// How many requests of the crowd reached the console and hung there.
+    fn crowd() -> u64
+    /// What the crowd after the play did not find, and how many of its requests the journal should have.
+    fn missing() -> Vec<str>
+    fn crowd_lines() -> u64
+}
+
+// One end of a connection
+
+/// Lets out the next piece and sends what is allowed. Answers `false` when the connection is gone.
+fn End.say(mut e: End, pace: Pace, mut t: std.Tape, now: u64) -> bool needs { std.sys.Net } {
+    if e.open_to < e.upto && now >= e.says_ns {
+        e.open_to = std.num.min(e.upto, e.open_to + t.uint_span(1, pace.piece))
+        e.says_ns = now + t.uint_span(0, pace.pause_ms) * MS
+    }
+    let .Some(fd) = e.fd else { return false }
+    while e.sent < e.open_to {
+        let part = std.bytes.Bytes.from_vec(std.slice.to_vec(e.tx.view_of()[e.sent..e.open_to]))
+        match (try std.sys.Net.send_from(fd, part, 0)) {
+            .Ok(n) => {
+                e.sent += n
+                e.said_ns = now
+                if e.began_ns is .None { e.began_ns = .Some(now) }
+            }
+            .Err(err) => return err.kind is .WouldBlock || err.is_interrupted()
+        }
+    }
+    true
+}
+
+/// Reads at its pace. Answers `false` when the gateway has closed or broken the connection.
+fn End.hear(mut e: End, pace: Pace, mut t: std.Tape, now: u64) -> bool needs { std.sys.Net, Links } {
+    if now < e.hears_ns { return true }
+    let .Some(fd) = e.fd else { return false }
+    loop {
+        let most = if pace.piece >= 1_000_000 { 65_536 } else { t.uint_span(1, pace.piece) }
+        match (try std.sys.Net.recv_upto(fd, mut e.rx, most)) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                e.got_ns = now
+                if e.heard_from_ns is .None { e.heard_from_ns = .Some(now) }
+                Links.took(e.link, n)
+            }
+            .Err(err) => return err.kind is .WouldBlock || err.is_interrupted()
+        }
+        if pace.piece < 1_000_000 {
+            e.hears_ns = now + t.uint_span(0, pace.pause_ms) * MS
+            return true
+        }
+    }
+}
+
+/// `listens`: it still wants to read.
+fn End.next_due(e: End, listens: bool, now: u64) -> Option<u64> needs { std.sys.Net } {
+    let .Some(fd) = e.fd else { return .None }
+    let next: Option<u64> = .None
+    if e.open_to < e.upto { next = sooner(next, std.num.max(e.says_ns, now)) }
+    if e.sent < e.open_to { next = sooner(next, now) }
+    if !listens { return next }
+    if e.hears_ns > now {
+        next = sooner(next, e.hears_ns)
+    } else if (try std.sys.Net.readable(fd)) is .Ok(n) && n > 0 {
+        next = sooner(next, now)
+    }
+    next
+}
+
+fn sooner(a: Option<u64>, b: u64) -> Option<u64> { .Some(if a is .Some(x) && x < b { x } else { b }) }
+
+fn End.hold(mut e: End, move fd: std.os.Fd, link: u64) needs { std.sys.Net } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let old = std.mem.replace<Option<std.os.Fd>>(mut e.fd, .Some(move fd))
+    if move old is .Some(x) { std.sys.Net.close_quiet(move x) }
+    e.link = link
+}
+
+/// Ends the connection, politely or with a reset.
+fn End.hang_up(mut e: End, slam: bool) needs { std.sys.Net, std.sim.NetCtrl, Links } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut e.fd, .None)
+    if move old is .Some(fd) {
+        Links.let_go(e.link)
+        if slam { let _ = try std.sim.NetCtrl.reset_socket(raw_of(fd)) }
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+// Clients
+
+fn act_client(mut c: Client, s: Scene, mut spare: Option<Spare>, mut t: std.Tape, now: u64) needs { std.sys.Net, std.sim.NetCtrl, Links } {
+    if c.done || now < c.calls_ns { return }
+    if c.heard_ns is .Some(_) {
+        c.ask_again(mut spare, mut t, now)
+        return
+    }
+    if c.end.fd is .None && !c.end.call(s, mut spare) {
+        c.refused = true
+        c.done = true
+        return
+    }
+    if c.end.tx.is_empty() { c.end.tx = request_of(s, c.scene) }
+    let head = std.bytes.find(c.end.tx, 0, c.end.tx.len(), "\r\n\r\n") + 4
+    let may_go_on = !s.asks_first || now >= c.calls_ns + 1_000 * MS || std.bytes.starts_with(c.end.rx, "HTTP/1.1 100")
+    c.end.upto = match s.leaves {
+        .Sent { bytes } | .Stalls { bytes } => std.num.min(bytes, c.end.tx.len()),
+        _ => c.end.tx.len(),
+    }
+    if !may_go_on { c.end.upto = std.num.min(c.end.upto, head) }
+    let gives_up = match s.leaves {
+        .After { ms } => now >= c.calls_ns + ms * MS,
+        .Sent { bytes } => c.end.sent >= std.num.min(bytes, c.end.tx.len()),
+        .Heard { bytes } => c.end.rx.len() >= bytes && c.end.sent == c.end.tx.len(),
+        .Never | .Stalls { .. } | .Deafens { .. } => false,
+    }
+    let slowly = s.drips != (Pace {})
+    if slowly && c.end.sent < head { c.end.upto = std.num.min(c.end.upto, head) }
+    let pace = if s.crawls && c.end.sent < head { Pace { piece: 1, pause_ms: 100 } } else if slowly && c.end.sent >= head { s.drips } else { s.sends }
+    let open = !gives_up && c.end.say(pace, mut t, now)
+    if c.head_ns is .None && c.end.sent >= head {
+        c.head_ns = .Some(now)
+        // A slow body may keep everybody waiting for its first piece already.
+        if slowly { c.end.says_ns = now + t.uint_span(0, s.drips.pause_ms) * MS }
+    }
+    let brought = c.end.sent.saturating_sub(head)
+    if brought > (if c.log.is_empty() { 0 } else { c.log[c.log.len() - 1].1 }) { c.log.push((now, brought)) }
+    if c.asked_ns is .None && c.end.sent == c.end.tx.len() { c.asked_ns = .Some(now) }
+    if s.leaves is .Deafens { bytes } && c.asked_ns is .Some(_) && c.end.rx.len() >= bytes && c.deaf_ns is .None { c.deaf_ns = .Some(now) }
+    if c.is_deaf() {
+        if c.full_ns is .None && Links.is_full(c.end.link) { c.full_ns = .Some(now) }
+        return
+    }
+    // Whoever did not read finds everything that still reached it once the gateway has given up.
+    let open = open && c.end.hear(if c.deaf_ns is .Some(_) { Pace {} } else { s.reads }, mut t, now)
+    if s.naps.ms > 0 && c.naps < MOST_NAPS && c.end.rx.len() >= c.slept_at + s.naps.every {
+        c.slept_at = c.end.rx.len()
+        c.naps += 1
+        c.end.hears_ns = now + s.naps.ms * MS
+    }
+    if c.first_ns is .None && c.end.rx.len() > 0 && read_message(c.end.rx, false) is .Some(_) { c.first_ns = .Some(now) }
+    if is_whole(c.end.rx) {
+        c.heard_ns = .Some(now)
+        c.got_ns = c.end.got_ns
+        c.heard = std.mem.replace(mut c.end.rx, std.bytes.Bytes.new())
+        if c.end.sent == c.end.tx.len() && keeps_alive(c.heard) {
+            c.again = .Waiting { since_ns: now }
+            c.end.tx.push_str(ARE_YOU_THERE)
+            c.end.upto = c.end.tx.len()
+            c.end.says_ns = now
+            c.end.hears_ns = now
+            c.ask_again(mut spare, mut t, now)
+            return
+        }
+        c.again = .SaidClose
+    } else if gives_up {
+        c.left_ns = .Some(now)
+    } else if !open {
+        c.lost_ns = .Some(now)
+    } else {
+        return
+    }
+    c.done = true
+    c.end.hang_up(s.slams && gives_up)
+}
+
+/// After a whole answer a connection has to serve the next request, and nothing of the last one may be
+/// left in it. Then somebody else can have it.
+priv fn Client.ask_again(mut c: Client, mut spare: Option<Spare>, mut t: std.Tape, now: u64) needs { std.sys.Net, std.sim.NetCtrl, Links } {
+    let open = c.end.say(Pace {}, mut t, now) && c.end.hear(Pace {}, mut t, now)
+    let late = c.again is .Waiting { since_ns } && now >= since_ns + 1_000 * MS
+    if is_whole(c.end.rx) {
+        let (status, word) = if read_message(c.end.rx, false) is .Some(m) { (m.status(), std.text.from_utf8_lossy(m.body)) } else { (0u16, "") }
+        let kind: Again = if (status == 200 && word == "ok") || (status == 503 && word == "leaving") { .Served } else { .Dead { status, gone: false } }
+        c.again = kind
+    } else if !open || late {
+        c.again = .Dead { status: 0, gone: !open }
+    } else {
+        return
+    }
+    c.done = true
+    if c.again is .Served && spare is .None && keeps_alive(c.end.rx) {
+        let kept = std.mem.replace<Option<std.os.Fd>>(mut c.end.fd, .None)
+        if move kept is .Some(fd) { fill(mut spare, Spare { fd, link: c.end.link }) }
+        return
+    }
+    c.end.hang_up(false)
+}
+
+/// Does not read while the gateway still holds the line.
+priv fn Client.is_deaf(c: Client) -> bool needs { Links } { c.deaf_ns is .Some(_) && c.end.fd is .Some(_) && Links.is_open(c.end.link) }
+
+/// Takes over the spare connection or opens one. Answers `false` when nobody listens.
+priv fn End.call(mut e: End, s: Scene, mut spare: Option<Spare>) -> bool needs { std.sys.Net, Links } {
+    if s.follows {
+        let taken = std.mem.replace<Option<Spare>>(mut spare, .None)
+        if move taken is .Some(Spare { fd, link }) {
+            if Links.is_open(link) {
+                e.hold(move fd, link)
+                Links.set_room(link, s.room)
+                return true
+            }
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(GATEWAY), .None)) {
+        .Ok(fd) => {
+            e.hold(move fd, Links.calls(s.room))
+            e.is_fresh = true
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn fill(mut spare: Option<Spare>, move one: Spare) needs { std.sys.Net } {
+    let old = std.mem.replace<Option<Spare>>(mut spare, .Some(move one))
+    if move old is .Some(Spare { fd, .. }) { std.sys.Net.close_quiet(move fd) }
+}
+
+fn keeps_alive(rx: std.bytes.Bytes) -> bool {
+    read_message(rx.view_of(), false) is .Some(m) && !(m.field("connection") ?? "").eq_ignore_ascii_case("close")
+}
+
+/// Whether an answer has reached its end. Cheap enough to ask after every read.
+fn is_whole(rx: std.bytes.Bytes) -> bool {
+    let d: [u8] = rx.view_of()
+    let end = std.bytes.find(d, 0, d.len(), "\r\n\r\n")
+    if end >= d.len() { return false }
+    let m = read_head(d[0..end], end + 4)
+    if m.start.starts_with("HTTP/1.1 1") { return read_message(d, false) is .Some(whole) && whole.whole }
+    if m.field("content-length") is .Some(n) { return d.len() >= m.head + (std.num.parse_u64(n) ?? 0) }
+    std.bytes.ends_with(d, "0\r\n\r\n") && read_message(d, false) is .Some(all) && all.whole
+}
+
+fn Client.next_due(c: Client, s: Scene, now: u64) -> Option<u64> needs { std.sys.Net, Links } {
+    if c.done || c.is_deaf() { return .None }
+    if c.end.fd is .None { return .Some(std.num.max(c.calls_ns, now)) }
+    let next = c.end.next_due(true, now)
+    if c.again is .Waiting { since_ns } { return sooner(next, since_ns + 1_000 * MS) }
+    if s.leaves is .After { ms } { next = sooner(next, c.calls_ns + ms * MS) }
+    if s.asks_first && c.end.sent < c.end.tx.len() && now < c.calls_ns + 1_000 * MS { next = sooner(next, c.calls_ns + 1_000 * MS) }
+    next
+}
+
+// Providers
+
+/// Whoever refuses an upload halfway does not read the rest of it.
+priv fn Server.is_deaf(v: Server, scenes: Vec<Scene>) -> bool { v.answering && v.scene is .Some(i) && scenes[i].at(v.account).cuts_in() }
+
+/// Answers the next request if it has come on the same connection.
+fn act_server(mut v: Server, scenes: Vec<Scene>, start: u64, mut t: std.Tape, now: u64) -> Option<Server> needs { std.sys.Net, std.sim.NetCtrl, Links } {
+    if v.done { return .None }
+    let s = if v.scene is .Some(i) { scenes[i].at(v.account) } else { Scene {} }
+    if !v.is_deaf(scenes) && !v.end.hear(s.takes, mut t, now) {
+        v.let_go_ns = .Some(now)
+        v.done = true
+        v.end.hang_up(false)
+        return .None
+    }
+    if v.scene is .None {
+        let m = read_message(v.end.rx, false) ?? return .None
+        // Nobody answers the crowd, which has no scene.
+        let (i, n) = if v.is_console { (std.num.parse_u64(m.field("x-scene") ?? "") ?? return .None, 0u64) } else { account_at(m.field("x-account") ?? "") ?? return .None }
+        v.scene = .Some(i)
+        v.account = n
+        Links.set_room(v.end.link, scenes[i].intake)
+    }
+    let .Some(i) = v.scene else { return .None }
+    let s = scenes[i].at(v.account)
+    if !v.answering {
+        let m = read_message(v.end.rx, false) ?? return .None
+        let enough = m.whole || (s.cuts_in() && v.end.rx.len() >= m.head + (if s.fate is .Early { after } { after } else { 0 }))
+        if !enough { return .None }
+        if m.whole { v.asked_len = m.head + m.body.len() }
+        v.answering = true
+        v.end.tx = answer_of(s)
+        v.told_at = if s.fate is .Early { .. } | .Garbage { v.end.tx.len() } else { wire_of(s, point_of(s)) }
+        v.end.upto = match s.fate {
+            .Breaks { after } | .Silent { after } => std.num.min(after, v.end.tx.len()),
+            _ => if s.is_torn() { wire_of(s, words_of(s).len() - 1) } else { v.end.tx.len() },
+        }
+    }
+    let next_came = v.asked_len > 0 && v.end.rx.len() > v.asked_len
+    if next_came && v.finished_ns is .None { v.rushed = true }
+    let open = v.end.say(s.writes, mut t, now)
+    if v.told_ns is .None && v.end.sent >= v.told_at { v.told_ns = .Some(now) }
+    if !open {
+        v.let_go_ns = .Some(now)
+    } else if v.end.sent < v.end.upto {
+        return .None
+    } else if s.fate is .Breaks { .. } | .Garbage || s.is_torn() {
+        v.broke_ns = .Some(now)
+    } else if s.fate is .Silent { .. } {
+        return .None
+    } else {
+        if v.finished_ns is .None {
+            v.finished_ns = .Some(now)
+            // It is ready for the next request, whatever pace it took this one at.
+            v.end.hears_ns = now
+        }
+        if s.keeps_line() && next_came { return .Some(v.pass_on(now)) }
+        if v.quits_at(s, start) is .Some(at) && now >= at { v.quit_ns = .Some(now) } else { return .None }
+    }
+    v.done = true
+    v.end.hang_up(s.slams && (s.fate is .Breaks { .. } || s.keeps_line()))
+    .None
+}
+
+/// When the provider closes the connection after a whole answer. `.None`: it leaves that to the gateway.
+priv fn Server.quits_at(v: Server, s: Scene, start: u64) -> Option<u64> {
+    let finished = v.finished_ns?
+    // Who does not read the rest waits a little, so that the answer arrives before the end.
+    if s.cuts_in() { return .Some(finished + 10 * MS) }
+    if !s.keeps_line() { return .Some(finished) }
+    // A reset would take the last bytes of the answer with it.
+    .Some(std.num.max(finished + (if s.slams { 10 * MS } else { 0 }), start + s.quits_ms? * MS))
+}
+
+/// The next request has come on this connection: another entry takes it over.
+priv fn Server.pass_on(mut v: Server, now: u64) -> Server {
+    let next = End { fd: std.mem.replace<Option<std.os.Fd>>(mut v.end.fd, .None), link: v.end.link, got_ns: now }
+    next.rx.push_bytes(v.end.rx.view_of()[v.asked_len..])
+    v.end.rx.truncate(v.asked_len)
+    v.passed_on = true
+    v.done = true
+    Server { is_console: v.is_console, line: v.line, met_ns: now, end: move next }
+}
+
+// The run
+
+fn open_theatre(move script: Script) -> std.sync.Mutex<Theatre> needs { std.sys.Net } fails { std.sys.IoError } {
+    let doors: Vec<Door> = []
+    errdefer { for d in move doors { let Door { fd, .. } = move d; std.sys.Net.close_quiet(move fd) } }
+    for is_console in [false, true] {
+        if is_console && script.scenes.any({ s => s.fate is .Absent }) { continue }
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(if is_console { CONSOLE } else { PROVIDERS }), std.sys.ListenOptions { backlog: 4_096 })?
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        doors.push(Door { fd, is_console })
+    }
+    let clients = [Client { scene: i } for i in 0..script.scenes.len()]
+    let stopped_ns: Vec<Option<u64>> = [.None for _ in 0..script.scenes.len()]
+    let tape = std.tape.fresh(script.seed ^ 0x5eed)
+    let lobby = Lobby { moves: script.lobby.clone() }
+    std.sync.Mutex.new(Theatre { script: move script, doors: move doors, clients: move clients, servers: [], tape: move tape, stopped_ns: move stopped_ns, lobby: move lobby })
+}
+
+fn close_theatre(move th: std.sync.Mutex<Theatre>) needs { std.sys.Net, Links } {
+    let Theatre { doors, crowd, lobby, inspection, clients, servers, spare, .. } = std.sync.Mutex.into_inner(move th)
+    inspection.close()
+    lobby.close()
+    if move spare is .Some(Spare { fd, .. }) { std.sys.Net.close_quiet(move fd) }
+    for x in move crowd { let Spare { fd, .. } = move x; std.sys.Net.close_quiet(move fd) }
+    for d in move doors { let Door { fd, .. } = move d; std.sys.Net.close_quiet(move fd) }
+    for c in move clients { let Client { end, .. } = move c; drop_end(move end) }
+    for v in move servers { let Server { end, .. } = move v; drop_end(move end) }
+}
+
+fn drop_end(move e: End) needs { std.sys.Net } {
+    let End { fd, .. } = move e
+    if move fd is .Some(x) { std.sys.Net.close_quiet(move x) }
+}
+
+fn Theatre.turn(mut th: Theatre, now: u64) needs { std.sys.Net, std.sim.NetCtrl, Links, Backroom } {
+    th.still = if now == th.last_ns { th.still + 1 } else { 0 }
+    th.last_ns = now
+    if th.still > PATIENCE_TURNS && th.stuck is .None { th.stuck = .Some("the reactor spins without the clock moving") }
+    if th.start_ns is .None {
+        th.start_ns = .Some(now)
+        for c in mut th.clients { c.calls_ns = now + th.script.scenes[c.scene].calls_ms * MS }
+    }
+    // A listener takes 128 calls at once.
+    for _ in 0..std.num.min(100u64, th.script.crowd - th.came) {
+        if call_console(th.came) is .Some(one) { th.crowd.push(move one) }
+        th.came += 1
+    }
+    let start = th.start_ns ?? now
+    if now > start + CURFEW && th.stuck is .None { th.stuck = .Some("something was still running after three hours") }
+    for c in mut th.clients { act_client(mut c, th.script.scenes[c.scene], mut th.spare, mut th.tape, now) }
+    if th.clients.all({ c => c.done }) {
+        let left = std.mem.replace<Option<Spare>>(mut th.spare, .None)
+        if move left is .Some(Spare { fd, link }) {
+            Links.let_go(link)
+            std.sys.Net.close_quiet(move fd)
+        }
+        let gone: Vec<Spare> = std.mem.replace(mut th.crowd, [])
+        for x in move gone {
+            let Spare { fd, link } = move x
+            Links.let_go(link)
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    for d in th.doors {
+        // The network may say «not now» for no reason, and nobody would wake us for the same call again.
+        let misses: u64 = 0
+        while misses < (if Links.is_ringing() { 40u64 } else { 1 }) {
+            let .Ok(fd) = (try std.sys.Net.accept_nonblocking(d.fd)) else {
+                misses += 1
+                continue
+            }
+            let raw = raw_of(fd)
+            let dead = std.sim.NetCtrl.poll_ready(0, raw, std.sys.Interest.of(.Readable), false).contains(.Readable) && ((try std.sim.NetCtrl.readable(raw, now)).ok() ?? 0) == 0
+            let e = End {}
+            e.hold(move fd, Links.answers(if d.is_console { CONSOLE } else { PROVIDERS }, dead))
+            th.servers.push(Server { end: move e, met_ns: now, is_console: d.is_console, line: th.lines })
+            th.lines += 1
+        }
+    }
+    let i: u64 = 0
+    while i < th.servers.len() {
+        if act_server(mut th.servers[i], th.script.scenes, start, mut th.tape, now) is .Some(next) { th.servers.push(move next) }
+        i += 1
+    }
+    if !th.lobby.is_over() && (th.lobby.begun_ns is .Some(_) || th.is_quiet()) { th.lobby.turn(now) }
+    if !th.is_inspected && th.lobby.is_over() && th.script.closes_ms is .None && th.stuck is .None && th.is_quiet() {
+        th.is_inspected = true
+        // A connection that was cut in the middle of its upload is read on for a while, and holds its place.
+        th.inspection.begin(waves_for(th.script), th.script.keys.len(), now + 6_000 * MS)
+    }
+    th.inspection.turn(now)
+}
+
+/// One of the crowd: asks for a page of the console and waits.
+priv fn call_console(n: u64) -> Option<Spare> needs { std.sys.Net, Links } {
+    let fd = (try std.sys.Net.connect(std.sys.SocketAddr.localhost(GATEWAY), .None)).ok() ?? return .None
+    let link = Links.calls(1_000_000)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let page = std.bytes.Bytes.new()
+    page.push_str("GET / HTTP/1.1\r\nHost: llm.sim\r\nX-Forwarded-For: 10.2.${n / 250}.${n % 250}\r\n\r\n")
+    let _ = try std.sys.Net.send_from(fd, page, 0)
+    .Some(Spare { fd, link })
+}
+
+/// What the person at the console does at this moment: stops a request, switches a key off, tells the gateway to leave.
+priv fn Theatre.orders(mut th: Theatre, now: u64) -> Orders needs { Backroom } {
+    let out = Orders {}
+    let start = th.start_ns ?? return out
+    for i in 0..th.script.scenes.len() {
+        if th.stopped_ns[i] is .Some(_) { continue }
+        if th.script.scenes[i].stopped_ms is .Some(at) && now >= start + at * MS {
+            let id = Backroom.number_of(address_of(i)) ?? continue
+            th.stopped_ns[i] = .Some(now)
+            out.cuts.push(.Request { id, by: "person_sim" })
+        }
+    }
+    if th.revoked_ns is .None && th.script.revoked is .Some((at, key)) && now >= start + at * MS {
+        th.revoked_ns = .Some(now)
+        Backroom.revoke(key)
+        out.cuts.push(.Recheck)
+    }
+    out.warns = th.leave.warned_ns is .None && th.script.warns_ms is .Some(at) && now >= start + at * MS
+    if out.warns { th.leave.warned_ns = .Some(now) }
+    out.closes = th.leave.closed_ns is .None && th.script.closes_ms is .Some(at) && now >= start + at * MS
+    if out.closes { th.leave.closed_ns = .Some(now) }
+    out
+}
+
+fn Theatre.is_over(th: Theatre) -> bool needs { Backroom } {
+    if th.stuck is .Some(_) { return true }
+    th.is_quiet() && (th.script.closes_ms is .Some(_) || (th.is_inspected && th.inspection.is_over()))
+}
+
+/// The play is over, but not yet what comes after it.
+priv fn Theatre.is_quiet(th: Theatre) -> bool needs { Backroom } {
+    let waits = th.script.lingers
+    th.start_ns is .Some(_) && th.clients.all({ c => c.done }) && th.servers.all({ v => v.done || (!waits && v.is_idle()) }) && Backroom.running() == 0
+}
+
+/// It only waits for the next request.
+priv fn Server.is_idle(v: Server) -> bool { v.finished_ns is .Some(_) || v.end.rx.is_empty() }
+
+fn Theatre.next_due(th: Theatre, now: u64) -> Option<u64> needs { std.sys.Net, Links, Backroom } {
+    if th.is_over() { return .None }
+    let start = th.start_ns ?? return .Some(now)
+    if th.came < th.script.crowd { return .Some(now) }
+    let next: Option<u64> = .Some(start + CURFEW + MS)
+    if th.inspection.next_due(now) is .Some(at) { next = sooner(next, at) }
+    if th.lobby.begun_ns is .Some(_) && th.lobby.next_due(now) is .Some(at) { next = sooner(next, at) }
+    // The turn that finds everybody done begins what comes after the play.
+    let waits = if th.lobby.is_over() { !th.is_inspected && th.script.closes_ms is .None } else { th.lobby.begun_ns is .None }
+    if waits && th.is_quiet() { next = sooner(next, now) }
+    for c in th.clients { if c.next_due(th.script.scenes[c.scene], now) is .Some(at) { next = sooner(next, at) } }
+    for v in th.servers {
+        if v.done { continue }
+        if v.end.next_due(!v.is_deaf(th.script.scenes), now) is .Some(at) { next = sooner(next, at) }
+        if v.scene is .Some(i) && v.quits_at(th.script.scenes[i].at(v.account), start) is .Some(at) { next = sooner(next, std.num.max(at, now)) }
+    }
+    next
+}
+
+fn Theatre.truth(th: Theatre, scene: u64) -> Truth needs { Links } {
+    let c: view Client = th.clients[scene]
+    let servers: Vec<ServerTruth> = []
+    let fumbles: Vec<u64> = []
+    for v in th.servers {
+        let wasted = v.asked_len > 0 && !v.passed_on && Links.unread(v.end.link) > 0
+        if wasted && v.quit_ns is .Some(at) { fumbles.push(at) }
+        if v.scene != .Some(scene) { continue }
+        servers.push(ServerTruth {
+            is_console: v.is_console, account: v.account, line: v.line, met_ns: v.met_ns, rx: v.end.rx.clone(), sent: v.end.sent,
+            began_ns: v.end.began_ns, said_ns: v.end.said_ns, told_ns: v.told_ns, finished_ns: v.finished_ns, broke_ns: v.broke_ns, let_go_ns: v.let_go_ns,
+            quit_ns: v.quit_ns, passed_on: v.passed_on, rushed: v.rushed, got_all: v.asked_len > 0, wasted,
+        })
+    }
+    Truth {
+        client: ClientTruth {
+            called: c.end.tx.len() > 0, calls_ns: c.calls_ns, is_fresh: c.end.is_fresh, heard_from_ns: c.end.heard_from_ns, log: c.log.clone(), head_ns: c.head_ns, first_ns: c.first_ns, said_ns: c.end.said_ns, asked_ns: c.asked_ns, left_ns: c.left_ns, heard_ns: c.heard_ns, lost_ns: c.lost_ns,
+            deaf_ns: c.deaf_ns, full_ns: c.full_ns, refused: c.refused, sent: c.end.sent, again: c.again,
+            got_ns: if c.heard_ns is .Some(_) { c.got_ns } else { c.end.got_ns }, rx: if c.heard_ns is .Some(_) { c.heard.clone() } else { c.end.rx.clone() },
+        },
+        servers: move servers, stopped_ns: th.stopped_ns[scene], fumbles: move fumbles,
+    }
+}
+
+layer Stage.Play(move script: Script): Stage
+    needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl, Links, Backroom } fails { std.sys.IoError }
+{
+    let theatre: std.sync.Mutex<Theatre> = open_theatre(move script)?
+    defer close_theatre(move theatre)
+
+    fn turn() {
+        let now = std.sys.Clock.now()
+        std.sync.Mutex.with(theatre, { mut th => th.turn(now) })
+    }
+    fn next_due() -> Option<u64> {
+        let now = std.sys.Clock.now()
+        std.sync.Mutex.with(theatre, { th => th.next_due(now) })
+    }
+    fn is_over() -> bool { std.sync.Mutex.with(theatre, { th => th.is_over() }) }
+    fn is_empty() -> bool { std.sync.Mutex.with(theatre, { th => th.stuck is .Some(_) || (th.is_over() && th.servers.all({ v => v.done })) }) }
+    fn gateway_left() {
+        let now = std.sys.Clock.now()
+        std.sync.Mutex.with(theatre, { mut th => th.leave.left_ns = .Some(now) })
+    }
+    fn orders() -> Orders {
+        let now = std.sys.Clock.now()
+        std.sync.Mutex.with(theatre, { mut th => th.orders(now) })
+    }
+    fn trouble() -> Option<str> { std.sync.Mutex.with(theatre, { th => th.stuck.clone() }) }
+    fn truth(scene: u64) -> Truth { std.sync.Mutex.with(theatre, { th => th.truth(scene) }) }
+    fn revoked_ns() -> Option<u64> { std.sync.Mutex.with(theatre, { th => th.revoked_ns }) }
+    fn leave() -> Leave { std.sync.Mutex.with(theatre, { th => th.leave }) }
+    fn crowd_lines() -> u64 { std.sync.Mutex.with(theatre, { th => th.inspection.lines }) }
+    fn missing() -> Vec<str> {
+        std.sync.Mutex.with(theatre, { th =>
+            let all = th.lobby.bad.clone()
+            for line in th.inspection.bad { all.push(line.clone()) }
+            all
+        })
+    }
+    fn crowd() -> u64 { std.sync.Mutex.with(theatre, { th => th.servers.count({ v => v.is_console && v.scene is .None && !v.end.rx.is_empty() }) }) }
+}
+
+/// Hands over what the console ordered, as its API does, and stops the server when everybody is
+/// done. It runs on the reactor's own ticks: often when there is something to order, seldom otherwise,
+/// because fifteen minutes of silence are many ticks.
+layer Curtain(gateway: view http.ServerHandle): http.Ticker needs { Stage, ix.gate.Streams } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let Orders { cuts: orders, warns, closes } = Stage.orders()
+        for what in move orders { ix.gate.Streams.cut(move what) }
+        if warns { gateway.set_ready(false) }
+        if closes { gateway.shutdown() }
+        if Stage.is_over() { .Stop } else { .Continue }
+    }
+}

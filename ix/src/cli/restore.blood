@@ -1,0 +1,54 @@
+namespace ix.cli
+
+/// How long `ix start` may take: the gateway ends, starts with the copy, and maybe once more without it.
+priv const RESTORE_NS: u64 = 300_000_000_000
+
+/// Puts a copy in the place of the database. If the program runs on this data, it does so itself; otherwise
+/// nobody is in the way.
+pub fn restore(what: str, program: str) -> u8 needs { std.sys.Host } {
+    let .Some(c) = settings("restore") else { return 2 }
+    let from = ix.backup.meant(c.data, what)
+    let place = ix.backup.Place { data: c.data.clone(), sqlite: beside(program, "sqlite3") }
+    try {
+        ix.backup.check(place, from)?
+        let staged = "${c.data}/${ix.start.RESTORE}"
+        let refused = "${c.data}/${ix.start.REFUSED}"
+        std.sys.Fs.remove(refused) ?? ()
+        // Copied beside the database first, so that the move afterwards is one step and `from` stays.
+        std.sys.Fs.copy_file(from, "$staged.new")?
+        let lock = std.sys.Fs.open("${c.data}/${ix.start.LOCK}", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move lock)
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) {
+            std.sys.Fs.rename("$staged.new", staged)?
+            return wait_for_restore(c.listen, staged, refused)
+        }
+        let aside = ix.backup.swap(place, "$staged.new", wall_ms())?
+        print("The copy is in place. The database from before is in $aside")
+        0
+    } catch {
+        ix.backup.Trouble { why } => { std.sys.Stdio.eprintln("ix restore: $why"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("ix restore: $path: ${kind.message()}"); 1 },
+    }
+}
+
+priv fn answers(port: u16) -> bool needs { std.sys.Host } { (try ix.local.get(std.sys.SocketAddr.localhost(port), "/healthz")) is .Ok(_) }
+
+priv fn wait_for_restore(port: u16, staged: str, refused: str) -> u8 needs { std.sys.Host } {
+    let end = std.sys.Clock.now().saturating_add(RESTORE_NS)
+    while std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+        if std.sys.Fs.exists(refused) ?? false {
+            std.sys.Stdio.eprintln("ix restore: ${std.sys.Fs.read_text(refused) ?? "refused, see the log of `ix start`"}")
+            std.sys.Fs.remove(refused) ?? ()
+            return 1
+        }
+        // Gone means that it is the database now. Whether it is a good one, the gateway decides: it either
+        // answers or is refused, and the refusal is written before the old database answers again.
+        if !(std.sys.Fs.exists(staged) ?? true) && answers(port) && !(std.sys.Fs.exists(refused) ?? false) {
+            print("The copy is in place.")
+            return 0
+        }
+    }
+    std.sys.Stdio.eprintln("ix restore: no answer after five minutes. Is `ix start` running on this data? See its log")
+    1
+}

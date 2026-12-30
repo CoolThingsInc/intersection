@@ -1,0 +1,19 @@
+namespace ix.egress
+
+test "no name and no spelling leads to a cloud's credentials" {
+    for bad in [
+        "169.254.169.254", "169.254.0.1", "100.100.100.200", "fe80::1", "febf::1", "fd00:ec2::254", "fd20:ce::254", "::ffff:a9fe:a9fe",
+        "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe", "fe80::1%eth0", "",
+        "168.63.129.16", "::ffff:168.63.129.16", "64:ff9b::a83f:8110", "192.0.0.192", "fd00:c1::a9fe:a9fe", "fd00:42::42",
+    ] { assert is_forbidden(bad) }
+    for good in [
+        "127.0.0.1", "10.0.0.7", "169.253.1.1", "169.255.1.1", "100.100.100.201", "192.168.1.5", "::1", "fd00:ec2::1", "fd12::254", "fec0::1",
+        "2606:4700::1", "::ffff:10.0.0.7", "64:ff9b::a00:7", "168.63.129.15", "192.0.0.1", "fd00:c1::1", "fd00:42::1",
+    ] { assert !is_forbidden(good) }
+}
+
+test "a name with other addresses too is called there" {
+    assert (allowed(["fe80::1", "192.168.1.5"]) ?? []) == ["192.168.1.5"]
+    assert (try allowed([])).is_ok()
+    assert (try allowed(["169.254.169.254", "fe80::1"])).is_err()
+}

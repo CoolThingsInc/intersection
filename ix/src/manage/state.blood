@@ -1,0 +1,72 @@
+/// `GET /state`: who asks, what they may do and how much there is of everything. The console reads it every half
+/// a minute, so it holds no lists.
+namespace ix.manage
+
+/// Who asks.
+@derive(std.Json, ix.openapi.Described)
+priv struct Me {
+    id: str
+    name: str
+    email: str
+    /// One of `owner`, `admin`, `member` or `viewer`.
+    role: str
+    /// Any of `see_all`, `manage_own`, `manage_all`, `manage_providers`, `manage_people`, `manage_telemetry`, `manage_settings` or
+    /// `read_text`.
+    may: Vec<str>
+}
+
+@derive(std.Json, ix.openapi.Described, Copy)
+priv struct Counts {
+    keys: i64
+    projects: i64
+    people: i64
+    providers: i64
+    /// How many things need somebody: `GET /api/overview`. What the caller has hidden is not counted.
+    attention: i64
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct State {
+    version: str
+    /// Where programs and people reach the gateway.
+    public_url: str
+    /// What the installation calls itself.
+    name: str
+    me: Me
+    /// Names of up to three owners and admins, for somebody who needs a higher limit.
+    ask: Vec<str>
+    time_zone: str
+    /// How long requests are kept.
+    retention_days: i64
+    /// How long recorded texts are kept.
+    text_retention_days: i64
+    counts: Counts
+}
+
+/// Whether somebody may make and change keys of their own: the owner can keep that to admins.
+pub fn may_own(h: Here, actor: ix.access.Actor) -> bool { actor.may(.ManageOwn) && (h.settings.own_keys || actor.may(.ManageAll)) }
+
+pub fn state(a: About, h: Here, actor: ix.access.Actor, sight: ix.store.Sight) -> State needs { ix.desk.Rest, sql.Db, std.sys.Fs } fails { sql.Error } {
+    let people = ix.store.people(.All)?
+    let email: str = ""
+    let ask: Vec<str> = []
+    for p in people {
+        if p.id == actor.person { email = p.email.clone() }
+        let helps = p.role == ix.core.Role.Owner.word() || p.role == ix.core.Role.Admin.word()
+        if helps && p.active && ask.len() < 3 { ask.push(p.name.clone()) }
+    }
+    let may: Vec<str> = []
+    for p in ix.core.PERMISSIONS {
+        if actor.may(p) && (p != .ManageOwn || may_own(h, actor)) { may.push(p.word()) }
+    }
+    let seen: Vec<ix.store.PersonRow> = ix.store.people(sight)?
+    State {
+        version: ix.build.VERSION, public_url: h.public_url.clone(), name: h.name.clone(),
+        me: Me { id: actor.person.clone(), name: actor.name.clone(), email, role: actor.role.word(), may }, ask,
+        time_zone: h.calendar.zone.clone(), retention_days: h.settings.request_days, text_retention_days: h.settings.text_days,
+        counts: Counts {
+            keys: ix.store.keys(sight)?.len().to_i64(), projects: ix.store.projects(sight)?.len().to_i64(), people: seen.len().to_i64(),
+            providers: ix.store.provider_ids()?.len().to_i64(), attention: halves(a, h, actor, sight)?.shown.len().to_i64(),
+        },
+    }
+}

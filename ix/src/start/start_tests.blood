@@ -1,0 +1,18 @@
+namespace ix.start
+
+test "after a restore that failed a gateway starts only when the old database is back" {
+    for is_back in [true, false] {
+        provide { std.sys.Host } { provide { std.sys.Clock.Test, std.sys.Stdio.Capture } {
+            let dir = std.test.TempDir.with_prefix("ix")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let data: str = dir.path().clone()
+            std.sys.Fs.write_atomic("$data/$RESTORE", "a copy")?
+            let place = ix.backup.Place { data: data.clone(), sqlite: "sqlite3" }
+            let p = Post { setup: Setup { program: "ix", data: data.clone(), port: 1, any_address: false, place }, crew: Crew { was_ready: true }, lock: 0 }
+            assert p.give_up_restoring("why", is_back) is .None
+            assert p.start_at is .Some(_) == is_back
+            // Whoever waits in `ix restore` hears it, and it is not tried again.
+            assert std.sys.Fs.read_text("$data/$REFUSED")? == "why" && !std.sys.Fs.exists("$data/$RESTORE")?
+        } }
+    }
+}

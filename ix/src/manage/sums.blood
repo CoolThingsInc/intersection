@@ -1,0 +1,121 @@
+/// The numbers that usage, the overview and every provider show alike.
+namespace ix.manage
+
+/// The kinds do not overlap.
+@derive(Copy, std.Json, ix.openapi.Described)
+pub struct TokenSums {
+    input: i64
+    cache_read: i64
+    cache_write: i64
+    output: i64
+}
+
+/// The middle one, and the one that five in a hundred are worse than.
+@derive(Copy, std.Json, ix.openapi.Described)
+pub struct Spread {
+    p50: i64
+    p95: i64
+}
+
+@derive(Copy, std.Json, ix.openapi.Described)
+pub struct Sums {
+    /// At list price, also what a subscription has paid for.
+    cost_nusd: i64
+    /// The part that a subscription has already paid for.
+    subscription_nusd: i64
+    requests: i64
+    failed: i64
+    /// Requests whose cost nobody knows. They are not in the cost.
+    unpriced: i64
+    tokens: TokenSums
+    /// Of everything that was read, the share that came from a cache. `null`: nothing was read.
+    cache_share: Option<f64>
+    /// How much more it would have cost without a cache.
+    cache_saved_nusd: i64
+    /// How long people waited for the first word.
+    first_token_ms: Option<Spread>
+    /// How fast answers were written. Here a lower number is worse.
+    tokens_per_second: Option<Spread>
+}
+
+/// Money in picodollars, added up without a trap: the counts behind it are a provider's words.
+@derive(Copy)
+pub struct Tally {
+    pub cost: i64 = 0
+    pub subscription: i64 = 0
+    pub requests: i64 = 0
+    pub failed: i64 = 0
+    pub unpriced: i64 = 0
+    pub saved: i64 = 0
+    pub input: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write: i64 = 0
+    pub output: i64 = 0
+}
+
+pub fn Tally.add(mut t: Tally, billing: i64, cost: i64, requests: i64, failed: i64, unpriced: i64) {
+    t.cost = t.cost.saturating_add(cost)
+    if billing == ix.core.Billing.Subscription.number() { t.subscription = t.subscription.saturating_add(cost) }
+    t.requests = t.requests.saturating_add(requests)
+    t.failed = t.failed.saturating_add(failed)
+    t.unpriced = t.unpriced.saturating_add(unpriced)
+}
+
+pub fn Tally.take(mut t: Tally, r: ix.store.SumRow) {
+    t.add(r.billing, r.cost, r.requests, r.failed, r.unpriced)
+    t.saved = t.saved.saturating_add(r.saved)
+    t.input = t.input.saturating_add(r.input)
+    t.cache_read = t.cache_read.saturating_add(r.cache_read)
+    t.cache_write = t.cache_write.saturating_add(r.cache_write)
+    t.output = t.output.saturating_add(r.output)
+}
+
+pub fn sums(t: Tally, s: ix.store.Speeds) -> Sums {
+    let read = t.input.saturating_add(t.cache_read).saturating_add(t.cache_write)
+    Sums {
+        cost_nusd: nano(t.cost), subscription_nusd: nano(t.subscription), requests: t.requests, failed: t.failed, unpriced: t.unpriced,
+        tokens: TokenSums { input: t.input, cache_read: t.cache_read, cache_write: t.cache_write, output: t.output },
+        cache_share: if read > 0 { .Some(t.cache_read.to_f64() / read.to_f64()) } else { .None }, cache_saved_nusd: nano(t.saved),
+        first_token_ms: spread(s.first_token, .Long), tokens_per_second: spread(s.pace, .Low),
+    }
+}
+
+priv fn spread(s: ix.store.Steps, bad: ix.store.Bad) -> Option<Spread> {
+    if s.spread(bad) is .Some(found) { .Some(Spread { p50: found.0, p95: found.1 }) } else { .None }
+}
+
+/// A group while it is being added up.
+pub struct Sum { pub all: Tally, pub speeds: ix.store.Speeds }
+
+pub fn Sum.new() -> Sum { Sum { all: Tally {}, speeds: ix.store.Speeds.new() } }
+
+pub fn Sum.take(mut s: Sum, r: ix.store.SumRow) {
+    s.all.take(r)
+    s.speeds.read(r.first_token, r.pace)
+}
+
+pub fn Sum.shown(s: Sum) -> Sums { sums(s.all, s.speeds) }
+
+/// What went through a provider today and this month, by the calendar of the installation.
+@derive(Copy, std.Json)
+pub struct ProviderSums {
+    pub day: Sums
+    pub month: Sums
+}
+
+pub fn ProviderSums.nothing() -> ProviderSums { ProviderSums { day: Sum.new().shown(), month: Sum.new().shown() } }
+
+/// All providers that were asked this month, by ID, from one look at the month.
+pub fn provider_sums(h: Here) -> Map<str, ProviderSums> needs { sql.Db } fails { sql.Error } {
+    let today = h.calendar.day_number(h.now_ms)
+    let found: Map<str, (Sum, Sum)> = Map.new()
+    for r in ix.store.day_sums(h.month(), today, .Day, .Provider, ix.store.Portion {}, .All)? {
+        let at = found.ensure(r.two.clone(), (Sum.new(), Sum.new()))
+        let all = found.values_view_mut()
+        all[at].1.take(r)
+        if r.day == today { all[at].0.take(r) }
+    }
+    let out: Map<str, ProviderSums> = Map.new()
+    for (id, (day, month)) in found.into_entries() { out.insert(id.clone(), ProviderSums { day: day.shown(), month: month.shown() }) }
+    out
+}

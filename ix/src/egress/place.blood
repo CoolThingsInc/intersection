@@ -1,0 +1,52 @@
+namespace ix.egress
+
+/// How long a provider surely keeps an idle connection open, measured for each and with something to spare.
+/// A connection that the other side is about to close loses the request that is sent on it.
+priv const PATIENT: [(str, u64); 7] = [
+    ("api.anthropic.com", 240_000), ("api.openai.com", 240_000), ("openrouter.ai", 240_000), ("opencode.ai", 240_000),
+    ("generativelanguage.googleapis.com", 120_000), (".openai.azure.com", 60_000), ("integrate.api.nvidia.com", 45_000),
+]
+/// Everybody else: uvicorn, in front of most self-hosted models, closes after 5 seconds.
+priv const UNKNOWN_MS: u64 = 4_000
+/// A proxy forgets a connection on its own, and each after another time.
+priv const PROXY_MS: u64 = 30_000
+/// A connection older than this is not used again, so that a name can move.
+priv const AGE_MS: u64 = 10 * 60_000
+
+fn Place.of(d: Destination, proxies: Proxies) -> Place fails { EgressError } {
+    let (origin, _) = ix.core.split_address(d.address)
+    let url = http.parse_url(origin) catch { _ => fail EgressError.Refused { why: "\"${d.address}\" is not an address we can call" } }
+    if literal(url.host) is .Some(a) && is_forbidden(a) { fail EgressError.Refused { why: forbidden_words(a) } }
+    let via = proxies.way_to(url.host, d.proxy) catch { BadProxy { why } => fail EgressError.Refused { why: why.clone() } }
+    let grant = grant_in(d.value) catch { BadGrant { why } => fail EgressError.Refused { why } }
+    let mark: Option<ix.core.Digest> = if grant is .Some(_) { .Some(ix.core.Digest.of(std.bytes.of_str("${d.proxy}\n$origin\n${d.value}"))) } else { .None }
+    Place { origin, host: url.host.clone(), via, kind: d.kind, header: d.header.clone(), value: d.value.clone(), proxy: d.proxy.clone(), grant, mark }
+}
+
+/// `.None`: it needs a credential and has none, or the credential cannot stand in a header. `token`: for a place with a grant.
+fn Place.request(p: Place, token: Option<str>, method: http.Method, target: str, move headers: http.ClientHeaders, patience: http.ClientTimeout) -> Option<http.ClientRequest> {
+    let call = http.ClientRequest.new(method, "${p.origin}$target")
+    if p.grant is .Some(_) {
+        // Whatever the kind: Azure and Google take a token like everybody else.
+        let value = token ?? return .None
+        (try headers.append("authorization", "Bearer $value")).ok()?
+    } else {
+    let (header, before): (str, str) = match p.kind {
+        .Some(kind) => ix.providers.key_header(kind, target),
+        .None => (p.header.clone(), ""),
+    }
+    if !header.is_empty() && !p.value.is_empty() { (try headers.append(header, "$before${p.value}")).ok()? }
+    }
+    call.headers = headers
+    call.via = p.via.clone()
+    call.timeout = http.ClientTimeout { keep_idle_ms: if p.via is .Some(_) { std.num.min<u64>(keep_ms(p.host), PROXY_MS) } else { keep_ms(p.host) }, keep_age_ms: AGE_MS, ..patience }
+    .Some(call)
+}
+
+/// Whose name is looked up here. What stands behind a proxy, the proxy looks up.
+fn Place.called(p: Place) -> str { if p.via is .Some(v) { v.host.clone() } else { p.host.clone() } }
+
+priv fn keep_ms(host: str) -> u64 {
+    for (known, ms) in PATIENT { if host == known || known.starts_with(".") && host.ends_with(known) { return ms } }
+    UNKNOWN_MS
+}

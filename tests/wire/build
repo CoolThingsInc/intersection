@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Builds out/ix-wire, the gateway the wire suite talks to. While other modules are stubs, the files in
+# stand-in/ take their place, in a copy of the tree. Without that folder it is the real gateway.
+# A quick build by default; `tests/wire/build --release` before numbers are measured.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+if [ -d tests/wire/stand-in ]; then
+  mkdir -p out/wire
+  find out/wire -mindepth 1 -maxdepth 1 ! -name .blood -exec rm -rf {} +
+  # The members of the workspace have to be there, also when nobody builds them.
+  tar -cf - --exclude .blood ix vendor workspace.blood package.lock tests/crash tests/tls tools/prices | tar -xf - -C out/wire
+  cp -R tests/wire/stand-in/ix out/wire/
+  cd out/wire
+  blood build "${1:---dev}" -o ../ix-wire ix.main
+else
+  mkdir -p out
+  blood build "${1:---dev}" -o out/ix-wire ix.main
+fi

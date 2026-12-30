@@ -1,0 +1,60 @@
+namespace http
+
+/// Which line a waiting connection stands in.
+@derive(std.Eq, Copy)
+enum WaitLine {
+    /// It has not brought one whole head yet.
+    New
+    /// It has been served and may bring another request.
+    Kept
+}
+
+/// The connections that wait for a request, each line in the order in which they began to. Joining, leaving and the
+/// first one take the same time however many there are. Whoever goes to work may stay in its line: the reader looks
+/// whether a connection still waits.
+struct WaitLines {
+    places: Vec<WaitPlace> = Vec.new()
+    heads: [u32; 2] = [WHEEL_NONE; 2]
+    tails: [u32; 2] = [WHEEL_NONE; 2]
+}
+
+@derive(Copy)
+struct WaitPlace {
+    before: u32 = WHEEL_NONE
+    after: u32 = WHEEL_NONE
+    /// The request after which it joined: a later one means that it waits anew.
+    served: u32 = 0
+    line: u8 = NO_LINE
+}
+
+priv const NO_LINE: u8 = 2
+
+priv fn WaitLine.at(line: WaitLine) -> u8 { match line { WaitLine.New => 0, WaitLine.Kept => 1 } }
+
+/// Puts `slot` at the end of `line`. One that already stands there since the same request keeps its place.
+fn WaitLines.join(mut l: WaitLines, slot: u64, line: WaitLine, served: u32) {
+    while l.places.len() <= slot { l.places.push(WaitPlace {}) }
+    let b: u8 = line.at()
+    if l.places[slot].line == b && l.places[slot].served == served { return }
+    l.leave(slot)
+    let last: u32 = l.tails[b]
+    l.places[slot] = WaitPlace { before: last, served, line: b }
+    if last == WHEEL_NONE { l.heads[b] = slot.to_u32() } else { l.places[last].after = slot.to_u32() }
+    l.tails[b] = slot.to_u32()
+}
+
+fn WaitLines.leave(mut l: WaitLines, slot: u64) {
+    if slot >= l.places.len() || l.places[slot].line == NO_LINE { return }
+    let place: WaitPlace = l.places[slot]
+    if place.before == WHEEL_NONE { l.heads[place.line] = place.after } else { l.places[place.before].after = place.after }
+    if place.after == WHEEL_NONE { l.tails[place.line] = place.before } else { l.places[place.after].before = place.before }
+    l.places[slot] = WaitPlace {}
+}
+
+/// Who has waited longest in `line`.
+fn WaitLines.first(l: WaitLines, line: WaitLine) -> Option<u64> { slot_or_none(l.heads[line.at()]) }
+
+/// Who joined the same line after `slot`.
+fn WaitLines.after(l: WaitLines, slot: u64) -> Option<u64> { slot_or_none(l.places[slot].after) }
+
+priv fn slot_or_none(at: u32) -> Option<u64> { if at == WHEEL_NONE { Option.None } else { Option.Some(at.to_u64()) } }

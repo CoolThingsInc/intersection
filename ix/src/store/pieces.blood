@@ -1,0 +1,80 @@
+/// Questions about a stretch of time in which any number of requests can lie.
+///
+/// Where a query names an index and has to count, sum or sort, the engine first collects the rows that the index leads to.
+/// It takes no more than 1,048,576 of them, and fails with `Internal` when there are more. A busy gateway has as many in
+/// a day, and a load test makes them in a minute. It takes any number for a plain list of rows, and for the first few in the
+/// order of the index when the index alone decides which rows fit. Every other query goes through the stretch in pieces:
+///
+///     let pieces = Pieces.cut(from_ms, to_ms, MANY)?
+///     while pieces.next() is .Some((a, b)) {
+///         let rows = sql"… started_ms >= $a AND started_ms < $b …".query_as<R>() catch { e => { pieces.halve(e)?; continue } }
+///     }
+namespace ix.store
+
+/// Requests in a piece, about. From twice as many on, the engine needs a block of 8 MB for their numbers, and such blocks stay
+/// with the process: half a gigabyte after a hundred questions.
+const MANY: i64 = 250_000
+
+/// Nobody gets a million requests in a second, so what fails for so short a time fails for another reason.
+priv const SHORTEST_MS: i64 = 1_000
+
+/// Goes through a stretch of time, the oldest piece first.
+struct Pieces {
+    /// The piece that was given last.
+    priv from: i64
+    priv to: i64
+    /// Where those after it end, the next one last.
+    priv ends: Vec<i64>
+}
+
+/// In one piece, for as long as the engine takes it.
+fn Pieces.of(from_ms: i64, to_ms: i64) -> Pieces { Pieces { from: from_ms, to: from_ms, ends: [to_ms] } }
+
+/// In pieces of about `most` requests. They are numbered in the order in which they come, so two numbers say how many lie
+/// between. Where a clock was set back that is wrong, and [[Pieces.halve]] helps.
+fn Pieces.cut(from_ms: i64, to_ms: i64, most: i64) -> Pieces needs { sql.Db } fails { sql.Error } {
+    let out = Pieces { from: from_ms, to: from_ms, ends: [] }
+    // Each with the numbers at both ends. The latest is taken out first, because in `ends` the next one stands last.
+    let waiting: Vec<(i64, i64, i64, i64)> = [(from_ms, number_at(from_ms)?, to_ms, number_at(to_ms)?)]
+    while (try waiting.pop()) is .Ok((a, first, b, behind)) {
+        let half = b.saturating_sub(a) / 2
+        if behind.saturating_sub(first) <= most || half < SHORTEST_MS {
+            out.ends.push(b)
+            continue
+        }
+        let middle = number_at(a + half)?
+        waiting.push((a, first, a + half, middle))
+        waiting.push((a + half, middle, b, behind))
+    }
+    out
+}
+
+/// The number of the first request from this moment on.
+priv fn number_at(at_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT seq FROM request INDEXED BY request_started WHERE started_ms >= $at_ms ORDER BY started_ms LIMIT 1".scalar_opt<i64>()? ?? last_seq()?.saturating_add(1)
+}
+
+fn Pieces.next(mut p: Pieces) -> Option<(i64, i64)> {
+    let end = (try p.ends.pop()).ok()?
+    p.from = p.to
+    p.to = end
+    .Some((p.from, p.to))
+}
+
+/// The query failed for the piece that was given last, so its halves come next. The engine says the same of a damaged
+/// file, and that error comes out when the pieces have become too short for the other.
+fn Pieces.halve(mut p: Pieces, e: sql.Error) fails { sql.Error } {
+    let half = p.to.saturating_sub(p.from) / 2
+    if !(e is .Internal) || half < SHORTEST_MS { fail e }
+    p.ends.push(p.to)
+    p.ends.push(p.from + half)
+    p.to = p.from
+}
+
+/// From the first request of the journal to a moment after the last one. Without a condition the engine would collect them
+/// all here too.
+fn journal_span() -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let first = sql"SELECT started_ms FROM request INDEXED BY request_started WHERE started_ms >= 0 ORDER BY started_ms LIMIT 1".scalar_opt<i64>()? ?? 0
+    let last = sql"SELECT started_ms FROM request INDEXED BY request_started WHERE started_ms >= 0 ORDER BY started_ms DESC LIMIT 1".scalar_opt<i64>()? ?? 0
+    (first, last.saturating_add(1))
+}

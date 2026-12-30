@@ -1,0 +1,103 @@
+namespace ix.openapi
+
+/// Whose it is.
+@derive(std.Json, Described)
+priv struct Small { id: str, count: i64 }
+
+@derive(std.Json, Described, Copy)
+@std.Json(rename_all: "snake_case")
+priv enum Colour { DarkRed, Blue }
+
+@derive(std.Json, Described)
+@std.Json(tag: "kind", rename_all: "snake_case")
+priv enum Need {
+    Nothing
+    LimitNear { owner: Small, at: Option<str> }
+}
+
+@derive(std.Json, Described)
+priv struct Large {
+    /// One of `on`, `off` or `half`. The last one is rare.
+    state: str
+    small: Option<Small>
+    many: Vec<Small>
+    @std.Json(rename: "match")
+    matched: Map<str, f64>
+    /// Passed on
+    /// as it came.
+    @std.Json(raw: true)
+    limit: str
+    colour: Colour
+    needs: Vec<Need>
+}
+
+@derive(std.Json, Described)
+@std.Json(deny_unknown_fields)
+priv struct Change {
+    name: std.FieldPatch<str> = .Unchanged
+    /// `null`: open to everybody.
+    members: std.FieldPatch<Vec<str>> = .Unchanged
+    /// One of `a` or `b`. `null`: neither.
+    kind: std.FieldPatch<str> = .Unchanged
+    until: Option<str> = .None
+    id: Option<str> = .None
+    must: bool
+}
+
+@derive(std.Json, Described)
+priv struct Wide {
+    @std.Json(flatten: true)
+    small: Small
+    more: u64
+    @std.Json(omit_empty: true)
+    note: Option<str>
+    @std.Json(omit_empty: true)
+    third: Option<Option<str>>
+}
+
+test "a type describes itself as it is declared" {
+    let b = Book.new([("ix.openapi.Wide", "Broad")], [("id", r#""x1""#), ("Small.count", "7"), ("until", r#""2026-12-24T09:00:00Z""#), ("small", "null")])
+    assert Described.schema<Large>(.None, mut b) == r##"{"$ref":"#/components/schemas/Large"}"##
+    let _ = Described.schema<Change>(.None, mut b)
+    let _ = Described.schema<Wide>(.None, mut b)
+    let _ = Described.schema<Large>(.None, mut b)
+    holds(mut b, "Large", "limit", or_null(Described.schema<Small>(.None, mut b)))
+    let want: Vec<str> = [
+        r##""Broad":{"type":"object","properties":{"id":{"type":"string","example":"x1"},"count":{"type":"integer","format":"int64","example":7},"more":{"type":"integer","format":"int64","minimum":0},"note":{"type":"string"},"third":{"type":["string","null"]}},"required":["id","count","more"]}"##,
+        r##""Change":{"type":"object","properties":{"name":{"type":"string"},"members":{"type":["array","null"],"items":{"type":"string"},"description":"`null`: open to everybody."},"kind":{"type":["string","null"],"enum":["a","b",null],"description":"`null`: neither."},"until":{"type":["string","null"],"format":"date-time","example":"2026-12-24T09:00:00Z"},"id":{"type":["string","null"],"example":"x1"},"must":{"type":"boolean"}},"required":["must"],"additionalProperties":false}"##,
+        r##""Colour":{"type":"string","enum":["dark_red","blue"]}"##,
+        r##""Large":{"type":"object","properties":{"state":{"type":"string","enum":["on","off","half"],"description":"The last one is rare."},"small":{"anyOf":[{"$ref":"#/components/schemas/Small"},{"type":"null"}]},"many":{"type":"array","items":{"$ref":"#/components/schemas/Small"}},"match":{"type":"object","additionalProperties":{"type":"number"}},"limit":{"anyOf":[{"$ref":"#/components/schemas/Small"},{"type":"null"}],"description":"Passed on as it came."},"colour":{"$ref":"#/components/schemas/Colour"},"needs":{"type":"array","items":{"$ref":"#/components/schemas/Need"}}},"required":["state","small","many","match","limit","colour","needs"]}"##,
+        r##""Need":{"oneOf":[{"$ref":"#/components/schemas/NeedNothing"},{"$ref":"#/components/schemas/NeedLimitNear"}],"discriminator":{"propertyName":"kind","mapping":{"nothing":"#/components/schemas/NeedNothing","limit_near":"#/components/schemas/NeedLimitNear"}}}"##,
+        r##""NeedLimitNear":{"type":"object","properties":{"kind":{"const":"limit_near"},"owner":{"$ref":"#/components/schemas/Small"},"at":{"type":["string","null"]}},"required":["kind","owner","at"]}"##,
+        r##""NeedNothing":{"type":"object","properties":{"kind":{"const":"nothing"}},"required":["kind"]}"##,
+        r##""Small":{"type":"object","properties":{"id":{"type":"string","example":"x1"},"count":{"type":"integer","format":"int64","example":7}},"required":["id","count"],"description":"Whose it is."}"##,
+    ]
+    assert b.json() == "{${std.text.join(want, ",")}}"
+    assert b.clashes.is_empty()
+}
+
+test "two types cannot share a name" {
+    let b = Book.new([("ix.openapi.Wide", "Small")])
+    let _ = Described.schema<Wide>(.None, mut b)
+    assert b.clashes == ["Small: ix.openapi.Wide, ix.openapi.Small"]
+}
+
+test "a call is written down with all that a reader needs" {
+    let b = Book.new()
+    let make = Op { id: "make", tag: "Things", summary: "Make \"it\"", about: "Once.", takes: of<Change>(mut b), like: r#"{"must":true}"#, status: 201, gives: of<Small>(mut b) }
+    let routes: Vec<Route> = [
+        Route { method: .Post, path: "/api/things/{id}/*rest", who: .May(.ManageSettings), op: make },
+        Route { method: .Get, path: "/api/things/{id}/{rest}", query: "limit", who: .Anybody, op: Op { id: "look", tag: "Things", summary: "Look", gives_type: "text/plain" } },
+    ]
+    let c = Cover {
+        title: "T", version: "1", about: "A", server: "https://gw.example.com", tags: [Tag { name: "Things", about: "All" }], error: "{}",
+        parameters: [Parameter { name: "things/id", schema: r#"{"type":"string"}"#, about: "Its ID.", like: "x1" }, Parameter { name: "limit", schema: r#"{"type":"integer"}"#, about: "" }],
+    }
+    let doc = std.json.Value.parse(document(c, routes, b))?
+    // One path for both, with the same places in it.
+    let calls = doc.get("paths")?.get("/api/things/{id}/{rest}")?
+    assert calls.get("post")?.encode() == r##"{"operationId":"make","tags":["Things"],"summary":"Make \"it\"","description":"Once.","x-ix-roles":["owner"],"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"},"description":"Its ID.","example":"x1"},{"name":"rest","in":"path","required":true,"schema":{"type":"string"}}],"requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Change"},"example":{"must":true}}}},"responses":{"201":{"description":"Made","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Small"}}}},"default":{"description":"It did not work, and why","content":{"application/json":{"schema":{}}}}}}"##
+    let look = calls.get("get")?
+    assert look.get("security")?.encode() == "[]" && look.get("x-ix-roles")?.encode() == "[]" && look.get("parameters")?.at(2)?.get("in")?.as_str() == .Some("query")
+    assert look.get("responses")?.get("200")?.encode() == r#"{"description":"The answer","content":{"text/plain":{}}}"#
+}

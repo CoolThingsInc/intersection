@@ -1,0 +1,401 @@
+/// The description of our API that `ix api` prints. Calls come from the tables that the server itself goes by, shapes from
+/// the types that it reads and writes. What is written here is only what neither of them can say: a name and a few words
+/// for every call. A call without them does not compile.
+namespace ix.manage
+
+/// The whole API as OpenAPI 3.1, without the paths that are no part of it: those for models, SCIM and connecting a computer.
+pub fn openapi() -> str {
+    let (b, routes) = described()
+    ix.openapi.document(cover(), routes, b)
+}
+
+priv fn described() -> (ix.openapi.Book, Vec<ix.openapi.Route>) {
+    let b = ix.openapi.Book.new(names(), EXAMPLES.to_vec())
+    let routes: Vec<ix.openapi.Route> = []
+    for r in RULES { routes.push(route_of(r, mut b)) }
+    for r in SETUP { routes.push(route_of(r, mut b)) }
+    for r in SUPPLY { routes.push(route_of(r, mut b)) }
+    for r in SETTINGS { routes.push(route_of(r, mut b)) }
+    routes.append_move(ix.access.described(mut b))
+    let _ = ix.openapi.Described.schema<ProblemBody>(.None, mut b)
+    let trial = ix.openapi.Described.schema<Option<ix.access.oidc.Trial>>(.None, mut b)
+    ix.openapi.holds(mut b, "SignIn", "last_test", trial)
+    let used_up = ix.openapi.Described.schema<Option<UsedUp>>(.None, mut b)
+    ix.openapi.holds(mut b, "RequestError", "limit", used_up)
+    ix.openapi.holds(mut b, "Deed", "changes", r#"{"type":"object","additionalProperties":{"type":"array","items":{},"minItems":2,"maxItems":2}}"#)
+    ix.openapi.holds(mut b, "TestInput", "account", r#"{"anyOf":[{"type":"string"},{"type":"object","properties":{"secret":{"type":"string"}},"required":["secret"]}]}"#)
+    (b, routes)
+}
+
+priv fn route_of(r: Rule, mut b: ix.openapi.Book) -> ix.openapi.Route {
+    let op = match r.call {
+        .Open(what) => open_op(what, mut b),
+        .Look(what) => look_op(what, mut b),
+        .Change(what) => change_op(what, mut b),
+        .Settle(what) => settle_op(what, mut b),
+        .Setup(what) => setup_op(what, mut b),
+        .Supply(what) => supply_op(what, mut b),
+    }
+    let who: ix.openapi.Who = if r.call is .Open(_) { .Anybody } else if r.needs is .Some(p) { .May(p) } else { .Everybody }
+    ix.openapi.Route { method: r.method, path: r.path.clone(), query: r.query.clone(), who, op }
+}
+
+priv fn cover() -> ix.openapi.Cover {
+    ix.openapi.Cover {
+        title: "Intersection API", version: ix.build.VERSION, server: "https://gw.example.com",
+        about: "Everything that the console can do. Money is in whole billionths of a dollar, in fields that end in `_nusd`. Time is RFC 3339 in UTC, days are days of the installation's time zone. A field that is missing in a PATCH stays as it is. Any list can be had as a table with `Accept: text/csv`. A member sees only their own keys, requests and spending; for them what belongs to others does not exist.",
+        tags: [
+            ix.openapi.Tag { name: "Keys", about: "Keys, the machines that use them, and connecting a computer" },
+            ix.openapi.Tag { name: "Projects", about: "What keys belong to besides people" },
+            ix.openapi.Tag { name: "People", about: "Who may do what, and invitations" },
+            ix.openapi.Tag { name: "Usage", about: "What was spent, by whom and on what" },
+            ix.openapi.Tag { name: "Requests", about: "The journal: every request, why it failed, what it cost" },
+            ix.openapi.Tag { name: "Providers", about: "Providers, their accounts, and trying one" },
+            ix.openapi.Tag { name: "Models", about: "Models, prices and other names for models" },
+            ix.openapi.Tag { name: "Sign-in", about: "Sessions, passwords and sign-in providers" },
+            ix.openapi.Tag { name: "Settings", about: "The installation, API tokens, alerts and copies of the database" },
+            ix.openapi.Tag { name: "Audit log", about: "Who changed what" },
+            ix.openapi.Tag { name: "Gateway", about: "The gateway itself" },
+        ],
+        parameters: parameters(), error: "{\"$$ref\":\"#/components/schemas/Error\"}",
+    }
+}
+
+/// Names of the contract for types that the code calls otherwise.
+priv fn names() -> Vec<(str, str)> {
+    [
+        ("ix.manage.ProblemBody", "Error"), ("ix.manage.Problem", "ErrorDetail"), ("ix.manage.Line", "Request"), ("ix.manage.Page", "RequestPage"),
+        ("ix.manage.Request", "RequestDetail"), ("ix.manage.Trace", "RequestTrace"), ("ix.manage.TokensView", "RequestTokens"),
+        ("ix.manage.PriceView", "RequestPrice"), ("ix.manage.ErrorView", "RequestError"), ("ix.manage.TextView", "RequestText"),
+        ("ix.manage.Attempt", "RequestAttempt"), ("ix.manage.Point", "UsagePoint"), ("ix.manage.Row", "UsageRow"), ("ix.manage.Part", "UsagePart"),
+        ("ix.manage.Moment", "OverviewPoint"), ("ix.manage.Tops", "OverviewTop"), ("ix.manage.Top", "OverviewTopRow"),
+        ("ix.manage.Running", "OverviewRunning"), ("ix.manage.Mine", "OverviewMine"), ("ix.manage.Counts", "StateCounts"),
+        ("ix.manage.Nearest", "NearestLimit"), ("ix.core.Access", "AccessInput"), ("ix.manage.RuleOwner", "RequestRuleOwner"), ("ix.manage.NowView", "RequestRulesNow"), ("ix.manage.WithSecret", "DeviceWithSecret"), ("ix.manage.Copied", "DeviceSecret"), ("ix.manage.PresetShown", "Preset"),
+        ("ix.manage.Trouble", "ProviderTrouble"), ("ix.manage.Health", "ProviderHealth"),
+        ("ix.providers.Outcome", "TestResult"), ("ix.providers.ModelShown", "Model"),
+        ("ix.providers.PriceShown", "Price"), ("ix.providers.PricesShown", "Prices"), ("ix.access.Me", "SignedIn"), ("ix.access.Way", "SignInWay"),
+        ("ix.access.Ways", "SignInWays"), ("ix.access.SessionView", "Session"), ("ix.access.EnterInput", "SessionInput"),
+        ("ix.access.RuleView", "SignInRule"), ("ix.access.ProviderView", "SignIn"), ("ix.access.ProviderInput", "SignInInput"),
+        ("ix.access.ProviderPatch", "SignInPatch"), ("ix.access.Address", "SignInTest"), ("ix.access.JoinInput", "InviteAcceptInput"),
+        ("ix.access.oidc.Trial", "SignInTrial"), ("ix.access.oidc.Seen", "SignInCame"), ("ix.manage.UsedUp", "UsedUpLimit"),
+    ]
+}
+
+priv const WORD: str = "{\"type\":\"string\"}"
+
+priv fn parameters() -> Vec<ix.openapi.Parameter> {
+    // Name, schema, what it is, an example.
+    let all: Vec<(str, str, str, str)> = [
+        ("keys/id", WORD, "ID of a key.", "key_01JFX3"), ("devices/device", WORD, "ID of a machine of the key.", "dev_01JFX5"),
+        ("connect/connect", WORD, "ID of a line.", "con_01JFX6"),
+        ("projects/id", WORD, "ID of a project.", "support"), ("people/id", WORD, "ID of a person.", "per_01JF8Q"),
+        ("requests/id", WORD, "Our number of the request or the provider's.", "ixr_01JFX4"),
+        ("text/side", one_of(["request", "answer"]), "Which half of the exchange.", "answer"),
+        ("providers/id", WORD, "ID of a provider.", "openai"), ("accounts/account", WORD, "ID of an account of the provider.", "acc_01JFX7"),
+        ("aliases/name", WORD, "The other name.", "fast"), ("channels/id", WORD, "ID of a place for alerts.", "chn_01JF9C"),
+        ("prices/provider", WORD, "ID of a provider.", "openai"),
+        ("prices/model", WORD, "A model as the provider calls it. It may have slashes.", "gpt-6.3-astra"),
+        ("sessions/id", WORD, "ID of a session.", "ses_01JF9D"), ("invites/id", WORD, "ID of an invitation.", "inv_01JF9A"),
+        ("sign-in/id", WORD, "ID of a sign-in provider.", "okta"), ("tokens/id", WORD, "ID of an API token.", "tok_01JF9B"),
+        ("search", WORD, "Part of a name, in capitals or not.", ""), ("person", WORD, "ID of a person.", ""), ("project", WORD, "ID of a project.", ""),
+        ("key", WORD, "ID of a key.", ""), ("provider", WORD, "ID of a provider.", ""),
+        ("model", WORD, "A model as its provider calls it, or with the provider: `openai/gpt-6.3-astra`.", ""),
+        ("from", WORD, "The first day. For requests and the audit log also a moment, like `2026-12-24T09:00:00Z`.", "2026-12-01"), ("to", WORD, "The last day, included, or a moment like `from`.", "2026-12-24"),
+        ("limit", "{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"default\":50}", "How many rows. A table can have 10,000.", ""),
+        ("cursor", WORD, "`next` of the page before. New rows move nothing.", ""),
+        ("state", one_of(KEY_STATES.to_vec()), "Only keys in this state. `expired` also finds `project_expired`, and `owner_blocked` also finds `owner_suspended`.", ""),
+        ("role", one_of([r.word() for r in ix.core.ROLES]), "Only people with this role.", ""),
+        ("unseen_days", "{\"type\":\"integer\",\"minimum\":1}", "Only people who have not been in the console for so many days, or ever.", ""),
+        ("people/sort", one_of(both_ways(PERSON_ORDERS)), "By name unless it is said. With `-` in front the other way round.", ""),
+        ("people/group", one_of(PERSON_GROUPS.to_vec()), "People with one role stand together, and `sections` says how many there are.", ""),
+        ("projects/state", one_of(PROJECT_STATES.to_vec()), "Only projects in this state.", ""),
+        ("projects/person", WORD, "ID of a person: only projects that they may name.", ""),
+        ("projects/keys", "{\"type\":\"integer\",\"minimum\":0,\"default\":0}", "How many keys the project has. They are deleted with it. With another number than there are now nothing is deleted.", ""),
+        ("keys/provider", WORD, "ID of a provider: only keys that may use it.", ""),
+        ("unused_days", "{\"type\":\"integer\",\"minimum\":1}", "Only keys that nobody has used for so many days, or ever.", ""),
+        ("has_limit", "{\"type\":\"boolean\"}", "`false`: only what nothing limits, `true`: only the others.", ""),
+        ("keys/sort", one_of(both_ways(KEY_ORDERS)), "By name unless it is said. With `-` in front the other way round: `-spent` begins with whoever has spent most this month.", ""),
+        ("projects/sort", one_of(both_ways(PROJECT_ORDERS)), "By name unless it is said. With `-` in front the other way round.", ""),
+        ("keys/group", one_of(KEY_GROUPS.to_vec()), "Rows of one owner or in one state stand together, and `sections` says how many there are.", ""),
+        ("projects/group", one_of(PROJECT_GROUPS.to_vec()), "Rows in one state, or open to everybody, stand together, and `sections` says how many there are.", ""),
+        ("active", "{\"type\":\"boolean\"}", "`false`: only suspended people, `true`: only the others.", ""),
+        ("status", one_of([s.word() for s in STATUSES]), "Only requests that ended like this.", "failed"),
+        ("requests/sort", one_of(both_ways(REQUEST_ORDERS)), "`-started`, the latest first, unless it is said. With `-` in front the other way round: `-cost` begins with the dearest. Whatever has no cost or has not ended stands last.", ""),
+        ("requests/group", one_of([g.0.clone() for g in REQUEST_GROUPS]), "Together with `of`: only the requests of one group.", ""),
+        ("of", WORD, "`id` of the group from `GET /api/requests/groups`, or `-` for the one without an ID.", ""),
+        ("groups/sort", one_of(both_ways(GROUP_ORDERS)), "`-last`, the one with the latest request first, unless it is said. With `-` in front the other way round.", ""),
+        ("groups/group", one_of([g.0.clone() for g in REQUEST_GROUPS]), "What the requests of one group have in common. It has to be said. `session` is a conversation, `client` a program, `result` how it ended or why it failed.", "session"),
+        ("period", one_of(["today", "7d", "30d"]), "30 days unless it is said.", ""),
+        ("group", one_of([g.0.clone() for g in GROUPS]), "What the rows are.", "project"),
+    ]
+    [ix.openapi.Parameter { name: p.0.clone(), schema: p.1.clone(), about: p.2.clone(), like: p.3.clone() } for p in all]
+}
+
+priv fn both_ways(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        out.push(w.clone())
+        out.push("-$w")
+    }
+    out
+}
+
+priv fn one_of(words: Vec<str>) -> str { "{\"type\":\"string\",\"enum\":[${std.text.join([std.json.encode(w) for w in words], ",")}]}" }
+
+priv fn open_op(what: Open, mut b: ix.openapi.Book) -> ix.openapi.Op {
+    match what {
+        .Reasons => ix.openapi.Op {
+            id: "listReasons", tag: "Gateway", summary: "Every reason a request can fail", gives: ix.openapi.of<Vec<ReasonRow>>(mut b),
+        },
+        .Version => ix.openapi.Op { id: "getVersion", tag: "Gateway", summary: "Version of the gateway", gives: ix.openapi.of<Version>(mut b) },
+    }
+}
+
+/// Why a request can fail.
+@derive(std.Json, ix.openapi.Described)
+priv struct ReasonRow {
+    /// `budget_exceeded`. It stays, so a program can go by it.
+    code: str
+    title: str
+    /// Its chapter in the documentation.
+    group: str
+    /// One of `gateway`, `provider`, `network`, `stream` or `client`. Whose words the client sees.
+    by: str
+    /// Its place among our checks, from 1. 0: it is not a check.
+    order: i64
+    /// HTTP status. 0: the answer had begun already.
+    http: i64
+    /// What the client reads. Empty when the words are not ours.
+    text: str
+}
+
+/// The limit that stopped a request, as `ix.refusal.Refusal.details` writes it.
+@derive(std.Json, ix.openapi.Described)
+priv struct UsedUp {
+    /// One of `key`, `person` or `project`. Who has it.
+    scope: str
+    id: str
+    name: str
+    /// One of `nusd` or `tokens`.
+    unit: str
+    amount: i64
+    used: i64
+    /// One of `hour`, `day`, `week` or `month`.
+    period: str
+    resets_at: str
+    /// Only these models had their limit here. `null`: all together.
+    only: Option<str> = .None
+    /// It is the part of one person in the limit of a project.
+    each: bool = false
+}
+
+priv fn look_op(what: Look, mut b: ix.openapi.Book) -> ix.openapi.Op {
+    match what {
+        .State => ix.openapi.Op {
+            id: "getState", tag: "Gateway", summary: "Who asks, what they may do, how much there is of everything", gives: ix.openapi.of<State>(mut b),
+        },
+        .Overview => ix.openapi.Op {
+            id: "getOverview", tag: "Usage", summary: "What needs somebody, and the main numbers of a period",
+            about: "`before` is the same stretch before it, until the same time of day.", gives: ix.openapi.of<Overview>(mut b),
+        },
+        .Keys => ix.openapi.Op {
+            id: "listKeys", tag: "Keys", summary: "List keys",
+            about: "By name. `search` looks at the names of the key, its owner and its machines, and at the last four characters of a secret.",
+            gives: ix.openapi.of<KeyPage>(mut b),
+        },
+        .Key => ix.openapi.Op { id: "getKey", tag: "Keys", summary: "One key", gives: ix.openapi.of<Key>(mut b) },
+        .Access => ix.openapi.Op {
+            id: "getConnect", tag: "Keys", summary: "What a line would set up",
+            about: "Exactly what the script gets when it runs now, for whoever writes the settings by hand. It has no secret and does not use the line up. 410: the line is used up, too old, or a newer one has taken its place.",
+            gives: ix.openapi.of<ix.programs.Access>(mut b),
+        },
+        .Projects => ix.openapi.Op {
+            id: "listProjects", tag: "Projects", summary: "List projects", about: "By name. A member gets those that are open to them.",
+            gives: ix.openapi.of<ProjectPage>(mut b),
+        },
+        .Project => ix.openapi.Op { id: "getProject", tag: "Projects", summary: "One project", gives: ix.openapi.of<Project>(mut b) },
+        .People => ix.openapi.Op {
+            id: "listPeople", tag: "People", summary: "List people", about: "By name. `search` looks at names, addresses and groups.",
+            gives: ix.openapi.of<PersonPage>(mut b),
+        },
+        .Person => ix.openapi.Op { id: "getPerson", tag: "People", summary: "One person", gives: ix.openapi.of<Person>(mut b) },
+        .Audit => ix.openapi.Op {
+            id: "listDeeds", tag: "Audit log", summary: "Who changed what", about: "The latest first. `person`: only what they did.",
+            gives: ix.openapi.of<DeedPage>(mut b),
+        },
+        .Usage => ix.openapi.Op {
+            id: "getUsage", tag: "Usage", summary: "What was spent between two days",
+            about: "At most 400 days. The chart goes by hours when it is one day.", gives: ix.openapi.of<Usage>(mut b),
+        },
+        .Requests => ix.openapi.Op {
+            id: "listRequests", tag: "Requests", summary: "List requests", about: "The latest first unless `sort` says otherwise.", gives: ix.openapi.of<Page>(mut b),
+        },
+        .RequestGroups => ix.openapi.Op {
+            id: "listRequestGroups", tag: "Requests", summary: "Requests put together",
+            about: "What the requests of every conversation, key or model add up to. It goes through all of them, so with many requests ask for a few days.", gives: ix.openapi.of<RequestGroups>(mut b),
+        },
+        .Request => ix.openapi.Op {
+            id: "getRequest", tag: "Requests", summary: "Everything about one request", about: "By our number or by the provider's.",
+            gives: ix.openapi.of<Request>(mut b),
+        },
+        .Text => ix.openapi.Op {
+            id: "getRequestText", tag: "Requests", summary: "A recorded text",
+            about: "Byte for byte as it was sent, but always as text to save: a page that somebody else wrote must not open here. Its own type is in `x-ix-recorded-type`. Reading it is noted in the audit log.",
+            gives_type: "text/plain; charset=utf-8",
+        },
+        .Metrics => ix.openapi.Op {
+            id: "getMetrics", tag: "Gateway", summary: "Metrics for Prometheus", gives_type: "text/plain; version=0.0.4; charset=utf-8",
+        },
+    }
+}
+
+priv fn change_op(what: Change, mut b: ix.openapi.Book) -> ix.openapi.Op {
+    match what {
+        .Person => ix.openapi.Op {
+            id: "updatePerson", tag: "People", summary: "Change a role, suspend, block, set limits and what may be used",
+            about: "Only an owner decides about owners, and one owner always stays. A role that comes from a group is changed there.",
+            takes: ix.openapi.of<PersonPatch>(mut b), like: r#"{"role":"admin","limits":[{"unit":"nusd","amount":50000000000,"period":"month"}],"access":{"providers":[{"id":"openai","accounts":["acc_01JFX7"]}],"models":null}}"#, gives: ix.openapi.of<Person>(mut b),
+        },
+        .NewProject => ix.openapi.Op {
+            id: "createProject", tag: "Projects", summary: "Create a project", takes: ix.openapi.of<ProjectInput>(mut b), like: r#"{"name":"Acme Shop","limits":[{"unit":"nusd","amount":100000000000,"period":"month"}]}"#, status: 201,
+            gives: ix.openapi.of<Project>(mut b),
+        },
+        .Project => ix.openapi.Op {
+            id: "updateProject", tag: "Projects", summary: "Rename, block, limit or close a project, and say what it may use", takes: ix.openapi.of<ProjectPatch>(mut b), like: r#"{"members":["per_01JF8Q"],"limits":[{"unit":"nusd","amount":200000000000,"period":"month"}]}"#,
+            gives: ix.openapi.of<Project>(mut b),
+        },
+        .GoneProject => ix.openapi.Op {
+            id: "deleteProject", tag: "Projects", summary: "Delete a project", about: "Its keys go with it when `keys` says how many there are. What it spent stays in the reports.", status: 204,
+        },
+        .NewKey => ix.openapi.Op {
+            id: "createKey", tag: "Keys", summary: "Create a key",
+            about: "It has no secret yet: connect a computer or add a machine. With `owner.new` the project is made with it.",
+            takes: ix.openapi.of<KeyInput>(mut b), like: r#"{"name":"Nightly report","owner":{"kind":"project","id":"support"},"limits":[{"unit":"nusd","amount":5000000000,"period":"day"}]}"#, status: 201, gives: ix.openapi.of<Key>(mut b),
+        },
+        .Key => ix.openapi.Op {
+            id: "updateKey", tag: "Keys", summary: "Change a key", about: "Switched off, it is refused at once, and answers that are running end.",
+            takes: ix.openapi.of<KeyPatch>(mut b), like: r#"{"providers":[{"id":"openai","accounts":null}],"models":["*:free","gpt-6.3-astra"],"expires_at":"2027-01-23T09:00:00Z"}"#, gives: ix.openapi.of<Key>(mut b),
+        },
+        .GoneKey => ix.openapi.Op { id: "deleteKey", tag: "Keys", summary: "Delete a key", about: "Its requests stay in the journal.", status: 204 },
+        .Connect => ix.openapi.Op {
+            id: "connectKey", tag: "Keys", summary: "Get a line that connects a computer",
+            about: "It works once and for ten minutes. A line made before it stops working. The body is optional: it chooses what is set up. With `device` the choice begins with what that computer has, and `setup` is laid over it.",
+            takes: ix.openapi.of<ConnectInput>(mut b), like: r#"{"setup":{"programs":{"omp":{"how":"own"},"opencode":{"on":false}}}}"#,
+            status: 201, gives: ix.openapi.of<Connect>(mut b),
+        },
+        .Choice => ix.openapi.Op {
+            id: "updateConnect", tag: "Keys", summary: "Change what a line sets up",
+            about: "The line stays the same: the script asks for the choice when it runs. What is missing stays as it was chosen, `null` takes a choice back. A choice opens nothing that the key may not use. 410: the line is used up, too old, or a newer one has taken its place.",
+            takes: ix.openapi.of<ConnectInput>(mut b), like: r#"{"setup":{"name":"acme","programs":{"codex":{"how":"asked"}}}}"#, gives: ix.openapi.of<ConnectLine>(mut b),
+        },
+        .NewDevice => ix.openapi.Op {
+            id: "addDevice", tag: "Keys", summary: "Add a machine by hand",
+            takes: ix.openapi.of<DeviceInput>(mut b), like: r#"{"name":"Server"}"#, status: 201, gives: ix.openapi.of<WithSecret>(mut b),
+        },
+        .CopySecret => ix.openapi.Op {
+            id: "copySecret", tag: "Keys", summary: "Copy the secret of a machine again",
+            about: "Only where `kept` is true: of machines added by hand, not of computers that connected with a line. Each time is written to the audit log.",
+            gives: ix.openapi.of<Copied>(mut b),
+        },
+        .GoneDevice => ix.openapi.Op { id: "removeDevice", tag: "Keys", summary: "Disconnect a machine", status: 204 },
+        .Stop => ix.openapi.Op {
+            id: "stopRequest", tag: "Requests", summary: "Stop a running request", about: "204 also when it has just ended by itself.", status: 204,
+        },
+        .Hide => ix.openapi.Op {
+            id: "hideAttention", tag: "Usage", summary: "Hide what needs somebody, for yourself",
+            about: "Send things from `attention` back as they came. Trouble that passes by itself is hidden for a day, everything else until it changes, but no longer than 30 days. Another reason, a limit in its next period or another account is shown at once. Others go on seeing it.",
+            takes: ix.openapi.of<AttentionInput>(mut b), like: r#"{"attention":[{"kind":"model_unpriced","model":"openai/gpt-6.3-astra","requests":12}]}"#, gives: ix.openapi.of<HiddenUntil>(mut b),
+        },
+        .ShowAgain => ix.openapi.Op {
+            id: "showAttention", tag: "Usage", summary: "Show it again", about: "Send things from `hidden` back as they came.",
+            takes: ix.openapi.of<AttentionInput>(mut b), like: r#"{"attention":[{"kind":"model_unpriced","model":"openai/gpt-6.3-astra","requests":12}]}"#, status: 204,
+        },
+    }
+}
+
+priv fn settle_op(what: Settle, mut b: ix.openapi.Book) -> ix.openapi.Op {
+    match what {
+        .Show => ix.openapi.Op { id: "getSettings", tag: "Settings", summary: "Settings of the installation", gives: ix.openapi.of<Settings>(mut b) },
+        .Change => ix.openapi.Op {
+            id: "updateSettings", tag: "Settings", summary: "Change settings",
+            about: "An admin may change `otlp_url` and `otlp_headers`. When somebody who may not read recorded texts does that, `otlp_texts` goes off.",
+            takes: ix.openapi.of<SettingsPatch>(mut b), like: r#"{"name":"Acme","time_zone":"Europe/Berlin","text_days":3}"#, gives: ix.openapi.of<Settings>(mut b),
+        },
+        .TryCollector => ix.openapi.Op {
+            id: "testCollector", tag: "Settings", summary: "Send a trace to the collector", gives: ix.openapi.of<Tried>(mut b),
+        },
+    }
+}
+
+priv fn setup_op(what: Setup, mut b: ix.openapi.Book) -> ix.openapi.Op {
+    match what {
+        .Presets => ix.openapi.Op {
+            id: "listPresets", tag: "Providers", summary: "Providers that we know", about: "A preset only fills in the fields of a new provider.",
+            gives: ix.openapi.of<Vec<PresetShown>>(mut b),
+        },
+        .Providers => ix.openapi.Op {
+            id: "listProviders", tag: "Providers", summary: "List providers and how they do", gives: ix.openapi.of<Vec<Provider>>(mut b),
+        },
+        .NewProvider => ix.openapi.Op {
+            id: "createProvider", tag: "Providers", summary: "Add a provider", about: "What is missing comes from the preset.",
+            takes: ix.openapi.of<ProviderInput>(mut b), like: r#"{"name":"Groq","preset":"groq","account":{"name":"Main","secret":"YOUR-KEY"}}"#, status: 201, gives: ix.openapi.of<Provider>(mut b),
+        },
+        .Provider => ix.openapi.Op {
+            id: "updateProvider", tag: "Providers", summary: "Change a provider or its place",
+            about: "When its address leads to another scheme, host or port, its accounts lose their secrets. Send new ones in `accounts`, or enter them later.",
+            takes: ix.openapi.of<ProviderPatch>(mut b), like: r#"{"position":1}"#,
+            gives: ix.openapi.of<Provider>(mut b),
+        },
+        .GoneProvider => ix.openapi.Op {
+            id: "deleteProvider", tag: "Providers", summary: "Remove a provider", about: "Not while another name of a model leads to it.", status: 204,
+        },
+        .NewAccount => ix.openapi.Op {
+            id: "addAccount", tag: "Providers", summary: "Add an account", about: "Its secret goes in and never comes out.",
+            takes: ix.openapi.of<AccountInput>(mut b), like: r#"{"name":"Reserve","secret":"YOUR-OTHER-KEY","weight":0}"#, status: 201, gives: ix.openapi.of<Provider>(mut b),
+        },
+        .Account => ix.openapi.Op {
+            id: "updateAccount", tag: "Providers", summary: "Change an account", takes: ix.openapi.of<AccountPatch>(mut b), like: r#"{"weight":2}"#,
+            gives: ix.openapi.of<Provider>(mut b),
+        },
+        .GoneAccount => ix.openapi.Op { id: "removeAccount", tag: "Providers", summary: "Remove an account", gives: ix.openapi.of<Provider>(mut b) },
+        .Aliases => ix.openapi.Op { id: "listAliases", tag: "Models", summary: "Other names for models", gives: ix.openapi.of<Vec<Alias>>(mut b) },
+        .Alias => ix.openapi.Op {
+            id: "setAlias", tag: "Models", summary: "Give models another name", about: "The first target that works answers.",
+            takes: ix.openapi.of<AliasInput>(mut b), like: r#"{"targets":[{"provider":"openai","model":"gpt-6.3-astra"},{"provider":"groq","model":"llama-4-maverick"}]}"#, gives: ix.openapi.of<Alias>(mut b),
+        },
+        .GoneAlias => ix.openapi.Op { id: "deleteAlias", tag: "Models", summary: "Delete another name", status: 204 },
+        .Channels => ix.openapi.Op { id: "listChannels", tag: "Settings", summary: "Where alerts go", gives: ix.openapi.of<Vec<Channel>>(mut b) },
+        .NewChannel => ix.openapi.Op {
+            id: "createChannel", tag: "Settings", summary: "Add a place for alerts", takes: ix.openapi.of<ChannelInput>(mut b), like: r#"{"name":"LLM alerts","kind":"slack","url":"https://hooks.slack.com/services/YOUR/OWN/ADDRESS","events":["limit_reached","provider_in_trouble"]}"#, status: 201,
+            gives: ix.openapi.of<Channel>(mut b),
+        },
+        .Channel => ix.openapi.Op {
+            id: "updateChannel", tag: "Settings", summary: "Change a place for alerts", takes: ix.openapi.of<ChannelPatch>(mut b), like: r#"{"enabled":false}"#,
+            gives: ix.openapi.of<Channel>(mut b),
+        },
+        .GoneChannel => ix.openapi.Op { id: "deleteChannel", tag: "Settings", summary: "Remove a place for alerts", status: 204 },
+        .TryChannel => ix.openapi.Op { id: "testChannel", tag: "Settings", summary: "Send a test alert", gives: ix.openapi.of<Tried>(mut b) },
+        .Backups => ix.openapi.Op { id: "listBackups", tag: "Settings", summary: "Copies of the database", gives: ix.openapi.of<Vec<Backup>>(mut b) },
+        .NewBackup => ix.openapi.Op { id: "createBackup", tag: "Settings", summary: "Copy the database now", status: 201, gives: ix.openapi.of<Backup>(mut b) },
+    }
+}
+
+priv fn supply_op(what: Supply, mut b: ix.openapi.Book) -> ix.openapi.Op {
+    match what {
+        .Test => ix.openapi.Op {
+            id: "testProvider", tag: "Providers", summary: "Try an account, saved or not",
+            about: "Lists its models. With `answer` it asks one of them too, for a fraction of a cent.", takes: ix.openapi.of<TestInput>(mut b), like: r#"{"id":"openai","account":"acc_01JFX7","answer":true}"#,
+            gives: ix.openapi.of<ix.providers.Outcome>(mut b),
+        },
+        .Models => ix.openapi.Op {
+            id: "listModels", tag: "Models", summary: "Every model and its price",
+            about: "In the order in which providers answer. With `provider` it is the whole list of one, also what its accounts may not be asked for.", gives: ix.openapi.of<Vec<ix.providers.ModelShown>>(mut b),
+        },
+        .Prices => ix.openapi.Op { id: "getPriceList", tag: "Models", summary: "How fresh the price list is", gives: ix.openapi.of<ix.providers.PricesShown>(mut b) },
+        .SetPrice => ix.openapi.Op {
+            id: "setPrice", tag: "Models", summary: "Set a price", about: "Either `same_as` or prices for a million tokens.",
+            takes: ix.openapi.of<PriceInput>(mut b), like: r#"{"input_nusd":3000000000,"output_nusd":15000000000,"cache_read_nusd":300000000,"cache_write_nusd":3750000000}"#, status: 204,
+        },
+        .DropPrice => ix.openapi.Op { id: "dropPrice", tag: "Models", summary: "Go back to the price list", status: 204 },
+    }
+}

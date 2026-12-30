@@ -1,0 +1,215 @@
+namespace ix.notify
+
+/// A message on its way to one channel.
+priv struct Letter {
+    channel: str
+    target: str
+    body: str
+    /// Under which name the event is remembered, to forget it when nobody could be told.
+    what: str
+    tries: u64 = 0
+    due_ns: u64 = 0
+}
+
+/// Pauses between attempts. After the last one we give up until the event is said again.
+priv const PAUSES_S: [u64; 3] = [5, 30, 120]
+priv const TIMEOUT_MS: u64 = 10_000
+priv const HEAD: [(str, str); 1] = [("content-type", "application/json")]
+/// A condition that nobody has mentioned for this long is over. Longer than any restart.
+priv const SILENCE_MS: i64 = 15 * 60_000
+priv const DAY_MS: i64 = 86_400_000
+
+/// Tells people about the events in `notes` until the line is closed. Runs on a thread of its own, because a
+/// webhook may take its time.
+pub fn run(notes: std.sync.Channel<Note>, config: ix.core.Config)
+    needs { ix.egress.Egress, ix.vault.Vault, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let letters: Vec<Letter> = []
+    loop {
+        let now = std.sys.Clock.now()
+        let wait: u64 = 60_000_000_000
+        for l in letters { wait = std.num.min(wait, l.due_ns.saturating_sub(now)) }
+        match notes.recv_timeout(wait) {
+            .Ok(note) => {
+                let news = take_in(note, config) catch {
+                    e => {
+                        // It will be said again in a minute.
+                        std.sys.Stdio.eprintln("ix: cannot look up who wants to hear of ${note.event.kind()}: $e")
+                        []
+                    },
+                }
+                for l in move news { letters.push(move l) }
+            },
+            .Err(.Closed) => return,
+            .Err(.Timeout) => (),
+        }
+        let later: Vec<Letter> = []
+        for l in move letters { if post(l, config) is .Some(again) { later.push(again) } }
+        letters = later
+    }
+}
+
+/// Opens the database for one piece of work. Events are rare, so no connection is kept.
+priv fn take_in(note: Note, config: ix.core.Config) -> Vec<Letter>
+    needs { ix.vault.Vault, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    provide { sql.sqlite.Open(std.path.join(config.data, "ix.db"), ix.store.options()) } { address(note, config)? }
+}
+
+@derive(sql.Row)
+priv struct Channel { id: str, kind: str, address: Option<Vec<u8>>, source: str, events: str }
+
+/// Letters to every channel that wants to hear of it, or none when it has been told already.
+fn address(note: Note, config: ix.core.Config) -> Vec<Letter>
+    needs { sql.Db, sql.sqlite.Sqlite, ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { sql.Error }
+{
+    let kind = note.event.kind()
+    let (what, silence_ms) = note.event.mark(note.at_ms)
+    // Asked first: without anybody to tell, nothing has been told, and a channel added later still hears of it.
+    let wanted: Vec<Channel> = []
+    for c in sql"SELECT id, kind, address, source, events FROM channel WHERE enabled = 1".query_as<Channel>()? {
+        if (std.json.decode<Vec<str>>(c.events) catch { std.json.Bad { .. } => [] }).contains(kind) { wanted.push(c.clone()) }
+    }
+    if wanted.is_empty() { return [] }
+    if note.event is .ProviderRecovered { .. } {
+        if !forget(what)? { return [] }
+    } else if !claim(what, silence_ms, note.at_ms)? {
+        return []
+    }
+    let home = home_of(config)?
+    let (text, link) = note.event.message(home, note.at_ms)
+    let out: Vec<Letter> = []
+    for c in wanted {
+        let (_, target) = c.place() catch { Undelivered { why } => { note_error(c.id, .Some(why))?; continue } }
+        out.push(Letter { channel: c.id.clone(), target, body: body_of(c.kind == "slack", kind, text, link, home, note.at_ms), what: what.clone() })
+    }
+    if out.is_empty() { let _ = forget(what)? }
+    out
+}
+
+priv fn home_of(config: ix.core.Config) -> Home needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let s = ix.settings.load()?
+    Home {
+        name: if s.name.is_empty() { config.name.clone() } else { s.name },
+        public_url: if s.public_url.is_empty() { config.public_url.clone() } else { s.public_url },
+        // A message with its times in UTC, and marked so, is better than none.
+        calendar: ix.desk.Calendar.load(config.assets, s.time_zone) catch { ix.desk.UnknownZone { .. } => ix.desk.Calendar.utc() },
+    }
+}
+
+/// The name under which an event is remembered, and how long it may stay unmentioned and still count as told.
+/// A limit is told once in its window, and once more when somebody has raised it.
+priv fn Event.mark(e: Event, now_ms: i64) -> (str, i64) {
+    match e {
+        .LimitNear { who, limit, resets_ms, .. } => ("limit_near ${limit_name(who, limit, resets_ms, now_ms)}", 40 * DAY_MS),
+        .LimitReached { who, limit, resets_ms, .. } => ("limit_reached ${limit_name(who, limit, resets_ms, now_ms)}", 40 * DAY_MS),
+        .ProviderInTrouble { provider, .. } | .ProviderRecovered { provider } => ("provider_in_trouble $provider", 40 * DAY_MS),
+        .AccountRefused { account, .. } => ("account_refused $account", SILENCE_MS),
+        .AccountUnpaid { account, .. } => ("account_unpaid $account", SILENCE_MS),
+        .KeyExpires { key, at_ms, .. } => ("key_expires $key $at_ms", 40 * DAY_MS),
+        .ProjectExpires { project, at_ms, .. } => ("project_expires $project $at_ms", 40 * DAY_MS),
+        // Tried every hour.
+        .BackupFailed { .. } => ("backup_late", 3 * 3_600_000),
+        // The hourly copy needs room for a moment, so free space can dip every hour. Below 100 MB it is told once more.
+        .DiskLow { free, .. } => (if free < 100 << 20 { "disk_low 100" } else { "disk_low" }, DAY_MS),
+    }
+}
+
+priv fn limit_name(who: Subject, limit: ix.core.Limit, resets_ms: i64, now_ms: i64) -> str {
+    let whole = "${who.scope.number()} ${who.id} ${limit.unit.number()} $resets_ms ${ceiling(limit, now_ms)}"
+    if limit.only == "" { whole } else { "$whole ${limit.only}" }
+}
+
+/// Whether we are the ones to tell. Two versions can notice the same thing in the same minute, and only one of
+/// them gets a `true`.
+priv fn claim(what: str, silence_ms: i64, now_ms: i64) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    ix.store.durable()?
+    let since = now_ms - silence_ms
+    if sql"UPDATE notice SET seen_ms = $now_ms WHERE what = $what AND seen_ms >= $since".exec()? > 0 { return false }
+    let _ = sql"DELETE FROM notice WHERE seen_ms < ${now_ms - 50 * DAY_MS}".exec()?
+    sql"""
+        INSERT INTO notice(what, told_ms, seen_ms) VALUES($what, $now_ms, $now_ms)
+        ON CONFLICT(what) DO UPDATE SET told_ms = excluded.told_ms, seen_ms = excluded.seen_ms WHERE notice.seen_ms < $since
+        """.exec()? > 0
+}
+
+/// `false`: it was not remembered.
+priv fn forget(what: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    ix.store.durable()?
+    sql"DELETE FROM notice WHERE what = $what".exec()? > 0
+}
+
+/// One attempt, if it is time. `.Some`: this letter has to be tried again.
+priv fn post(l: Letter, config: ix.core.Config) -> Option<Letter> needs { ix.egress.Egress, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if std.sys.Clock.now() < l.due_ns { return .Some(l.clone()) }
+    let trouble = outcome(try ix.egress.Egress.call(l.channel, "POST", l.target, HEAD.to_vec(), l.body, TIMEOUT_MS))
+    if trouble is .Some(_) && l.tries < PAUSES_S.len() {
+        return .Some(Letter { tries: l.tries + 1, due_ns: std.sys.Clock.now() + PAUSES_S[l.tries] * 1_000_000_000, ..l.clone() })
+    }
+    try {
+        provide { sql.sqlite.Open(std.path.join(config.data, "ix.db"), ix.store.options()) } { settle(l, trouble)? }
+    } catch {
+        e => std.sys.Stdio.eprintln("ix: cannot note how a notification went: $e"),
+    }
+    .None
+}
+
+/// What became of a letter goes to the console. One that nobody got does not count as told.
+priv fn settle(l: Letter, trouble: Option<str>) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    note_error(l.channel, trouble)?
+    if trouble is .Some(_) { let _ = forget(l.what)? }
+}
+
+/// The console shows it next to the channel. `.None`: all is well.
+priv fn note_error(channel: str, trouble: Option<str>) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    ix.store.durable()?
+    let _ = sql"UPDATE channel SET last_error = $trouble WHERE id = $channel AND last_error IS NOT $trouble".exec()?
+}
+
+/// `.None`: it has arrived.
+priv fn outcome(answer: Result<ix.egress.Reply, ix.egress.EgressError>) -> Option<str> {
+    match answer {
+        .Ok(reply) => if reply.status >= 200 && reply.status < 300 { .None } else {
+            .Some(std.text.trim("It answered ${reply.status}. ${ix.words.clip(std.text.from_utf8_lossy(reply.body), 100)}"))
+        },
+        .Err(.NoAnswer { why, .. }) | .Err(.Refused { why }) => .Some(ix.words.clip(why, 200)),
+    }
+}
+
+/// Why a test did not arrive, in a sentence for a person.
+@derive(Eq, Show)
+pub struct Undelivered { pub why: str }
+
+/// Sends a message to one channel now, switched on or not.
+pub fn try_out(channel: str, config: ix.core.Config, now_ms: i64)
+    needs { sql.Db, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs } fails { sql.Error, Undelivered }
+{
+    let c = sql"SELECT id, kind, address, source, events FROM channel WHERE id = $channel".query_opt<Channel>()? ?? fail Undelivered { why: "This channel is gone." }
+    let (origin, target) = c.place()?
+    let home = home_of(config)?
+    let body = body_of(c.kind == "slack", "test", "This is a test. Notifications arrive here.", "#settings/notifications", home, now_ms)
+    // Straight there: a channel that has just been saved may not be on the list of known places yet.
+    let place = ix.egress.Destination { id: c.id.clone(), address: origin }
+    if outcome(try ix.egress.Egress.ask(place, "POST", target, HEAD.to_vec(), body, TIMEOUT_MS)) is .Some(why) { fail Undelivered { why } }
+}
+
+/// What a channel's address is sealed for.
+pub fn purpose(channel: str) -> str { "channel $channel" }
+
+/// Where a channel's letters go: the origin and the path.
+priv fn Channel.place(c: Channel) -> (str, str) needs { ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { Undelivered } {
+    let url = ix.vault.open_secret(purpose(c.id), c.address, c.source) catch { ix.vault.Sealed { why } => fail Undelivered { why } }
+    place(url) catch { BadAddress { why } => fail Undelivered { why } }
+}
+
+/// The places the egress must reach. A channel whose address cannot be read is left out: one bad webhook must not
+/// keep the rest from changing.
+pub fn destinations() -> Vec<ix.egress.Destination> needs { sql.Db, ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { sql.Error } {
+    let out: Vec<ix.egress.Destination> = []
+    // Also those that are switched off: the console can test them.
+    for c in sql"SELECT id, kind, address, source, events FROM channel ORDER BY id".query_as<Channel>()? {
+        let (origin, _) = c.place() catch { Undelivered { .. } => continue }
+        out.push(ix.egress.Destination { id: c.id.clone(), address: origin })
+    }
+    out
+}

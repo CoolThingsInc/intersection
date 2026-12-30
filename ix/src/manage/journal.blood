@@ -1,0 +1,439 @@
+/// `GET /requests` and `GET /requests/{id}`: the journal for people.
+namespace ix.manage
+
+/// One request in the list. What is unknown or did not happen is `null`, never an empty text or a zero.
+@derive(std.Json, ix.openapi.Described)
+pub struct Line {
+    id: str
+    started_at: str
+    /// One of `running`, `ok`, `failed`, `cancelled` or `interrupted`.
+    status: str
+    /// A `code` of `GET /api/reasons`. `null`: nothing went wrong.
+    reason: Option<str>
+    /// What the client got.
+    http_status: Option<i64>
+    /// The last one that was asked. `null`: none was.
+    provider: Option<str>
+    /// As its provider calls it.
+    model: Option<str>
+    /// `null`: nobody knows the key that came.
+    key: Option<Named>
+    /// Whose key it is.
+    owner: Option<Owner>
+    /// The project of the key, or the one that the request named.
+    project: Option<Named>
+    /// At list price. `null`: it is still running, or nobody knows the price.
+    cost_nusd: Option<i64>
+    /// One of `billed`, `subscription` or `free`.
+    billing: Option<str>
+    duration_ms: Option<i64>
+    /// Answers like this one, to the same key and for the same reason, that came after it in the same minute. They are counted and not kept.
+    more: i64
+    /// How the provider's own explanation begins, 300 letters at most. All of it stands in `error.message` of the request. `null`: it gave none, or was not asked.
+    provider_said: Option<str>
+}
+
+@derive(std.Json, ix.openapi.Described)
+pub struct Page {
+    items: Vec<Line>
+    /// `cursor` of the next page. `null`: this was the last.
+    next: Option<str>
+}
+
+/// Milliseconds since the request came in. `null`: it did not get that far.
+@derive(std.Json, ix.openapi.Described)
+priv struct Trace {
+    /// Our checks were done.
+    checked: Option<f64>
+    /// It was on its way to the provider.
+    sent: Option<f64>
+    /// The provider began to answer.
+    head: Option<f64>
+    /// The first word of the answer was there.
+    first_token: Option<f64>
+    done: Option<f64>
+}
+
+/// The kinds do not overlap, only `reasoning` is a part of `output`.
+@derive(std.Json, ix.openapi.Described, Copy)
+priv struct TokensView {
+    input: i64
+    cache_read: i64
+    cache_write: i64
+    output: i64
+    reasoning: i64
+    image_input: i64
+    image_output: i64
+    /// On the web, or those that a reranker bills.
+    searches: i64
+    audio_input: i64
+    audio_output: i64
+    /// How long the sound lasted, in milliseconds, where that is what costs.
+    audio_ms: i64
+    /// Letters that were read aloud.
+    characters: i64
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct PriceView {
+    /// One of `own`, `exact`, `alias`, `suffix`, `date`, `asked`, `same_as`, `provider`, `free` or `missing`. How the price was found.
+    @std.Json(rename: "match")
+    matched: Option<str>
+    /// It is the price of another model, set here until this one has its own.
+    temporary: bool
+    /// The answer was cut off, and what is missing was estimated.
+    estimated: bool
+    /// The provider left out details that change the price.
+    approx: bool
+}
+
+/// Whose rule closed something.
+@derive(std.Json, ix.openapi.Described)
+priv struct RuleOwner {
+    /// One of `key`, `person`, `project` or `settings`. `settings`: the rule that they give to each member.
+    kind: str = ""
+    id: str = ""
+    name: str = ""
+}
+
+/// What the rules of access in force say to the same request. Limits and prices are not asked.
+@derive(std.Json, ix.openapi.Described)
+priv struct NowView {
+    /// They let it through. Then there is nothing else here.
+    open: bool
+    /// One of `provider_blocked` or `model_blocked`.
+    @std.Json(omit_empty: true)
+    reason: Option<str>
+    /// The provider or the model that is closed now. It may be another one than then.
+    @std.Json(omit_empty: true)
+    value: Option<str>
+    /// Whose rule closes it now.
+    @std.Json(omit_empty: true)
+    whose: Option<RuleOwner>
+    /// One of `providers` or `models`. The list of that rule that closes it.
+    @std.Json(omit_empty: true)
+    list: Option<str>
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct ErrorView {
+    /// The provider's own words.
+    message: Option<str>
+    /// The limit that was used up. `null`: it was something else.
+    @std.Json(raw: true)
+    limit: str
+    /// When it may work again.
+    retry_at: Option<str>
+    /// The project, path or model that nobody knows, or the provider or model that is closed.
+    value: Option<str>
+    /// Whose rule closed the provider or the model. `null`: it was something else, or the request is an old one.
+    whose: Option<RuleOwner>
+    /// For `provider_blocked` and `model_blocked`: whether that still holds. `null`: it was something else, or it cannot be said, because the key is gone or off, for one.
+    now: Option<NowView>
+    /// What stood in the way, as the end of a sentence: `the disk could not keep up with the journal`.
+    why: Option<str>
+}
+
+/// What was sent and answered, word for word.
+@derive(std.Json, ix.openapi.Described)
+priv struct TextView {
+    /// One of `none`, `recorded` or `expired`.
+    state: str
+    /// When it will be deleted.
+    expires_at: Option<str>
+}
+
+/// The line and everything else that is known.
+@derive(std.Json, ix.openapi.Described)
+pub struct Request {
+    @std.Json(flatten: true)
+    line: Line
+    method: str
+    path: str
+    /// What the program calls itself: `claude-cli/2.1.300`.
+    client: Option<str>
+    /// The conversation it belongs to, as its program calls it. `null`: the program does not say.
+    session: Option<str>
+    /// When the provider began to answer.
+    first_byte_ms: Option<i64>
+    /// The number that the provider gave it.
+    provider_request_id: Option<str>
+    trace: Trace
+    /// `null`: nothing was used, or nobody said how much.
+    tokens: Option<TokensView>
+    price: Option<PriceView>
+    /// `null`: there is nothing more to say than `reason`.
+    error: Option<ErrorView>
+    text: TextView
+    /// The person or the API token that stopped it. `null`: nobody, or whoever switched its key off.
+    stopped_by: Option<Named>
+    /// The model as the client named it.
+    asked: Option<str>
+    /// In the order they were made. An empty list: no provider was asked.
+    attempts: Vec<Attempt>
+    /// It counted for the limits of its project only, and not for those of the person and the key.
+    pays_alone: bool
+    /// `null`: the provider was asked in the format that the program writes, and not one byte was changed.
+    translated: Option<Translated>
+}
+
+/// How a request got to a provider that does not speak the format of the program.
+@derive(std.Json, ix.openapi.Described)
+priv struct Translated {
+    /// The format in which the provider was asked: `responses`.
+    format: str
+    /// What the program sent and that format has nothing like. The answer did without it.
+    dropped: Vec<str>
+}
+
+/// An account of a provider that was asked.
+@derive(std.Json, ix.openapi.Described)
+priv struct Attempt {
+    provider: str
+    account: Named
+    model: str
+    /// `null`: there was no connection.
+    http_status: Option<i64>
+    /// A `code` of `GET /api/reasons`. `null`: it answered.
+    reason: Option<str>
+    ms: Option<i64>
+}
+
+/// An attempt before the last, as the gate wrote it down.
+@derive(std.Json)
+priv struct Earlier {
+    provider: str = ""
+    account: str = ""
+    model: str = ""
+    status: i64 = 0
+    /// Without a status: what stood in the way.
+    why: str = ""
+    /// When the gate went on to the next one, from the moment the request was accepted.
+    us: i64 = 0
+}
+
+priv const PAGE: u64 = 50
+
+/// `GET /models` names a model `provider/model`, a person may type it without the provider.
+pub fn model_asked(given: Vec<(str, str)>) -> (Option<str>, Option<str>) needs { sql.Db } fails { sql.Error } {
+    let (provider, model) = (value(given, "provider"), value(given, "model"))
+    let .Some(m) = model else { return (provider, .None) }
+    for p in ix.store.provider_ids()? {
+        if m.starts_with("$p/") && (provider is .None || provider == .Some(p.clone())) { return (.Some(p.clone()), .Some(m[p.len() + 1..].clone())) }
+    }
+    (provider, .Some(m))
+}
+
+/// Everything but the order and the page.
+fn wanted_requests(h: Here, given: Vec<(str, str)>) -> ix.store.JournalFilter needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let (provider, model) = model_asked(given)?
+    let state: Option<ix.core.State> = if value(given, "status") is .Some(word) {
+        .Some(status(word) ?? fail ix.store.Refused.Invalid { why: "There is no status \"$word\"." })
+    } else { .None }
+    ix.store.JournalFilter {
+        state, key: value(given, "key"), person: value(given, "person"), project: value(given, "project"),
+        provider, model, from_ms: day_start(h, given, "from")?, to_ms: day_end(h, given, "to")?,
+    }
+}
+
+priv const REQUEST_ORDERS: [str; 3] = ["started", "cost", "duration"]
+
+pub fn page(h: Here, sight: ix.store.Sight, query: str, most: u64) -> Page needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let given = http.Form.parse(query)
+    let size = page_size(given, PAGE, most)?
+    let order = Order.of(given, REQUEST_ORDERS, "-started")?
+    let wanted = wanted_requests(h, given)?
+    wanted.part = part_asked(given)?
+    wanted.by = match order.by { "cost" => .Cost, "duration" => .Duration, _ => .Arrival }
+    wanted.back = order.back
+    wanted.after = if wanted.by is .Arrival { if before(given)? is .Some(seq) { .Some((0i64, seq)) } else { .None } } else { ranked_after(given, order.by)? }
+    // One more than asked tells whether there is a next page.
+    wanted.limit = size.to_i64() + 1
+    let found = ix.store.journal(wanted, sight)?
+    let more = found.len() > size
+    found.truncate(size)
+    let names = ix.store.names()?
+    let next: Option<str> = if more && found.get_view(size - 1) is .Some(r) {
+        .Some(if wanted.by is .Arrival { seq_cursor(r.seq) } else { std.enc.base64_str("${order.by} ${wanted.rank(r)} ${r.seq}", .UrlNoPad) })
+    } else { .None }
+    Page { items: [line(r, names) for r in found], next }
+}
+
+/// Where a list by cost or duration goes on: what it is sorted by, how much of that the last line had, and its number.
+priv fn ranked_after(given: Vec<(str, str)>, by: str) -> Option<(i64, i64)> fails { ix.store.Refused } {
+    let .Some(c) = value(given, "cursor") else { return .None }
+    let bytes = (try std.enc.base64_decode_vec(c, .UrlNoPad)).ok() ?? fail bad_cursor()
+    let parts = std.text.from_utf8_lossy(bytes).split(" ")
+    if parts.len() != 3 || parts[0] != by { fail bad_cursor() }
+    .Some(((try std.num.parse_i64(parts[1])).ok() ?? fail bad_cursor(), (try std.num.parse_i64(parts[2])).ok() ?? fail bad_cursor()))
+}
+
+/// Days of the installation, both ends included.
+/// A day of the installation, or a moment: with a `T` in it.
+priv fn moment(text: str, field: str) -> Option<i64> fails { ix.store.Refused } { if text.contains("T") { .Some(instant(text, field)?) } else { .None } }
+
+pub fn day_start(h: Here, given: Vec<(str, str)>, field: str) -> Option<i64> fails { ix.store.Refused } {
+    let .Some(day) = value(given, field) else { return .None }
+    .Some(moment(day, field)? ?? h.calendar.day(day_of(day, field)?).start_ms)
+}
+
+pub fn day_end(h: Here, given: Vec<(str, str)>, field: str) -> Option<i64> fails { ix.store.Refused } {
+    let .Some(day) = value(given, field) else { return .None }
+    .Some(moment(day, field)? ?? h.calendar.day(day_of(day, field)?).end_ms)
+}
+
+/// The place of the last line shown, by order of arrival: new lines come above it and move nothing.
+pub fn seq_cursor(seq: i64) -> str { std.enc.base64_str("$seq", .UrlNoPad) }
+
+pub fn before(given: Vec<(str, str)>) -> Option<i64> fails { ix.store.Refused } {
+    let .Some(c) = value(given, "cursor") else { return .None }
+    let bytes = (try std.enc.base64_decode_vec(c, .UrlNoPad)).ok() ?? fail bad_cursor()
+    .Some((try std.num.parse_i64(std.text.from_utf8_lossy(bytes))).ok() ?? fail bad_cursor())
+}
+
+priv const STATUSES: [ix.core.State; 5] = [.Running, .Ok, .Failed, .Cancelled, .Interrupted]
+
+priv fn status(word: str) -> Option<ix.core.State> {
+    for s in STATUSES { if s.word() == word { return .Some(s) } }
+    .None
+}
+
+/// Also what `ix tail --json` prints.
+pub fn line(r: ix.store.RequestRow, names: ix.store.Names) -> Line {
+    let state = ix.core.State.from_number(r.state) ?? .Interrupted
+    let key: Option<Named> = if r.key == "" { .None } else { .Some(Named { id: r.key.clone(), name: names.key_name(r.key) }) }
+    let project: Option<Named> = if r.project is .Some(id) { .Some(Named { id: id.clone(), name: names.projects.get_cloned(id) ?? id.clone() }) } else { .None }
+    let ended = state is .Ok || state is .Failed || state is .Cancelled
+    let duration: Option<i64> = if !ended { .None } else if r.done_us is .Some(us) { .Some(us / 1000) } else if r.ended_ms is .Some(at) { .Some(at.saturating_sub(r.started_ms)) } else { .None }
+    Line {
+        id: r.id.clone(), started_at: instant_text(r.started_ms), status: state.word(), reason: r.reason.clone(), http_status: r.http_status,
+        provider: filled(r.provider), model: filled(r.model), key, owner: owner_of(r.key, names), project,
+        cost_nusd: if r.cost is .Some(c) { .Some(nano(c)) } else { .None },
+        billing: if r.provider == "" { .None } else if ix.core.Billing.from_number(r.billing) is .Some(b) { .Some(b.word()) } else { .None },
+        duration_ms: duration, more: r.more, provider_said: filled(r.provider_said ?? ""),
+    }
+}
+
+priv fn owner_of(key: str, names: ix.store.Names) -> Option<Owner> {
+    let k = names.keys.get_view(key)?
+    let kind = if k.owner_kind == ix.core.OwnerKind.Person.number() { "person" } else { "project" }
+    .Some(Owner { kind, id: k.owner.clone(), name: names.owner_name(k.owner_kind, k.owner) })
+}
+
+/// By our number or by the provider's.
+pub fn request(a: About, h: Here, sight: ix.store.Sight, id: str) -> Option<Request> needs { ix.desk.Rest, sql.Db, std.sys.Fs } fails { sql.Error } {
+    let r = ix.store.request(id, sight)? ?? return .None
+    let d = ix.store.request_detail(r.id)?
+    let names = ix.store.names()?
+    let said = d.details ?? "{}"
+    let details = (try std.json.decode<Details>(said)).ok() ?? Details {}
+    let message = filled(d.provider_error ?? "")
+    let nothing = message is .None && details.limit == "null" && details.retry_at is .None && details.value is .None && details.whose is .None && details.why is .None
+    let text = match ix.tape.state(a.config.data, r.id, r.started_ms, d.recorded, h.settings.text_days, h.now_ms) {
+        .Nothing => TextView { state: "none", expires_at: .None },
+        .Recorded { expires_ms } => TextView { state: "recorded", expires_at: .Some(instant_text(expires_ms)) },
+        .Expired => TextView { state: "expired", expires_at: .None },
+    }
+    .Some(Request {
+        line: line(r, names), method: d.method.clone(), path: d.path.clone(), client: filled(d.client), session: filled(d.session),
+        first_byte_ms: if d.head_us is .Some(us) { .Some(us / 1000) } else { .None },
+        provider_request_id: filled(d.provider_request_id ?? ""),
+        trace: Trace {
+            checked: millis(d.checked_us), sent: millis(d.sent_us), head: millis(d.head_us), first_token: millis(d.first_token_us),
+            done: millis(r.done_us),
+        },
+        tokens: tokens(d),
+        price: if d.price_match is .None && d.usage_state is .None { .None } else {
+            .Some(PriceView {
+                matched: d.price_match.clone(), temporary: d.price_match == .Some(ix.core.PriceMatch.SameAs.word()),
+                estimated: d.estimated ?? false, approx: d.approx ?? false,
+            })
+        },
+        error: if nothing { .None } else {
+            .Some(ErrorView { message, limit: details.limit.clone(), retry_at: details.retry_at.clone(), value: details.value.clone(), whose: details.whose.clone(), now: now_of(r, d, details)?, why: details.why.clone() })
+        },
+        text, stopped_by: if ix.store.stopper(d, names)? is .Some((id, name)) { .Some(Named { id, name }) } else { .None }, asked: filled(if d.asked == "" { r.model } else { d.asked }), attempts: attempts(r, d)?,
+        pays_alone: d.pays_alone,
+        translated: if details.translated is .Some(format) { .Some(Translated { format, dropped: details.dropped.clone() }) } else { .None },
+    })
+}
+
+/// `.None` for everything that no rule of access has refused.
+priv fn now_of(r: ix.store.RequestRow, d: ix.store.RequestDetailRow, said: Details) -> Option<NowView> needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let by_model = r.reason == .Some(ix.core.Reason.ModelBlocked.code())
+    if !by_model && r.reason != .Some(ix.core.Reason.ProviderBlocked.code()) { return .None }
+    let b = ix.desk.Blocked {
+        key: r.key.clone(), method: d.method.clone(), path: d.path.clone(), model: r.model.clone(), project: r.project.clone(),
+        project_from: ix.core.ProjectFrom.from_number(ix.store.request_rest(r.id)?.project_from) ?? .Nowhere,
+        closed: if by_model { .Some(said.value.clone() ?? return .None) } else { .None },
+    }
+    let found = ix.desk.Rest.again(b) ?? return .None
+    match found {
+        .Open => .Some(NowView { open: true, reason: .None, value: .None, whose: .None, list: .None }),
+        .Closed { why } => {
+            // As the journal would have it.
+            let Details { value, whose, .. } = (try std.json.decode<Details>(why.details())).ok() ?? Details {}
+            .Some(NowView { open: false, reason: .Some(why.reason().code()), value, whose, list: .Some(if why.is_by_models() { "models" } else { "providers" }) })
+        },
+    }
+}
+
+/// In order, the last one being the answer that the client got. Empty: it never went to a provider.
+priv fn attempts(r: ix.store.RequestRow, d: ix.store.RequestDetailRow) -> Vec<Attempt> needs { sql.Db } fails { sql.Error } {
+    if d.account == "" { return [] }
+    let names = ix.store.account_names()?
+    let out: Vec<Attempt> = []
+    let before: i64 = d.sent_us ?? 0
+    for t in (try std.json.decode<Vec<Earlier>>(d.attempts ?? "[]")).ok() ?? [] {
+        out.push(Attempt {
+            provider: t.provider.clone(), account: Named { id: t.account.clone(), name: names.get_cloned(t.account) ?? t.account.clone() },
+            model: t.model.clone(), http_status: if t.status == 0 { .None } else { .Some(t.status) }, reason: tried_reason(t.status, t.why),
+            ms: .Some(std.num.max(t.us.saturating_sub(before), 0) / 1000),
+        })
+        before = t.us
+    }
+    let ended: Option<i64> = if r.done_us is .Some(us) { .Some(us.saturating_sub(before) / 1000) } else { .None }
+    out.push(Attempt {
+        provider: r.provider.clone(), account: Named { id: d.account.clone(), name: names.get_cloned(d.account) ?? d.account.clone() },
+        model: r.model.clone(), http_status: r.http_status, reason: r.reason.clone(), ms: ended,
+    })
+    out
+}
+
+/// Only these answers let a request go on to the next account.
+priv fn tried_reason(status: i64, why: str) -> Option<str> {
+    if why == ix.core.Reason.FormatUnsupported.code() || why == ix.core.Reason.ProviderBusy.code() { return .Some(why.clone()) }
+    if why == "no_credential" { return .Some(ix.core.Reason.ProviderNotConfigured.code()) }
+    match status {
+        0 => .Some(ix.core.Reason.ProviderUnreachable.code()),
+        401 | 403 => .Some(ix.core.Reason.ProviderAuth.code()),
+        429 => .Some(ix.core.Reason.ProviderLimit.code()),
+        _ => .Some(ix.core.Reason.ProviderFailed.code()),
+    }
+}
+
+/// What `ix.refusal.Refusal.details` wrote, or the gate about a request that it translated. The limit is passed on as it is.
+@derive(std.Json)
+priv struct Details {
+    @std.Json(raw: true)
+    limit: str = "null"
+    retry_at: Option<str> = .None
+    value: Option<str> = .None
+    whose: Option<RuleOwner> = .None
+    why: Option<str> = .None
+    translated: Option<str> = .None
+    dropped: Vec<str> = []
+}
+
+priv fn millis(us: Option<i64>) -> Option<f64> { if us is .Some(n) { .Some(n.to_f64() / 1000.0) } else { .None } }
+
+/// `.None`: the provider did not say what it used.
+priv fn tokens(d: ix.store.RequestDetailRow) -> Option<TokensView> {
+    let told = ix.core.UsageState.from_number(d.usage_state?)?
+    if told is .Absent || told is .Nothing { return .None }
+    .Some(TokensView {
+        input: d.input ?? 0, cache_read: d.cache_read ?? 0, cache_write: (d.cache_write_short ?? 0).saturating_add(d.cache_write_long ?? 0),
+        output: d.output ?? 0, reasoning: d.reasoning ?? 0, image_input: d.image_input ?? 0, image_output: d.image_output ?? 0,
+        searches: d.searches ?? 0, audio_input: d.audio_input ?? 0, audio_output: d.audio_output ?? 0, audio_ms: d.audio_ms ?? 0, characters: d.characters ?? 0,
+    })
+}

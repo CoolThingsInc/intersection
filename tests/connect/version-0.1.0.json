@@ -1,0 +1,160 @@
+{
+ "empty": {
+  "files": {
+   ".claude/settings.json": "{\n  \"env\": {\n    \"ANTHROPIC_BASE_URL\": \"HOST\",\n    \"ANTHROPIC_AUTH_TOKEN\": \"KEY\"\n  }\n}\n",
+   ".codex/config.toml": "# intersection\nmodel_provider = \"intersection\"\n\n# intersection\n[model_providers.intersection]\nname = \"Intersection\"\nbase_url = \"HOST/v1\"\nwire_api = \"responses\"\nauth = { command = \"cat\", args = [\"/HOME/.config/intersection/key\"] }\n",
+   ".config/opencode/opencode.json": "{\n  \"providers\": {\n    \"anthropic\": {\n      \"settings\": {\n        \"baseURL\": \"HOST/v1\",\n        \"apiKey\": \"{file:~/.config/intersection/key}\"\n      }\n    },\n    \"openai\": {\n      \"settings\": {\n        \"baseURL\": \"HOST/v1\",\n        \"apiKey\": \"{file:~/.config/intersection/key}\"\n      }\n    }\n  }\n}\n",
+   ".omp/agent/models.yml": "providers: # intersection\n  # intersection\n  anthropic:\n    baseUrl: HOST\n    apiKey: \"!cat ~/.config/intersection/key\"\n    headers:\n      x-ix-project: \"!sed -n 's/.*x-ix-project: *\\\\([a-z0-9-]*\\\\).*/\\\\1/p' \\\"$(git rev-parse --show-toplevel)/.claude/settings.json\\\"\"\n  # intersection\n  openai:\n    baseUrl: HOST/v1\n    api: openai-responses\n    apiKey: \"!cat ~/.config/intersection/key\"\n    headers:\n      x-ix-project: \"!sed -n 's/.*x-ix-project: *\\\\([a-z0-9-]*\\\\).*/\\\\1/p' \\\"$(git rev-parse --show-toplevel)/.claude/settings.json\\\"\"\n"
+  },
+  "record": {
+   "host": "HOST",
+   "here": "Acme",
+   "key": "Alice laptop",
+   "files": {
+    "/HOME/.claude/settings.json": {
+     "tool": "claude-code",
+     "created": true,
+     "set": [
+      {
+       "path": "env.ANTHROPIC_BASE_URL",
+       "now": "HOST",
+       "was": null,
+       "kept": 0,
+       "gap": ""
+      },
+      {
+       "path": "env.ANTHROPIC_AUTH_TOKEN",
+       "now": "@key",
+       "was": null,
+       "kept": 1,
+       "gap": ""
+      }
+     ]
+    },
+    "/HOME/.config/opencode/opencode.json": {
+     "tool": "opencode",
+     "created": true,
+     "set": [
+      {
+       "path": "providers.anthropic.settings.baseURL",
+       "now": "HOST/v1",
+       "was": null,
+       "kept": 0,
+       "gap": ""
+      },
+      {
+       "path": "providers.anthropic.settings.apiKey",
+       "now": "{file:~/.config/intersection/key}",
+       "was": null,
+       "kept": 3,
+       "gap": ""
+      },
+      {
+       "path": "providers.openai.settings.baseURL",
+       "now": "HOST/v1",
+       "was": null,
+       "kept": 1,
+       "gap": ""
+      },
+      {
+       "path": "providers.openai.settings.apiKey",
+       "now": "{file:~/.config/intersection/key}",
+       "was": null,
+       "kept": 3,
+       "gap": ""
+      }
+     ]
+    },
+    "/HOME/.codex/config.toml": {
+     "tool": "codex",
+     "created": true,
+     "set": []
+    },
+    "/HOME/.omp/agent/models.yml": {
+     "tool": "omp",
+     "created": true,
+     "set": []
+    }
+   }
+  }
+ },
+ "with settings": {
+  "files": {
+   ".claude/settings.json": "{\n\t\"permissions\": { \"allow\": [\"Bash(ls:*)\"], \"deny\": [] },\n\t\"env\": {\n\t\t\"FOO\": \"ж \\u00e9\",\n\t\t\"ANTHROPIC_BASE_URL\": \"HOST\",\n\t\t\"ANTHROPIC_AUTH_TOKEN\": \"KEY\"\n\t},\n\t\"n\": 1.0\n}",
+   ".codex/config.toml": "# intersection\nmodel_provider = \"intersection\"\n# mine\n# intersection switched this off: model_provider = \"azure\" # work\nmodel = \"gpt-5.5\"\nnotes = \"\"\"\n[not a table]\nmodel_provider = \"text\"\n\"\"\"\n\n[model_providers.azure]\nname = \"Azure\"\nbase_url = \"https://azure.example.com/v1\"\nenv_key = \"AZURE\"\n\n[projects.\"/work\"]\ntrust_level = \"trusted\"\n\n# intersection\n[model_providers.intersection]\nname = \"Intersection\"\nbase_url = \"HOST/v1\"\nwire_api = \"responses\"\nauth = { command = \"cat\", args = [\"/HOME/.config/intersection/key\"] }\n",
+   ".config/opencode/opencode.json": "{\"model\":\"anthropic/claude-opus-5-6\",\"provider\":{\"anthropic\":{\"options\":{\"baseURL\":\"HOST/v1\",\"apiKey\":\"{file:~/.config/intersection/key}\"},\"models\":{\"mine\":{\"name\":\"Mine\"}}}},\"providers\":{\"openai\":{\"settings\":{\"baseURL\":\"HOST/v1\",\"apiKey\":\"{file:~/.config/intersection/key}\"}}}}\n",
+   ".omp/agent/models.yml": "# mine\nproviders:\n   # intersection\n   anthropic:\n     baseUrl: HOST\n     apiKey: \"!cat ~/.config/intersection/key\"\n     headers:\n       x-ix-project: \"!sed -n 's/.*x-ix-project: *\\\\([a-z0-9-]*\\\\).*/\\\\1/p' \\\"$(git rev-parse --show-toplevel)/.claude/settings.json\\\"\"\n   # intersection\n   openai:\n     baseUrl: HOST/v1\n     api: openai-responses\n     apiKey: \"!cat ~/.config/intersection/key\"\n     headers:\n       x-ix-project: \"!sed -n 's/.*x-ix-project: *\\\\([a-z0-9-]*\\\\).*/\\\\1/p' \\\"$(git rev-parse --show-toplevel)/.claude/settings.json\\\"\"\n   groq:\n      baseUrl: https://groq.example.com/v1 # fast\n      apiKey: GROQ\n\nfallbackImageCountBudget: 50\n"
+  },
+  "record": {
+   "host": "HOST",
+   "here": "Acme",
+   "key": "Alice laptop",
+   "files": {
+    "/HOME/.claude/settings.json": {
+     "tool": "claude-code",
+     "created": false,
+     "set": [
+      {
+       "path": "env.ANTHROPIC_BASE_URL",
+       "now": "HOST",
+       "was": "\"https:\\/\\/old.example.com\"",
+       "kept": 1,
+       "gap": ""
+      },
+      {
+       "path": "env.ANTHROPIC_AUTH_TOKEN",
+       "now": "@key",
+       "was": "\"sk-old-0123456789abcdef\"",
+       "kept": 1,
+       "gap": ""
+      }
+     ]
+    },
+    "/HOME/.config/opencode/opencode.json": {
+     "tool": "opencode",
+     "created": false,
+     "set": [
+      {
+       "path": "provider.anthropic.options.baseURL",
+       "now": "HOST/v1",
+       "was": "\"https://old.example.com/v1\"",
+       "kept": 3,
+       "gap": ""
+      },
+      {
+       "path": "provider.anthropic.options.apiKey",
+       "now": "{file:~/.config/intersection/key}",
+       "was": null,
+       "kept": 3,
+       "gap": ""
+      },
+      {
+       "path": "providers.openai.settings.baseURL",
+       "now": "HOST/v1",
+       "was": null,
+       "kept": 0,
+       "gap": ""
+      },
+      {
+       "path": "providers.openai.settings.apiKey",
+       "now": "{file:~/.config/intersection/key}",
+       "was": null,
+       "kept": 3,
+       "gap": ""
+      }
+     ]
+    },
+    "/HOME/.codex/config.toml": {
+     "tool": "codex",
+     "created": false,
+     "set": []
+    },
+    "/HOME/.omp/agent/models.yml": {
+     "tool": "omp",
+     "created": false,
+     "set": []
+    }
+   }
+  }
+ }
+}

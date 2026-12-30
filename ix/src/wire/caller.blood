@@ -1,0 +1,218 @@
+/// Who calls: the keys a request shows, the program, its session and the repository it works in.
+namespace ix.wire
+
+/// Every distinct credential the request presents, in the order it presents them. A value of somebody
+/// else's, such as a login of claude.ai, leaves nothing behind but its digest.
+pub fn candidates(req: http.Request) -> Vec<ix.desk.Candidate> {
+    let out: Vec<ix.desk.Candidate> = []
+    let lines = header_lines(req)
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end {
+            let value = std.bytes.trim_ascii(lines[colon + 1..end])
+            let name = lines[at..colon]
+            match name.len() {
+                13 => if is(name, "authorization") { present(mut out, bearer(value)) }
+                14 => if is(name, "x-goog-api-key") { present(mut out, value) }
+                9 => if is(name, "x-api-key") { present(mut out, value) }
+                7 => if is(name, "api-key") { present(mut out, value) }
+                _ => {}
+            }
+        }
+        at = end + 1
+    }
+    // Only Google's own clients put a key into the address.
+    if has_segment(req.path(), "/v1beta") || has_segment(req.path(), "/models") {
+        let query = req.query()
+        let from: u64 = 0
+        while from < query.len() {
+            let end = std.bytes.find_byte(query, from, query.len(), '&')
+            let piece = query[from..end]
+            if is_named(piece, "key") { present(mut out, unescape(piece[std.num.min(piece.len(), std.bytes.find_byte(piece, 0, piece.len(), '=') + 1)..])) }
+            from = end + 1
+        }
+    }
+    out
+}
+
+/// Whether the key came the way Google's clients give it.
+priv fn has_google_key(req: http.Request) -> bool {
+    if req.header("x-goog-api-key") is .Some(_) { return true }
+    let query = req.query()
+    let from: u64 = 0
+    while from < query.len() {
+        let end = std.bytes.find_byte(query, from, query.len(), '&')
+        if is_named(query[from..end], "key") { return true }
+        from = end + 1
+    }
+    false
+}
+
+/// Path and query, byte for byte.
+priv fn target_of(req: http.Request) -> [u8] from { req } {
+    let from = req.head.target.off.to_u64()
+    let to = from + req.head.target.len.to_u64()
+    if to <= req.rx.len() { req.rx.view_range(from, to) } else { b"" }
+}
+
+priv fn present(mut out: Vec<ix.desk.Candidate>, secret: [u8]) {
+    if secret.len() == 0 { return }
+    let digest = ix.core.Digest.of(secret)
+    for known in out { if known.digest == digest { return } }
+    let ours = std.bytes.starts_with(secret, "sk-ix-")
+    out.push(ix.desk.Candidate {
+        digest, ours, tail: if ours { std.text.from_utf8_lossy(secret[secret.len() - 4..]) } else { "" },
+    })
+}
+
+/// The secret of `Bearer SECRET`, or nothing: other schemes are not ours.
+priv fn bearer(value: [u8]) -> [u8] {
+    if value.len() > 7 && std.bytes.eq_ignore_ascii_case(value, 0, 6, "bearer") && (value[6] == ' ' || value[6] == '\t') {
+        std.bytes.trim_ascii(value[7..])
+    } else {
+        b""
+    }
+}
+
+/// A value from a query with its escapes read. A broken escape stays as it is.
+priv fn unescape(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' && escaped_byte(raw, i) is .Some(c) {
+            out.push_byte(c)
+            i += 3
+        } else {
+            out.push_byte(raw[i])
+            i += 1
+        }
+    }
+    out.into_vec()
+}
+
+priv fn header_lines(req: http.Request) -> [u8] from { req } {
+    let from = req.head.headers.off.to_u64()
+    let to = from + req.head.headers.len.to_u64()
+    if to <= req.rx.len() { req.rx.view_range(from, to) } else { b"" }
+}
+
+/// Longer names of programs and sessions say nothing more, and strangers choose them.
+priv const MAX_LABEL: u64 = 128
+
+/// `claude-cli/2.1.357` from a `user-agent`: the program and its version without the remarks after it.
+pub fn client_of(user_agent: str) -> str {
+    let raw: [u8] = std.bytes.trim_ascii(user_agent)
+    let n = raw.len()
+    let slash = std.bytes.find_byte(raw, 0, n, '/')
+    let remark = std.bytes.find(raw, 0, n, " (")
+    // `Codex Desktop/0.165.0 (…)`: a space before the slash belongs to the name.
+    let end = if slash < remark { std.bytes.find_byte(raw, slash, n, ' ') } else { std.num.min(remark, std.bytes.find_byte(raw, 0, n, ' ')) }
+    // `OpenAI/JS 7.82.1`: SDKs put their language after the slash and the version after a space.
+    if end + 1 < n && !has_digit(raw[..end]) && std.text.is_ascii_digit(raw[end + 1]) {
+        end = std.bytes.find_byte(raw, end + 1, n, ' ')
+    }
+    std.text.from_utf8_lossy(raw[..std.bytes.utf8_safe_prefix_len(raw, std.num.min(end, MAX_LABEL))])
+}
+
+priv fn has_digit(raw: [u8]) -> bool {
+    for c in raw { if std.text.is_ascii_digit(c) { return true } }
+    false
+}
+
+/// Where clients put their session, the most telling first: Claude Code, Codex now and before, OpenCode,
+/// omp and everybody else.
+priv const SESSION_HEADERS: [str; 6] = [
+    "x-claude-code-session-id", "session-id", "session_id", "x-opencode-session", "x-session-id", "x-session-affinity",
+]
+
+/// The agent session a request belongs to, from any client's own header. Empty when there is none, or when
+/// it does not look like an identifier.
+pub fn session_of(req: http.Request) -> str {
+    for name in SESSION_HEADERS {
+        let value: str = req.header(name) ?? continue
+        let raw: [u8] = value
+        let ok = raw.len() > 0 && raw.len() <= MAX_LABEL
+        for c in raw { ok = ok && (std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == ':') }
+        if ok { return value }
+    }
+    ""
+}
+
+/// `github.com/owner/repo` from the value of `x-codex-turn-metadata`:
+/// `{…,"workspaces":{"/path":{"associated_remote_urls":{"origin":"https://github.com/owner/repo.git"},…}}}`.
+/// Not a documented contract of Codex. When it changes, such work counts for no project.
+pub fn repository_of(metadata: [u8]) -> Option<str> {
+    let first: Option<str> = .None
+    try {
+        let workspaces = std.json.Cursor.new(metadata).get_field("workspaces")?
+        let .Some(folders) = workspaces else { return .None }
+        while folders.next_field()? is .Some(folder) {
+            let .Some(remotes) = folder.value.opt_field("associated_remote_urls")? else { continue }
+            while remotes.next_field()? is .Some(r) {
+                let .Some(address) = remote(r.value.as_str()?) else { continue }
+                // A fork has several. `origin` is the one that was cloned and that people register.
+                if r.key_eq("origin") { return .Some(address) }
+                if first is .None { first = .Some(address) }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    first
+}
+
+/// `github.com/owner/repo` from any form of a remote address; `.None` when it is not one. The user, a token
+/// and the port are dropped: https and ssh reach the same repository through different ones.
+pub fn remote(address: str) -> Option<str> {
+    let text = std.text.ascii_lower_str(address.trim())
+    let raw: [u8] = text
+    let scheme = std.bytes.find(raw, 0, raw.len(), "://")
+    let has_scheme = scheme < raw.len()
+    if has_scheme && !is_shared(raw[..scheme]) { return .None }
+    let from = if has_scheme { scheme + 3 } else { 0 }
+    let host_end = std.bytes.find_byte(raw, from, raw.len(), '/')
+    // `git@github.com:owner/repo` has a colon where an address has a slash.
+    if !has_scheme { host_end = std.num.min(host_end, std.bytes.find_byte(raw, from, raw.len(), ':')) }
+    if host_end == raw.len() { return .None }
+    let host = raw[from..host_end]
+    if std.bytes.rfind_byte(host, '@') is .Some(at) { host = host[at + 1..] }
+    host = host[..std.bytes.find_byte(host, 0, host.len(), ':')]
+    if !is_host(host) { return .None }
+
+    let rest = raw[host_end + 1..]
+    rest = rest[..std.bytes.find_byte2(rest, 0, rest.len(), '?', '#')]
+    while rest.len() > 0 && rest[rest.len() - 1] == '/' { rest = rest[..rest.len() - 1] }
+    if std.bytes.ends_with(rest, ".git") { rest = rest[..rest.len() - 4] }
+    let out = std.text.from_utf8_lossy(host)
+    let parts: u64 = 0
+    for part in std.text.from_utf8_lossy(rest).split("/") {
+        if part == "" { continue }
+        if part == "." || part == ".." || !is_segment(part) { return .None }
+        out.push("/$part")
+        parts += 1
+    }
+    if parts >= 2 && out.len() <= MAX_NAME { .Some(out) } else { .None }
+}
+
+/// Schemes by which several people reach one repository. `file` is not one.
+priv fn is_shared(scheme: [u8]) -> bool {
+    std.bytes.eq(scheme, "https") || std.bytes.eq(scheme, "ssh") || std.bytes.eq(scheme, "http") || std.bytes.eq(scheme, "git")
+}
+
+/// No `@` and no `:`: after a password with a slash in it they would be what is left of that password.
+priv fn is_segment(part: [u8]) -> bool {
+    for c in part { if c == '@' || c == ':' || !(is_path_byte(c) || c == '%') { return false } }
+    true
+}
+
+/// A name with a dot in it, or an address. A bare word is somebody's alias from their own ssh settings and
+/// means nothing to others.
+priv fn is_host(host: [u8]) -> bool {
+    let dot = false
+    for c in host {
+        if c == '.' { dot = true } else if !(std.text.is_ascii_alnum(c) || c == '-') { return false }
+    }
+    dot && host[0] != '.'
+}

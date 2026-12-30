@@ -1,0 +1,68 @@
+@theme {
+  --font-sans: 'Onest Variable', system-ui, sans-serif;
+  --spacing: .25rem;
+  --text-caption: .75rem;
+  --text-label: .8125rem;
+  --text-body: .875rem;
+  --text-section: 1rem;
+  --text-figure: 1.5rem;
+  --text-title: 1.5rem;
+  --radius-inner: .25rem;
+  --radius-control: .5rem;
+  --radius-panel: .75rem;
+  --radius-circle: 100%;
+  /* Paper, ink and one road colour. Green, amber and red only ever mean a state. */
+  --color-ground: light-dark(#f6f5f2, #131210);
+  --color-canvas: light-dark(#fff, #1b1a18);
+  --color-ink: light-dark(#1f1e1b, #f2f0ec);
+  --color-muted: light-dark(#69665f, #aeaaa2);
+  --color-dim: light-dark(#8f8b83, #8b877f);
+  --color-line: light-dark(#ebe8e2, #2d2b28);
+  --color-outline: light-dark(#dcd8d0, #403d38);
+  --color-wash: light-dark(#f5f3ef, #252320);
+  --color-action: light-dark(#1f1e1b, #f2f0ec);
+  --color-action-hover: light-dark(#3a3833, #dad7d1);
+  --color-on-action: light-dark(#fff, #1b1a18);
+  --color-road: light-dark(#0e6a80, #84cbdb);
+  --color-road-soft: light-dark(#e5f1f4, #1c3036);
+  --color-road-bar: light-dark(#8fbcc8, #3f7685);
+  --color-switch-off: light-dark(#a29d94, #5d5952);
+  --color-focus: light-dark(#2b8ba3, #6fbccd);
+  --color-positive: light-dark(#1d7f55, #6fcf9f);
+  --color-warning: light-dark(#95590b, #e8b365);
+  --color-warning-soft: light-dark(#fbf3e4, #2e2617);
+  --color-danger: light-dark(#b52b2b, #ff9a92);
+  --color-danger-soft: light-dark(#fdf1ef, #35201e);
+  --color-scrim: light-dark(rgb(31 30 27 / 28%), rgb(0 0 0 / 58%));
+  --shadow-control: 0 1px 2px rgb(31 30 27 / 5%);
+  --shadow-float: 0 1px 3px rgb(31 30 27 / 7%), 0 16px 40px -12px rgb(31 30 27 / 20%);
+  --ease-snap: cubic-bezier(.2, .7, .3, 1);
+}
+/* `data-theme` is what the person chose; without it the system decides. */
+:root { color-scheme: light dark; }
+:root[data-theme=light] { color-scheme: light; }
+:root[data-theme=dark] { color-scheme: dark; }
+:root {
+  --control: 2.25rem;
+  --touch: 2.75rem;
+  --icon: 1rem;
+  --dot: .5rem;
+  --side: 14rem;
+  --gutter: var(--gap-8);
+  --dialog: 30rem;
+  --panel: 28rem;
+  --gap-1: .25rem;
+  --gap-2: .5rem;
+  --gap-3: .75rem;
+  --gap-4: 1rem;
+  --gap-5: 1.25rem;
+  --gap-6: 1.5rem;
+  --gap-8: 2rem;
+  --gap-10: 2.5rem;
+  --gap-12: 3rem;
+  --line: 1px solid var(--color-line);
+  --ring: 2px solid var(--color-focus);
+  --quick: 140ms var(--ease-snap);
+}
+@media (width < 64rem) { :root { --gutter:var(--gap-6); } }
+@media (width < 48rem) { :root { --control:var(--touch); --gutter:var(--gap-4); --text-title:1.375rem; } }

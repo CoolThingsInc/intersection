@@ -1,0 +1,123 @@
+/// Calls that change something. The change is stored first and put in force second; the answer shows the state
+/// after it.
+namespace ix.manage
+
+/// A new machine with its secret.
+@derive(std.Json, ix.openapi.Described)
+priv struct WithSecret {
+    device: Device
+    /// `sk-ix-…`.
+    secret: str
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Copied {
+    /// `sk-ix-…`.
+    secret: str
+}
+
+pub fn change(a: About, h: Here, actor: ix.access.Actor, what: Change, req: http.Request) -> http.Response
+    needs { ix.desk.Rest, ix.desk.Reload, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, std.os.Errno, ix.store.Refused, NotInForce, ix.vault.Sealed }
+{
+    ix.store.durable()?
+    let by = ix.store.Author { actor: actor.label(), ip: ix.access.address_of(req), now_ms: h.now_ms }
+    let reach = sight_of(actor, .ManageAll)
+    let body = req.body_bytes()
+    // The person, project, key or request that the path names.
+    let id = segment(req, 0)
+    let (status, shown): (u16, Shown) = match what {
+        .Person => {
+            let c = person_change(read<PersonPatch>(body)?, h)?
+            sql.tx_write(|mut tx: sql.Tx| ix.store.change_person(mut tx, by, id, c, actor.role is .Owner)?)?
+            (200, .Person)
+        },
+        .NewProject => {
+            let given = read<ProjectInput>(body)?
+            let word: Option<str> = if given.id is .Some(word) { .Some(project_id(word)?) } else { .None }
+            let p = ix.store.NewProject { name: name(given.name)?, id: word, limits: limits(given.limits, h, false, true)?, members: given.members.clone() }
+            id = sql.tx_write(|mut tx: sql.Tx| ix.store.create_project(mut tx, by, p)?)?
+            (201, .Project)
+        },
+        .Project => {
+            let c = project_change(read<ProjectPatch>(body)?, h)?
+            sql.tx_write(|mut tx: sql.Tx| ix.store.change_project(mut tx, by, id, move c)?)?
+            (200, .Project)
+        },
+        .GoneProject => {
+            let keys: i64 = if value(http.Form.parse(std.text.from_utf8_lossy(req.query())), "keys") is .Some(text) {
+                (try std.num.parse_i64(text)).ok() ?? fail ix.store.Refused.Invalid { why: "keys must be the number of keys to delete with the project." }
+            } else { 0 }
+            sql.tx_write(|mut tx: sql.Tx| ix.store.delete_project(mut tx, by, id, keys)?)?
+            (204, .Nothing)
+        },
+        .NewKey => {
+            let k = new_key(read<KeyInput>(body)?, actor, h)?
+            id = sql.tx_write(|mut tx: sql.Tx| ix.store.create_key(mut tx, by, k)?)?
+            (201, .Key)
+        },
+        .Key => {
+            let c = key_change(read<KeyPatch>(body)?, actor, h)?
+            sql.tx_write(|mut tx: sql.Tx| ix.store.change_key(mut tx, by, id, reach, move c)?)?
+            (200, .Key)
+        },
+        .GoneKey => {
+            sql.tx_write(|mut tx: sql.Tx| ix.store.delete_key(mut tx, by, id, reach)?)?
+            (204, .Nothing)
+        },
+        .Connect => return open_line(a, h, by, reach, id, body)?,
+        .Choice => return change_line(a, h, reach, id, segment(req, 1), body)?,
+        .NewDevice => {
+            let input = read<DeviceInput>(body)?
+            let called = name(input.name)?
+            let setup: Option<str> = if part(body, "setup") is .Some(given) { .Some(by_hand(a, h, reach, id, given)?) } else { .None }
+            let secret = ix.store.new_secret()?
+            let sealed = ix.vault.Vault.seal(ix.store.device_purpose(id), secret.text)?
+            let made = sql.tx_write(|mut tx: sql.Tx| ix.store.add_device(mut tx, by, id, reach, called, secret, setup, .Some(sealed))?)?
+            put_in_force()?
+            let device = new_device(id, made)? ?? fail ix.store.Refused.NotFound { why: "Somebody has just disconnected the machine again." }
+            return http.Response.json(201, WithSecret { device, secret: secret.text.clone() })
+        },
+        .CopySecret => {
+            let device = segment(req, 1)
+            let sealed = sql.tx_write(|mut tx: sql.Tx| ix.store.copy_secret(mut tx, by, id, reach, device)?)?
+            let text = ix.vault.Vault.open(ix.store.device_purpose(id), sealed) catch {
+                ix.vault.Sealed { .. } => fail ix.store.Refused.NotFound { why: "This secret was kept with another key of the gateway and cannot be read. Make another one under Connect." }
+            }
+            return http.Response.json(200, Copied { secret: text })
+        },
+        .GoneDevice => {
+            let device = segment(req, 1)
+            sql.tx_write(|mut tx: sql.Tx| ix.store.remove_device(mut tx, by, id, reach, device)?)?
+            (204, .Nothing)
+        },
+        .Stop => {
+            let r = ix.store.request(id, reach)? ?? fail no_request(id)
+            // One that has just ended by itself is what the caller wanted.
+            if r.state != ix.core.State.Running.number() { return http.Response.no_content() }
+            sql.tx_write(|mut tx: sql.Tx| ix.store.stop_request(mut tx, by, r.id)?)?
+            (204, .Nothing)
+        },
+        .Hide => return http.Response.json(200, hide(a, h, actor, read<AttentionInput>(body)?)?),
+        .ShowAgain => {
+            show_again(actor, read<AttentionInput>(body)?)?
+            return http.Response.no_content()
+        },
+    }
+    put_in_force()?
+    match shown {
+        .Nothing => http.Response.no_content(),
+        .Person => http.Response.json(status, one_person(h, id)?),
+        .Project => http.Response.json(status, one_project(h, reach, id)?),
+        .Key => http.Response.json(status, one_key(h, reach, id)?),
+    }
+}
+
+/// What the answer to a change shows.
+@derive(Copy)
+priv enum Shown { Nothing, Person, Project, Key }
+
+priv fn new_device(key: str, id: str) -> Option<Device> needs { sql.Db } fails { sql.Error } {
+    for d in ix.store.devices(key)? { if d.id == id { return .Some(device_view(d)) } }
+    .None
+}

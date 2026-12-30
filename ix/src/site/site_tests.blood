@@ -1,0 +1,346 @@
+namespace ix.site
+
+priv const NOW: i64 = 1_798_102_931_204
+
+priv layer Still(ms: i64): std.sys.Clock {
+    fn now() -> u64 { ms.to_u64() * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Two people, a key of each and one of a project, and a provider with two models.
+priv fn company() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(ix.store.migrations())?
+    let _ = sql"INSERT INTO person(id, name, email, role, created_ms) VALUES('per_a', 'Alice', 'a@example.com', 'owner', 1), ('per_b', 'Bob', 'b@example.com', 'member', 1)".exec()?
+    let _ = sql"INSERT INTO project(id, name, open, created_ms) VALUES('support', 'Support', 1, 1), ('secret', 'Secret', 0, 1)".exec()?
+    let _ = sql"INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms, models) VALUES('key_b', 'Laptop', 1, 'per_b', 1, 1, NULL), ('key_s', 'Bot', 2, 'support', 1, 1, '[\"openai/gpt-*\"]')".exec()?
+    let _ = sql"INSERT INTO provider(id, name, kind, address, formats, billing, prices, enabled, position, created_ms) VALUES('anthropic', 'Anthropic', 'anthropic', 'https://a', '[\"messages\"]', 0, 'anthropic', 1, 1, 1), ('openai', 'OpenAI', 'openai', 'https://o', '[\"responses\"]', 0, 'openai', 1, 2, 1)".exec()?
+    let _ = sql"INSERT INTO account(id, provider, name, tail, enabled, created_ms) VALUES('acc_1', 'anthropic', 'Main', '', 1, 1), ('acc_2', 'openai', 'Main', '', 1, 1)".exec()?
+    let _ = sql"INSERT INTO provider_model(provider, model, seen_ms) VALUES('anthropic', 'claude-opus-5-6', 1), ('anthropic', 'claude-haiku-5-5', 1), ('openai', 'gpt-5.5', 1), ('openai', 'gpt-5.4-mini', 1)".exec()?
+}
+
+priv fn call(s: http.TestServer, method: http.Method, target: str, secret: str, body: str) -> str needs { http.Exchange } fails { std.Malformed } {
+    let r = http.TestReq.new(method, target).header("x-ix-client-ip", "10.0.0.9").body_text(body)
+    let a = s.call(if secret == "" { r } else { r.bearer(secret) })
+    "${a.status} ${a.body_text()?}"
+}
+
+@derive(std.Json)
+priv struct Got { secret: str, device: str }
+
+test "a line connects one computer, which can then look after itself" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for name in ["connect.sh", "undo.sh", "project.sh"] { write("$root/connect/$name", "$name '{host}' '{name}' '{code}'\n")? }
+        write("$root/connect/connect.ps1", "'{host}' '{name}' '{code}' '{mode}'\n")?
+        let config = ix.core.Config { name: "Acme's; rm", public_url: "https://gw.example.com", data: root.clone() }
+        let (book, files) = (ix.price.Book.read("{\"source\":\"test\",\"fetched\":\"2026-12-23\",\"lists\":{}}", "{\"lists\":{}}")?, Files.read(root)?)
+        let about = ix.manage.About { config, prices: book, site: files }
+        provide {
+            sql.sqlite.Open(std.path.join(root, "ix.db"), busy_ms: 2000), Still(NOW), ix.access.Access.Always(.Owner), ix.desk.Reload.Nothing,
+            ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            company()?
+            provide { ix.manage.Console(about) } {
+                let s = http.TestServer.new()?
+                let made = s.call(http.TestReq.post("/api/keys/key_b/connect").header("content-type", "application/json")).body_text()?
+                let at = std.text.find(made, "/connect/")? + 9
+                let code: str = made[at..at + 16].clone()
+
+                // Chats open links by themselves: neither the script nor a look spends the code.
+                assert call(s, .Get, "/connect/$code", "", "")? == "200 connect.sh 'https://gw.example.com' 'Acmes; rm' '$code'\n"
+                assert call(s, .Get, "/connect", "", "")? == "200 connect.sh 'https://gw.example.com' 'Acmes; rm' ''\n"
+                assert call(s, .Get, "/connect/x';reboot;'", "", "")? == "200 connect.sh 'https://gw.example.com' 'Acmes; rm' 'expired'\n"
+                assert call(s, .Get, "/connect/project/support", "", "")? == "200 project.sh 'https://gw.example.com' 'Acmes; rm' 'support'\n"
+                assert call(s, .Get, "/connect/project/..%2f", "", "")? == "400 Bad Request\n"
+                assert call(s, .Get, "/connect/project/A'b", "", "")? == "200 echo 'There is no such project.' >&2\nexit 1\n"
+                // The same for PowerShell, by the end of the address and by nothing else.
+                for (path, code, mode) in [
+                    ("/connect/$code.ps1", code.clone(), "connect"), ("/connect.ps1", "", "connect"), ("/connect/x';reboot;'.ps1", "expired", "connect"), ("/connect/undo.ps1", "", "undo"),
+                    ("/connect/project/support.ps1", "support", "project"),
+                ] { std.test.assert_eq(path, call(s, .Get, path, "", "")?, "200 'https://gw.example.com' 'Acmes; rm' '$code' '$mode'\n") }
+                assert call(s, .Get, "/connect/project/A'b.ps1", "", "")? == "200 Write-Host 'There is no such project.'\n$$global:LASTEXITCODE = 1\n"
+                assert s.call(http.TestReq.get("/connect.ps1")).header("content-type") == .Some("text/plain; charset=utf-8")
+                // Nothing is known of these models but their formats, so a cheap one stands in for what Claude Code would ask for.
+                let small = "anthropic/claude-haiku-5-5"
+                let agent = "\"on\":true,\"state\":\"ready\",\"why\":null,\"url\":\"https://gw.example.com/v1\""
+                let claude = "\"on\":true,\"state\":\"ready\",\"why\":null,\"url\":\"https://gw.example.com\",\"try\":\"$small\",\"model\":null,\"opus\":\"$small\",\"sonnet\":\"$small\",\"haiku\":\"$small\",\"context\":null,\"foreign\":false"
+                let codex = "$agent,\"how\":\"default\",\"try\":\"openai/gpt-5.4-mini\",\"model\":\"openai/gpt-5.4-mini\",\"context\":null"
+                let omp = "$agent,\"messages_url\":\"https://gw.example.com\",\"gemini_url\":\"https://gw.example.com/v1beta\",\"how\":\"own\",\"try\":\"$small\",\"model\":null,\"fast\":null,\"offer\":\"$small\",\"instead\":null"
+                let opencode = "$agent,\"messages_url\":\"https://gw.example.com/v1\",\"gemini_url\":\"https://gw.example.com/v1beta\",\"how\":\"own\",\"try\":\"$small\",\"model\":null,\"offer\":\"$small\",\"instead\":null"
+                let models = "\"$small\":\"messages\",\"anthropic/claude-opus-5-6\":\"messages\",\"openai/gpt-5.4-mini\":\"responses\",\"openai/gpt-5.5\":\"responses\""
+                let offer = "\"key\":\"Laptop\",\"name\":\"acme-s-rm\",\"programs\":{\"claude-code\":{$claude},\"codex\":{$codex},\"omp\":{$omp},\"opencode\":{$opencode}},\"models\":{$models}"
+                std.test.assert_eq("what the script gets", call(s, .Get, "/connect/$code/key", "", "")?, "200 {$offer,\"seconds_left\":600}")
+
+                // While nobody has named a model, that is not the fault of the key.
+                let _ = sql"UPDATE provider_model SET provider = 'later:' || provider".exec()?
+                let unheard = "409 {\"error\":{\"code\":\"no_models\",\"message\":\"Acme's; rm does not know yet which models there are at Anthropic and OpenAI. Try again in a moment. If that does not help, https://gw.example.com/#providers shows why.\"}}"
+                assert call(s, .Get, "/connect/$code/key", "", "")? == unheard
+                let _ = sql"UPDATE account SET enabled = 0".exec()?
+                assert call(s, .Get, "/connect/$code/key", "", "")?.contains("has no provider yet that these tools can work with. Add one at https://gw.example.com/#providers and try again.")
+                let _ = sql"UPDATE account SET enabled = 1".exec()?
+                let _ = sql"UPDATE provider_model SET provider = substr(provider, 7)".exec()?
+
+                let answer = call(s, .Post, "/connect/$code/claim", "", "{\"name\":\"Mac\\u001bBook\",\"system\":\"darwin\",\"later\":1}")?
+                let got = std.json.decode<Got>(answer[4..].clone())?
+                assert answer == "200 {\"secret\":\"${got.secret}\",\"device\":\"${got.device}\",$offer}"
+                let gone = "410 {\"error\":{\"code\":\"gone\",\"message\":\"This line has expired or was already used.\"}}"
+                assert call(s, .Post, "/connect/$code/claim", "", "{}")? == gone && call(s, .Get, "/connect/$code/key", "", "")? == gone
+                assert call(s, .Post, "/connect/0000000000000000/claim", "", "{}")? == gone
+
+                let _ = sql"""
+                    INSERT INTO request(id, started_ms, instance, key, device, project_from, provider, family, billing, method, path, model, stream, client, ip,
+                        session, request_bytes, recorded, state) VALUES
+                        ('r0', ${NOW - 3_600_001}, 'i', 'key_b', ${got.device}, 0, '', 'messages', 0, 'POST', '/', '', 0, '', '', '', 0, 0, 2)
+                    """.exec()?
+                // Whoever asks has just sent something. What failed long ago is not what went wrong now.
+                assert call(s, .Get, "/connect/self", got.secret, "")? == "200 {\"device\":\"${got.device}\",\"last_request_ms\":0,\"failure\":null,$offer}"
+                let _ = sql"""
+                    INSERT INTO request(id, started_ms, instance, key, device, project_from, provider, family, billing, method, path, model, stream, client, ip,
+                        session, request_bytes, recorded, state) VALUES
+                        ('r1', ${NOW - 2_000}, 'i', 'key_b', ${got.device}, 0, '', 'messages', 0, 'POST', '/', '', 0, '', '', '', 0, 0, 2),
+                        ('r2', ${NOW - 1_000}, 'i', 'key_b', 'dev_other', 0, '', 'messages', 0, 'POST', '/', '', 0, '', '', '', 0, 0, 2)
+                    """.exec()?
+                let _ = sql"UPDATE request SET provider = 'anthropic', reason = 'provider_auth', provider_error = 'This API key has been revoked.' WHERE id = 'r1'".exec()?
+                let why = "\"anthropic does not accept the key of the account it was asked with. It said: This API key has been revoked. https://gw.example.com/#requests/r1\""
+                assert call(s, .Get, "/connect/self", got.secret, "")? == "200 {\"device\":\"${got.device}\",\"last_request_ms\":${NOW - 2_000},\"failure\":$why,$offer}"
+                // One that the program gave up, and one that is running, say nothing. An answer does.
+                for (id, state, failure) in [("r3", 3i64, why.clone()), ("r4", 0i64, why), ("r5", 1i64, "null")] {
+                    let _ = sql"""
+                        INSERT INTO request(id, started_ms, instance, key, device, project_from, provider, family, billing, method, path, model, stream, client, ip,
+                            session, request_bytes, recorded, state) VALUES($id, ${NOW - 1_000}, 'i', 'key_b', ${got.device}, 0, '', 'messages', 0, 'POST', '/', '', 0, '', '', '', 0, 0, $state)
+                        """.exec()?
+                    assert call(s, .Get, "/connect/self", got.secret, "")?.contains("\"failure\":$failure,")
+                }
+                assert call(s, .Get, "/connect/self", "sk-ix-wrong", "")?.starts_with("401 ")
+                // What a computer tells is how it is. Its programs are off that it does not name, and the rest stays.
+                assert call(s, .Put, "/connect/self", got.secret, "{\"tools\":[\"codex\",\"omp\"],\"setup\":{\"programs\":{\"claude-code\":{\"on\":false},\"codex\":{\"how\":\"asked\",\"model\":\"gone-since\"}}}}")? == "204 "
+                for (body, why) in [
+                    ("{\"tools\":[\"vim\"]}", "There is no program \\\"vim\\\" here."), ("{\"tools\":[],\"setup\":{\"programs\":{\"codex\":{\"how\":\"own\"}}}}", "The field setup.programs.codex.how must be default or asked."),
+                    ("{\"tools\":[],\"setup\":{\"name\":\"a b\"}}", "The field setup.name must be lowercase Latin letters, digits and single hyphens between them."), ("{\"setup\":{}}", "The field tools is missing."),
+                ] { std.test.assert_eq(body, call(s, .Put, "/connect/self", got.secret, body)?, "400 {\"error\":{\"code\":\"invalid\",\"message\":\"$why\"}}") }
+                assert sql"SELECT name || tools FROM device".scalar<str>()? == "MacBook[\"codex\",\"omp\"]"
+                let now = call(s, .Get, "/connect/self", got.secret, "")?
+                assert now.contains("\"claude-code\":{\"on\":false,") && now.contains("\"how\":\"asked\",\"try\":\"openai/gpt-5.4-mini\",\"model\":\"openai/gpt-5.4-mini\"") && now.contains("\"opencode\":{\"on\":true,")
+                let shown = s.call(http.TestReq.get("/api/keys/key_b")).body_text()?
+                assert shown.contains("\"tools\":[\"codex\",\"omp\"]") && shown.contains("\"codex\":{\"on\":true,\"how\":\"asked\",\"model\":\"gone-since\"}")
+
+                let repo = "{\"remote\":\"git@github.com:Acme/Support.git\"}"
+                assert call(s, .Put, "/connect/project/support/repository", got.secret, repo)? == "204 "
+                assert sql"SELECT remote FROM repository WHERE project = 'support'".scalar<str>()? == "github.com/acme/support"
+                assert call(s, .Put, "/connect/project/secret/repository", got.secret, repo)? == "404 {\"error\":{\"code\":\"not_found\",\"message\":\"There is no project \\\"secret\\\".\"}}"
+
+                // Nobody takes the repository of another project to have everybody's work there counted for theirs, or refused.
+                let _ = sql"INSERT INTO project(id, name, open, created_ms) VALUES('mine', 'Mine', 1, 1)".exec()?
+                assert call(s, .Put, "/connect/project/mine/repository", got.secret, repo)? == "409 {\"error\":{\"code\":\"in_use\",\"message\":\"github.com/acme/support belongs to the project Support. An admin can move it.\"}}"
+                let _ = sql"UPDATE repository SET project = 'secret'".exec()?
+                assert call(s, .Put, "/connect/project/mine/repository", got.secret, repo)? == "409 {\"error\":{\"code\":\"in_use\",\"message\":\"github.com/acme/support belongs to another project. An admin can move it.\"}}"
+                assert sql"SELECT project FROM repository".scalar<str>()? == "secret"
+                let _ = sql"UPDATE person SET role = 'admin' WHERE id = 'per_b'".exec()?
+                assert call(s, .Put, "/connect/project/support/repository", got.secret, repo)? == "204 "
+                let _ = sql"UPDATE person SET role = 'member' WHERE id = 'per_b'".exec()?
+                let _ = sql"UPDATE key SET enabled = 0 WHERE id = 'key_b'".exec()?
+                assert call(s, .Put, "/connect/project/support/repository", got.secret, repo)?.starts_with("403 ")
+
+                // Leaving works with a key that is off, and only once.
+                assert call(s, .Delete, "/connect/self", got.secret, "")? == "204 " && call(s, .Delete, "/connect/self", got.secret, "")?.starts_with("401 ")
+                assert sql"SELECT count(*) FROM device WHERE sha256 IS NOT NULL".scalar<i64>()? == 0
+
+                let bot = s.call(http.TestReq.post("/api/keys/key_s/devices").header("content-type", "application/json").body_text("{\"name\":\"Server\"}")).body_text()?
+                let secret: str = bot[std.text.find(bot, "sk-ix-")?..][..49].clone()
+                // Nothing on its list was made for Claude Code, but somebody can choose one of them.
+                let bots = call(s, .Get, "/connect/self", secret, "")?
+                assert bots.contains("\"claude-code\":{\"on\":false,\"state\":\"needs_model\",\"why\":\"No model of this key was made for Claude Code. Choose the one it should use.\",")
+                assert bots.ends_with("\"models\":{\"openai/gpt-5.4-mini\":\"responses\",\"openai/gpt-5.5\":\"responses\"}}")
+                assert call(s, .Put, "/connect/project/support/repository", secret, repo)? == "403 {\"error\":{\"code\":\"project_key\",\"message\":\"Key Bot always counts as Support.\"}}"
+            }
+        }
+    }
+}
+
+test "one script knows every program that has a file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for (name, text) in [
+            ("connect.sh", "#!/bin/sh\n# {programs}\nmain '{name}'\n"), ("programs/omp.sh", "title='omp of {name}'\n"), ("programs/claude-code.sh", "title='Claude $1 Code'\n"),
+            ("programs/omp.sh.orig", "title='left over'\n"),
+            ("connect.ps1", "& {\n# {programs}\nmain '{name}'\n}\n"), ("programs/omp.ps1", "function taken { $$true }\n"),
+            ("programs/quill.sh", "# Quill's settings\ntitle='Quill'\nvalues='a={url}\nb = {{as}}\n'\nunder=''\n  indented='no'\nplain=no\n"), ("programs/vim.sh", "title='Vim'\ntaken() { command='x'; }\n"),
+        ] { write("$root/connect/$name", text)? }
+        let files = Files.read(root)?
+        assert files.programs == ["claude-code", "omp", "quill", "vim"]
+        assert (files.scripts.get_cloned("connect.sh") ?? "") == r#"#!/bin/sh
+known='claude-code omp quill vim'
+program() {
+case $1 in
+claude-code)
+title='Claude $1 Code'
+;;
+omp)
+title='omp of {name}'
+;;
+quill)
+# Quill's settings
+title='Quill'
+values='a={url}
+b = {{as}}
+'
+under=''
+  indented='no'
+plain=no
+;;
+vim)
+title='Vim'
+taken() { command='x'; }
+;;
+esac
+}
+main '{name}'
+"#
+        assert (files.scripts.get_cloned("connect.ps1") ?? "") == r#"& {
+$known = @('claude-code', 'omp', 'quill', 'vim')
+$programs = @{
+'claude-code' = {
+$title='Claude $1 Code'
+}
+'omp' = {
+$title='omp of {name}'
+function taken { $true }
+}
+'quill' = {
+$title='Quill'
+$values='a={url}
+b = {{as}}
+'
+$under=''
+}
+'vim' = {
+$title='Vim'
+$unix_only = $true
+}
+}
+main '{name}'
+}
+"#
+    }
+}
+
+test "a name cannot end the quotes that it stands in" {
+    for (shell, expected) in [(Shell.Sh, "OBrien ‘Ltd’ ‚a‛"), (Shell.PowerShell, "OBrien ‘‘Ltd’’ ‚‚a‛‛")] { assert quoted(shell, "O'Brien\n ‘Ltd’ ‚a‛") == expected }
+}
+
+test "files come with the right type, compressed when asked, and from their folder only" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for (name, text) in [
+            ("console/index.html", "console"), ("console/assets/app-1f.js", "app"), ("console/assets/app-1f.js.br", "br"), ("docs/index.html", "docs"),
+            ("docs/keys/index.html", "keys"), ("docs/keys.md", "# Keys"), ("docs/404.html", "no page"), ("docs/ru/404.html", "нет страницы"), ("docs/ru/index.html", "ru"),
+            ("secret.key", "do not serve"),
+        ] { write("$root/$name", text)? }
+        let config = ix.core.Config { data: root.clone() }
+        let (book, files) = (ix.price.Book.read("{\"source\":\"test\",\"fetched\":\"2026-12-23\",\"lists\":{}}", "{\"lists\":{}}")?, Files.read(root)?)
+        let about = ix.manage.About { config, prices: book, site: files }
+        provide {
+            sql.sqlite.Memory, ix.access.Access.Always(.Owner), ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            provide { ix.manage.Console(about) } {
+                let s = http.TestServer.new()?
+                for (target, want) in [
+                    ("/", "200 console"), ("/docs", "200 docs"), ("/docs/", "200 docs"), ("/docs/keys", "200 keys"), ("/docs/keys/", "200 keys"), ("/docs/keys.md", "200 # Keys"),
+                    ("/docs/nothing/here", "404 no page"), ("/docs/ru/nothing", "404 нет страницы"), ("/assets/app-1f.js", "200 app"), ("/assets/app-1f.js.br", "404 Not Found\n"),
+                    ("/docs/../secret.key", "404 no page"), ("/secret.key", "404 Not Found\n"), ("/docs/%2e%2e/secret.key", "404 no page"),
+                ] {
+                    let got = call(s, .Get, target, "", "")?
+                    if got != want && !got.starts_with("400") { std.sys.Stdio.eprintln("$target: $got") }
+                    assert got == want || (target.contains("..") || target.contains("%2e")) && got.starts_with("400")
+                }
+                let plain = s.call(http.TestReq.get("/assets/app-1f.js").header("accept-encoding", "gzip, br;q=0"))
+                let small = s.call(http.TestReq.get("/assets/app-1f.js").header("accept-encoding", "gzip, br"))
+                assert plain.header("content-encoding") is .None && small.body_text()? == "br" && (small.header("content-encoding") ?? "") == "br"
+                assert (small.header("cache-control") ?? "").contains("immutable") && (small.header("content-type") ?? "") == "text/javascript; charset=utf-8"
+                let one: str = (plain.header("etag") ?? "").to_owned()
+                let other: str = (small.header("etag") ?? "").to_owned()
+                assert one != "" && one != other
+                let again = s.call(http.TestReq.get("/assets/app-1f.js").header("if-none-match", one))
+                assert again.status == 304 && again.body.is_empty()
+                assert (s.call(http.TestReq.get("/docs")).header("cache-control") ?? "") == "no-cache"
+                assert s.call(http.TestReq.get("/api/nothing")).status == 404
+            }
+        }
+    }
+}
+
+test "a page runs its own scripts and nobody else's, and stands in no frame" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let page = "<!doctype html><script>document.documentElement.dataset.js = 1 < 2</script><script type=\"module\" src=\"/docs/assets/main-1f.js\"></script>"
+        for (name, text) in [("console/index.html", "<script src=\"/theme.js\"></script>"), ("docs/index.html", page), ("docs/index.html.br", "br")] { write("$root/$name", text)? }
+        let (book, files) = (ix.price.Book.none(), Files.read(root)?)
+        let about = ix.manage.About { config: ix.core.Config { data: root.clone() }, prices: book, site: files }
+        let rest = "img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        provide {
+            sql.sqlite.Memory, ix.access.Access.Always(.Owner), ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            provide { ix.manage.Console(about) } {
+                let s = http.TestServer.new()?
+                for (path, coding, scripts, styles) in [
+                    ("/", "", "'self'", "'self' 'unsafe-inline'"),
+                    // The hash as a browser counts it, also of a page that comes compressed.
+                    ("/docs", "", "'self' 'sha256-78aeT9mAUyjwbI14RU6lKCe44hzQFR03ybeHQoKFJFI='", "'self'"), ("/docs", "br", "'self' 'sha256-78aeT9mAUyjwbI14RU6lKCe44hzQFR03ybeHQoKFJFI='", "'self'"),
+                ] {
+                    let r = s.call(http.TestReq.get(path).header("accept-encoding", coding))
+                    assert r.headers_all("content-security-policy") == ["default-src 'none'; script-src $scripts; style-src $styles; $rest"]
+                }
+            }
+        }
+    }
+}
+
+test "of two computers with one line only one gets in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ix.db")
+        provide { sql.sqlite.Open(path, busy_ms: 5000) } {
+            company()?
+            for round in 0..15 {
+                let line = ix.core.Digest.of("code $round")
+                let _ = sql"INSERT INTO connect(id, key, sha256, created_ms, expires_ms) VALUES(${"con_$round"}, 'key_b', ${line.to_bytes()}, 1, 9000)".exec()?
+                scope {
+                    let one = fork { try_claim(path, line) }
+                    let two = fork { try_claim(path, line) }
+                    let (a, b) = (one.join_ok(), two.join_ok())
+                    assert a != b
+                }
+            }
+            assert sql"SELECT count(*) FROM device".scalar<i64>()? == 15
+        }
+    }
+}
+
+priv fn try_claim(path: str, line: ix.core.Digest) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    claim_alone(path, line) ?? false
+}
+
+/// One computer with a connection of its own, as if in another process.
+priv fn claim_alone(path: str, line: ix.core.Digest) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    provide { sql.sqlite.Open(path, busy_ms: 5000) } {
+        let secret = ix.store.new_secret()?
+        let got = sql.tx_write(|mut tx: sql.Tx| ix.store.claim(mut tx, line, "Mac", secret, "", 1000)?)?
+        got is .Some(_)
+    }
+}

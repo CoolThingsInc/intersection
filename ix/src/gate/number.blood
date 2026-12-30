@@ -1,0 +1,32 @@
+namespace ix.gate
+
+/// Makes request numbers: `ixr_` and 26 characters, time first, so that numbers sort the way requests
+/// came. The characters read as a ULID: 48 bits of milliseconds, a counter inside the millisecond and
+/// 60 random bits, which keep two processes of one release apart.
+@derive(Copy)
+pub struct Numbers {
+    priv seed: u64
+    priv made: u64 = 0
+    priv last_ms: u64 = 0
+    priv nth: u64 = 0
+}
+
+pub fn Numbers.new(seed: u64) -> Numbers { Numbers { seed } }
+
+/// A clock that steps back does not step the numbers back.
+pub fn Numbers.next(mut n: Numbers, wall_ms: i64) -> str {
+    let now_ms = std.num.max(0, wall_ms).to_u64()
+    if now_ms > n.last_ms {
+        n.last_ms = now_ms
+        n.nth = 0
+    } else {
+        n.nth += 1
+    }
+    n.made += 1
+    let out = std.text.with_capacity(30)
+    out.push("ixr_")
+    ix.core.push_base32(mut out, n.last_ms, 10)
+    ix.core.push_base32(mut out, n.nth, 4)
+    ix.core.push_base32(mut out, std.rand.splitmix_word(n.seed, n.made), 12)
+    out
+}

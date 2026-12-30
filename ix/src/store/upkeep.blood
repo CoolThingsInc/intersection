@@ -1,0 +1,114 @@
+/// What keeps the database true and small: which processes live, requests that nobody will finish,
+/// rows that have outlived their time.
+namespace ix.store
+
+/// A process that has not signed for this long is dead.
+pub const SILENT_MS: i64 = 60_000
+
+priv const DAY_MS: i64 = 86_400_000
+priv const SPEND_DAYS: i64 = 400
+/// How many old requests go at once. Records wait meanwhile.
+priv const PIECE: i64 = 500
+
+/// One process of the gateway, as the others see it.
+pub struct Sign {
+    pub instance: str
+    pub started_ms: i64
+    /// It takes no new requests and only finishes what runs.
+    pub leaving: bool = false
+    /// When requests last had to wait because the disk was slower than the journal. 0: never.
+    pub behind_ms: i64 = 0
+}
+
+/// Whether no other process may be writing now.
+pub fn is_alone(instance: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM instance WHERE id <> $instance AND seen_ms > ${now_ms - SILENT_MS}".scalar<i64>()? == 0
+}
+
+/// The process ends in good order, with nothing left running.
+pub fn sign_off(instance: str) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    durable()?
+    let _ = sql"DELETE FROM instance WHERE id = $instance".exec()?
+}
+
+/// Somebody wants a running request to end.
+@derive(sql.Row, Eq, Show)
+pub struct Stop { pub request: str, pub actor: str }
+
+/// Stops for requests of this process. Those of another one stay for it.
+pub fn stops(instance: str) -> Vec<Stop> needs { sql.Db } fails { sql.Error } {
+    let mine: Vec<Stop> = []
+    for s in sql"SELECT request, actor FROM stop".query_as<Stop>()? {
+        let whose = sql"SELECT instance FROM request WHERE id = ${s.request}".scalar_opt<str>()?
+        if whose is .Some(i) && i == instance { mine.push(s.clone()) }
+    }
+    mine
+}
+
+pub fn forget_stop(request: str) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    durable()?
+    let _ = sql"DELETE FROM stop WHERE request = $request".exec()?
+}
+
+@derive(sql.Row)
+priv struct LastSign { id: str, seen_ms: i64 }
+
+@derive(sql.Row)
+priv struct Unfinished { seq: i64, instance: str }
+
+/// Marks requests of dead processes as interrupted and answers how many there were. They ended when
+/// their process last signed, or nobody knows when.
+pub fn bury(now_ms: i64) -> i64 needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    // As many as all processes have running. The engine uses the small index only for a query and only with this
+    // literal; a change with the same condition reads the whole journal and keeps everybody from writing.
+    let running = sql"SELECT seq, instance FROM request INDEXED BY request_running WHERE state = 0".query_as<Unfinished>()?
+    if running.is_empty() { return 0 }
+    let signs: Map<str, i64> = Map.new()
+    for s in sql"SELECT id, seen_ms FROM instance".query_as<LastSign>()? { signs.insert(s.id.clone(), s.seen_ms) }
+    running.retain { r => (signs.get_cloned(r.instance) ?? 0) <= now_ms - SILENT_MS }
+    if running.is_empty() { return 0 }
+    durable()?
+    let buried: i64 = 0
+    sql.tx_write { mut tx =>
+        for r in running {
+            buried += tx.exec(sql"""
+                UPDATE request SET state = ${ix.core.State.Interrupted.number()}, reason = ${ix.core.Reason.Interrupted.code()},
+                    ended_ms = ${signs.get_cloned(r.instance)}
+                WHERE seq = ${r.seq} AND state = 0
+                """)?
+        }
+    }?
+    buried
+}
+
+/// Throws away what has outlived its time, a piece at a call. `false`: nothing old is left.
+pub fn sweep(request_days: i64, now_ms: i64) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    durable()?
+    let _ = sql"DELETE FROM connect WHERE expires_ms < $now_ms".exec()?
+    let _ = sql"DELETE FROM session WHERE expires_ms < $now_ms".exec()?
+    let _ = sql"DELETE FROM stop WHERE at_ms < ${now_ms - DAY_MS}".exec()?
+    let _ = sql"DELETE FROM hidden WHERE until_ms < $now_ms".exec()?
+    let _ = sql"DELETE FROM instance WHERE seen_ms < ${now_ms - DAY_MS} AND open_ms IS NULL".exec()?
+    // The sums of one hour at a time, no more than there were keys, people and projects at work. The engine finds rows to
+    // delete by the hour alone; by the whole key of the table it would look at every row of that hour for each of them.
+    let edge = now_ms - SPEND_DAYS * DAY_MS
+    let hour = sql"SELECT hour FROM spend INDEXED BY spend_hour WHERE hour < $edge LIMIT 1".scalar_opt<i64>()?
+    if hour is .Some(h) { let _ = sql"DELETE FROM spend WHERE hour = $h".exec()? }
+    let part = sql"SELECT hour FROM spend_part INDEXED BY spend_part_hour WHERE hour < $edge LIMIT 1".scalar_opt<i64>()?
+    if part is .Some(h) { let _ = sql"DELETE FROM spend_part WHERE hour = $h".exec()? }
+    // Numbers count up in order of arrival, so what is old lies at the front of the table.
+    let old = now_ms - std.num.clamp(request_days, 1, SPEND_DAYS) * DAY_MS
+    let last = sql"SELECT max(seq) FROM (SELECT seq, started_ms FROM request ORDER BY seq LIMIT $PIECE) WHERE started_ms < $old".scalar_opt<i64>()?
+    let .Some(seq) = last else { return hour is .Some(_) || part is .Some(_) }
+    sql"DELETE FROM request WHERE seq <= $seq".exec()? >= PIECE || hour is .Some(_) || part is .Some(_)
+}
+
+/// Takes back temporary prices, `provider/model`. An owner's own price stays, whatever the list says.
+pub fn drop_prices(models: Vec<str>) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    if models.is_empty() { return }
+    durable()?
+    sql.tx_write { mut tx =>
+        for model in models { let _ = tx.exec(sql"DELETE FROM price WHERE model = $model AND rates IS NULL")? }
+        bump(mut tx)?
+    }?
+}

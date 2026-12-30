@@ -1,0 +1,704 @@
+/// Changes to people, projects, keys and running requests. Each function changes its rows and writes its line in
+/// the audit log inside the caller's transaction, see [[audit]]. What depends on other rows is checked here,
+/// what can be told from the request alone was checked before.
+namespace ix.store
+
+/// Why a change was refused, in a sentence to be shown as it is.
+@derive(Eq, Show)
+pub enum Refused {
+    Invalid { why: str }
+    NotAllowed { why: str }
+    NotFound { why: str }
+    NameTaken { why: str }
+    /// Something else still needs it.
+    InUse { why: str }
+}
+
+// People
+
+pub struct NewPerson {
+    pub name: str
+    /// In lower case; belongs to one person.
+    pub email: str
+    pub role: ix.core.Role
+    /// The sign-in provider or directory that knows them. Empty: nobody but us.
+    pub origin: str = ""
+}
+
+pub fn create_person(mut tx: sql.Tx, by: Author, p: NewPerson) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    let taken = tx.scalar<i64>(sql"SELECT count(*) FROM person WHERE email = ${p.email}")? > 0
+    if taken { fail Refused.NameTaken { why: "There is already a person with the address ${p.email}." } }
+    let id = new_id("per_", by.now_ms)?
+    let _ = tx.exec(sql"""
+        INSERT INTO person(id, name, email, role, origin, created_ms)
+        VALUES($id, ${p.name}, ${p.email}, ${p.role.word()}, ${p.origin}, ${by.now_ms})
+        """)?
+    let d = Diff.new()
+    d.json("name", "null", std.json.encode(p.name))
+    d.json("role", "null", std.json.encode(p.role.word()))
+    changed(mut tx, by, action: "create", kind: "person", target: id.clone(), changes: d.done())?
+    id
+}
+
+/// What to change about a person; the rest stays.
+pub struct PersonChange {
+    pub role: Option<ix.core.Role> = .None
+    /// `false`: suspended. Out of the console at once, and none of their keys work.
+    pub active: Option<bool> = .None
+    /// Their keys do not work, the console does.
+    pub blocked: Option<bool> = .None
+    /// Replaces the whole list.
+    pub limits: Option<Vec<ix.core.Limit>> = .None
+    /// Replaces the whole rule. Cleared: a member has the one from the settings.
+    pub access: std.FieldPatch<ix.core.Access> = .Unchanged
+}
+
+@derive(sql.Row)
+priv struct PersonNow { name: str, role: str, role_group: str, active: bool, suspended_by: str, blocked: bool, access: Option<str> }
+
+/// `as_owner`: whoever asks is an owner and may decide about owners.
+pub fn change_person(mut tx: sql.Tx, by: Author, id: str, c: PersonChange, as_owner: bool) needs { sql.Db } fails { sql.Error, Refused } {
+    let now = tx.query_opt<PersonNow>(sql"SELECT name, role, role_group, active, suspended_by, blocked, access FROM person WHERE id = $id AND deleted_ms IS NULL")?
+        ?? fail no_person(id)
+    let role = if c.role is .Some(r) { r.word() } else { now.role.clone() }
+    let active = c.active ?? now.active
+    let blocked = c.blocked ?? now.blocked
+    let owner = ix.core.Role.Owner.word()
+    if role != now.role && now.role_group != "" {
+        fail Refused.InUse { why: "The group ${now.role_group} gives ${now.name} this role. Change it where the group is." }
+    }
+    if !as_owner && (now.role == owner || role == owner) && (role != now.role || active != now.active) {
+        fail Refused.NotAllowed { why: "Only an owner can decide who is an owner, and suspend one." }
+    }
+    if now.role == owner && now.active && (role != owner || !active) {
+        let others = tx.scalar<i64>(sql"SELECT count(*) FROM person WHERE role = $owner AND active = 1 AND deleted_ms IS NULL AND id <> $id")?
+        if others == 0 { fail Refused.Invalid { why: "${now.name} is the last owner. Make somebody else an owner first." } }
+    }
+    let d = Diff.new()
+    d.text("role", now.role, role)
+    d.flag("active", now.active, active)
+    d.flag("blocked", now.blocked, blocked)
+    let suspended_by = if active == now.active { now.suspended_by.clone() } else if active { "" } else { by.actor.clone() }
+    let held: Option<ix.core.Access> = if c.access is .Unchanged { .None } else { rule_in_force(now.access, now.role, ix.settings.load_in(tx)?).map({ move x => x.0.clone() }) }
+    let access = new_access(tx, now.access, held, c.access, mut d)?
+    let _ = tx.exec(sql"UPDATE person SET role = $role, active = $active, suspended_by = $suspended_by, blocked = $blocked, access = $access WHERE id = $id")?
+    if !active { let _ = tx.exec(sql"DELETE FROM session WHERE person = $id")? }
+    if c.limits is .Some(limits) { put_limits(mut tx, .Person, id, limits, mut d)? }
+    note(mut tx, by, "person", id, d)?
+}
+
+/// Writes a change down unless everything was so already.
+priv fn note(mut tx: sql.Tx, by: Author, kind: str, id: str, d: Diff) needs { sql.Db } fails { sql.Error } {
+    if !d.is_empty() { changed(mut tx, by, action: "change", kind: kind.clone(), target: id.clone(), changes: d.done())? }
+}
+
+priv fn no_person(id: str) -> Refused { Refused.NotFound { why: "There is no person \"$id\"." } }
+
+// Projects
+
+pub struct NewProject {
+    pub name: str
+    /// `.None`: a word made from the name.
+    pub id: Option<str> = .None
+    pub limits: Vec<ix.core.Limit> = []
+    /// `.None`: open to everybody.
+    pub members: Option<Vec<str>> = .None
+}
+
+/// Returns the ID.
+pub fn create_project(mut tx: sql.Tx, by: Author, p: NewProject) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    if project_named(mut tx, p.name)? is .Some(other) { fail Refused.NameTaken { why: "There is already a project named ${other.name}." } }
+    add_project(mut tx, by, p)?
+}
+
+/// The same for two names exactly when `std.text.eq_fold` calls them equal.
+pub fn folded(name: str) -> str {
+    let out: str = ""
+    for c in name.chars() { out.push(std.text.from_scalar(std.text.fold_char(c))) }
+    out
+}
+
+/// For a caller who has already seen that no living project has this name, `folded`.
+pub fn add_project(mut tx: sql.Tx, by: Author, p: NewProject) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let word = if p.id is .Some(given) { given.clone() } else { slug(p.name) }
+    if word == "" { fail no_id(p.name) }
+    let taken = tx.scalar<i64>(sql"SELECT count(*) FROM project WHERE id = $word")? > 0
+    if taken && p.id is .Some(_) { fail Refused.NameTaken { why: "The ID $word already belongs to a project, maybe to a deleted one." } }
+    let id = word.clone()
+    // A deleted project keeps its ID, because its history does.
+    let n: u64 = 2
+    while taken {
+        id = "$word-$n"
+        taken = tx.scalar<i64>(sql"SELECT count(*) FROM project WHERE id = $id")? > 0
+        n += 1
+    }
+    let _ = tx.exec(sql"INSERT INTO project(id, name, created_ms) VALUES($id, ${p.name}, ${by.now_ms})")?
+    let d = Diff.new()
+    d.json("name", "null", std.json.encode(p.name))
+    put_limits(mut tx, .Project, id, p.limits, mut d)?
+    if p.members is .Some(_) { put_members(mut tx, id, true, p.members, mut d)? }
+    if has_equal_parts(tx, id)? && member_ids(mut tx, id)?.is_empty() { fail equal_parts(p.name) }
+    changed(mut tx, by, action: "create", kind: "project", target: id.clone(), changes: d.done())?
+    id
+}
+
+/// `Support Bot` becomes `support-bot`: what a program sends to say which project it works for.
+pub fn slug(name: str) -> str {
+    let out: str = ""
+    for b in std.bytes.of_str(name) {
+        let c = std.text.ascii_lower(b)
+        if std.text.is_ascii_alnum(c) { out.push_byte(c & 127) }
+        else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    std.text.trim_matches(out, "-")
+}
+
+/// What to change about a project; the rest stays.
+pub struct ProjectChange {
+    pub name: Option<str> = .None
+    /// The caller has seen that no other project has the name. To ask here takes all of their names.
+    pub name_is_free: bool = false
+    pub blocked: Option<bool> = .None
+    /// Replaces the whole list.
+    pub limits: Option<Vec<ix.core.Limit>> = .None
+    /// Whose personal keys may name this project. Cleared: everybody's.
+    pub members: std.FieldPatch<Vec<str>> = .Unchanged
+    /// Replaces the whole rule. Cleared: there is none.
+    pub access: std.FieldPatch<ix.core.Access> = .Unchanged
+    /// Cleared: it does not end.
+    pub expires_ms: std.FieldPatch<i64> = .Unchanged
+    /// See [[ix.desk.OwnerEntry.pays_alone]].
+    pub pays_alone: Option<bool> = .None
+}
+
+@derive(sql.Row)
+priv struct ProjectNow { name: str, blocked: bool, open: bool, access: Option<str>, expires_ms: Option<i64>, pays_alone: bool }
+
+pub fn change_project(mut tx: sql.Tx, by: Author, id: str, move c: ProjectChange) needs { sql.Db } fails { sql.Error, Refused } {
+    let ProjectChange { name: called, name_is_free, blocked: block, limits: list, members, access: rule, expires_ms, pays_alone } = move c
+    let now = tx.query_opt<ProjectNow>(sql"SELECT name, blocked, open, access, expires_ms, pays_alone FROM project WHERE id = $id AND deleted_ms IS NULL")? ?? fail no_project(id)
+    let ask_for_name = called is .Some(_) && !name_is_free
+    let name = called ?? now.name.clone()
+    let blocked = block ?? now.blocked
+    if ask_for_name && project_named(mut tx, name)? is .Some(other) && other.id != id {
+        fail Refused.NameTaken { why: "There is already a project named ${other.name}." }
+    }
+    let d = Diff.new()
+    d.text("name", now.name, name)
+    d.flag("blocked", now.blocked, blocked)
+    let access = new_access(tx, now.access, access_in(now.access), rule, mut d)?
+    let expires = expires_ms.into_option() ?? now.expires_ms
+    let alone = pays_alone ?? now.pays_alone
+    d.time("expires_at", now.expires_ms, expires)
+    d.flag("pays_alone", now.pays_alone, alone)
+    let _ = tx.exec(sql"UPDATE project SET name = $name, blocked = $blocked, access = $access, expires_ms = $expires, pays_alone = $alone WHERE id = $id")?
+    if list is .Some(limits) { put_limits(mut tx, .Project, id, limits, mut d)? }
+    // Nobody else's limit would hold, so there has to be one here.
+    if alone && !has_money_limit(tx, id)? {
+        let what = if now.pays_alone { "$name pays alone, so it cannot be without a money limit. Let its people pay too first." } else { "Give $name a money limit first. When it pays alone, no other limit holds." }
+        fail invalid(what)
+    }
+    match move members {
+        .Unchanged => {},
+        .Clear => put_members(mut tx, id, now.open, .None, mut d)?,
+        .Set { value } => put_members(mut tx, id, now.open, .Some(value), mut d)?,
+    }
+    if has_equal_parts(tx, id)? && member_ids(mut tx, id)?.is_empty() {
+        fail equal_parts(name)
+    }
+    note(mut tx, by, "project", id, d)?
+}
+
+priv fn equal_parts(name: str) -> Refused { invalid("Equal parts need a list of people. $name is open to everybody, or to nobody.") }
+
+priv fn has_money_limit(tx: sql.Tx, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let (scope, unit) = (ix.core.Scope.Project.number(), ix.core.Unit.Money.number())
+    tx.scalar<i64>(sql"SELECT count(*) FROM limits WHERE scope = $scope AND subject = $id AND unit = $unit")? > 0
+}
+
+priv fn has_equal_parts(tx: sql.Tx, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let (scope, equal) = (ix.core.Scope.Project.number(), ix.core.Each.Equal.number())
+    tx.scalar<i64>(sql"SELECT count(*) FROM more_limit WHERE scope = $scope AND subject = $id AND each_person = $equal")? > 0
+}
+
+@derive(sql.Row)
+priv struct ProviderId { id: str }
+
+/// `.None` opens the project to everybody.
+priv fn put_members(mut tx: sql.Tx, id: str, was_open: bool, people: Option<Vec<str>>, mut d: Diff) needs { sql.Db } fails { sql.Error, Refused } {
+    let old = member_ids(mut tx, id)?
+    clear_members(mut tx, id, old)?
+    let was: Option<Vec<str>> = if was_open { .None } else { .Some(old) }
+    let _ = tx.exec(sql"UPDATE project SET open = ${people is .None} WHERE id = $id")?
+    if people is .Some(list) {
+        for person in list {
+            let known = tx.scalar<i64>(sql"SELECT count(*) FROM person WHERE id = $person AND deleted_ms IS NULL")? > 0
+            if !known { fail no_person(person) }
+            let _ = tx.exec(sql"INSERT INTO project_member(project, person) VALUES($id, $person) ON CONFLICT(project, person) DO NOTHING")?
+        }
+    }
+    let now: Option<Vec<str>> = if people is .None { .None } else { .Some(member_ids(mut tx, id)?) }
+    d.json("members", std.json.encode(was), std.json.encode(now))
+}
+
+/// Row by row: a DELETE that names only the beginning of the primary key reads the whole table.
+priv fn clear_members(mut tx: sql.Tx, project: str, people: Vec<str>) needs { sql.Db } fails { sql.Error } {
+    for person in people { let _ = tx.exec(sql"DELETE FROM project_member WHERE project = $project AND person = $person")? }
+}
+
+@derive(sql.Row)
+priv struct MemberRow { person: str }
+
+priv fn member_ids(mut tx: sql.Tx, project: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<MemberRow>(sql"SELECT person FROM project_member WHERE project = $project ORDER BY person")?
+    [r.person.clone() for r in rows]
+}
+
+/// Requests that name it are refused from now on; what it used stays. `keys`: how many of its keys go with it. Somebody has
+/// seen so many before they said yes, so with any other number nothing is deleted.
+pub fn delete_project(mut tx: sql.Tx, by: Author, id: str, keys: i64 = 0) needs { sql.Db } fails { sql.Error, Refused } {
+    let name = project_name(mut tx, id)?
+    let kind = ix.core.OwnerKind.Project.number()
+    let there = tx.query_as<NameRow>(sql"SELECT id, name FROM key WHERE owner_kind = $kind AND owner = $id AND deleted_ms IS NULL ORDER BY id")?
+    let now = there.len().to_i64()
+    if now != keys {
+        fail Refused.InUse {
+            why: if keys > 0 { "$name has ${if now == 0 { "no keys" } else if now == 1 { "1 key" } else { "$now keys" }} now, not $keys. Look at them again." }
+                else if now == 1 { "$name still has a key. Delete it first." } else { "$name still has $now keys. Delete them first." },
+        }
+    }
+    for k in there { delete_key(mut tx, by, k.id, .All)? }
+    let _ = tx.exec(sql"UPDATE project SET deleted_ms = ${by.now_ms} WHERE id = $id")?
+    let _ = tx.exec(sql"DELETE FROM repository WHERE project = $id")?
+    clear_members(mut tx, id, member_ids(mut tx, id)?)?
+    let d = Diff.new()
+    d.json("name", std.json.encode(name), "null")
+    put_limits(mut tx, .Project, id, [], mut d)?
+    changed(mut tx, by, action: "delete", kind: "project", target: id.clone(), changes: d.done())?
+}
+
+/// The living project that people call `name`: without regard to letter case, in any alphabet, which SQLite's own
+/// comparison cannot do. There are tens of them.
+priv fn project_named(mut tx: sql.Tx, name: str) -> Option<NameRow> needs { sql.Db } fails { sql.Error } {
+    for r in tx.query_as<NameRow>(sql"SELECT id, name FROM project WHERE deleted_ms IS NULL")? {
+        if std.text.eq_fold(r.name, name) { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn project_name(mut tx: sql.Tx, id: str) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    tx.scalar_opt<str>(sql"SELECT name FROM project WHERE id = $id AND deleted_ms IS NULL")? ?? fail no_project(id)
+}
+
+priv fn no_id(name: str) -> Refused {
+    Refused.Invalid { why: "\"$name\" has no Latin letters or digits to make an ID from. Give the project an ID." }
+}
+
+priv fn no_project(id: str) -> Refused { Refused.NotFound { why: "There is no project \"$id\"." } }
+
+/// One repository belongs to one project. From then on the work of everybody in it counts there, so only who manages
+/// projects can take it away from another one. `person`: who asks.
+pub fn put_repository(mut tx: sql.Tx, by: Author, person: str, project: str, remote: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let _ = project_name(mut tx, project)?
+    let was = tx.scalar_opt<str>(sql"SELECT project FROM repository WHERE remote = $remote")?
+    if was is .Some(other) && other != project {
+        let role = ix.core.Role.from_word(tx.scalar_opt<str>(sql"SELECT role FROM person WHERE id = $person")? ?? "") ?? ix.core.Role.Viewer
+        if !role.may(.ManageAll) {
+            // A project that is closed to them has no name for them.
+            let name = tx.scalar_opt<str>(sql"""
+                SELECT name FROM project WHERE id = $other
+                    AND (open = 1 OR EXISTS (SELECT 1 FROM project_member m WHERE m.project = $other AND m.person = $person))
+                """)?
+            let whose: str = if name is .Some(n) { "the project $n" } else { "another project" }
+            fail Refused.InUse { why: "$remote belongs to $whose. An admin can move it." }
+        }
+    }
+    let _ = tx.exec(sql"""
+        INSERT INTO repository(remote, project, created_ms) VALUES($remote, $project, ${by.now_ms})
+        ON CONFLICT(remote) DO UPDATE SET project = excluded.project
+        """)?
+    let d = Diff.new()
+    d.json("project", std.json.encode(was), std.json.encode(project))
+    note(mut tx, by, "repository", remote, d)?
+}
+
+// Limits
+
+@derive(sql.Row)
+priv struct LimitNow { unit: i64, amount: i64, period: i64, raised_to: Option<i64>, raised_until_ms: Option<i64>, only_model: str, each_person: i64 }
+
+/// A limit in the audit log, in the words and units of the API.
+@derive(std.Json)
+priv struct LimitText {
+    unit: str, amount: i64, period: str, raised_to: Option<i64>
+    @std.Json(omit_empty: true)
+    only: Option<str>
+    @std.Json(omit_empty: true)
+    each: Option<str>
+}
+
+priv fn put_limits(mut tx: sql.Tx, scope: ix.core.Scope, subject: str, limits: Vec<ix.core.Limit>, mut d: Diff) needs { sql.Db } fails { sql.Error, Refused } {
+    let old = limit_rows(mut tx, scope, subject)?
+    let s = scope.number()
+    // Row by row, as in `clear_members`.
+    for r in old {
+        let _ = tx.exec(sql"DELETE FROM limits WHERE scope = $s AND subject = $subject AND unit = ${r.unit}")?
+        let _ = tx.exec(sql"""
+            DELETE FROM more_limit WHERE scope = $s AND subject = $subject AND unit = ${r.unit} AND period = ${r.period}
+                AND only_model = ${r.only_model} AND each_person = ${r.each_person}
+            """)?
+    }
+    if ix.core.trouble_with(limits, scope is .Project) is .Some(why) { fail invalid(why) }
+    let providers: Vec<str> = if limits.any({ l => l.only != "" }) { [p.id.clone() for p in tx.query_as<ProviderId>(sql"SELECT id FROM provider WHERE deleted_ms IS NULL")?] } else { [] }
+    let plain: Vec<ix.core.Unit> = []
+    for l in limits {
+        // One that was there may name a provider that is gone.
+        if l.only != "" && !old.any({ r => r.only_model == l.only }) { check_pattern(l.only, providers)? }
+        if !l.is_whole() || plain.contains(l.unit) {
+            let until: Option<i64> = if l.raised_to is .Some(_) { .Some(l.raised_until_ms) } else { .None }
+            let amount = if l.each is .Equal { 0 } else { l.amount }
+            let _ = tx.exec(sql"""
+                INSERT INTO more_limit(scope, subject, unit, period, only_model, each_person, amount, raised_to, raised_until_ms)
+                VALUES($s, $subject, ${l.unit.number()}, ${l.period.number()}, ${l.only}, ${l.each.number()}, $amount, ${l.raised_to}, $until)
+                """)?
+            continue
+        }
+        plain.push(l.unit)
+        // What the settings give needs no row, only a raise of it does.
+        if l.from_settings && l.raised_to is .None { continue }
+        let until: Option<i64> = if l.raised_to is .Some(_) { .Some(l.raised_until_ms) } else { .None }
+        let _ = tx.exec(sql"""
+            INSERT INTO limits(scope, subject, unit, amount, period, raised_to, raised_until_ms, from_settings)
+            VALUES($s, $subject, ${l.unit.number()}, ${l.amount}, ${l.period.number()}, ${l.raised_to}, $until, ${l.from_settings})
+            """)?
+    }
+    if limits.any({ l => l.from_settings }) && tx.scalar<i64>(sql"SELECT count(*) FROM (${capped()}) WHERE id = $subject")? == 0 {
+        fail invalid("The settings give this person no limit: owners and admins have none.")
+    }
+    d.json("limits", limits_text(old), limits_text(limit_rows(mut tx, scope, subject)?))
+}
+
+priv fn limit_rows(mut tx: sql.Tx, scope: ix.core.Scope, subject: str) -> Vec<LimitNow> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<LimitNow>(sql"""
+        SELECT unit, amount, period, raised_to, raised_until_ms, only_model, each_person FROM every_limit
+        WHERE scope = ${scope.number()} AND subject = $subject ORDER BY unit, only_model, each_person, period
+        """)?
+}
+
+priv fn limits_text(rows: Vec<LimitNow>) -> str {
+    let out: Vec<LimitText> = []
+    for r in rows {
+        // This version has no word for a kind that only a newer one knows.
+        let .Some(unit) = ix.core.Unit.from_number(r.unit) else { continue }
+        let scale = if unit is .Money { ix.core.PICO_PER_NANO } else { 1 }
+        let raised: Option<i64> = if r.raised_to is .Some(n) { .Some(n / scale) } else { .None }
+        out.push(LimitText {
+            unit: unit.word(), amount: r.amount / scale,
+            period: (ix.core.Period.from_number(r.period) ?? .Month).word(), raised_to: raised,
+            only: if r.only_model == "" { .None } else { .Some(r.only_model.clone()) }, each: (ix.core.Each.from_number(r.each_person) ?? .No).word(),
+        })
+    }
+    std.json.encode(out)
+}
+
+// Keys
+
+/// Whom a new key belongs to.
+@derive(Eq, Show)
+pub enum NewOwner {
+    Person { id: str }
+    Project { id: str }
+    /// A project made together with the key.
+    Named { name: str }
+}
+
+pub struct NewKey {
+    pub name: str
+    pub owner: NewOwner
+    pub limits: Vec<ix.core.Limit> = []
+    pub expires_ms: Option<i64> = .None
+    pub access: ix.core.Access = ix.core.Access {}
+}
+
+/// Returns the number of the key. It opens nothing until it has a device.
+pub fn create_key(mut tx: sql.Tx, by: Author, k: NewKey) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    let owner = if k.owner is .Named { name } { ix.core.OwnerRef { kind: .Project, id: create_project(mut tx, by, name: name.clone())? } } else { owner_ref(mut tx, k.owner)? }
+    free_key_name(mut tx, owner, k.name, "")?
+    insert_key(mut tx, by, owner, k)?
+}
+
+/// Whom a key goes to, if that is here. A project that is only named has to be made first.
+priv fn owner_ref(mut tx: sql.Tx, o: NewOwner) -> ix.core.OwnerRef needs { sql.Db } fails { sql.Error, Refused } {
+    match o {
+        .Person { id } => person_ref(mut tx, id)?,
+        .Project { id } | .Named { name: id } => {
+            let _ = project_name(mut tx, id)?
+            ix.core.OwnerRef { kind: .Project, id: id.clone() }
+        },
+    }
+}
+
+/// The caller knows that the owner is here and that the name is free.
+priv fn insert_key(mut tx: sql.Tx, by: Author, owner: ix.core.OwnerRef, k: NewKey) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+{
+    check_access(tx, k.access, ix.core.Access {}, "")?
+    let (name, expires_ms) = (k.name.clone(), k.expires_ms)
+    let (providers, models) = (providers_text(k.access.providers), patterns_text(k.access.models))
+    let id = new_id("key_", by.now_ms)?
+    let _ = tx.exec(sql"""
+        INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms, expires_ms, providers, models)
+        VALUES($id, $name, ${owner.kind.number()}, ${owner.id}, 1, ${by.now_ms}, $expires_ms, $providers, $models)
+        """)?
+    let d = Diff.new()
+    d.json("name", "null", std.json.encode(name))
+    d.json("owner", "null", std.json.encode(owner.id))
+    d.json("providers", "null", providers ?? "null")
+    d.json("models", "null", models ?? "null")
+    d.time("expires_at", .None, expires_ms)
+    put_limits(mut tx, .Key, id, k.limits, mut d)?
+    changed(mut tx, by, action: "create", kind: "key", target: id.clone(), changes: d.done())?
+    id
+}
+
+priv fn person_ref(mut tx: sql.Tx, id: str) -> ix.core.OwnerRef needs { sql.Db } fails { sql.Error, Refused } {
+    let known = tx.scalar<i64>(sql"SELECT count(*) FROM person WHERE id = $id AND deleted_ms IS NULL")? > 0
+    if known { ix.core.OwnerRef { kind: .Person, id: id.clone() } } else { fail no_person(id) }
+}
+
+/// One owner's keys have different names; two people may each have a `Laptop`. `except`: the one being renamed.
+priv fn free_key_name(mut tx: sql.Tx, owner: ix.core.OwnerRef, name: str, except: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let rows = tx.query_as<NameRow>(sql"""
+        SELECT id, name FROM key WHERE owner_kind = ${owner.kind.number()} AND owner = ${owner.id} AND deleted_ms IS NULL
+        """)?
+    for r in rows {
+        if r.id != except && std.text.eq_fold(r.name, name) { fail Refused.NameTaken { why: "There is already a key named ${r.name}." } }
+    }
+}
+
+/// What to change about a key; the rest stays.
+pub struct KeyChange {
+    pub name: Option<str> = .None
+    pub enabled: Option<bool> = .None
+    /// Replaces the whole list.
+    pub limits: Option<Vec<ix.core.Limit>> = .None
+    /// Cleared: every provider, even one added tomorrow.
+    pub providers: std.FieldPatch<Vec<ix.core.OpenProvider>> = .Unchanged
+    /// Patterns. Cleared: every model, even one released today.
+    pub models: std.FieldPatch<Vec<str>> = .Unchanged
+    pub expires_ms: std.FieldPatch<i64> = .Unchanged
+    pub recording_until_ms: std.FieldPatch<i64> = .Unchanged
+}
+
+@derive(sql.Row)
+priv struct KeyNow {
+    name: str
+    owner_kind: i64
+    owner: str
+    enabled: bool
+    providers: Option<str>
+    models: Option<str>
+    expires_ms: Option<i64>
+    recording_until_ms: Option<i64>
+}
+
+/// A key out of sight does not exist for the one who asks.
+priv fn key_now(mut tx: sql.Tx, id: str, sight: Sight) -> KeyNow needs { sql.Db } fails { sql.Error, Refused } {
+    tx.query_opt<KeyNow>(sql"""
+        SELECT name, owner_kind, owner, enabled, providers, models, expires_ms, recording_until_ms FROM key
+        WHERE id = $id AND deleted_ms IS NULL AND ${own_keys(sight)}
+        """)? ?? fail Refused.NotFound { why: "There is no key \"$id\"." }
+}
+
+pub fn change_key(mut tx: sql.Tx, by: Author, id: str, sight: Sight, move c: KeyChange) needs { sql.Db } fails { sql.Error, Refused } {
+    let KeyChange { name: called, enabled: on, limits, providers: named, models: patterns, expires_ms, recording_until_ms } = move c
+    let now = key_now(mut tx, id, sight)?
+    let name = called ?? now.name.clone()
+    let enabled = on ?? now.enabled
+    let was = ix.core.Access { providers: providers_in(now.providers), models: patterns_in(now.models) }
+    let (new_providers, new_models) = (named.into_option(), patterns.into_option())
+    if new_providers is .Some(_) || new_models is .Some(_) {
+        // What was there already need not be right any more, and only what is sent is looked at.
+        check_access(tx, ix.core.Access { providers: new_providers.clone() ?? .None, models: new_models.clone() ?? .None }, was, "")?
+    }
+    let providers = if new_providers is .Some(list) { providers_text(list) } else { now.providers.clone() }
+    let models = if new_models is .Some(list) { patterns_text(list) } else { now.models.clone() }
+    let expires = expires_ms.into_option() ?? now.expires_ms
+    let recording = recording_until_ms.into_option() ?? now.recording_until_ms
+    let kind = ix.core.OwnerKind.from_number(now.owner_kind) ?? .Project
+    free_key_name(mut tx, ix.core.OwnerRef { kind, id: now.owner.clone() }, name, id)?
+    let _ = tx.exec(sql"""
+        UPDATE key SET name = $name, enabled = $enabled, providers = $providers, models = $models, expires_ms = $expires, recording_until_ms = $recording
+        WHERE id = $id
+        """)?
+    let d = Diff.new()
+    d.text("name", now.name, name)
+    d.flag("enabled", now.enabled, enabled)
+    d.json("providers", now.providers ?? "null", providers ?? "null")
+    d.json("models", now.models ?? "null", models ?? "null")
+    d.time("expires_at", now.expires_ms, expires)
+    d.time("recording_until", now.recording_until_ms, recording)
+    if limits is .Some(l) { put_limits(mut tx, .Key, id, l, mut d)? }
+    note(mut tx, by, "key", id, d)?
+}
+
+/// The key stays for the history, without anything that could open a door.
+pub fn delete_key(mut tx: sql.Tx, by: Author, id: str, sight: Sight) needs { sql.Db } fails { sql.Error, Refused } {
+    let now = key_now(mut tx, id, sight)?
+    let _ = tx.exec(sql"UPDATE key SET deleted_ms = ${by.now_ms} WHERE id = $id")?
+    let _ = tx.exec(sql"UPDATE device SET deleted_ms = ${by.now_ms}, sha256 = NULL, secret = NULL WHERE key = $id AND deleted_ms IS NULL")?
+    let _ = tx.exec(sql"DELETE FROM connect WHERE key = $id")?
+    let d = Diff.new()
+    d.json("name", std.json.encode(now.name), "null")
+    put_limits(mut tx, .Key, id, [], mut d)?
+    changed(mut tx, by, action: "delete", kind: "key", target: id.clone(), changes: d.done())?
+}
+
+/// Switches off every key that somebody has. They can switch them on again themselves.
+pub fn switch_keys_off(mut tx: sql.Tx, by: Author, person: str) needs { sql.Db } fails { sql.Error } {
+    let kind = ix.core.OwnerKind.Person.number()
+    for k in tx.query_as<NameRow>(sql"SELECT id, name FROM key WHERE owner = $person AND owner_kind = $kind AND enabled = 1 AND deleted_ms IS NULL ORDER BY id")? {
+        let _ = tx.exec(sql"UPDATE key SET enabled = 0 WHERE id = ${k.id}")?
+        let d = Diff.new()
+        d.flag("enabled", true, false)
+        changed(mut tx, by, action: "change", kind: "key", target: k.id.clone(), changes: d.done())?
+    }
+}
+
+// Devices
+
+@derive(Copy)
+pub enum DeviceKind { Computer, Server }
+
+pub fn DeviceKind.number(k: DeviceKind) -> i64 { match k { .Computer => 0, .Server => 1 } }
+
+pub fn DeviceKind.word_of(n: i64) -> str { if n == 0 { "computer" } else { "server" } }
+
+/// A line that connects one computer. The key's previous line dies if nobody used it. `setup`: what was chosen for it so
+/// far, as `ix.programs.Chosen` writes it.
+pub fn open_connect(mut tx: sql.Tx, by: Author, key: str, sight: Sight, code: ix.core.Digest, setup: str, expires_ms: i64) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+{
+    let _ = key_now(mut tx, key, sight)?
+    let id = new_id("con_", by.now_ms)?
+    let _ = tx.exec(sql"DELETE FROM connect WHERE key = $key AND used_ms IS NULL")?
+    let _ = tx.exec(sql"""
+        INSERT INTO connect(id, key, sha256, setup, created_ms, expires_ms)
+        VALUES($id, $key, ${code.to_bytes()}, $setup, ${by.now_ms}, $expires_ms)
+        """)?
+    audit(mut tx, by, action: "connect", kind: "key", target: key.clone())?
+    id
+}
+
+/// Changes what was chosen for a line. The audit log does not hear of it: it gives nobody anything.
+pub fn put_choice(mut tx: sql.Tx, line: str, setup: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE connect SET setup = $setup WHERE id = $line")?
+}
+
+/// A secret for a server, or for somebody who sets a program up by hand and may have chosen how. `sealed`: the same for
+/// [[device_purpose]], to be copied again.
+pub fn add_device(mut tx: sql.Tx, by: Author, key: str, sight: Sight, name: str, secret: Secret, setup: Option<str> = .None, sealed: Option<Vec<u8>> = .None) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+{
+    let _ = key_now(mut tx, key, sight)?
+    let id = new_id("dev_", by.now_ms)?
+    insert_device(
+        mut tx, by, id: id.clone(), key: key.clone(), kind: .Server, name: name.clone(), digest: secret.digest, tail: secret.tail.clone(),
+        setup: setup.clone(), sealed: sealed.clone(),
+    )?
+    id
+}
+
+priv struct NewDevice {
+    id: str
+    key: str
+    kind: DeviceKind
+    name: str
+    digest: ix.core.Digest
+    tail: str
+    connect: Option<str> = .None
+    setup: Option<str> = .None
+    sealed: Option<Vec<u8>> = .None
+}
+
+priv fn insert_device(mut tx: sql.Tx, by: Author, n: NewDevice) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO device(id, key, kind, name, sha256, tail, connect, setup, secret, created_ms)
+        VALUES(${n.id}, ${n.key}, ${n.kind.number()}, ${n.name}, ${n.digest.to_bytes()}, ${n.tail}, ${n.connect}, ${n.setup}, ${n.sealed}, ${by.now_ms})
+        """)?
+    let d = Diff.new()
+    d.json("key", "null", std.json.encode(n.key))
+    d.json("name", "null", std.json.encode(n.name))
+    changed(mut tx, by, action: "create", kind: "device", target: n.id.clone(), changes: d.done())?
+}
+
+/// What the vault seals the secrets of this key for.
+pub fn device_purpose(key: str) -> str { "device:$key" }
+
+@derive(sql.Row)
+priv struct KeptSecret { secret: Option<Vec<u8>> }
+
+/// The sealed secret of a machine. The audit log learns who has taken it.
+pub fn copy_secret(mut tx: sql.Tx, by: Author, key: str, sight: Sight, device: str) -> Vec<u8> needs { sql.Db } fails { sql.Error, Refused } {
+    let _ = key_now(mut tx, key, sight)?
+    let kept = tx.query_opt<KeptSecret>(sql"SELECT secret FROM device WHERE id = $device AND key = $key AND deleted_ms IS NULL")?
+        ?? fail Refused.NotFound { why: "This key has no device \"$device\"." }
+    let sealed = kept.secret ?? fail Refused.NotFound { why: "This secret is not kept. Make another one under Connect." }
+    audit(mut tx, by, action: "copy", kind: "device", target: device.clone())?
+    sealed
+}
+
+/// Disconnects one machine; the key and its other machines go on.
+pub fn remove_device(mut tx: sql.Tx, by: Author, key: str, sight: Sight, device: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let _ = key_now(mut tx, key, sight)?
+    let name = tx.scalar_opt<str>(sql"SELECT name FROM device WHERE id = $device AND key = $key AND deleted_ms IS NULL")?
+        ?? fail Refused.NotFound { why: "This key has no device \"$device\"." }
+    let _ = tx.exec(sql"UPDATE device SET deleted_ms = ${by.now_ms}, sha256 = NULL, secret = NULL WHERE id = $device")?
+    let d = Diff.new()
+    d.json("key", std.json.encode(key), "null")
+    d.json("name", std.json.encode(name), "null")
+    changed(mut tx, by, action: "delete", kind: "device", target: device.clone(), changes: d.done())?
+}
+
+/// What a computer got for its code.
+@derive(Eq, Show)
+pub struct Claimed {
+    pub device: str
+    pub key: str
+    /// What was chosen for the line.
+    pub setup: Option<str>
+}
+
+@derive(sql.Row)
+priv struct OpenLine { id: str, key: str, setup: Option<str> }
+
+/// Spends the code and makes this computer a device. `.None`: the code is unknown, spent or too old.
+/// Writers wait for each other from the first statement on, so of two computers only one finds the line open.
+pub fn claim(mut tx: sql.Tx, code: ix.core.Digest, name: str, secret: Secret, ip: str, now_ms: i64) -> Option<Claimed>
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let line = tx.query_opt<OpenLine>(sql"SELECT id, key, setup FROM connect WHERE sha256 = ${code.to_bytes()} AND used_ms IS NULL AND expires_ms > $now_ms")?
+    let .Some(open) = line else { return .None }
+    let _ = tx.exec(sql"UPDATE connect SET used_ms = $now_ms WHERE id = ${open.id}")?
+    let device = new_id("dev_", now_ms)?
+    insert_device(
+        mut tx, Author { actor: open.id.clone(), ip: ip.clone(), now_ms }, id: device.clone(), key: open.key.clone(), kind: .Computer,
+        name: name.clone(), digest: secret.digest, tail: secret.tail.clone(), connect: .Some(open.id.clone()), setup: open.setup.clone(),
+    )?
+    .Some(Claimed { device, key: open.key.clone(), setup: open.setup.clone() })
+}
+
+/// How a computer is set up, by its own report: `tools`, the programs that work through us, as a JSON list, and `setup` as
+/// `ix.programs.Chosen` writes it. `.None` leaves what is there.
+pub fn report_setup(device: str, tools: Option<str>, setup: Option<str>) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    durable()?
+    let _ = sql"UPDATE device SET tools = coalesce($tools, tools), setup = coalesce($setup, setup) WHERE id = $device AND deleted_ms IS NULL".exec()?
+}
+
+// Requests
+
+/// Asks whichever process runs this request to end it.
+pub fn stop_request(mut tx: sql.Tx, by: Author, id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"INSERT INTO stop(request, actor, at_ms) VALUES($id, ${by.actor}, ${by.now_ms}) ON CONFLICT(request) DO NOTHING")?
+    audit(mut tx, by, action: "stop", kind: "request", target: id.clone())?
+}

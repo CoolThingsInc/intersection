@@ -1,0 +1,106 @@
+/// The scribe as `serve` runs it, and in place of the data plane a loop that makes up requests as fast as
+/// they can be written.
+///
+/// `crash DATA NAME [COUNT]` prints `READY`, and then the number of every finished request once the scribe
+/// has told the metrics about it: from that moment it has to survive anything. With COUNT it ends after so
+/// many requests the way `serve` ends, and prints `DONE`. `crash measure DATA` prints how long writing takes,
+/// `crash flood DATA COUNT [PER_SECOND [AT_ONCE]]` how many requests a second the whole writing half can take.
+namespace crash
+
+priv layer Printed: ix.telemetry.Telemetry needs { std.sys.Stdio } {
+    fn started(_s: ix.core.Started) {}
+    fn finished(s: ix.core.Started, _f: ix.core.Finished) { say(s.id) }
+    fn answered(s: ix.core.Started, _f: ix.core.Finished) { say(s.id) }
+    // Not written down, only counted.
+    fn turned_away(s: ix.core.Started, _f: ix.core.Finished) { say("-${s.id}") }
+    fn stored(_waiting: u64, _commit_us: u64) {}
+    fn render() -> str { "" }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_out("$line\n")).is_ok() }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: crash DATA NAME [COUNT], crash measure DATA, crash flood DATA COUNT [PER_SECOND [AT_ONCE]]")
+        return 2
+    }
+    if args[0] == "measure" {
+        measure(args[1]) catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        } }
+        return 0
+    }
+    if args[0] == "flood" {
+        let (count, per_second, at_once) = (number(args, 2), number(args, 3), std.num.max(number(args, 4), 16))
+        prepare(args[1]) catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        } }
+        let office = ix.desk.Office.new(ix.price.Book.read("{}", "{}") ?? return 2)
+        defer office.release()
+        let instruments = ix.telemetry.Instruments.new(1) ?? return 2
+        defer instruments.release()
+        provide { std.tasks.PoolTasks, std.sys.Env.Snapshot } { flood(office, instruments, args[1], count, per_second, at_once) }
+        return 0
+    }
+    let count: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { std.u64.MAX }
+    let office = ix.desk.Office.new(ix.price.Book.read("{}", "{}") ?? return 2)
+    defer office.release()
+    provide { std.tasks.PoolTasks, std.sys.Env.Snapshot } { live(office, args[0], args[1], count) }
+}
+
+priv fn number(args: Vec<str>, i: u64) -> u64 { if args.len() > i { std.num.parse_u64(args[i]) ?? 0 } else { 0 } }
+
+priv fn live(office: ix.desk.Office, data: str, name: str, count: u64) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    scope {
+        let scribe = fork { write_down(office, data) }
+        let opened = office.wait_open()
+        if opened {
+            say("READY")
+            provide { ix.desk.Desk.Live(office.share()) } { receive(office, name, count) }
+        }
+        office.retire()
+        scribe.join_ok()
+        if opened { say("DONE") }
+        if opened { 0 } else { 1 }
+    }
+}
+
+priv fn write_down(office: ix.desk.Office, data: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    provide { ix.gate.Streams.Nothing, Printed, ix.notify.Notify.Nobody, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.disk.Disk.Unknown } {
+        ix.scribe.run(office, ix.core.Config { data: data.clone(), assets: "/nowhere" })
+    }
+}
+
+/// Requests of three keys. One in seven is refused, one in eleven never ends.
+priv fn receive(office: ix.desk.Office, name: str, count: u64) needs { ix.desk.Desk, std.sys.Clock } {
+    let boot = std.sys.Clock.wall().ns
+    for n in 0..count {
+        while office.waiting() > 1_000 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let (s, f) = request("$name-$boot-$n", n, std.sys.Clock.wall().ns / 1_000_000)
+        if n % 7 == 3 {
+            ix.desk.Desk.answer(s, ix.core.Finished { state: .Failed, reason: .Some(.ModelBlocked), http_status: 403, bill: .None, ..f })
+            continue
+        }
+        ix.desk.Desk.start(s.clone())
+        if n % 11 != 5 { ix.desk.Desk.finish(s, f) }
+    }
+}
+
+/// Request number `n` and how it ended.
+fn request(id: str, n: u64, at_ms: i64) -> (ix.core.Started, ix.core.Finished) {
+    let s = ix.core.Started {
+        id: id.clone(), at_ms, key: "k${n % 3}", person: if n % 3 == 0 { .None } else { .Some("p${n % 2}") },
+        project: if n % 5 == 0 { .None } else { .Some("j${n % 4}") }, provider: "openai", account: "a1", family: .Chat, method: "POST",
+        path: "/openai/v1/chat/completions", model: "m${n % 4}", client: "crash/1",
+    }
+    let cost = (n * 7_919 % 1_000 + 1).to_i64()
+    let tokens = ix.core.Tokens { input: (n % 90).to_i64(), output: 1 }
+    let bill = ix.core.Bill { usage: .Final, tokens, cost: .Some(cost), charge_cost: cost, charge_tokens: tokens.total(), price_match: .Exact }
+    // Every fourth answer came in one piece.
+    let first_token = if n % 4 == 1 { 0 } else { 100_000 + n % 1_000 * 3_000 }
+    let marks = ix.core.Marks { first_token, done: first_token + 500_000 }
+    (s, ix.core.Finished { id: id.clone(), at_ms, state: .Ok, http_status: 200, marks, bill: .Some(bill) })
+}

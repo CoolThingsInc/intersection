@@ -1,0 +1,85 @@
+namespace ix.providers
+
+/// An account as we call it ourselves, for its model list and to try it. It need not be saved.
+@derive(Eq)
+pub struct Access {
+    pub kind: ix.core.Kind
+    /// As the owner wrote it: `https://openrouter.ai/api`.
+    pub address: str
+    /// Formats that stand apart: `ix.core.Provider.paths`.
+    pub paths: Vec<(str, str)> = []
+    /// Empty: this server asks for none.
+    pub secret: str = ""
+    /// `ix.core.Provider.headers`, and `ix.egress.Destination.proxy`.
+    pub headers: Vec<ix.core.Header> = []
+    pub proxy: str = ""
+}
+
+/// A call of ours that has led to nothing.
+pub enum Unheard {
+    /// Nobody has answered.
+    Silence { why: ix.egress.EgressError }
+    /// Somebody has, but not with what was asked for.
+    Answer { reply: ix.egress.Reply }
+}
+
+/// The host as a person knows it: `api.openai.com`, `ollama:11434`.
+fn Access.host(a: Access) -> str {
+    let (place, _) = ix.core.split_address(a.address)
+    let from = std.text.find(place, "://") ?? return place
+    place[from + 3..].clone()
+}
+
+/// The path at the provider for a path of ours: `/v1/models` is `/api/v1/models` at OpenRouter.
+fn Access.path(a: Access, method: str, ours: str) -> str {
+    // Only calls that the gateway serves are made here.
+    let .Ok(r) = (try ix.wire.route(method, ours)) else { return ours.clone() }
+    if a.kind is .Vertex { return ix.wire.vertex_target(ix.core.prefix_of(a.kind, a.address), r, r.model ?? "", false) }
+    let path = a.own_path(ix.wire.what_of(r.format)) ?? ""
+    ix.wire.upstream_target(ix.core.Target { provider: "", account: "", kind: a.kind, prefix: ix.core.prefix_of(a.kind, a.address), path }, r)
+}
+
+priv fn Access.own_path(a: Access, what: str) -> Option<str> { if a.paths.find({ p => p.0 == what }) is .Some(p) { .Some(p.1) } else { .None } }
+
+/// The last version that has this call: github.com/Azure/azure-rest-api-specs, `cognitiveservices/data-plane/OpenAIAuthoring`.
+priv const DEPLOYMENTS: str = "/deployments?api-version=2023-03-15-preview"
+
+/// Where a page of the models that can be called stands. `after` is what the page before said about this one.
+fn Access.list_path(a: Access, after: str) -> str {
+    if !(a.kind is .Azure) || a.own_path("models") is .Some(_) { return a.path("GET", question(a.kind, after)) }
+    // Its `/v1/models` is everything that Microsoft sells. What answers here is deployed, under a name of its owner's.
+    let parts = ix.core.prefix_of(a.kind, a.address).split("/")
+    let end = parts.find_index({ p => p == "openai" }) ?? 0
+    "${std.text.join(parts[..end + 1].to_vec(), "/")}$DEPLOYMENTS"
+}
+
+/// One call to `path` at the provider. An empty `body` is none.
+fn Access.call(a: Access, method: str, path: str, body: str, timeout_ms: u64) -> ix.egress.Reply
+    needs { ix.egress.Egress } fails { Unheard }
+{
+    let (address, _) = ix.core.split_address(a.address)
+    let place = ix.egress.Destination { id: "", address, proxy: a.proxy.clone(), kind: .Some(a.kind), value: a.secret.clone() }
+    let headers: Vec<(str, str)> = [
+        ("accept", "application/json"), ("accept-encoding", "identity"), ("user-agent", "Intersection/${ix.build.VERSION}"),
+    ]
+    // Only where Anthropic's format is spoken: with it OpenRouter's list has another shape, twenty models a page and
+    // names that no request can use.
+    if a.kind is .Anthropic || path.ends_with("/messages") { headers.push(("anthropic-version", "2023-06-01")) }
+    if !body.is_empty() { headers.push(("content-type", "application/json")) }
+    // OpenCode Go answers nothing without the number of a conversation.
+    if a.kind is .OpenCodeGo { headers.push(("x-opencode-session", "ses_intersection")) }
+    for h in a.headers {
+        headers.retain { x => !x.0.eq_ignore_ascii_case(h.name) }
+        headers.push((h.name.clone(), h.value.clone()))
+    }
+    ix.egress.Egress.ask(place, method, path, headers, body, timeout_ms) catch { why => fail Unheard.Silence { why } }
+}
+
+/// Why a secret cannot be sent. It goes into a header, and what people paste may hold a line break.
+pub fn flaw_of(secret: str) -> Option<str> {
+    if ix.egress.is_grant(secret) { return if (try ix.egress.grant_in(secret)) is .Err(e) { .Some(e.why.clone()) } else { .None } }
+    let raw: [u8] = secret
+    for c in raw { if c <= 0x20 || c >= 0x7f { return .Some("The key has a space, a line break or a letter that no key has. Copy it once more.") } }
+    if raw.len() > 8_192 { return .Some("The key is longer than any key. Copy it once more.") }
+    .None
+}

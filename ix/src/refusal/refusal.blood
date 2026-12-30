@@ -1,0 +1,130 @@
+/// Why we did not pass a request on, and how each kind of client is told.
+namespace ix.refusal
+
+/// Whose rule of access closes something. That is where it can be opened.
+@derive(Eq, Show)
+pub enum Whose {
+    Key { id: str, name: str }
+    /// One that was set for this person alone.
+    Person { id: str, name: str }
+    /// The one that the settings give to each member.
+    Settings
+    Project { id: str, name: str }
+}
+
+/// One refusal with the names and numbers its text needs.
+@derive(Eq, Show)
+pub enum Refusal {
+    /// `served`: the one address the caller may have meant, or everything there is. `as_page`: the address is
+    /// there, but a browser wants to show what it says.
+    PathNotFound { path: str, served: Vec<str> = [], as_page: bool = false }
+    WebsocketNotSupported
+    KeyRequired
+    AmbiguousKey
+    KeyNotFound { tail: str }
+    KeyInactive { key: str }
+    KeyExpired { key: str, at_ms: i64 }
+    OwnerSuspended { person: str, key: str }
+    OwnerBlocked { owner: str }
+    ProjectExpired { project: str, at_ms: i64 }
+    /// `key` is set when a project's own key named another project.
+    ProjectNotFound { value: str, key: Option<str> }
+    /// `allowed`: what the rule opens. `closed`: it names the provider and closes these accounts of it, and nobody else is left.
+    /// `by_models`: it opens the provider, but its list of models has nothing there.
+    ProviderBlocked { whose: Whose, provider: str, allowed: Vec<str>, closed: Vec<str> = [], by_models: bool = false }
+    BodyTooLarge { limit_mb: u64 }
+    /// `field`: what asks the provider to go on after its answer, `background` or `deferred`.
+    BackgroundUnsupported { field: str }
+    ModelUnreadable { why: str }
+    /// Nobody here serves it. `near`: names it may have been meant to be.
+    ModelNotFound { model: str, near: Vec<str> }
+    /// The provider is here, but the lists of its accounts leave the model out. For clients that is the same.
+    ModelNotOffered { provider: str, model: str }
+    /// `model` with its provider here and below: `openai/gpt-6.3`. `closed`: only these accounts could take it.
+    ModelBlocked { whose: Whose, model: str, allowed: Vec<str>, closed: Vec<str> = [] }
+    /// `limited`: whose money limit makes a price necessary.
+    ModelUnpriced { model: str, limited: str }
+    LimitReached {
+        scope: ix.core.Scope, id: str, name: str, unit: ix.core.Unit, amount: i64, used: i64,
+        period: ix.core.Period, resets_ms: i64,
+        /// As in [[ix.core.Limit]].
+        only: str = "", each: bool = false,
+    }
+    Busy
+    /// One key of a project holds as many places, or as much memory, as it may.
+    KeyBusy
+    /// The same for all keys of one person together.
+    PersonBusy
+    /// The disk was slower than the journal for too long.
+    JournalBehind
+    ProviderNotConfigured { provider: str }
+    /// `most` requests are there already, and nobody else can take this one.
+    ProviderBusy { provider: str, most: u64 }
+    /// The provider would have to be asked in another format, and `what` has no counterpart there.
+    FormatUnsupported { provider: str, what: str }
+    ProviderUnreachable { provider: str, why: str }
+    ProviderTimeout { provider: str, seconds: u64 }
+    /// The list of models for a restricted key could not be read, so there is nothing to cut down.
+    ProviderFailed { provider: str, why: str }
+}
+
+pub fn Refusal.reason(r: Refusal) -> ix.core.Reason {
+    match r {
+        .PathNotFound { .. } => .PathNotFound,
+        .WebsocketNotSupported => .WebsocketNotSupported,
+        .KeyRequired => .KeyRequired,
+        .AmbiguousKey => .AmbiguousKey,
+        .KeyNotFound { .. } => .KeyNotFound,
+        .KeyInactive { .. } => .KeyInactive,
+        .KeyExpired { .. } => .KeyExpired,
+        .OwnerSuspended { .. } => .OwnerSuspended,
+        .OwnerBlocked { .. } => .OwnerBlocked,
+        .ProjectExpired { .. } => .ProjectExpired,
+        .ProjectNotFound { .. } => .ProjectNotFound,
+        .ProviderBlocked { .. } => .ProviderBlocked,
+        .BodyTooLarge { .. } => .BodyTooLarge,
+        .BackgroundUnsupported { .. } => .BackgroundUnsupported,
+        .ModelUnreadable { .. } => .ModelUnreadable,
+        .ModelNotFound { .. } | .ModelNotOffered { .. } => .ModelNotFound,
+        .ModelBlocked { .. } => .ModelBlocked,
+        .ModelUnpriced { .. } => .ModelUnpriced,
+        // It passes by itself so soon that a program waits for it. The others need a person.
+        .LimitReached { period: .Minute, .. } => .RateLimited,
+        .LimitReached { unit, .. } => match unit { .Money => .BudgetExceeded, .Tokens => .TokenLimited, .Requests => .RateLimited },
+        .Busy | .KeyBusy | .PersonBusy | .JournalBehind => .Busy,
+        .ProviderNotConfigured { .. } => .ProviderNotConfigured,
+        .ProviderBusy { .. } => .ProviderBusy,
+        .FormatUnsupported { .. } => .FormatUnsupported,
+        .ProviderUnreachable { .. } => .ProviderUnreachable,
+        .ProviderTimeout { .. } => .ProviderTimeout,
+        .ProviderFailed { .. } => .ProviderFailed,
+    }
+}
+
+/// Which list of the rule closes it: that of its models, or else that of its providers.
+pub fn Refusal.is_by_models(r: Refusal) -> bool {
+    match r { .ProviderBlocked { by_models, .. } => by_models, .ModelBlocked { closed, .. } => closed.is_empty(), _ => false }
+}
+
+/// The status we answer with. `provider_failed` usually stands for a provider's own answer, which goes
+/// out as it came, so its reason has no status of ours.
+pub fn Refusal.http(r: Refusal) -> u16 { if r is .ProviderFailed { .. } { 502 } else { r.reason().http() } }
+
+/// What texts need to know about this installation.
+pub struct Wording {
+    /// Where people and programs reach this installation. The console lives there too.
+    pub public_url: str
+    pub calendar: ix.desk.Calendar
+}
+
+/// A refusal ready to send.
+@derive(Eq, Show)
+pub struct Answer {
+    pub status: u16
+    /// JSON in the caller's dialect.
+    pub body: str
+    /// `x-should-retry: false`: the same request cannot pass until somebody changes something.
+    pub final_word: bool
+    /// `retry-after`: when it can pass, where that is known and soon.
+    pub again_ms: Option<i64> = .None
+}

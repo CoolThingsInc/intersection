@@ -1,0 +1,41 @@
+namespace ix.dev
+
+/// What a private gateway has to know to treat one request as the real one did.
+pub struct Scene {
+    /// Who answered, by the id that may stand in the path.
+    pub provider: str
+    pub kind: ix.core.Kind
+    /// The path of its address: `/api` of OpenRouter.
+    pub prefix: str = ""
+    /// Name and model of an alias that the request used.
+    pub alias: Option<(str, str)> = .None
+}
+
+priv const EVERY_FORMAT: [str; 6] = ["messages", "responses", "chat", "embeddings", "images", "gemini"]
+
+/// Fills an empty database for one request, and returns a key that may do anything.
+pub fn set_scene(h: Home, s: Scene, now_ms: i64) -> str
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, Trouble }
+{
+    ix.store.migrate()?
+    let by = ix.store.Author { actor: "ix replay", now_ms }
+    try {
+        let secret = ix.store.new_secret()?
+        let account = ix.store.new_id("acc_", now_ms)?
+        sql.tx_write { mut tx =>
+            ix.store.create_provider(mut tx, by, ix.store.NewProvider {
+                id: s.provider.clone(), name: s.provider.clone(), kind: s.kind, address: "http://127.0.0.1:${h.provider}${s.prefix}", formats: EVERY_FORMAT.to_vec(),
+            })?
+            ix.store.add_account(mut tx, by, id: account.clone(), provider: s.provider.clone(), name: "Recording", credential: .Nothing)?
+            if s.alias is .Some(a) { ix.store.put_alias(mut tx, by, a.0, [ix.desk.AliasTarget { provider: s.provider.clone(), model: a.1.clone() }])? }
+            let key = ix.store.create_key(mut tx, by, name: "Replay", owner: ix.store.NewOwner.Named { name: "Replay" })?
+            let _ = ix.store.add_device(mut tx, by, key, .All, "ix replay", secret)?
+        }?
+        secret.text.clone()
+    } catch {
+        ix.store.Refused.Invalid { why } | ix.store.Refused.NotAllowed { why } | ix.store.Refused.NotFound { why }
+            | ix.store.Refused.NameTaken { why } | ix.store.Refused.InUse { why } => fail Trouble { why },
+        std.os.Errno { .. } => fail Trouble { why: "the system gives no random numbers" },
+        _ => ?,
+    }
+}

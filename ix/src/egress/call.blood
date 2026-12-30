@@ -1,0 +1,209 @@
+namespace ix.egress
+
+/// Our own calls bring small answers: a model list, a price list, a token.
+priv const LARGEST: u64 = 8 << 20
+priv const CONNECT_MS: u64 = 10_000
+
+/// The way out of a running gateway. Its calls wait on the caller's thread, each over a connection of its own.
+pub layer Egress.Live(move o: Outside): Egress needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    defer let_go(move o)
+    fn apply(move places: Vec<Destination>) fails { EgressError } { o.apply(move places)? }
+    fn call(to: str, method: str, target: str, headers: Vec<(str, str)>, body: [u8], timeout_ms: u64) -> Reply fails { EgressError } {
+        o.call(o.place(to)?, method, target, headers, body, timeout_ms)?
+    }
+    fn ask(place: Destination, method: str, target: str, headers: Vec<(str, str)>, body: [u8], timeout_ms: u64) -> Reply fails { EgressError } {
+        o.call(Place.of(place, o.proxies)?, method, target, headers, body, timeout_ms)?
+    }
+    fn renew() { o.renew() }
+}
+
+/// For a command: nobody else shares its thread, so it looks up a name itself. It has no list.
+pub layer Egress.Command(proxies: Proxies, machine: Machine): Egress needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Dns } {
+    fn apply(move _places: Vec<Destination>) {}
+    fn call(to: str, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> Reply fails { EgressError } {
+        fail EgressError.Refused { why: "there is no place $to" }
+    }
+    fn ask(place: Destination, method: str, target: str, headers: Vec<(str, str)>, body: [u8], timeout_ms: u64) -> Reply fails { EgressError } {
+        let there = Place.of(place, proxies)?
+        let token: Option<str> = if there.grant is .Some(g) {
+            let t = provide { Errand.Command(proxies, proxy_of(place)) } { (try mint(g, there.host, machine)) }
+            if t is .Err(e) { fail no_token(e.why) }
+            .Some((t.ok() ?? Token {}).value)
+        } else { .None }
+        command_call(there, token, method, target, headers, body, timeout_ms)?
+    }
+}
+
+priv fn command_call(there: Place, token: Option<str>, method: str, target: str, headers: Vec<(str, str)>, body: [u8], timeout_ms: u64) -> Reply
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } fails { EgressError }
+{
+    let name = there.called()
+    let found: Vec<str> = if literal(name) is .Some(a) { [a] } else {
+        std.sys.Dns.resolve(name) catch { e => fail no_name(name, dns_words(e)) }
+    }
+    provide { Known(std.text.join(allowed(found)?, " ")) } { exchange(there, token, method, target, headers, body, timeout_ms)? }
+}
+
+priv fn proxy_of(d: Destination) -> str { d.proxy.clone() }
+
+priv fn no_token(why: str) -> EgressError { .NoAnswer { cause: .NoToken, why: why.clone() } }
+
+/// Where a cloud hands a machine its keys. Whoever else asks for such an address is turned away by [[Place.of]].
+priv fn hand(origin: str) -> Place fails { EgressError } {
+    let url = http.parse_url(origin) catch { _ => fail EgressError.Refused { why: "\"$origin\" is not an address we can call" } }
+    if !origin.starts_with("http://") || !is_hand(url.host) { fail EgressError.Refused { why: "${url.host} is not where a cloud hands out keys" } }
+    Place { origin: origin.clone(), host: url.host.clone(), via: .None, kind: .None, header: "", value: "", proxy: DIRECT.clone(), grant: .None, mark: .None }
+}
+
+priv fn call_here(origin: str, method: str, target: str, headers: Vec<(str, str)>) -> Reply
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { EgressError }
+{
+    let place = hand(origin)?
+    let address = if place.host == "localhost" { "127.0.0.1" } else { literal(place.host) ?? "" }
+    provide { Known(address) } { exchange(place, .None, method, target, headers, [], HAND_MS)? }
+}
+
+/// These addresses answer at once or not at all.
+priv const HAND_MS: u64 = 2_000
+
+priv layer Errand.Live(move o: Outside, proxy: str): Errand needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    defer let_go(move o)
+    fn go(url: str, method: str, headers: Vec<(str, str)>, body: str) -> Reply fails { EgressError } {
+        o.call_with(Place.of(Destination { id: "token", address: url.clone(), proxy: proxy.clone() }, o.proxies)?, .None, method, way_of(url), headers, std.bytes.of_str(body), TOKEN_MS)?
+    }
+    fn here(origin: str, method: str, target: str, headers: Vec<(str, str)>) -> Reply fails { EgressError } { call_here(origin, method, target, headers)? }
+    fn sign(pem: str, text: str) -> Option<Vec<u8>> { ossl.sign_rs256(pem, text) }
+}
+
+priv layer Errand.Command(proxies: Proxies, proxy: str): Errand needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    fn go(url: str, method: str, headers: Vec<(str, str)>, body: str) -> Reply fails { EgressError } {
+        command_call(Place.of(Destination { id: "token", address: url.clone(), proxy: proxy.clone() }, proxies)?, .None, method, way_of(url), headers, std.bytes.of_str(body), TOKEN_MS)?
+    }
+    fn here(origin: str, method: str, target: str, headers: Vec<(str, str)>) -> Reply fails { EgressError } { call_here(origin, method, target, headers)? }
+    fn sign(pem: str, text: str) -> Option<Vec<u8>> { ossl.sign_rs256(pem, text) }
+}
+
+/// The token of a place, from memory or a new one. `.None`: it needs none.
+priv fn Outside.token_for(o: Outside, place: Place, fresh: bool) -> Option<str>
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { EgressError }
+{
+    let .Some(g) = place.grant.clone() else { return .None }
+    let .Some(mark) = place.mark else { return .None }
+    let was: Option<Token> = o.token_state(mark)
+    if !fresh && was is .Some(t) && t.is_good(std.sys.Clock.now()) { return .Some(t.value.clone()) }
+    let made = provide { Errand.Live(o.share(), place.proxy) } { (try mint(g, place.host, o.machine)) }
+    let t = match made {
+        .Ok(t) => t.clone(),
+        .Err(e) => {
+            o.keep_token(mark, Token.of_failure(was, e.refused, std.sys.Clock.now()))
+            fail no_token(e.why)
+        },
+    }
+    o.keep_token(mark, t)
+    .Some(t.value)
+}
+
+priv fn Outside.renew(o: Outside) needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let used: Vec<ix.core.Digest> = []
+    for p in o.with_grant() {
+        let .Some(mark) = p.mark else { continue }
+        if used.contains(mark) { continue }
+        used.push(mark)
+        if (o.token_state(mark) ?? Token {}).next_ns > std.sys.Clock.now() { continue }
+        // What went wrong stands in its state, and `Test` says it.
+        let _ = (try o.token_for(p, true)).is_ok()
+    }
+    o.forget_tokens(used)
+}
+
+/// The one name of a call, looked up already. `addresses`: with a space between them.
+priv layer Known(addresses: str): http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> { [a.clone() for a in addresses.split(" ")] }
+    fn failed(_host: str, _address: str) {}
+}
+
+/// Whom to believe, once for the whole process and before the first call: the list of authorities that came
+/// with the program or else this computer's, and the owner's own.
+pub fn trust(c: ix.core.Config) needs { ossl.Native, std.sys.Fs, std.sys.TlsRoots } fails { ix.config.BadConfig } {
+    // Without a list of our own the empty one stands for this computer's.
+    let ours = std.sys.Fs.read(std.path.join(c.assets, "ca.pem")) ?? []
+    let extra: Vec<u8> = if c.ca_file.is_empty() { [] } else {
+        std.sys.Fs.read(c.ca_file) catch { std.sys.IoError { kind, .. } => fail ix.config.BadConfig { why: "IX_CA_FILE: ${c.ca_file} cannot be read: ${kind.message()}" } }
+    }
+    ossl.trust(ours, extra) catch { ossl.TrustError { why } => fail ix.config.BadConfig { why: if c.ca_file.is_empty() { why.clone() } else { "IX_CA_FILE: ${c.ca_file}: $why" } } }
+}
+
+priv fn no_name(host: str, why: str) -> EgressError { .NoAnswer { cause: .NoName, why: "the name $host cannot be looked up: $why" } }
+
+fn Outside.call(o: Outside, place: Place, method: str, target: str, headers: Vec<(str, str)>, body: [u8], timeout_ms: u64) -> Reply
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { EgressError }
+{
+    let token = o.token_for(place, false)?
+    o.call_with(place, token, method, target, headers, body, timeout_ms)?
+}
+
+priv fn Outside.call_with(o: Outside, place: Place, token: Option<str>, method: str, target: str, headers: Vec<(str, str)>, body: [u8], timeout_ms: u64) -> Reply
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { EgressError }
+{
+    let began_ns = std.sys.Clock.now()
+    let name = place.called()
+    if !o.look_up([name.clone()], timeout_ms) { fail no_name(name, o.why_no_name(name)) }
+    let _ = allowed(o.addresses(name))?
+    let left_ms = timeout_ms.saturating_sub((std.sys.Clock.now() - began_ns) / 1_000_000)
+    provide { Lookup(o.share()) } { exchange(place, token, method, target, headers, body, std.num.max<u64>(left_ms, 1))? }
+}
+
+priv fn exchange(place: Place, token: Option<str>, method: str, target: str, headers: Vec<(str, str)>, body: [u8], timeout_ms: u64) -> Reply
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { EgressError }
+{
+    let given = http.ClientHeaders.new()
+    for (name, value) in headers { (try given.append(name, value)).ok() ?? fail EgressError.Refused { why: "the header $name cannot be sent" } }
+    let how = method_of(method) ?? fail EgressError.Refused { why: "$method is not a method" }
+    let time = http.ClientTimeout { connect_ms: std.num.min<u64>(CONNECT_MS, timeout_ms), headers_ms: timeout_ms, idle_ms: timeout_ms, total_ms: timeout_ms }
+    let request = place.request(token, how, target, move given, time) ?? fail EgressError.Refused { why: "the credential has characters that cannot be sent" }
+    if !body.is_empty() { request = request.with_bytes_body(body.to_vec()) }
+    request.max_response_bytes = LARGEST
+    let response = http.exchange(request) catch { e => {
+        let (cause, why) = explain(e)
+        fail EgressError.NoAnswer { cause, why: "${place.host}: $why" }
+    } }
+    let http.ClientResponse { status, headers: given_back, body: answer, .. } = move response
+    Reply { status, headers: [(h.name.clone(), std.text.from_utf8_lossy(h.value.view_of())) for h in given_back.entries()], body: answer }
+}
+
+priv fn method_of(word: str) -> Option<http.Method> {
+    match word { "GET" => .Some(.Get), "POST" => .Some(.Post), "PUT" => .Some(.Put), "PATCH" => .Some(.Patch), "DELETE" => .Some(.Delete), _ => .None }
+}
+
+/// Why nobody answered: the kind of trouble, and words for the owner of the gateway. They can name a certificate
+/// or an address inside the network, so clients get general ones.
+pub fn explain(e: http.ClientError) -> (Cause, str) {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Dns { host, detail } => (.NoName, "the name $host cannot be used: $detail"),
+            .Connect { detail } => (.Nobody, "there is no connection: $detail"),
+            .Proxy { detail } => (.Proxy, detail.clone()),
+            .Timeout { phase } => match phase {
+                .Connect => (.Nobody, "there was no connection in time"),
+                .Greeting => (.TooLate, "it took the connection and did not answer our TLS: it is busy, or this port speaks plain HTTP"),
+                .Header => (.TooLate, "it did not begin to answer in time"),
+                .Idle | .Total => (.TooLate, "it did not finish its answer in time"),
+            },
+            .Tls { kind, detail } => match kind {
+                .Expired | .UnknownCa | .HostnameMismatch | .BadCert => (.BadCertificate, detail.clone()),
+                .NotTls | .Handshake | .Protocol => (.NoTls, detail.clone()),
+                // A mistake of ours: the program did not call [[trust]].
+                .Disabled => (.Broken, "nobody has told this program whom to trust"),
+                .Closed => (.Broken, detail.clone()),
+            },
+            .Transport { detail } | .BodyRead { detail } => (.Broken, "the connection broke: $detail"),
+            .Cancelled => (.Broken, "we gave up"),
+            .InvalidUrl { detail } => (.Broken, "its address cannot be called: $detail"),
+            .InvalidHeader { .. } | .Insecure | .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => (.Broken, "the request cannot be sent"),
+        },
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => (.Broken, "its answer is too large"),
+            .Status | .Decode { .. } | .Malformed { .. } => (.Broken, "its answer is not HTTP"),
+        },
+    }
+}

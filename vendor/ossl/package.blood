@@ -1,0 +1,11 @@
+/// Outgoing TLS by OpenSSL. `tools/openssl` puts the libraries into `lib/`.
+Package {
+    name: "ossl"
+    caps: [.Fs, .Net]
+    ffi: Ffi {
+        symbols: ["ix_tls_*"]
+        macos: Link { lib_dirs: ["lib/macos"], libs: ["ix_tls", "ssl", "crypto"] }
+        linux: Link { lib_dirs: ["lib/linux"], libs: ["ix_tls", "ssl", "crypto"] }
+    }
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

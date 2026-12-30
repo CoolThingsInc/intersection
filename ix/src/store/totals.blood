@@ -1,0 +1,302 @@
+/// The sums that requests leave behind: `spend` by the owner and the hour, `day` by the day, and when a machine was last
+/// used. Six rows for each request, mostly on a page each, cost more than the request itself. So a request is written at
+/// once, and its part of the sums waits in memory for the others of the same second.
+///
+/// A process that dies meanwhile loses nothing. In its row of `instance` stands the number of the last end that the sums
+/// hold, `counted`, and it moves in one transaction with them. What ended after it, `request.nth` says, and whoever comes
+/// next adds it from the journal: [[settle_others]].
+namespace ix.store
+
+/// What one process has written, and what of it the sums do not hold yet.
+pub struct Totals {
+    priv instance: str
+    priv added: Added
+    /// The last end that was written, and the last one in the sums.
+    priv nth: i64 = 0
+    priv counted: i64 = 0
+    /// No request that ends from here on began before this moment.
+    priv open_ms: i64 = 0
+    priv signed_ms: i64 = 0
+    /// A transaction was reported as failed and may be on the disk all the same. Then only the journal knows.
+    priv in_doubt: bool = false
+}
+
+pub fn Totals.new(instance: str) -> Totals { Totals { instance: instance.clone(), added: Added.new() } }
+
+/// The computer slept, or the disk hung. Before long others take this process for dead and look no more for what it writes, so
+/// it has to [[settle]] before it writes again.
+pub fn Totals.has_slept(t: Totals, now_ms: i64) -> bool { now_ms - t.signed_ms >= SILENT_MS / 2 }
+
+/// What a request that has ended adds to the sums: columns of `request`.
+@derive(sql.Row)
+struct Ended {
+    started_ms: i64
+    key: str
+    person: Option<str>
+    project: Option<str>
+    pays_alone: bool
+    provider: str
+    model: str
+    client: str
+    billing: i64
+    /// It is usage, see [[COUNTED]].
+    counts: bool
+    failed: bool
+    cost: Option<i64>
+    saved: Option<i64>
+    charge_cost: i64
+    charge_tokens: i64
+    /// `.None`: the provider named no tokens.
+    input: Option<i64>
+    cache_read: Option<i64>
+    cache_write_short: Option<i64>
+    cache_write_long: Option<i64>
+    output: Option<i64>
+    image_input: Option<i64>
+    image_output: Option<i64>
+    audio_input: Option<i64>
+    audio_output: Option<i64>
+    first_token_us: Option<i64>
+    done_us: Option<i64>
+}
+
+/// What is on its way into the sums. Collected, because in a second a hundred requests often share a row.
+struct Added {
+    spent: ix.desk.Sums
+    days: Map<DayKey, DayTotal>
+    /// By the machine, the time of its last request.
+    seen: Map<str, i64>
+}
+
+fn Added.new() -> Added { Added { spent: ix.desk.Sums.new(), days: Map.new(), seen: Map.new() } }
+
+/// Which row of `day`.
+@derive(Eq, Hash)
+struct DayKey { day: i64, key: str, project: str, provider: str, model: str, client: str }
+
+/// The sum of a day for one key, project, provider, model and program. `input`, `cache_read`, `cache_write`
+/// and `output` add up to `tokens`; pictures count as input or output.
+struct DayTotal {
+    billing: i64
+    requests: i64 = 0
+    failed: i64 = 0
+    unpriced: i64 = 0
+    cost: i64 = 0
+    saved: i64 = 0
+    input: i64 = 0
+    cache_read: i64 = 0
+    cache_write: i64 = 0
+    output: i64 = 0
+    speeds: Speeds = Speeds.new()
+}
+
+fn Added.see(mut a: Added, device: str, at_ms: i64) {
+    if device.is_empty() { return }
+    let last = a.seen.get_cloned(device) ?? at_ms
+    a.seen.insert(device.clone(), std.num.max(last, at_ms))
+}
+
+fn Ended.shares(e: Ended, calendar: ix.desk.Calendar) -> Vec<ix.desk.Spent> {
+    ix.desk.shares(e.key, e.person, e.project, e.pays_alone, "${e.provider}/${e.model}", e.started_ms, ix.desk.Amount { cost: e.charge_cost, tokens: e.charge_tokens }, calendar)
+}
+
+fn Added.end(mut a: Added, e: Ended, shares: Vec<ix.desk.Spent>, calendar: ix.desk.Calendar) {
+    for s in shares { a.spent.add(s) }
+    if !e.counts { return }
+    let row = DayKey {
+        day: calendar.day_number(e.started_ms), key: e.key.clone(), project: e.project.clone() ?? "", provider: e.provider.clone(),
+        model: e.model.clone(), client: ix.wire.program_of(e.client),
+    }
+    let i = a.days.ensure(row, DayTotal { billing: e.billing })
+    a.days.with_value_mut(i) { mut d => d.add(e) }
+}
+
+priv fn DayTotal.add(mut d: DayTotal, e: Ended) {
+    d.requests += 1
+    if e.failed { d.failed += 1 }
+    d.speeds.add(e.first_token_us ?? 0, e.done_us ?? 0, e.output ?? 0)
+    match e.cost {
+        .Some(cost) => d.cost = d.cost.saturating_add(cost),
+        .None => d.unpriced += 1,
+    }
+    d.saved = d.saved.saturating_add(e.saved ?? 0)
+    d.input = plus(plus(d.input, e.input, e.image_input), e.audio_input, .None)
+    d.cache_read = plus(d.cache_read, e.cache_read, .None)
+    d.cache_write = plus(d.cache_write, e.cache_write_short, e.cache_write_long)
+    d.output = plus(plus(d.output, e.output, e.image_output), e.audio_output, .None)
+}
+
+priv fn plus(sum: i64, a: Option<i64>, b: Option<i64>) -> i64 { sum.saturating_add(ix.desk.sane(a ?? 0)).saturating_add(ix.desk.sane(b ?? 0)) }
+
+/// Tells everybody that this process lives, and brings the sums up to its last request.
+pub fn settle(mut t: Totals, s: Sign, now_ms: i64, calendar: ix.desk.Calendar) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    durable()?
+    let sure = !t.in_doubt
+    // Until the end of the transaction is known, and for good when it never is.
+    t.in_doubt = true
+    let open_ms = sql.tx_write { mut tx =>
+        // After a minute of silence another process takes this one for dead and adds what the journal says.
+        let counted = tx.scalar_opt<i64>(sql"SELECT counted FROM instance WHERE id = ${t.instance}")? ?? t.counted
+        if sure && counted == t.counted { add_up(tx, t.added)? } else { add_up(tx, missing(tx, t.instance, counted, t.open_ms, calendar)?)? }
+        // Records wait for less than a minute, so what is not in the journal yet has begun after that.
+        let oldest = tx.scalar<Option<i64>>(sql"SELECT min(started_ms) FROM request INDEXED BY request_running WHERE state = 0")?
+        let open_ms = std.num.min(oldest ?? now_ms, now_ms - SILENT_MS)
+        let _ = tx.exec(sql"""
+            INSERT INTO instance(id, version, started_ms, seen_ms, draining, behind_ms, counted, open_ms)
+            VALUES(${s.instance}, ${ix.build.VERSION}, ${s.started_ms}, $now_ms, ${s.leaving}, ${s.behind_ms}, ${t.nth}, $open_ms)
+            ON CONFLICT(id) DO UPDATE SET seen_ms = excluded.seen_ms, draining = excluded.draining, behind_ms = excluded.behind_ms,
+                counted = excluded.counted, open_ms = excluded.open_ms
+            """)?
+        open_ms
+    }?
+    t.added = Added.new()
+    t.counted = t.nth
+    t.open_ms = open_ms
+    t.signed_ms = now_ms
+    t.in_doubt = false
+}
+
+@derive(sql.Row)
+priv struct Unsettled { id: str, seen_ms: i64 }
+
+@derive(sql.Row, Copy)
+priv struct Reach { counted: i64, open_ms: i64 }
+
+/// Adds what other processes have written and did not come to add. One that lives after all sees it and goes by the
+/// journal too. `true`: there was something.
+pub fn settle_others(instance: str, now_ms: i64, calendar: ix.desk.Calendar) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let had_any = false
+    for o in sql"SELECT id, seen_ms FROM instance WHERE id <> $instance AND open_ms IS NOT NULL".query_as<Unsettled>()? {
+        durable()?
+        let is_dead = o.seen_ms <= now_ms - SILENT_MS
+        sql.tx_write { mut tx =>
+            let .Some(r) = tx.query_opt<Reach>(sql"SELECT counted, open_ms FROM instance WHERE id = ${o.id} AND open_ms IS NOT NULL")? else { return }
+            let last = r.counted
+            let pieces = journal_from(tx, r.open_ms)?
+            while pieces.next() is .Some((a, b)) {
+                let rows = tx.query_as<LastEnd>(sql"""
+                    SELECT max(nth) AS nth FROM request INDEXED BY request_started WHERE started_ms >= $a AND started_ms < $b AND instance = ${o.id}
+                    """) catch { e => { pieces.halve(e)?; continue } }
+                for r in rows { last = std.num.max(last, r.nth ?? 0) }
+            }
+            // Also without a new end: a request that has only begun says when its machine was last used.
+            add_up(tx, missing(tx, o.id, r.counted, r.open_ms, calendar)?)?
+            had_any = had_any || last > r.counted
+            // The dead will write nothing more. Nobody has to look through the journal for them again.
+            let open_ms: Option<i64> = if is_dead { .None } else { .Some(r.open_ms) }
+            let _ = tx.exec(sql"UPDATE instance SET counted = $last, open_ms = $open_ms WHERE id = ${o.id}")?
+        }?
+    }
+    had_any
+}
+
+@derive(sql.Row, Copy)
+priv struct LastEnd { nth: Option<i64> }
+
+@derive(sql.Row)
+priv struct Seen { device: str, at_ms: i64 }
+
+/// What the journal says about ends of `instance` after number `counted`. None of them began before `open_ms`.
+priv fn missing(tx: sql.Tx, instance: str, counted: i64, open_ms: i64, calendar: ix.desk.Calendar) -> Added needs { sql.Db } fails { sql.Error } {
+    let added = Added.new()
+    for e in tx.query_as<Ended>(sql"""
+        SELECT started_ms, key, person, project, pays_alone, provider, model, client, billing, family NOT IN ('models', 'count_tokens') AS counts, state = 2 AS failed,
+            cost, saved, charge_cost, charge_tokens, input, cache_read, cache_write_short, cache_write_long, output, image_input, image_output, audio_input, audio_output,
+            first_token_us, done_us
+        FROM request INDEXED BY request_started WHERE started_ms >= $open_ms AND instance = $instance AND nth > $counted
+        """)? { added.end(e, e.shares(calendar), calendar) }
+    let pieces = journal_from(tx, open_ms)?
+    while pieces.next() is .Some((a, b)) {
+        let rows = tx.query_as<Seen>(sql"""
+            SELECT device, max(started_ms) AS at_ms FROM request INDEXED BY request_started
+            WHERE started_ms >= $a AND started_ms < $b AND instance = $instance GROUP BY device
+            """) catch { e => { pieces.halve(e)?; continue } }
+        for s in rows { added.see(s.device, s.at_ms) }
+    }
+    added
+}
+
+/// The journal from `open_ms` on. One answer that runs for hours holds that moment back, and a day of requests may have come
+/// since. A gateway that cannot read them does not start.
+priv fn journal_from(tx: sql.Tx, open_ms: i64) -> Pieces needs { sql.Db } fails { sql.Error } {
+    let last = tx.scalar_opt<i64>(sql"""
+        SELECT started_ms FROM request INDEXED BY request_started WHERE started_ms >= $open_ms ORDER BY started_ms DESC LIMIT 1
+        """)? ?? open_ms
+    Pieces.of(open_ms, last.saturating_add(1))
+}
+
+priv fn add_up(tx: sql.Tx, added: Added) needs { sql.Db } fails { sql.Error } {
+    for s in added.spent.rows() {
+        if s.part != "" {
+            let _ = tx.exec(sql"""
+                INSERT INTO spend_part(scope, subject, hour, part, cost, tokens)
+                VALUES(${s.scope.number()}, ${s.subject}, ${s.hour_ms}, ${s.part}, ${s.amount.cost}, ${s.amount.tokens})
+                ON CONFLICT(scope, subject, hour, part) DO UPDATE SET
+                    cost = min(cost, $CEILING) + excluded.cost, tokens = min(tokens, $CEILING) + excluded.tokens
+                """)?
+            continue
+        }
+        let _ = tx.exec(sql"""
+            INSERT INTO spend(scope, subject, hour, cost, tokens)
+            VALUES(${s.scope.number()}, ${s.subject}, ${s.hour_ms}, ${s.amount.cost}, ${s.amount.tokens})
+            ON CONFLICT(scope, subject, hour) DO UPDATE SET
+                cost = min(cost, $CEILING) + excluded.cost, tokens = min(tokens, $CEILING) + excluded.tokens
+            """)?
+    }
+    let (rows, days) = (added.days.keys_view(), added.days.values_view())
+    for i in 0..rows.len() { put_day(tx, rows[i], days[i])? }
+    for (device, at_ms) in added.seen.entries() {
+        let _ = tx.exec(sql"UPDATE device SET last_used_ms = $at_ms WHERE id = $device AND (last_used_ms IS NULL OR last_used_ms < $at_ms)")?
+    }
+}
+
+priv fn put_day(tx: sql.Tx, row: DayKey, d: DayTotal) needs { sql.Db } fails { sql.Error } {
+    let (row, speeds) = (row.clone(), d.speeds.clone())
+    let known = times_of(tx, row)?
+    if known is .None && is_crowded(tx, row)? {
+        row.model = "other"
+        row.client = "other"
+        known = times_of(tx, row)?
+    }
+    // The database cannot add these up itself.
+    if known is .Some(t) { speeds.read(t.first_token, t.pace) }
+    let _ = tx.exec(sql"""
+        INSERT INTO day(day, key, project, provider, model, client, billing, requests, failed, unpriced, cost, saved,
+            tokens, input, cache_read, cache_write, output, first_token, pace)
+        VALUES(${row.day}, ${row.key}, ${row.project}, ${row.provider}, ${row.model}, ${row.client}, ${d.billing},
+            ${d.requests}, ${d.failed}, ${d.unpriced}, ${d.cost}, ${d.saved},
+            ${d.input.saturating_add(d.cache_read).saturating_add(d.cache_write).saturating_add(d.output)},
+            ${d.input}, ${d.cache_read}, ${d.cache_write}, ${d.output}, ${speeds.first_token.text()}, ${speeds.pace.text()})
+        ON CONFLICT(day, key, project, provider, model, client) DO UPDATE SET
+            requests = requests + excluded.requests, failed = failed + excluded.failed, unpriced = unpriced + excluded.unpriced,
+            cost = min(cost, $CEILING) + excluded.cost, saved = max(min(saved, $CEILING), -$CEILING) + excluded.saved,
+            tokens = min(tokens, $CEILING) + excluded.tokens, input = min(input, $CEILING) + excluded.input,
+            cache_read = min(cache_read, $CEILING) + excluded.cache_read,
+            cache_write = min(cache_write, $CEILING) + excluded.cache_write, output = min(output, $CEILING) + excluded.output,
+            first_token = excluded.first_token, pace = excluded.pace
+        """)?
+}
+
+/// Rows of `day` that one key may add in one day. They stay for ever, and both the model and the program are
+/// what a client says they are.
+priv const MOST_ROWS: i64 = 500
+
+/// What the row of a day says about speeds so far. `.None`: there is no such row yet.
+priv fn times_of(tx: sql.Tx, r: DayKey) -> Option<Times> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<Times>(sql"""
+        SELECT first_token, pace FROM day WHERE day = ${r.day} AND key = ${r.key} AND project = ${r.project} AND provider = ${r.provider}
+            AND model = ${r.model} AND client = ${r.client}
+        """)?
+}
+
+@derive(sql.Row)
+priv struct Times { first_token: str, pace: str }
+
+/// Whether one row more would be too many for the key.
+priv fn is_crowded(tx: sql.Tx, r: DayKey) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM day WHERE day = ${r.day} AND key = ${r.key}")? >= MOST_ROWS
+}
+
+/// Where a total stops growing. Beyond the range of an integer the database refuses the whole
+/// transaction, and one absurd number from a provider would keep every later record out.
+priv const CEILING: i64 = 8_000_000_000_000_000_000

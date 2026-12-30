@@ -1,0 +1,124 @@
+namespace ix.desk
+
+priv fn ms(text: str) -> i64 { (std.time.parse_rfc3339(text) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000 }
+
+priv fn at(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+
+/// Five hours ahead of UTC all year round.
+priv fn plus_5() -> Calendar { Calendar { zone: "+05:00", rules: time.TimeZone.fixed(18_000, "+05") } }
+
+/// Rules of the system the test runs on: `/nowhere` has none of its own.
+priv fn zone(name: str) -> Calendar needs { std.sys.Fs } fails { UnknownZone } { Calendar.load("/nowhere", name)? }
+
+/// `start end` of the window that holds the moment.
+priv fn around(c: Calendar, period: ix.core.Period, moment: str) -> str {
+    let w = c.window(period, ms(moment))
+    "${at(w.start_ms)} ${at(w.end_ms)}"
+}
+
+test "days, weeks and months begin at local midnight" {
+    provide { std.sys.Host } {
+        let c = zone("Asia/Karachi")?
+        assert around(c, .Day, "2026-12-23T19:00:00Z") == "2026-12-23T19:00:00Z 2026-12-24T19:00:00Z"
+        assert around(c, .Day, "2026-12-23T18:59:59.999Z") == "2026-12-22T19:00:00Z 2026-12-23T19:00:00Z"
+        assert around(c, .Month, "2026-12-31T18:59:59Z") == "2026-11-30T19:00:00Z 2026-12-31T19:00:00Z"
+        let utc = Calendar.utc()
+        assert around(utc, .Week, "2026-12-24T10:00:00Z") == "2026-12-21T00:00:00Z 2026-12-28T00:00:00Z"
+        assert around(utc, .Month, "2028-02-29T12:00:00Z") == "2028-02-01T00:00:00Z 2028-03-01T00:00:00Z"
+        // Half an hour off: hours begin at half past.
+        assert around(zone("Asia/Kolkata")?, .Hour, "2026-12-24T10:45:00Z") == "2026-12-24T10:30:00Z 2026-12-24T11:30:00Z"
+    }
+}
+
+test "a change of the clocks moves the end of the day, the week and the month, not their local midnight" {
+    provide { std.sys.Host } {
+        let c = zone("Europe/Berlin")?
+        // 23 hours, then 25.
+        assert around(c, .Day, "2026-03-29T12:00:00Z") == "2026-03-28T23:00:00Z 2026-03-29T22:00:00Z"
+        assert around(c, .Day, "2026-10-25T12:00:00Z") == "2026-10-24T22:00:00Z 2026-10-25T23:00:00Z"
+        assert around(c, .Week, "2026-03-25T12:00:00Z") == "2026-03-22T23:00:00Z 2026-03-29T22:00:00Z"
+        assert around(c, .Month, "2026-03-01T12:00:00Z") == "2026-02-28T23:00:00Z 2026-03-31T22:00:00Z"
+        // The hour from two to three comes twice in October, and each time is an hour of its own.
+        assert around(c, .Hour, "2026-10-25T00:30:00Z") == "2026-10-25T00:00:00Z 2026-10-25T01:00:00Z"
+        assert around(c, .Hour, "2026-10-25T01:30:00Z") == "2026-10-25T01:00:00Z 2026-10-25T02:00:00Z"
+    }
+}
+
+test "a midnight that is skipped or comes twice, half an hour, a missing date" {
+    provide { std.sys.Host } {
+        // Cuba goes from midnight to one o'clock. The day begins with the jump.
+        let havana = zone("America/Havana")?
+        assert around(havana, .Day, "2026-03-08T12:00:00Z") == "2026-03-08T05:00:00Z 2026-03-09T04:00:00Z"
+        // Newfoundland went back at one minute past midnight. The new day had begun and does not end again.
+        let st_johns = zone("America/St_Johns")?
+        assert around(st_johns, .Day, "2006-10-29T03:00:00Z") == "2006-10-29T02:30:00Z 2006-10-30T03:30:00Z"
+        assert st_johns.day_number(ms("2006-10-29T02:29:59Z")) + 1 == st_johns.day_number(ms("2006-10-29T02:45:00Z"))
+        // Toronto went from half past eleven to half past twelve.
+        assert around(zone("America/Toronto")?, .Day, "1919-03-31T12:00:00Z") == "1919-03-31T04:30:00Z 1919-04-01T04:00:00Z"
+        // Lord Howe Island moves by half an hour, so one hour in October lasts half as long.
+        let lord_howe = zone("Australia/Lord_Howe")?
+        assert around(lord_howe, .Hour, "2026-10-03T15:40:00Z") == "2026-10-03T15:30:00Z 2026-10-03T16:00:00Z"
+        // Samoa had no 30 December 2011.
+        let samoa = zone("Pacific/Apia")?
+        let gone = samoa.day(std.time.days_from_civil(std.time.parse_date("2011-12-30")?))
+        assert gone.start_ms == gone.end_ms && gone.start_ms == ms("2011-12-30T10:00:00Z")
+        assert samoa.day_number(gone.start_ms) - samoa.day_number(gone.start_ms - 1) == 2
+    }
+}
+
+test "an unknown zone is refused, whatever the name" {
+    provide { std.sys.Host } {
+        for name in ["Europe/Berlinn", "", "/etc/passwd", "../../etc/passwd", "Europe", "tzdata.zi", "Europe/Berlin\0", "UTC "] {
+            assert (try zone(name)) is .Err(_)
+        }
+        assert zone("Europe/Berlin")?.zone == "Europe/Berlin"
+    }
+}
+
+/// Zones that between them have every oddity, UTC and a few plain ones.
+priv const ZONES: [str; 14] = [
+    "UTC", "Europe/Berlin", "America/New_York", "Asia/Kolkata", "Asia/Kathmandu", "Australia/Lord_Howe", "America/Havana",
+    "America/Sao_Paulo", "America/St_Johns", "America/Toronto", "Pacific/Apia", "Pacific/Chatham", "Africa/Cairo", "Asia/Tehran",
+]
+
+/// The latest date the clocks have shown in the two days up to `now_ms`, minute by minute. No zone ever went
+/// back by more than a day.
+priv fn latest_date(c: Calendar, now_ms: i64) -> i64 {
+    let latest = std.i64.MIN
+    for back in 0..2_880i64 {
+        let t = now_ms - back * 60_000
+        latest = std.num.max(latest, floor_div(t + c.rules.offset_at(floor_div(t, 1000)).offset_secs.to_i64() * 1000, 86_400_000))
+    }
+    latest
+}
+
+/// One drawn moment, often close to a change of the clocks, where the mistakes are.
+priv fn agrees(c: Calendar, mut t: std.Tape) -> bool {
+    let now = t.int_span(-1_600_000_000_000, 4_000_000_000_000)
+    let month = c.window(.Month, now)
+    if t.bool() && c.offset_ms(month.start_ms) != c.offset_ms(month.end_ms) {
+        now = c.jump(month.start_ms, month.end_ms) + t.int_span(-7_200_000, 7_200_000)
+    }
+    if c.day_number(now) != latest_date(c, now) { return false }
+    for p in ix.core.PERIODS {
+        let w = c.window(p, now)
+        // Spending is stored by the hour, and a minute is never read from there.
+        let whole_hours = p is .Minute || c.hour_start(w.start_ms) == w.start_ms && c.hour_start(w.end_ms) == w.end_ms
+        let alone = c.window(p, w.start_ms) == w && c.window(p, w.end_ms - 1) == w && c.window(p, w.end_ms).start_ms == w.end_ms
+        if !w.holds(now) || !whole_hours || !alone { return false }
+    }
+    true
+}
+
+test "every moment lies in one minute, hour, day, week and month, and the clocks agree which" {
+    provide { std.sys.Host } {
+        let calendars: Vec<Calendar> = []
+        for name in ZONES { calendars.push(zone(name)?) }
+        verify.property(.{ name: "calendar", seed: 7, trials: 500 }) { mut t => agrees(calendars[t.pick(ZONES.len())], mut t) }
+        // Whatever date or moment a request names, nothing overflows.
+        for n in [std.i64.MIN, std.i64.MIN + 1, -1, 0, std.i64.MAX] {
+            let _ = calendars[1].day(n)
+            for p in ix.core.PERIODS { let _ = calendars[1].window(p, n) }
+        }
+    }
+}

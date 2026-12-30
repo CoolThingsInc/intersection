@@ -1,0 +1,6 @@
+/// Filled in by `ops/release` in its own copy of the sources.
+namespace ix.build
+
+pub const VERSION: str = "dev"
+pub const COMMIT: str = "none"
+pub const BUILT_AT: str = "none"

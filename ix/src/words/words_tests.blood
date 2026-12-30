@@ -1,0 +1,36 @@
+namespace ix.words
+
+test "amounts, counts and spans read as people write them" {
+    let usd = ix.core.PICO_PER_USD
+    let money: Vec<(i64, str)> = [
+        (0, "$$0"), (usd, "$$1"), (1_204 * usd + usd / 2, "$$1,204.50"), (usd / 100 * 42, "$$0.42"), (usd / 10_000 * 42, "$$0.0042"),
+        (usd / 1_000_000 * 31, "$$0.000031"), (1, "$$0.000000000001"), (usd - 1, "$$0.99"), (std.i64.MAX, "$$9,223,372.03"),
+    ]
+    for (pico, text) in money { assert dollars(pico) == text }
+    // A price or a limit, to the last digit.
+    let exact: Vec<(i64, str)> = [
+        (0, "$$0"), (3_000_000_000, "$$3"), (300_000_000, "$$0.30"), (75_000_000, "$$0.075"), (3_100_000, "$$0.0031"), (1_250_500_000_000, "$$1,250.50"), (1, "$$0.000000001"),
+    ]
+    for (nano, text) in exact { assert usd_text(nano) == text }
+    let spent: Vec<(u64, str)> = [
+        (0, "0.0 ms"), (449, "0.4 ms"), (9_999, "9.9 ms"), (10_000, "10 ms"), (840_000, "840 ms"), (12_440_000, "12.4 s"),
+        (200_000_000, "3 min 20 s"), (3_900_000_000, "1 h 5 min"), (std.u64.MAX, "5124095576 h 1 min"),
+    ]
+    for (us, text) in spent { assert took(us) == text }
+    assert grouped(0) == "0" && grouped(-1_234_567) == "-1,234,567" && grouped(std.i64.MIN) == "-9,223,372,036,854,775,808"
+    assert span(1) == "1 second" && span(45) == "45 seconds" && span(119) == "119 seconds" && span(900) == "15 minutes" && span(3_600) == "1 hour" && span(90_000) == "25 hours"
+}
+
+test "moments are told on the clock of the installation" {
+    // 2026-12-31T19:00:00Z
+    let at = 1_798_743_600_000
+    assert day_and_time(at, 18_000_000) == "Jan 1, 00:00 (UTC+5)"
+    assert day_and_time(at, -12_600_000) == "Dec 31, 15:30 (UTC-3:30)"
+    assert time_of_day(at, 0) == "19:00 (UTC)"
+    // Nonsense from the disk is still a moment.
+    assert day_and_time(std.i64.MAX, 0) == "Dec 31, 23:59 (UTC)" && day_and_time(std.i64.MIN, -3_600_000) == "Dec 31, 23:00 (UTC-1)"
+}
+
+test "a long or strange text becomes a short line" {
+    assert clip("abc", 3) == "abc" && clip("abcd", 3) == "ab…" && clip("a\nb\x1b[31m", 20) == "a b [31m" && clip("ёлка", 2) == "ё…"
+}

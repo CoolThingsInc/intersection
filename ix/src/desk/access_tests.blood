@@ -1,0 +1,216 @@
+/// Who may use what, when several rules hold at once. The company and its helpers are those of the other tests here.
+namespace ix.desk
+
+/// `openai anthropic:one,two` and `*mini gpt-4o`. A dash: no list at all. Nothing: an empty one.
+priv fn rule(providers: str, models: str) -> ix.core.Access {
+    let named: Vec<ix.core.OpenProvider> = []
+    for word in providers.split(" ") {
+        if word == "" || word == "-" { continue }
+        let parts = word.split(":")
+        named.push(ix.core.OpenProvider { id: parts[0].clone(), accounts: if parts.len() > 1 { .Some(parts[1].split(",")) } else { .None } })
+    }
+    ix.core.Access { providers: if providers == "-" { .None } else { .Some(named) }, models: if models == "-" { .None } else { .Some([m.clone() for m in models.split(" ") if m != ""]) } }
+}
+
+fn Rules.hold_key(mut r: Rules, id: str, a: ix.core.Access) { let _ = r.directory.keys.modify(id) { mut k => k.access = a.clone() } }
+fn Rules.hold_person(mut r: Rules, id: str, a: ix.core.Access) { let _ = r.directory.people.modify(id) { mut p => p.access = a.clone() } }
+fn Rules.hold_project(mut r: Rules, id: str, a: ix.core.Access) { let _ = r.directory.projects.modify(id) { mut p => p.access = a.clone() } }
+
+/// The refusal as somebody reads it, without its link.
+priv fn words(r: Rules, key: str, a: Ask) -> str {
+    let why = refused(r, key, a) ?? return "open"
+    let text = why.text(ix.refusal.Wording { public_url: "", calendar: Calendar.utc() }, "")
+    "${why.reason().code()}: ${text[..std.text.find(text, ": /#") ?? text.len()]}"
+}
+
+test "a key can do only what its owner may as well" {
+    let r = rules()
+    r.hold_person("alice", rule("openai gemini", "-"))
+    r.hold_key("mine", rule("openai anthropic", "-"))
+    std.test.assert_eq("both", way(r, "mine", ask("openai", "gpt-4o")), "openai/acc_openai")
+    std.test.assert_eq("only the owner", words(r, "mine", ask("gemini", "m")), "provider_blocked: Key Key mine cannot use gemini. It can use openai, anthropic. Allow it")
+    std.test.assert_eq("only the key", words(r, "mine", ask("anthropic", "claude-x")), "provider_blocked: Alice cannot use anthropic. They can use openai, gemini. Allow it")
+    // Each list of models has to have it.
+    r.hold_person("alice", rule("-", "*mini"))
+    r.hold_key("mine", rule("-", "openai/*"))
+    std.test.assert_eq("a model of both", way(r, "mine", ask("openai", "gpt-4o-mini")), "openai/acc_openai")
+    std.test.assert_eq("the owner's list", words(r, "mine", ask("openai", "gpt-4o")), "model_blocked: Alice cannot use openai/gpt-4o. They can use *mini. Allow it")
+    // Another key of hers is held as well, also one that she makes tomorrow.
+    r.directory.add_key(key("fresh", of_person("alice")))
+    let _ = r.seats.insert("dev fresh")
+    std.test.assert_eq("a new key", words(r, "fresh", ask("openai", "gpt-4o")), "model_blocked: Alice cannot use openai/gpt-4o. They can use *mini. Allow it")
+    // Nobody else is.
+    std.test.assert_eq("a key of a project", way(r, "prod", ask("openai", "gpt-4o")), "openai/acc_openai")
+}
+
+test "the rule from the settings speaks for all members, and stands where the owner's would" {
+    let r = rules()
+    let _ = r.directory.people.modify("alice") { mut p => { p.access = rule("openai anthropic", "-"); p.from_settings = true } }
+    std.test.assert_eq("members", words(r, "mine", ask("gemini", "m")), "provider_blocked: Members cannot use gemini. They can use openai, anthropic. Allow it for members")
+    assert refused(r, "mine", ask("gemini", "m")) is .Some(.ProviderBlocked { whose: .Settings, .. })
+    // First the key, then the owner, then the project.
+    r.hold_key("mine", rule("openai", "-"))
+    r.hold_project("website", rule("openai", "-"))
+    let named = Ask { project_header: .Some("website"), ..ask("gemini", "m") }
+    let whose = ["key", "settings", "project", "open"]
+    for i in 0..4u64 {
+        let got = if refused(r, "mine", named) is .Some(.ProviderBlocked { whose, .. }) {
+            match whose { .Key { .. } => "key", .Person { .. } => "person", .Settings => "settings", .Project { .. } => "project" }
+        } else { "open" }
+        std.test.assert_eq("step $i", got, whose[i])
+        if i == 0 { r.hold_key("mine", rule("-", "-")) } else if i == 1 { r.hold_person("alice", rule("-", "-")) } else { r.hold_project("website", rule("-", "-")) }
+    }
+}
+
+test "no name leads around a closed provider" {
+    let r = rules()
+    r.alias("fast", [("anthropic", "claude-x"), ("openai", "gpt-4o"), ("gemini", "m")])
+    r.alias("only", [("anthropic", "claude-x")])
+    r.lists([("shared", [0, 1, 2])])
+    r.hold_person("alice", rule("openai gemini", "-"))
+    std.test.assert_eq("an alias", way(r, "mine", chat("fast")), "openai/acc_openai=gpt-4o gemini/acc_gemini=m")
+    std.test.assert_eq("a bare name", way(r, "mine", chat("shared")), "openai/acc_openai gemini/acc_gemini")
+    std.test.assert_eq("with the provider", words(r, "mine", chat("anthropic/claude-x")), "provider_blocked: Alice cannot use anthropic. They can use openai, gemini. Allow it")
+    std.test.assert_eq("an alias with nothing open", words(r, "mine", chat("only")), "provider_blocked: Alice cannot use anthropic. They can use openai, gemini. Allow it")
+    // Only one speaks Messages, and it is closed.
+    std.test.assert_eq("nothing to choose", way(r, "mine", Ask { format: "messages", ..chat("claude-next") }), "provider_blocked")
+    // The spare one is not used either when the open ones rest.
+    for account in ["acc_openai", "acc_gemini"] { r.account_failed(account, "shared", .Chat, .Refused, NOW) }
+    let tried = tries(mut r, chat("shared"), NOW)
+    std.test.assert_eq("all of them rest", tried, "openai gemini")
+}
+
+test "an alias on a list opens its models for that list, and no provider" {
+    let r = rules()
+    r.alias("fast", [("anthropic", "claude-x"), ("openai", "gpt-4o")])
+    r.hold_key("mine", rule("openai", "fast"))
+    std.test.assert_eq("the closed target is passed over", way(r, "mine", chat("fast")), "openai/acc_openai=gpt-4o")
+    std.test.assert_eq("its model by itself", words(r, "mine", chat("openai/gpt-4o")), "model_blocked: Key Key mine cannot use openai/gpt-4o. It can use fast. Allow it")
+    // Her own list does not name it.
+    r.hold_person("alice", rule("-", "claude-*"))
+    std.test.assert_eq("another list", words(r, "mine", chat("fast")), "provider_blocked: Key Key mine cannot use anthropic. It can use openai. Allow it")
+    r.hold_key("mine", rule("-", "fast"))
+    std.test.assert_eq("what both open", way(r, "mine", chat("fast")), "anthropic/acc_anthropic=claude-x")
+    // A pattern without a slash opens a model wherever it is, but only at open providers.
+    r.hold_person("alice", rule("-", "-"))
+    r.hold_key("mine", rule("gemini", "*"))
+    std.test.assert_eq("a pattern", way(r, "mine", ask("openai", "gpt-4o")), "provider_blocked")
+}
+
+/// Provider `openai` with an account for what is free and one for the rest.
+priv fn two_accounts() -> Rules {
+    let r = rules()
+    r.directory.providers[0].accounts = [AccountEntry { models: .Some(["*:free"]), ..account("free") }, account("paid")]
+    r.directory.providers[0].models = ["x", "x:free"]
+    r.alias("fast", [("openai", "x"), ("gemini", "m")])
+    r.directory.index()
+    r
+}
+
+test "a closed account is never asked, whoever rests" {
+    let r = two_accounts()
+    r.hold_key("mine", rule("openai:free gemini", "-"))
+    for i in 0..20u64 { std.test.assert_eq("the open one", way(r, "mine", Ask { session: "s$i", ..ask("openai", "x:free") }), "openai/free") }
+    r.account_failed("free", "x:free", .Chat, .Refused, NOW)
+    let tried = tries(mut r, ask("openai", "x:free"), NOW)
+    std.test.assert_eq("resting", tried, "free")
+    // Nobody has it, as far as we know: one is asked all the same, and it is not the closed one.
+    r.rests = Rests.new()
+    for account in ["free", "paid"] { r.account_failed(account, "x:free", .Models, .Missing, NOW) }
+    let missing = tries(mut r, ask("openai", "x:free"), NOW)
+    std.test.assert_eq("missing", missing, "free")
+    // The open account has its own list, and the one without it is closed: both have to be true of one account.
+    std.test.assert_eq("the same account", words(r, "mine", ask("openai", "x")), "model_blocked: Key Key mine cannot use openai/x: the account paid is closed to it. Allow it")
+    std.test.assert_eq("an alias goes on", way(r, "mine", chat("fast")), "gemini/acc_gemini=m")
+    // What nobody can read needs an account without a list, and that one is closed.
+    std.test.assert_eq("unreadable", way(r, "mine", nameless("the body is compressed")), "model_unreadable")
+}
+
+test "rules that leave no account between them close the provider" {
+    let r = two_accounts()
+    r.hold_key("mine", rule("openai:free", "-"))
+    r.hold_person("alice", rule("openai:paid", "-"))
+    let list = Ask { model: .None, costs_nothing: true, ..ask("openai", "") }
+    for a in [ask("openai", "x:free"), list] { std.test.assert_eq("nobody is left", words(r, "mine", a), "provider_blocked: Alice cannot use openai: the account free is closed to them. Allow it") }
+}
+
+test "a rule whose accounts are all gone closes the others, and is named while one of them is on" {
+    let r = two_accounts()
+    r.hold_key("mine", rule("openai:gone", "-"))
+    std.test.assert_eq("a model", words(r, "mine", ask("openai", "x:free")), "provider_blocked: Key Key mine cannot use openai: the accounts free and 1 more are closed to it. Allow it")
+    std.test.assert_eq("the common address", way(r, "mine", chat("openai/x")), "provider_blocked")
+    // None is on at all, and then no rule could help.
+    let off = r.clone()
+    off.directory.providers[0].accounts = []
+    for a in [ask("openai", "x"), chat("openai/x")] { assert refused(off, "mine", a) == .Some(.ProviderNotConfigured { provider: "openai" }) }
+    // It rests, and is asked all the same.
+    r.hold_key("mine", rule("openai:paid", "-"))
+    r.account_failed("paid", "x", .Chat, .Unpaid, NOW)
+    let tried = tries(mut r, ask("openai", "x"), NOW)
+    std.test.assert_eq("resting", tried, "paid")
+    // Another provider of the model stands in when there is nobody here.
+    r.hold_key("mine", rule("openai:gone gemini", "-"))
+    r.lists([("both", [0, 2])])
+    std.test.assert_eq("the next one", way(r, "mine", chat("both")), "gemini/acc_gemini")
+    // A provider that is gone opens nothing, and nobody is sent there.
+    r.hold_key("mine", rule("deleted", "-"))
+    std.test.assert_eq("a provider that is gone", words(r, "mine", ask("openai", "x")), "provider_blocked: Key Key mine cannot use openai. It cannot use anything yet. Allow it")
+}
+
+test "a project's rule holds for a personal key, however the project was found" {
+    let r = rules()
+    r.hold_project("support-bot", rule("gemini", "-"))
+    let a = ask("openai", "gpt-4o")
+    std.test.assert_eq("without a project", way(r, "mine", a), "openai/acc_openai")
+    let closed = "provider_blocked: Project Support bot cannot use openai. It can use gemini. Allow it"
+    std.test.assert_eq("by the header", words(r, "mine", Ask { project_header: .Some("support-bot"), ..a.clone() }), closed)
+    let inside = Ask { repository: .Some("github.com/x/support"), session: "s1", ..a.clone() }
+    std.test.assert_eq("by the repository", words(r, "mine", inside), closed)
+    std.test.assert_eq("its own key", words(r, "prod", a), closed)
+    // A conversation that has named it once cannot get around it by silence.
+    let c = caller(r, "mine")
+    let _ = r.admit(book()?, c, inside, NOW).is_ok()
+    assert r.admit(book()?, c, Ask { session: "s1", ..a.clone() }, NOW).err() is .Some(.ProviderBlocked { whose: .Project { .. }, .. })
+    assert r.admit(book()?, c, Ask { session: "s2", ..a.clone() }, NOW) is .Ok(_)
+    // The journal learns the project of what was refused, however it was found, and nothing about one that is closed.
+    for asked in [inside.clone(), Ask { session: "s1", ..a.clone() }, Ask { project_header: .Some("support-bot"), ..a.clone() }] {
+        assert r.placed(c, asked).map({ move x => x.project.clone() }) == .Some(.Some("support-bot"))
+    }
+    assert r.placed(c, a).map({ move x => x.project.clone() }) == .Some(.None)
+    assert r.placed(c, Ask { project_header: .Some("nobody"), ..a.clone() }) is .None
+}
+
+test "every model that a request names has to be open in every rule" {
+    let r = rules()
+    r.hold_person("alice", rule("-", "claude-*"))
+    let adviser = Ask { others: ["claude-haiku", "gpt-4o"], ..ask("anthropic", "claude-opus") }
+    std.test.assert_eq("one beside it", words(r, "mine", adviser), "model_blocked: Alice cannot use anthropic/gpt-4o. They can use claude-*. Allow it")
+    assert refused(r, "mine", Ask { others: ["claude-haiku"], ..adviser.clone() }) is .None
+    // The name of an alias opens what is behind it, and nothing that stands beside it.
+    r.alias("fast", [("anthropic", "secret")])
+    r.hold_person("alice", rule("-", "fast"))
+    assert refused(r, "mine", chat("fast")) is .None
+    std.test.assert_eq("beside an alias", words(r, "mine", Ask { others: ["secret"], ..chat("fast") }), "model_blocked: Alice cannot use anthropic/secret. They can use fast. Allow it")
+    // Nor what cannot be read.
+    std.test.assert_eq("unreadable", way(r, "mine", nameless("the body is compressed")), "model_unreadable")
+}
+
+test "what is closed to the owner is on no list and in no suggestion" {
+    let r = two_accounts()
+    r.lists([("claude-y", [1])])
+    r.hold_person("alice", rule("openai:free anthropic", "x* claude-y"))
+    let mine: Vec<(str, str)> = [("openai", "x:free"), ("anthropic", "claude-y")]
+    assert r.named("mine") == mine
+    // The provider's own list goes through her list and through the open accounts only.
+    assert r.sieve("mine", "openai") == .Some(ix.wire.Sieve { rules: [["x*", "claude-y"]], accounts: .Some([["*:free"]]) })
+    r.hold_key("mine", rule("-", "openai/*"))
+    assert r.sieve("mine", "openai") is .Some(s) && s.rules == [["openai/*"], ["x*", "claude-y"]]
+    r.hold_key("mine", rule("-", "-"))
+    r.hold_person("alice", rule("openai:paid", "-"))
+    assert r.sieve("mine", "openai") is .None && r.named("mine") == [("", "fast"), ("openai", "x"), ("openai", "x:free")]
+    let .Err(.ModelNotFound { near, .. }) = answer(r, "mine", chat("claude-yy")) else { assert false; return }
+    assert near.is_empty()
+    // The same for the key of a project.
+    r.hold_project("support-bot", rule("gemini", "-"))
+    assert r.named("prod") == [("", "fast"), ("gemini", "m")]
+}

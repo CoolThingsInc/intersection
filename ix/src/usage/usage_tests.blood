@@ -1,0 +1,114 @@
+namespace ix.usage
+
+/// Feeds `body` cut at `cuts`, which are in order. The budget fails when more is allocated than each list of [[Notes]]
+/// once, however many events there are.
+@budget(max_heap_allocs: 4)
+priv fn feed_cut(mut o: Observer, body: [u8], cuts: [u64]) {
+    let from: u64 = 0
+    for to in cuts {
+        o.feed(body[from..to])
+        from = to
+    }
+    o.feed(body[from..])
+}
+
+priv fn seen(v: VectorAnswer, cuts: [u64]) -> Reading {
+    let o = Observer.new(vector_family(v.family), v.status, "", v.encoding)
+    feed_cut(mut o, v.body, cuts)
+    o.finish()
+}
+
+test "every vector reads the same whole, at every cut and byte by byte" {
+    provide { std.sys.Host } {
+        let file = vectors()?
+        assert file.answers.len() > 60
+        for v in file.answers {
+            let want = v.reading.reading()
+            std.test.assert_eq("${v.name}, whole", seen(v, []), want)
+            std.test.assert_eq("${v.name}, its own cuts", seen(v, v.cuts), want)
+            for at in 0..=v.body.len() { std.test.assert_eq("${v.name}, cut at $at", seen(v, [at]), want) }
+            let every = [at for at in 0..v.body.len()]
+            std.test.assert_eq("${v.name}, byte by byte", seen(v, every), want)
+        }
+    }
+}
+
+test "of a compressed answer nothing is known but how much there was to read" {
+    let cases: Vec<(ix.core.Family, u16, str, str, u64)> = [
+        (.Messages, 200, "text/event-stream; charset=utf-8", "zstd", 1000), (.Chat, 200, "Text/Event-Stream", "GZIP", 1000),
+        (.Messages, 200, "application/json", "gzip", 5000), (.Responses, 200, "", "br", 5000), (.Gemini, 200, "text/event", "br", 5000),
+        // Vectors, pictures and lists are no text, and a refusal costs nothing.
+        (.Embeddings, 200, "application/json", "gzip", 0), (.ImagesGenerate, 200, "application/json", "gzip", 0), (.Models, 200, "application/json", "gzip", 0),
+        (.Messages, 529, "application/json", "gzip", 0),
+    ]
+    let body: Vec<u8> = Vec.filled(1000, '{')
+    let at: Vec<Vec<u64>> = [[], [1, 999], [500, 500]]
+    for (family, status, kind, encoding, want) in cases {
+        for cuts in at {
+            let o = Observer.new(family, status, kind, encoding)
+            feed_cut(mut o, body, cuts)
+            let r = o.finish()
+            std.test.assert_eq("$family $status $kind $encoding", (r.output_bytes, r.state is .Absent, r.parts.is_empty(), r.complete), (want, status == 200, true, true))
+        }
+    }
+}
+
+test "the answer begins with the first byte the model wrote" {
+    provide { std.sys.Host } {
+        for v in vectors()?.answers {
+            let o = Observer.new(vector_family(v.family), v.status, "", v.encoding)
+            let body: [u8] = v.body
+            let began: Option<u64> = .None
+            for i in 0..body.len() {
+                o.feed(body[i..i + 1])
+                if began is .None && o.has_output() { began = .Some(i + 1) }
+            }
+            let want: Option<u64> = if v.begins is .Some(text) {
+                .Some(std.bytes.find(body, 0, body.len(), text) + text.floor_char_boundary(text.len() - 1) + 1)
+            } else {
+                .None
+            }
+            std.test.assert_eq(v.name, began, want)
+        }
+    }
+}
+
+test "the provider's own words come out of an error of any shape" {
+    provide { std.sys.Host } {
+        for v in vectors()?.errors {
+            for at in 0..=v.body.len() {
+                let o = Observer.new(.Chat, 400, "", "")
+                feed_cut(mut o, v.body, [at])
+                let r = o.finish()
+                std.test.assert_eq("${v.name}, cut at $at", r.error, v.words)
+                assert r.state is .Nothing && r.complete && !r.failed
+            }
+        }
+    }
+}
+
+test "money in any spelling becomes picodollars, halves up" {
+    for (text, unit, want) in [
+        ("0.000484", 12i64, Option.Some(484_000_000i64)), ("4.84e-4", 12, .Some(484_000_000)), ("4.84E-04", 12, .Some(484_000_000)),
+        ("1E+2", 12, .Some(100_000_000_000_000)), ("0", 12, .Some(0)), ("0.0e9", 12, .Some(0)), ("158500", 2, .Some(15_850_000)),
+        ("0.0000000000005", 12, .Some(1)), ("0.00000000000049", 12, .Some(0)), ("1e-400", 12, .Some(0)),
+        ("0.1234567890125", 12, .Some(123_456_789_013)), ("0.12345678901249999999999999", 12, .Some(123_456_789_012)),
+        ("1e7", 12, .None), ("1e400", 12, .None), ("99999999999999999999999", 12, .None), ("-1", 12, .None), ("1e", 12, .None),
+        ("1.2.3", 12, .None), ("abc", 12, .None),
+    ] {
+        std.test.assert_eq("$text", picodollars(text, unit), want)
+    }
+}
+
+test "a chain of calls longer than we have room for loses no token" {
+    let calls = "{\"input_tokens\":1,\"output_tokens\":1}"
+    for _ in 0..99u64 { calls.push(",{\"input_tokens\":10,\"output_tokens\":2}") }
+    let o = Observer.new(.Messages, 200, "", "")
+    o.feed("{\"model\":\"m\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"iterations\":[$calls]}}")
+    let (input, output): (i64, i64) = (0, 0)
+    for part in o.finish().parts {
+        input += part.tokens.input
+        output += part.tokens.output
+    }
+    assert input == 991 && output == 199
+}

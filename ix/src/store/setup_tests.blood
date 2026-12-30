@@ -1,0 +1,224 @@
+namespace ix.store
+
+priv const LATER: i64 = 1_798_102_931_204
+
+priv fn owner() -> Author { Author { actor: "per_1", ip: "10.0.0.4", now_ms: LATER } }
+
+priv fn openai() -> NewProvider {
+    NewProvider { id: "openai", name: "OpenAI", kind: .OpenAi, address: "https://api.openai.com", formats: ["chat"], prices: "openai" }
+}
+
+test "a new secret is always in the audit log, and never its text" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            let _ = sql.migrate(migrations())?
+            let secret = std.bytes.of_str("sealed-bytes")
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                create_provider(mut tx, owner(), openai())?
+                add_account(mut tx, owner(), id: "acc_1", provider: "openai", name: "Main", credential: .Sealed { secret: secret.clone(), tail: "x7Qp" })?
+                // The new one ends like the old one.
+                change_account(mut tx, owner(), "acc_1", AccountChange { credential: .Some(.Sealed { secret: secret.clone(), tail: "x7Qp" }) })?
+                change_account(mut tx, owner(), "acc_1", AccountChange { weight: .Some(1), enabled: .Some(true) })?
+                change_account(mut tx, owner(), "acc_1", AccountChange { credential: .Some(.Outside { source: "env:KEY", tail: "9fKd" }) })?
+            })?
+            let lines = sql"SELECT count(*) FROM audit WHERE target = 'acc_1'".scalar<i64>()?
+            assert lines == 3
+            assert sql"SELECT count(*) FROM audit WHERE changes LIKE '%replaced%'".scalar<i64>()? == 2
+            assert sql"SELECT count(*) FROM audit WHERE changes LIKE '%sealed-bytes%'".scalar<i64>()? == 0
+            assert sql"SELECT count(*) FROM account WHERE secret IS NULL AND source = 'env:KEY'".scalar<i64>()? == 1
+        }
+    }
+}
+
+/// What an account is given, or why not.
+priv fn as_kept(given: Vec<str>) -> str fails { Refused } { try { account_models(given)? ?? "all" } catch { Refused.Invalid { why } => why, e => fail e } }
+
+@derive(sql.Row)
+priv struct Told { changes: str }
+
+test "the list of an account is checked, told and undone" {
+    provide { std.sys.Host } {
+        assert as_kept(["*:free", "google/*", "gpt-5.5"])? == "[\"*:free\",\"google/*\",\"gpt-5.5\"]" && as_kept(["gpt-5.5", "*"])? == "all"
+        assert as_kept([])?.starts_with("With an empty list the account could serve nothing.") && as_kept(["gpt 5"])?.starts_with("\"gpt 5\" is not a model.")
+        assert as_kept(["x" for _ in 0..501u64])? == "An account can have at most 500 model patterns."
+        provide { sql.sqlite.Memory } {
+            let _ = sql.migrate(migrations())?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                create_provider(mut tx, owner(), openai())?
+                add_account(mut tx, owner(), id: "acc_1", provider: "openai", name: "Main", credential: .Nothing, models: account_models(["*:free"])?)?
+                change_account(mut tx, owner(), "acc_1", AccountChange { weight: .Some(2) })?
+                put_models(mut tx, "openai", "https://api.openai.com", ["a:free", "b:free", "c"], Map.new(), 0, LATER)?
+            })?
+            assert sql.tx({ mut tx => listed(tx)? })? == [ListedRow { provider: "openai", models: 2, seen_ms: LATER }]
+            sql.tx_write(|mut tx: sql.Tx| -> () { change_account(mut tx, owner(), "acc_1", AccountChange { models: .Some(.None) })? })?
+            assert sql.tx({ mut tx => listed(tx)? })?[0].models == 3
+            // Two accounts together, and one that is off counts for nothing.
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                change_account(mut tx, owner(), "acc_1", AccountChange { models: .Some(account_models(["a*"])?) })?
+                add_account(mut tx, owner(), id: "acc_2", provider: "openai", name: "Two", credential: .Nothing, models: account_models(["c"])?)?
+                add_account(mut tx, owner(), id: "acc_3", provider: "openai", name: "Three", credential: .Nothing, enabled: false)?
+            })?
+            assert sql.tx({ mut tx => listed(tx)? })?[0].models == 2
+            let told = [r.changes.clone() for r in sql"SELECT changes FROM audit WHERE target = 'acc_1' ORDER BY id".query_as<Told>()?]
+            assert told.len() == 4 && told[0].contains("\"models\":[null,[\"*:free\"]]") && !told[1].contains("models")
+            assert told[2] == "{\"models\":[[\"*:free\"],null]}" && told[3] == "{\"models\":[null,[\"a*\"]]}"
+        }
+    }
+}
+
+test "a provider leaves with its secrets, and comes back empty under the same ID" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            let _ = sql.migrate(migrations())?
+            let target = ix.desk.AliasTarget { provider: "openai", model: "gpt-5.5" }
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                create_provider(mut tx, owner(), openai())?
+                add_account(mut tx, owner(), id: "acc_1", provider: "openai", name: "Main", credential: .Sealed { secret: [1], tail: "" })?
+                put_alias(mut tx, owner(), "fast", [target])?
+            })?
+            let held = sql.tx_write(|mut tx: sql.Tx| -> str { try { delete_provider(mut tx, owner(), "openai")?; "gone" } catch { Refused.InUse { why } => why, _ => ? } })?
+            assert held == "The alias fast leads to OpenAI. Change or delete it first."
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                delete_alias(mut tx, owner(), "fast")?
+                delete_provider(mut tx, owner(), "openai")?
+            })?
+            assert sql"SELECT count(*) FROM account WHERE secret IS NOT NULL".scalar<i64>()? == 0
+            sql.tx_write(|mut tx: sql.Tx| -> () { create_provider(mut tx, owner(), openai())? })?
+            assert sql"SELECT count(*) FROM provider WHERE deleted_ms IS NULL".scalar<i64>()? == 1
+            assert sql"SELECT count(*) FROM account WHERE deleted_ms IS NULL".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "the same paths in another order are no change, and a path that no request could carry is none" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            let _ = sql.migrate(migrations())?
+            let (one, two): (Map<str, str>, Map<str, str>) = (Map.new(), Map.new())
+            for (format, path) in [("messages", "/anthropic/v1/messages"), ("chat", "/chat/completions")] { one.insert(format.clone(), path.clone()) }
+            for (format, path) in [("chat", "/chat/completions"), ("messages", "/anthropic/v1/messages")] { two.insert(format.clone(), path.clone()) }
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                create_provider(mut tx, owner(), NewProvider { paths: one.clone(), ..openai() })?
+                change_provider(mut tx, owner(), "openai", ProviderChange { paths: .Some(two.clone()) })?
+            })?
+            assert sql"SELECT paths FROM provider".scalar<str>()? == "{\"chat\":\"/chat/completions\",\"messages\":\"/anthropic/v1/messages\"}"
+            assert sql"SELECT count(*) FROM audit".scalar<i64>()? == 1
+            for (format, path) in [("chat", "/v1\r\nx-admin: 1"), ("chat", "chat"), ("chat", "/v1/../admin"), ("dreams", "/v1/dreams")] {
+                let bad: Map<str, str> = Map.new()
+                bad.insert(format.clone(), path.clone())
+                let said = sql.tx_write(|mut tx: sql.Tx| -> str {
+                    try { change_provider(mut tx, owner(), "openai", ProviderChange { paths: .Some(bad.clone()) })?; "taken" } catch { Refused.Invalid { why } => why, _ => ? }
+                })?
+                assert said.contains("cannot be the path of")
+            }
+        }
+    }
+}
+
+@derive(sql.Row)
+priv struct Logged { changes: str }
+
+/// `formats`, `paths` and `found_ms` of the only provider.
+priv fn vouched() -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT formats || ' ' || paths || ' ' || coalesce(found_ms, 'told') FROM provider".scalar<str>()?
+}
+
+priv fn save_unseen() needs { sql.Db } fails { sql.Error, Refused } {
+    sql.tx_write { mut tx =>
+        create_provider(mut tx, owner(), id: "gpu", name: "Our GPU", kind: .Compatible, address: "http://gpu:8000", formats: ["chat", "embeddings"], untested: true)?
+    }?
+}
+
+priv fn change_gpu(c: ProviderChange) needs { sql.Db } fails { sql.Error, Refused } { sql.tx_write { mut tx => change_provider(mut tx, owner(), "gpu", c)? }? }
+
+/// It has answered at `address`.
+priv fn found_at(address: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let paths: Map<str, str> = Map.new()
+    paths.insert("messages", "/anthropic/v1/messages")
+    sql.tx_write { mut tx => put_found(mut tx, owner(), "gpu", address, ["messages", "chat"], paths)? }?
+}
+
+test "what a provider speaks is found out once, where it was asked, and never against somebody's word" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            let _ = sql.migrate(migrations())?
+            save_unseen()?
+            assert vouched()? == "[\"chat\",\"embeddings\"] {} 0"
+            // The console sends the formats along with everything else. That is nobody's word.
+            change_gpu(ProviderChange { address: .Some("http://gpu:9000"), formats: .Some(["chat", "embeddings"]) })?
+            assert vouched()? == "[\"chat\",\"embeddings\"] {} 0"
+            // The answer came from where it is no longer.
+            assert !found_at("http://gpu:8000")? && vouched()? == "[\"chat\",\"embeddings\"] {} 0"
+            assert found_at("http://gpu:9000")? && vouched()? == "[\"messages\",\"chat\"] {\"messages\":\"/anthropic/v1/messages\"} $LATER"
+            assert !found_at("http://gpu:9000")?
+            assert sql"SELECT changes FROM audit ORDER BY rowid DESC LIMIT 1".scalar<str>()?
+                == "{\"formats\":[[\"chat\",\"embeddings\"],[\"messages\",\"chat\"]],\"paths\":[{},{\"messages\":\"/anthropic/v1/messages\"}]}"
+            // Another name changes nothing about it, other formats are the owner's word from then on.
+            change_gpu(ProviderChange { name: .Some("GPU") })?
+            assert vouched()?.ends_with(" $LATER")
+            change_gpu(ProviderChange { formats: .Some(["chat"]) })?
+            assert vouched()? == "[\"chat\"] {\"messages\":\"/anthropic/v1/messages\"} told" && !found_at("http://gpu:9000")?
+            // One that comes back is as unknown as it was at first.
+            sql.tx_write(|mut tx: sql.Tx| -> () { delete_provider(mut tx, owner(), "gpu")? })?
+            assert !found_at("http://gpu:9000")?
+            save_unseen()?
+            assert vouched()? == "[\"chat\",\"embeddings\"] {} 0"
+        }
+    }
+}
+
+test "a price stands in the audit log in words" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            let _ = sql.migrate(migrations())?
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                put_price(mut tx, owner(), "openai/new", .Rates { json: "[{\"in\":3000000,\"out\":15000000,\"read\":300000}]" })?
+                put_price(mut tx, owner(), "openai/new", .Rates { json: "[{\"in\":75000,\"out\":0,\"short\":93750}]" })?
+                put_price(mut tx, owner(), "openai/new", .SameAs { model: "openai/gpt-5.5" })?
+                delete_price(mut tx, owner(), "openai/new")?
+            })?
+            let log = [l.changes.clone() for l in sql"SELECT changes FROM audit ORDER BY id".query_as<Logged>()?]
+            assert log == [
+                "{\"price\":[null,\"$$3 in, $$15 out, $$0.30 from cache\"]}",
+                "{\"price\":[\"$$3 in, $$15 out, $$0.30 from cache\",\"$$0.075 in, $$0 out, $$0.09375 into cache\"]}",
+                "{\"price\":[\"$$0.075 in, $$0 out, $$0.09375 into cache\",\"same as openai/gpt-5.5\"]}",
+                "{\"price\":[\"same as openai/gpt-5.5\",null]}",
+            ]
+        }
+    }
+}
+
+test "an address is plain enough for the configuration of a proxy" {
+    for good in ["https://api.openai.com", "http://ollama:11434", "https://openrouter.ai/api", "http://10.0.0.4:8000/v1", "https://a-b.example.com/x_y~z.1"] { assert is_address(good) }
+    for bad in [
+        "", "api.openai.com", "ftp://a", "https://", "https:///x", "https://a/", "https://a b", "https://a\n  bind :80", "https://user:pw@a", "https://a?x=1",
+        "https://a#b", "https://a:0", "https://a:65536", "https://a:", "https://a:80:81", "https://a//b", "https://a/../b", "https://a/%2e", "https://-a", "https://a..b",
+        "https://é.example.com", "https://a\"b", "https://a'b", "https://a\\b", "https://a{b}",
+    ] { assert !is_address(bad) }
+}
+
+test "nothing somebody types into an address or a name brings the process down" (seed: u64) {
+    let dice = std.rand.seeded(seed)
+    let accepted: u64 = 0
+    for _ in 0..2000 {
+        let text = "https://a"
+        for _ in 0..dice.below(12) {
+            let odd = [":", "/", ".", "-", "8", "é", "\n", " ", "\"", "x", "0", "{"]
+            text.push(odd[dice.below(odd.len())])
+        }
+        if is_address(text) {
+            accepted += 1
+            let bytes: [u8] = text
+            for b in bytes { assert b > 32 && b < 127 && b != '"' && b != '{' }
+        }
+        let _ = (is_host(text), is_word(text), is_model(text), is_zone(text), tail_of(text), try check_name(text), try check_source(text))
+    }
+    assert accepted > 0
+}
+
+test "the last four characters of a secret, whole letters, and none of a short one" {
+    assert tail_of("sk-proj-0123456789") == "6789"
+    assert tail_of("ключ-от-моделей-éüñ7") == "éüñ7"
+    assert tail_of("12345678901") == ""
+    assert tail_of("") == ""
+}

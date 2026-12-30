@@ -1,0 +1,42 @@
+/// `"preset": "openai"` in a setup file: the fields of a vendor that we know, so that a file names only what is
+/// its own.
+namespace ix.apply
+
+/// Providers with their presets written out. What the file says itself stands above the preset, and a provider that
+/// is here already gets the fields of its preset too: the file says what it is, not only how it begins.
+priv fn written_out(items: Vec<ProviderPart>, assets: str, mut story: Story) -> Vec<ProviderPart> needs { std.sys.Fs } fails { BadFile } {
+    if !items.any({ p => p.preset is .Some(_) }) { return items.clone() }
+    let all = ix.providers.presets(assets) catch { ix.providers.BadPresets { why } => fail bad("The list of presets cannot be used: $why.") }
+    let out: Vec<ProviderPart> = []
+    for p in items {
+        let .Some(name) = p.preset else {
+            out.push(p.clone())
+            continue
+        }
+        story.place = "providers, ${p.id}"
+        let q = all.find({ x => x.id == name }) ?? fail bad("There is no preset \"$name\". There are ${list_text([x.id.clone() for x in all])}.")
+        out.push(p.over(q))
+    }
+    out
+}
+
+priv fn ProviderPart.over(p: ProviderPart, q: ix.providers.Preset) -> ProviderPart {
+    // An address of one's own cannot be in a preset. Without it the provider keeps the one it has.
+    let address: Option<str> = if p.address is .None && q.address != "" { .Some(q.address.clone()) } else { p.address.clone() }
+    ProviderPart {
+        id: p.id.clone(), preset: p.preset.clone(), name: .Some(chosen(p.name, q.name)), kind: .Some(chosen(p.kind, q.kind)), address,
+        formats: .Some(p.formats.clone() ?? q.formats.clone()), paths: .Some(p.paths.clone() ?? q.paths.clone()),
+        billing: .Some(chosen(p.billing, q.billing)), prices: .Some(chosen(p.prices, q.prices ?? "")), zone: p.zone.clone(),
+        native: p.native.clone(), keeps_encoding: .Some(p.keeps_encoding ?? q.keeps_encoding), headers: p.headers.clone(), most_at_once: p.most_at_once, proxy: p.proxy.clone(), enabled: p.enabled, accounts: p.accounts.clone(),
+    }
+}
+
+/// What to write when a new provider has no address, by its preset.
+priv fn address_wanted(p: ProviderPart, assets: str) -> str needs { std.sys.Fs } {
+    if p.preset is .Some(name) {
+        for q in ix.providers.presets(assets) ?? [] {
+            if q.id == name && q.address_hint is .Some(hint) { return "A new ${q.name} needs its address, like $hint." }
+        }
+    }
+    "A new provider needs an address, or a preset that has one."
+}

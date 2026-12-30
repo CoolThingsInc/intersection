@@ -1,0 +1,30 @@
+/// `ix-prices OLD NEW OVERRIDES`: a gateway has the list OLD, is given NEW, and says what it does. A line for every price
+/// that it would not believe. When it would refuse the whole list, it says why and ends with 1.
+namespace prices
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 3 {
+        std.sys.Stdio.eprintln("usage: ix-prices OLD NEW OVERRIDES")
+        return 2
+    }
+    judge(args[0], args[1], args[2]) catch {
+        ix.price.BadPrices { why } => {
+            std.sys.Stdio.eprintln("A gateway would refuse this list: $why")
+            return 1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("$path: ${kind.message()}")
+            return 1
+        },
+    }
+    0
+}
+
+priv fn judge(old: str, newer: str, overrides: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { ix.price.BadPrices, std.sys.IoError } {
+    let book = ix.price.Book.read(std.sys.Fs.read(old)?, std.sys.Fs.read(overrides)?)?
+    match book.renew(std.sys.Fs.read(newer)?, book, std.sys.Clock.wall().ns / 1_000_000)? {
+        .Some(r) => for line in r.held { std.sys.Stdio.write_out("$line\n")? },
+        .None => fail ix.price.BadPrices { why: "it is not newer than the one there is" },
+    }
+}

@@ -1,0 +1,840 @@
+/// Brings an installation to what a file says. It goes through the same functions as the console, inside one
+/// transaction of the caller's, and tells in words what it did. A preview is the same work, taken back.
+namespace ix.apply
+
+@derive(Copy, Eq, Show)
+pub enum Mark { Add, Change, Remove }
+
+/// One thing that became different.
+@derive(Eq, Show)
+pub struct Line {
+    pub part: Part
+    pub mark: Mark
+    /// `openai`, `bob@example.com`. Empty for the settings.
+    pub name: str
+    pub words: Vec<str>
+}
+
+/// In the order people read about them.
+@derive(Copy, Eq, Ord, Show)
+pub enum Part { Settings, Providers, Aliases, People, Projects, SignIn, Channels }
+
+pub fn Part.title(p: Part) -> str {
+    match p {
+        .Settings => "Settings", .Providers => "Providers", .Aliases => "Aliases", .People => "People",
+        .Projects => "Projects", .SignIn => "Sign-in", .Channels => "Channels",
+    }
+}
+
+pub struct Story {
+    pub lines: Vec<Line>
+    /// What was being brought in line when something failed: `providers, openai`.
+    pub place: str
+    priv turn: Turn
+}
+
+fn Story.new(turn: Turn) -> Story { Story { lines: [], place: "", turn: turn } }
+
+/// The next entry of a file, if there is time for it.
+priv fn Story.entry(mut s: Story, place: str) needs { std.sys.Clock } fails { TooLong } {
+    s.turn.step()?
+    s.place = place.clone()
+}
+
+priv fn Story.tell(mut s: Story, part: Part, mark: Mark, name: str, move words: Vec<str>) {
+    s.lines.push(Line { part, mark, name: name.clone(), words })
+}
+
+priv fn Story.changed(mut s: Story, part: Part, name: str, move words: Vec<str>) {
+    if !words.is_empty() { s.tell(part, .Change, name, move words) }
+}
+
+priv fn bad(move why: str) -> BadFile { BadFile { why } }
+
+/// `address https://b (was https://a)`, and nothing when it was so already.
+priv fn compare(mut words: Vec<str>, label: str, was: str, now: str) {
+    if was != now { words.push("$label ${or_none(now)} (was ${or_none(was)})") }
+}
+
+/// Limits say themselves what they are. `new`: whoever has just appeared was nothing before.
+priv fn compare_limits(mut words: Vec<str>, new: bool, was: Vec<ix.core.Limit>, now: Vec<ix.core.Limit>) {
+    let (before, after) = (limits_text(was), limits_text(now))
+    if before != after { words.push(if new { after } else { "$after (was $before)" }) }
+}
+
+priv fn compare_flag(mut words: Vec<str>, was: bool, now: bool, on: str, off: str) {
+    if was != now { words.push(if now { on.clone() } else { off.clone() }) }
+}
+
+priv fn or_none(text: str) -> str { if text == "" { "none" } else { text.clone() } }
+
+/// The order of steps lets a file name what it brings itself: people before the projects that list them, projects
+/// before the rules that open them. What goes away goes after everything that led to it.
+/// `assets`: where the gateway keeps its time zones and presets.
+fn bring(mut tx: sql.Tx, by: ix.store.Author, r: Ready, assets: str, mut story: Story)
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, ix.store.Refused, BadFile, std.os.Errno, TooLong }
+{
+    // Passwords may come back before a way to sign in goes, and go only after another one has come.
+    let passwords_last = if r.file.settings is .Some(s) { s.passwords == Option.Some(false) } else { false }
+    if r.file.settings is .Some(s) && !passwords_last { bring_settings(mut tx, by, s, assets, mut story)? }
+    if r.file.providers is .Some(s) { bring_providers(mut tx, by, r, s, assets, mut story)? }
+    if r.file.aliases is .Some(s) { bring_aliases(mut tx, by, s, mut story)? }
+    if r.file.providers is .Some(s) && s.is_only() { drop_providers(mut tx, by, s.items, mut story)? }
+    // It names providers and accounts that the file itself may bring.
+    if r.file.settings is .Some(s) { bring_member_access(mut tx, by, s, mut story)? }
+    if r.file.people is .Some(s) { bring_people(mut tx, by, s.items, mut story)? }
+    if r.file.projects is .Some(s) { bring_projects(mut tx, by, s.items, mut story)? }
+    if r.file.sign_in is .Some(s) { bring_sign_ins(mut tx, by, r, s, mut story)? }
+    if r.file.channels is .Some(s) { bring_channels(mut tx, by, r, s, mut story)? }
+    if r.file.projects is .Some(s) && s.is_only() { drop_projects(mut tx, by, s.items, mut story)? }
+    if r.file.people is .Some(s) && s.is_only() { suspend_people(mut tx, by, s.items, mut story)? }
+    if r.file.settings is .Some(s) && passwords_last { bring_settings(mut tx, by, s, assets, mut story)? }
+    story.place = ""
+}
+
+fn Section.is_only<T>(s: Section<T>) -> bool { s.only ?? false }
+
+/// Two entries about one thing would leave it to chance which of them holds.
+priv fn no_twins(names: Vec<str>) fails { BadFile } {
+    let seen: Set<str> = Set.new()
+    for n in names { if !seen.insert(ix.store.folded(n)) { fail bad("$n is listed twice.") } }
+}
+
+// Settings
+
+priv fn bring_settings(mut tx: sql.Tx, by: ix.store.Author, p: SettingsPart, assets: str, mut story: Story)
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, ix.store.Refused, BadFile }
+{
+    story.place = "settings"
+    let was = ix.settings.load_in(tx)?
+    let base = if p.only ?? false { ix.settings.Settings {} } else { was.clone() }
+    let limit = if p.member_limit_usd is .Some(written) {
+        nano_usd(written) ?? fail bad("member_limit_usd must be an amount like 20 or 0.5.")
+    } else { base.member_limit_nusd }
+    let now = ix.settings.Settings {
+        name: chosen(p.name, base.name), public_url: chosen(p.public_url, base.public_url), time_zone: chosen(p.time_zone, base.time_zone),
+        passwords: p.passwords ?? base.passwords, own_keys: p.own_keys ?? base.own_keys, member_limit_nusd: limit,
+        // It has its own turn: [[bring_member_access]].
+        member_access: was.member_access.clone(),
+        request_days: p.request_days ?? base.request_days, text_days: p.text_days ?? base.text_days,
+        fresh_prices: p.fresh_prices ?? base.fresh_prices, otlp_url: chosen(p.otlp_url, base.otlp_url),
+        // Typed in the console with a secret in it, and written by the exporter: not a file's business.
+        otlp_headers: was.otlp_headers.clone(), otlp_texts: p.otlp_texts ?? base.otlp_texts, otlp_error: was.otlp_error.clone(),
+    }
+    if now == was { return }
+    let _ = ix.desk.Calendar.load(assets, now.time_zone) catch { ix.desk.UnknownZone { zone } => fail bad("There is no time zone \"$zone\". Write it like Europe/Berlin.") }
+    let w: Vec<str> = []
+    compare(mut w, "name", was.name, now.name)
+    compare(mut w, "public address", was.public_url, now.public_url)
+    compare(mut w, "days and months by the clocks of", was.time_zone, now.time_zone)
+    compare_flag(mut w, was.passwords, now.passwords, "passwords allowed", "no more signing in with a password")
+    compare_flag(mut w, was.own_keys, now.own_keys, "members may make their own keys", "members may no longer make keys")
+    compare(mut w, "limit for each member", a_month(was.member_limit_nusd), a_month(now.member_limit_nusd))
+    compare(mut w, "requests kept", days(was.request_days), days(now.request_days))
+    compare(mut w, "recorded text kept", days(was.text_days), days(now.text_days))
+    compare_flag(mut w, was.fresh_prices, now.fresh_prices, "prices refreshed every day", "prices no longer refreshed")
+    compare(mut w, "OpenTelemetry to", was.otlp_url, now.otlp_url)
+    // They may hold a key of the collector, and an export does not show them.
+    if now.otlp_headers != "" && now.otlp_url != "" && !ix.store.is_same_origin(was.otlp_url, now.otlp_url) { w.push("the headers go to a new address") }
+    compare_flag(mut w, was.otlp_texts, now.otlp_texts, "recorded text goes to OpenTelemetry too", "recorded text no longer goes to OpenTelemetry")
+    ix.store.put_settings(mut tx, by, now)?
+    story.changed(.Settings, "", move w)
+}
+
+priv fn bring_member_access(mut tx: sql.Tx, by: ix.store.Author, p: SettingsPart, mut story: Story) needs { sql.Db } fails { sql.Error, ix.store.Refused, BadFile } {
+    if p.member_access is .None && !(p.only ?? false) { return }
+    story.place = "settings"
+    let now = look(tx)?
+    let rule = new_rule(now, now.settings.member_access, p.member_access ?? std.json.Value.Str { value: "none" }, OPEN)? ?? return
+    ix.store.put_settings(mut tx, by, ix.settings.Settings { member_access: rule.access, ..now.settings.clone() })?
+    story.changed(.Settings, "", ["access of each member ${rule.words}"])
+}
+
+/// What a person without a rule has, and a project.
+priv const USUAL: str = "as in the settings"
+priv const OPEN: str = "to everything"
+
+/// A rule that is another one than before. `.None` in it: none.
+priv struct NewRule { access: Option<ix.core.Access>, words: str }
+
+/// `none`: what it means to have no rule. `.None`: nothing changes.
+priv fn new_rule(now: Installation, was: Option<ix.core.Access>, written: std.json.Value, none: str) -> Option<NewRule> fails { BadFile } {
+    let rule = rule_in(written)?
+    let access: Option<ix.core.Access> = if rule is .Some(r) { .Some(now.numbered(r)?) } else { .None }
+    // Compared as they read, so that what is gone from an old rule makes no difference.
+    let (before, after) = (rule_text(now.named(was), none), rule_text(now.named(access), none))
+    // A provider that nobody has would be left out there, and it is a mistake.
+    if access is .Some(a) && a.providers is .Some(list) {
+        for p in list { if !now.providers.any({ x => x.id == p.id }) { fail bad("The access names the provider \"${p.id}\", and there is none of that name.") } }
+    }
+    if before == after { return .None }
+    .Some(NewRule { access, words: "$after (was $before)" })
+}
+
+/// `to openai, openrouter (only Main) with the models *sonnet*`
+priv fn rule_text(rule: Option<ix.core.Access>, none: str) -> str {
+    let .Some(a) = rule else { return none.clone() }
+    if a.is_open() { return OPEN.clone() }
+    let where = if a.providers is .Some(list) {
+        if list.is_empty() { "nothing" } else { list_text([if p.accounts is .Some(names) { "${p.id} (only ${list_text(names)})" } else { p.id.clone() } for p in list]) }
+    } else { "every provider" }
+    "to $where${if a.models is .Some(models) { if models.is_empty() { " with no model" } else { " with the models ${list_text(models)}" } } else { "" }}"
+}
+
+priv fn chosen(given: Option<str>, usual: str) -> str { if given is .Some(text) { text.clone() } else { usual.clone() } }
+
+priv fn a_month(nano: i64) -> str { if nano == 0 { "" } else { "${ix.words.usd_text(nano)} a month" } }
+
+priv fn days(n: i64) -> str { if n == 1 { "1 day" } else { "$n days" } }
+
+// Secrets
+
+/// What a file says about a secret. The secret itself is read now: a wrong name has to come out here and not with
+/// the first request, and its last characters tell whether it has changed.
+priv fn credential(written: str) -> ix.store.Credential needs { std.sys.Env, std.sys.Fs } fails { BadFile } {
+    if written == "none" { return .Nothing }
+    if !written.starts_with("env:") && !written.starts_with("file:") {
+        // The text itself stays out of the message: it may be the secret.
+        fail bad("A secret cannot stand in the file itself. Write where it is: env:NAME or file:/run/secrets/NAME.")
+    }
+    let secret = ix.vault.read_source(written) catch { ix.vault.Sealed { why } => fail bad("$why The file says that a secret is there.") }
+    .Outside { source: written.clone(), tail: ix.store.tail_of(secret) }
+}
+
+/// How the diff calls a secret, never the secret.
+priv fn secret_text(source: str, kept: bool) -> str { if kept { "typed in the console" } else { or_none(source) } }
+
+// Providers
+
+priv fn bring_providers(mut tx: sql.Tx, by: ix.store.Author, r: Ready, s: Section<ProviderPart>, assets: str, mut story: Story)
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, ix.store.Refused, BadFile, std.os.Errno, TooLong }
+{
+    story.place = "providers"
+    let ids = [p.id.clone() for p in s.items]
+    no_twins(ids)?
+    let known = ix.store.providers(tx)?
+    for p in s.items {
+        story.entry("providers, ${p.id}")?
+        let there = known.find({ x => x.id == p.id })
+        let w: Vec<str> = []
+        if there is .Some(was) { change_provider(mut tx, by, p, was, assets, mut w)? } else { create_provider(mut tx, by, p, assets, mut w)? }
+        let had = if there is .Some(was) { keys_led_away(tx, was, p)? } else { [] }
+        if p.accounts is .Some(list) { bring_accounts(mut tx, by, r, p.id, list, s.is_only(), mut story, mut w)? }
+        for a in ix.store.accounts_of(tx, p.id)? {
+            if had.contains(a.id) && a.has_key() { w.push("the key of ${a.name} goes to a new address") }
+        }
+        if there is .Some(_) { story.changed(.Providers, p.id, move w) } else { story.tell(.Providers, .Add, p.id, move w) }
+    }
+    story.place = "providers"
+    let was = [p.id.clone() for p in ix.store.providers(tx)?]
+    let now = in_order(was, ids)
+    if now != was {
+        ix.store.order_providers(mut tx, by, now)?
+        story.changed(.Providers, "order", ["${list_text(now)} (was ${list_text(was)})"])
+    }
+}
+
+/// The file's order for what it names, in the places that these hold among the others.
+fn in_order(now: Vec<str>, named: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let next: u64 = 0
+    for id in now {
+        if named.contains(id) && next < named.len() {
+            out.push(named[next].clone())
+            next += 1
+        } else { out.push(id.clone()) }
+    }
+    out
+}
+
+priv fn create_provider(mut tx: sql.Tx, by: ix.store.Author, p: ProviderPart, assets: str, mut w: Vec<str>)
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, ix.store.Refused, BadFile }
+{
+    let kind = if p.kind is .Some(word) { kind_of(word)? } else { fail bad("A new provider needs a preset or a kind.") }
+    let address = p.address.clone() ?? fail bad(address_wanted(p, assets))
+    let billing = if p.billing is .Some(word) { billing_of(word)? } else { ix.core.Billing.Billed }
+    let (name, prices) = (chosen(p.name, p.id), chosen(p.prices, ""))
+    w.push(name.clone())
+    check_list(prices, assets)?
+    w.push("$address, ${billing.word()}, ${if prices == "" { "no price list" } else { prices_text(prices) }}")
+    if p.native is .Some(rules) && !rules.is_empty() { w.push(native_text(rules)) }
+    if p.headers is .Some(all) && !all.is_empty() { w.push("sends ${headers_text(all)}") }
+    if p.most_at_once is .Some(n) && n != 0 { w.push(places_of(n)) }
+    let way = proxy_part(p.proxy ?? GENERAL)?
+    if way.shown != "" { w.push(way_text(way.shown)) }
+    if p.enabled == Option.Some(false) { w.push("off") }
+    ix.store.create_provider(mut tx, by, id: p.id.clone(), name: name, kind: kind, address: address,
+        formats: p.formats.clone() ?? ix.providers.ASSUMED.to_vec(), untested: p.formats is .None, paths: p.paths.clone() ?? Map.new(),
+        billing: billing, prices: prices, zone: chosen(p.zone, ""), enabled: p.enabled ?? true, native: p.native.clone() ?? [],
+        keeps_encoding: p.keeps_encoding ?? false, headers: p.headers.clone() ?? [], most_at_once: p.most_at_once ?? 0, proxy: way, open_prices: p.prices is .None && !(billing is .Free))?
+}
+
+priv fn prices_text(list: str) -> str { if list == ix.price.MAKER { "prices of whoever made each model" } else { "prices of $list" } }
+
+/// `prod-chat in responses, local-* in messages`
+priv fn native_text(rules: Vec<ix.core.FormatRule>) -> str { std.text.join(["${r.models} in ${r.format}" for r in rules], ", ") }
+
+/// A list that nobody has would leave everything without a price, and say nothing of it. Without the lists nobody can tell.
+priv fn check_list(prices: str, assets: str) needs { std.sys.Fs } fails { BadFile } {
+    if prices == "" { return }
+    let lists = std.sys.Fs.read(std.path.join(assets, "config/prices.json")) catch { std.sys.IoError { .. } => return }
+    let book = ix.price.Book.read(lists, "{}") catch { ix.price.BadPrices { .. } => return }
+    if !book.has_list(prices) { fail bad("There is no price list \"$prices\". Take the name of one, or \"${ix.price.MAKER}\" for the list of whoever made each model.") }
+}
+
+/// The accounts whose keys follow their provider to another origin.
+priv fn keys_led_away(tx: sql.Tx, was: ix.store.ProviderRow, p: ProviderPart) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if ix.store.is_same_origin(was.address, chosen(p.address, was.address)) { return [] }
+    [a.id.clone() for a in ix.store.accounts_of(tx, p.id)? if a.has_key()]
+}
+
+priv fn change_provider(mut tx: sql.Tx, by: ix.store.Author, p: ProviderPart, was: ix.store.ProviderRow, assets: str, mut w: Vec<str>)
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, ix.store.Refused, BadFile }
+{
+    let kind: Option<ix.core.Kind> = if p.kind is .Some(word) { .Some(kind_of(word)?) } else { .None }
+    let billing: Option<ix.core.Billing> = if p.billing is .Some(word) { .Some(billing_of(word)?) } else { .None }
+    let before = w.len()
+    let formats = words_in(was.formats)
+    compare(mut w, "name", was.name, chosen(p.name, was.name))
+    compare(mut w, "kind", was.kind, chosen(p.kind, was.kind))
+    compare(mut w, "address", was.address, chosen(p.address, was.address))
+    if p.formats is .Some(now) { compare(mut w, "formats", list_text(formats), list_text(now)) }
+    if p.paths is .Some(now) { compare(mut w, "paths", places_text(ix.store.paths_of(was.paths)), places_text(now.clone().into_entries())) }
+    compare(mut w, "billing", ix.store.billing_word(was.billing), chosen(p.billing, ix.store.billing_word(was.billing)))
+    if chosen(p.prices, was.prices) != was.prices { check_list(chosen(p.prices, ""), assets)? }
+    compare(mut w, "prices", was.prices, chosen(p.prices, was.prices))
+    compare(mut w, "zone", was.zone, chosen(p.zone, was.zone))
+    if p.native is .Some(now) { compare(mut w, "formats of models", native_text(std.json.decode<Vec<ix.core.FormatRule>>(was.native) ?? []), native_text(now)) }
+    compare_flag(mut w, was.keeps_encoding, p.keeps_encoding ?? was.keeps_encoding, "passes on accept-encoding", "no longer passes on accept-encoding")
+    if p.headers is .Some(now) { compare(mut w, "headers", headers_text(ix.store.headers_in(was.headers)), headers_text(now)) }
+    if (p.most_at_once ?? was.most_at_once) != was.most_at_once { w.push(places_of(p.most_at_once ?? 0)) }
+    // As it goes out: without a password that the file cannot hold.
+    let way: Option<ix.store.OwnProxy> = if p.proxy is .Some(text) && text != was.proxy { .Some(proxy_part(text)?) } else { .None }
+    if way is .Some(x) && x.shown != was.proxy { w.push(way_text(x.shown)) }
+    compare_flag(mut w, was.enabled, p.enabled ?? was.enabled, "on", "off")
+    if w.len() == before { return }
+    ix.store.change_provider(mut tx, by, p.id, ix.store.ProviderChange {
+        name: p.name.clone(), kind, address: p.address.clone(), formats: p.formats.clone(), paths: p.paths.clone(), billing,
+        prices: p.prices.clone(), zone: p.zone.clone(), enabled: p.enabled, native: p.native.clone(), keeps_encoding: p.keeps_encoding, headers: p.headers.clone(), most_at_once: p.most_at_once, proxy: way,
+        // Whoever can run this on the server can read every secret anyway. The difference says where the keys go.
+        keep_keys: true,
+    })?
+}
+
+priv const GENERAL: str = "general"
+
+priv fn proxy_part(text: str) -> ix.store.OwnProxy fails { BadFile } {
+    if text == GENERAL || text == "" { return ix.store.OwnProxy {} }
+    if text == ix.egress.DIRECT || ix.vault.is_place(text) { return ix.store.OwnProxy { shown: text.clone() } }
+    let via = ix.egress.proxy_in(text) catch { ix.egress.BadProxy { why } => fail bad(why) }
+    if via.password != "" { fail bad("A password cannot stand in the file itself. Put the whole address of the proxy into a variable and write \"proxy\": \"env:NAME\".") }
+    ix.store.OwnProxy { shown: ix.egress.proxy_shown(via) }
+}
+
+priv fn way_text(shown: str) -> str { if shown == "" { "the way out of the gateway" } else if shown == ix.egress.DIRECT { "called without a proxy" } else { "called through $shown" } }
+
+priv fn headers_text(all: Vec<ix.core.Header>) -> str { list_text(["${h.name}: ${h.value}" for h in all]) }
+
+priv fn places_of(n: i64) -> str { if n == 0 { "as many requests at once as come" } else { "at most $n requests at once" } }
+
+/// `messages at /anthropic/v1/messages`
+priv fn places_text(paths: Vec<(str, str)>) -> str {
+    let all = ["${p.0} at ${p.1}" for p in paths]
+    all.sort()
+    list_text(all)
+}
+
+fn words_in(json: str) -> Vec<str> { std.json.decode<Vec<str>>(json) ?? [] }
+
+priv fn kind_of(word: str) -> ix.core.Kind fails { BadFile } {
+    ix.core.Kind.from_word(word) ?? fail bad("There is no kind \"$word\". The kinds are anthropic, openai, azure, gemini, openrouter, opencode-go, vertex and compatible.")
+}
+
+priv fn billing_of(word: str) -> ix.core.Billing fails { BadFile } {
+    match word {
+        "billed" => .Billed, "subscription" => .Subscription, "free" => .Free,
+        _ => fail bad("billing must be billed, subscription or free, not \"$word\"."),
+    }
+}
+
+priv fn bring_accounts(mut tx: sql.Tx, by: ix.store.Author, r: Ready, provider: str, wanted: Vec<AccountPart>, only: bool, mut story: Story, mut w: Vec<str>)
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, ix.store.Refused, BadFile, std.os.Errno, TooLong }
+{
+    no_twins([a.name.clone() for a in wanted])?
+    let known = ix.store.accounts_of(tx, provider)?
+    for a in wanted {
+        story.turn.step()?
+        let given: Option<ix.store.Credential> = if a.secret is .Some(text) { .Some(r.secret_at(text)?) } else { .None }
+        let models: Option<Option<str>> = if a.models is .Some(list) { .Some(ix.store.account_models(list)?) } else { .None }
+        if known.find({ x => std.text.eq_fold(x.name, a.name) }) is .Some(was) {
+            change_account(mut tx, by, a, was, given, models, mut w)?
+        } else {
+            let c = given ?? fail bad("The account ${a.name} is new, so the file has to say where its secret is: \"secret\": \"env:NAME\", or \"none\".")
+            let list = models ?? .None
+            w.push("account ${a.name}, ${if c is .Nothing { "without a secret" } else { "secret from ${c.source()}" }}${if list is .Some(_) { ", only ${models_text(list)}" } else { "" }}")
+            ix.store.add_account(mut tx, by, id: ix.store.new_id("acc_", by.now_ms)?, provider: provider.clone(), name: a.name.clone(),
+                credential: c, weight: a.weight ?? 1, enabled: a.enabled ?? true, models: list)?
+        }
+    }
+    if !only { return }
+    for x in known {
+        if !wanted.any({ a => std.text.eq_fold(a.name, x.name) }) {
+            w.push("account ${x.name} removed")
+            ix.store.delete_account(mut tx, by, x.id)?
+        }
+    }
+}
+
+priv fn change_account(
+    mut tx: sql.Tx, by: ix.store.Author, a: AccountPart, was: ix.store.AccountRow, given: Option<ix.store.Credential>, models: Option<Option<str>>,
+    mut w: Vec<str>,
+) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let own: Vec<str> = []
+    compare(mut own, "name", was.name, a.name)
+    if given is .Some(c) {
+        compare(mut own, "secret from", secret_text(was.source, was.kept), secret_text(c.source(), false))
+        if c.source() == was.source && c.tail() != was.tail { own.push("new secret in ${was.source}, ends in ${c.tail()} (was ${or_none(was.tail)})") }
+    }
+    compare(mut own, "weight", "${was.weight}", "${a.weight ?? was.weight}")
+    compare_flag(mut own, was.enabled, a.enabled ?? was.enabled, "on", "off")
+    compare(mut own, "models", models_text(was.models), models_text(models ?? was.models))
+    if own.is_empty() { return }
+    w.push("account ${was.name}: ${std.text.join(own, ", ")}")
+    ix.store.change_account(mut tx, by, was.id, ix.store.AccountChange {
+        name: .Some(a.name.clone()), credential: given.clone(), weight: a.weight, enabled: a.enabled, models: models.clone(),
+    })?
+}
+
+/// `*:free, google/*`
+priv fn models_text(list: Option<str>) -> str { if list is .Some(json) { list_text(words_in(json)) } else { "all" } }
+
+priv fn drop_providers(mut tx: sql.Tx, by: ix.store.Author, wanted: Vec<ProviderPart>, mut story: Story)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, ix.store.Refused, TooLong }
+{
+    for p in ix.store.providers(tx)? {
+        if wanted.any({ x => x.id == p.id }) { continue }
+        story.entry("providers, ${p.id}")?
+        let accounts = ix.store.accounts_of(tx, p.id)?.len()
+        story.tell(.Providers, .Remove, p.id, ["${p.name} and its ${count_text(accounts, "account", "accounts")}"])
+        ix.store.delete_provider(mut tx, by, p.id)?
+    }
+}
+
+// Aliases
+
+priv fn bring_aliases(mut tx: sql.Tx, by: ix.store.Author, s: Section<AliasPart>, mut story: Story)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, ix.store.Refused, BadFile, TooLong }
+{
+    story.place = "aliases"
+    no_twins([a.name.clone() for a in s.items])?
+    let known = ix.store.aliases(tx)?
+    let before: Map<str, str> = Map.new()
+    for x in known { before.insert(x.name.clone(), x.targets.clone()) }
+    for a in s.items {
+        story.entry("aliases, ${a.name}")?
+        let targets: Vec<ix.desk.AliasTarget> = []
+        if a.shares is .Some(s) && s.len() != a.targets.len() { fail bad("There are ${s.len()} shares for ${a.targets.len()} targets. Write one number for each, 0 for whoever only stands in.") }
+        for i in 0..a.targets.len() {
+            let t = target_of(a.targets[i])?
+            if a.shares is .Some(s) && s[i] != 0 { t.share = .Some(s[i]) }
+            targets.push(t)
+        }
+        let now = way_of(targets)
+        if before.get_cloned(a.name) is .Some(stored) {
+            let was = way_of(ix.store.alias_targets(stored))
+            if was == now { continue }
+            story.changed(.Aliases, a.name, ["$now (was $was)"])
+        } else { story.tell(.Aliases, .Add, a.name, [now]) }
+        ix.store.put_alias(mut tx, by, a.name, targets)?
+    }
+    if !s.is_only() { return }
+    let wanted: Set<str> = Set.new()
+    for a in s.items { let _ = wanted.insert(a.name.clone()) }
+    for x in known {
+        if wanted.contains(x.name) { continue }
+        story.entry("aliases, ${x.name}")?
+        story.tell(.Aliases, .Remove, x.name, [])
+        ix.store.delete_alias(mut tx, by, x.name)?
+    }
+}
+
+/// `80 azure/gpt-6.3-astra, 20 openai/gpt-6.3-astra, then groq/llama-4`
+priv fn way_of(all: Vec<ix.desk.AliasTarget>) -> str {
+    let shared = ["${t.share ?? 0} ${target_text(t)}" for t in all if t.share is .Some(_)]
+    let others = [target_text(t) for t in all if t.share is .None]
+    let line = [std.text.join(shared, ", ") for _ in 0..1 if !shared.is_empty()]
+    for o in others { line.push(o.clone()) }
+    std.text.join(line, ", then ")
+}
+
+/// `openai/gpt-6-luna`. A model's own name may hold more slashes.
+priv fn target_of(text: str) -> ix.desk.AliasTarget fails { BadFile } {
+    let parts = std.text.splitn(text, "/", 2)
+    if parts.len() < 2 || parts[0] == "" || parts[1] == "" { fail bad("\"$text\" is not a model. Write provider/model, like openai/gpt-6-luna.") }
+    ix.desk.AliasTarget { provider: parts[0].clone(), model: parts[1].clone() }
+}
+
+// Limits
+
+/// A limit that stays the same keeps its temporary raise, which a file does not know of.
+priv fn limits_of(written: Vec<LimitPart>, was: Vec<ix.core.Limit>, of_project: bool = false) -> Vec<ix.core.Limit> fails { BadFile } {
+    let out: Vec<ix.core.Limit> = []
+    for l in written {
+        let period = ix.core.Period.from_word(l.per) ?? fail bad("A limit is per minute, hour, day, week or month, not \"${l.per}\".")
+        let each: ix.core.Each = if l.each is .Some(w) { ix.core.Each.from_word(w) ?? fail bad("each is amount or equal, not \"$w\".") } else { .No }
+        let limit = match (l.usd, l.tokens, l.requests) {
+            (.Some(usd), .None, .None) => {
+                let nano = nano_usd(usd) ?? 0
+                if nano < 1 || nano > MOST { fail bad("usd must be an amount above zero, like 200 or 0.5.") }
+                ix.core.Limit { unit: .Money, amount: nano * ix.core.PICO_PER_NANO, period }
+            },
+            (.None, .Some(n), .None) => {
+                if n < 1 || n > MOST { fail bad("tokens must be a whole number above zero.") }
+                ix.core.Limit { unit: .Tokens, amount: n, period }
+            },
+            (.None, .None, .Some(n)) => {
+                if n < 1 || n > MOST { fail bad("requests must be a whole number above zero.") }
+                ix.core.Limit { unit: .Requests, amount: n, period }
+            },
+            (.None, .None, .None) if each is .Equal => ix.core.Limit { unit: .Money, amount: 0, period },
+            _ => fail bad(if each is .Equal { "Equal parts have no amount of their own: they divide the limit of the project." } else { "A limit holds one of usd, tokens and requests." }),
+        }
+        limit.each = each
+        if l.only is .Some(models) { limit.only = models.clone() }
+        if !period.suits(limit.unit) {
+            fail bad(if limit.unit is .Requests { "A limit of requests is per minute, not per ${l.per}." } else { "A limit in dollars is per hour, day, week or month." })
+        }
+        for x in was {
+            if x.is(limit) && x.amount == limit.amount { limit = x.clone() }
+        }
+        out.push(limit)
+    }
+    out.sort_by({ (a: ix.core.Limit, b: ix.core.Limit) -> Ordering => a.unit.cmp(b.unit).then(a.only.cmp(b.only)).then(a.each.cmp(b.each)).then(a.period.number().cmp(b.period.number())) })
+    if ix.core.trouble_with(out, of_project) is .Some(why) { fail bad(why) }
+    out
+}
+
+/// What JavaScript holds exactly. In nanodollars it is nine million dollars, and it fits when counted in picodollars.
+priv const MOST: i64 = 9_007_199_254_740_991
+
+// People
+
+priv fn bring_people(mut tx: sql.Tx, by: ix.store.Author, wanted: Vec<PersonPart>, mut story: Story)
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, ix.store.Refused, BadFile, std.os.Errno, TooLong }
+{
+    story.place = "people"
+    no_twins([p.email.clone() for p in wanted])?
+    let now = look(tx)?
+    for p in wanted {
+        story.entry("people, ${p.email}")?
+        let email = std.text.lower(p.email)
+        if !is_email(email) { fail bad("This is not an email address.") }
+        let role: Option<ix.core.Role> = if p.role is .Some(word) { .Some(role_of(word)?) } else { .None }
+        let known = now.person(email)
+        let w: Vec<str> = []
+        let id = if known is .Some(was) { was.id.clone() } else {
+            let first = role ?? ix.core.Role.Member
+            w.push("${chosen(p.name, email)}, ${first.word()}")
+            ix.store.create_person(mut tx, by, name: chosen(p.name, email), email: email.clone(), role: first)?
+        }
+        let was = known ?? PersonNow { id: id.clone(), email: email.clone(), name: "", role: (role ?? ix.core.Role.Member).word(), role_sign_in: "", active: true, blocked: false, access: .None }
+        let old = now.limits_of(.Person, id)
+        let limits: Option<Vec<ix.core.Limit>> = if p.limits is .Some(list) { .Some(limits_of(list, old)?) } else { .None }
+        let told = w.len()
+        compare(mut w, "role", was.role, chosen(p.role, was.role))
+        compare_flag(mut w, was.active, p.active ?? was.active, "active again", "suspended")
+        compare_flag(mut w, was.blocked, p.blocked ?? was.blocked, "keys blocked", "keys no longer blocked")
+        if limits is .Some(new) { compare_limits(mut w, known is .None, old, new) }
+        let access: std.FieldPatch<ix.core.Access> = .Unchanged
+        if p.access is .Some(written) && new_rule(now, ix.store.access_in(was.access), written, USUAL)? is .Some(rule) {
+            w.push("access ${rule.words}")
+            access = if rule.access is .Some(a) { .Set { value: a.clone() } } else { .Clear }
+        }
+        if w.len() > told {
+            // Whoever can run this command on the server can do everything an owner can.
+            ix.store.change_person(mut tx, by, id, ix.store.PersonChange { role, active: p.active, blocked: p.blocked, limits, access }, true)?
+        }
+        if known is .Some(_) { story.changed(.People, email, move w) } else { story.tell(.People, .Add, email, move w) }
+    }
+}
+
+priv fn role_of(word: str) -> ix.core.Role fails { BadFile } {
+    ix.core.Role.from_word(word) ?? fail bad("There is no role \"$word\". The roles are owner, admin, member and viewer.")
+}
+
+priv fn is_email(text: str) -> bool {
+    let parts = std.text.split(text, "@")
+    parts.len() == 2 && parts[0] != "" && ix.store.is_host(parts[1]) && ix.store.is_model(text)
+}
+
+/// Nobody is deleted: their history has to keep a name.
+priv fn suspend_people(mut tx: sql.Tx, by: ix.store.Author, wanted: Vec<PersonPart>, mut story: Story)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, ix.store.Refused, TooLong }
+{
+    let stay: Set<str> = Set.new()
+    for x in wanted { let _ = stay.insert(std.text.lower(x.email)) }
+    for p in look(tx)?.people {
+        if !p.active || stay.contains(p.email) { continue }
+        story.entry("people, ${p.email}")?
+        story.tell(.People, .Remove, p.email, ["${p.name}, suspended"])
+        ix.store.change_person(mut tx, by, p.id, ix.store.PersonChange { active: .Some(false) }, true)?
+    }
+}
+
+// Projects
+
+priv fn bring_projects(mut tx: sql.Tx, by: ix.store.Author, wanted: Vec<ProjectPart>, mut story: Story)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, ix.store.Refused, BadFile, TooLong }
+{
+    story.place = "projects"
+    no_twins([p.id.clone() for p in wanted])?
+    let now = look(tx)?
+    // Whose name it is, whatever its capitals. The store would read all names again for each project.
+    let names: Map<str, (str, str)> = Map.new()
+    for x in now.projects { names.insert(ix.store.folded(x.name), (x.id.clone(), x.name.clone())) }
+    for p in wanted {
+        story.entry("projects, ${p.id}")?
+        let known = now.project(p.id)
+        if p.name is .Some(name) {
+            if names.get_view(ix.store.folded(name)) is .Some(other) && other.0 != p.id {
+                fail ix.store.Refused.NameTaken { why: "There is already a project named ${other.1}." }
+            }
+            if known is .Some(was) { let _ = names.remove(ix.store.folded(was.name)) }
+            names.insert(ix.store.folded(name), (p.id.clone(), name.clone()))
+        }
+        let w: Vec<str> = []
+        if known is .None {
+            if !ix.store.is_word(p.id) { fail bad("A project's ID is up to 64 lowercase Latin letters, digits and single hyphens between them.") }
+            let name = p.name.clone() ?? fail bad("A new project needs a name.")
+            ix.store.check_name(name)?
+            let _ = ix.store.add_project(mut tx, by, name: name.clone(), id: .Some(p.id.clone()))?
+            w.push(name)
+        }
+        let was = known ?? ProjectNow { id: p.id.clone(), name: chosen(p.name, ""), open: true, blocked: false, access: .None, expires_ms: .None, pays_alone: false }
+        if p.name is .Some(name) { ix.store.check_name(name)? }
+        let old = now.limits_of(.Project, p.id)
+        let limits: Option<Vec<ix.core.Limit>> = if p.limits is .Some(list) { .Some(limits_of(list, old, true)?) } else { .None }
+        let told = w.len()
+        compare(mut w, "name", was.name, chosen(p.name, was.name))
+        compare_flag(mut w, was.blocked, p.blocked ?? was.blocked, "blocked", "no longer blocked")
+        let end: Option<i64> = if p.expires_at is .Some(text) { if text == "never" { .None } else { .Some(ix.manage.instant(text, "expires_at")?) } } else { was.expires_ms }
+        if end != was.expires_ms { w.push(if end is .Some(at) { "ends ${ix.manage.instant_text(at)}" } else { "no longer ends" }) }
+        compare_flag(mut w, was.pays_alone, p.pays_alone ?? was.pays_alone, "pays alone", "its people pay too")
+        let (before, after) = (circle(was.open, now.members_of(p.id)), circle_of(p, was.open, now.members_of(p.id))?)
+        if after != before { w.push(if known is .None { "open to $after" } else { "open to $after (was $before)" }) }
+        if limits is .Some(new) { compare_limits(mut w, known is .None, old, new) }
+        let access: std.FieldPatch<ix.core.Access> = .Unchanged
+        if p.access is .Some(written) && new_rule(now, ix.store.access_in(was.access), written, OPEN)? is .Some(rule) {
+            w.push("access ${rule.words}")
+            access = if rule.access is .Some(a) { .Set { value: a.clone() } } else { .Clear }
+        }
+        if w.len() > told {
+            let members: std.FieldPatch<Vec<str>> = if after == before { .Unchanged }
+                else if p.open ?? false { .Clear }
+                else { .Set { value: now.ids_of(p.members ?? now.members_of(p.id))? } }
+            ix.store.change_project(mut tx, by, p.id, ix.store.ProjectChange { name: p.name.clone(), blocked: p.blocked, limits, members, access, name_is_free: true,
+                expires_ms: if end == was.expires_ms { .Unchanged } else if end is .Some(at) { .Set { value: at } } else { .Clear }, pays_alone: p.pays_alone,
+            })?
+        }
+        if known is .Some(_) { story.changed(.Projects, p.id, move w) } else { story.tell(.Projects, .Add, p.id, move w) }
+    }
+}
+
+/// Whom a project is open to, in words.
+priv fn circle(open: bool, members: Vec<str>) -> str { if open { "everybody" } else if members.is_empty() { "nobody" } else { list_text(members) } }
+
+priv fn circle_of(p: ProjectPart, was_open: bool, had: Vec<str>) -> str fails { BadFile } {
+    if p.open == Option.Some(true) && p.members is .Some(_) { fail bad("A project is either open to everybody or has members. Leave out one of the two.") }
+    if p.members is .Some(list) {
+        let given = [std.text.lower(m) for m in list]
+        no_twins(given)?
+        given.sort()
+        return circle(false, given)
+    }
+    circle(p.open ?? was_open, had)
+}
+
+priv fn Installation.ids_of(i: Installation, emails: Vec<str>) -> Vec<str> fails { BadFile } {
+    let out: Vec<str> = []
+    for e in emails {
+        let p = i.person(std.text.lower(e)) ?? fail bad("There is nobody with the address $e. Name them under people first.")
+        out.push(p.id)
+    }
+    out
+}
+
+priv fn drop_projects(mut tx: sql.Tx, by: ix.store.Author, wanted: Vec<ProjectPart>, mut story: Story)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, ix.store.Refused, TooLong }
+{
+    let stay: Set<str> = Set.new()
+    for x in wanted { let _ = stay.insert(x.id.clone()) }
+    for p in look(tx)?.projects {
+        if stay.contains(p.id) { continue }
+        story.entry("projects, ${p.id}")?
+        story.tell(.Projects, .Remove, p.id, [p.name.clone()])
+        ix.store.delete_project(mut tx, by, p.id)?
+    }
+}
+
+// Signing in
+
+priv fn bring_sign_ins(mut tx: sql.Tx, by: ix.store.Author, r: Ready, s: Section<SignInPart>, mut story: Story)
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { sql.Error, ix.store.Refused, BadFile, TooLong }
+{
+    story.place = "sign_in"
+    let ids = [x.id.clone() for x in s.items]
+    no_twins(ids)?
+    let known = ix.store.sign_ins(tx)?
+    for x in s.items {
+        story.entry("sign_in, ${x.id}")?
+        let there = known.find({ k => k.id == x.id })
+        // An export names the place of the provider that our own variables describe. Only the start may set it.
+        let own = there is .Some(k) && k.source == ix.access.oidc.OWN_SECRET && x.client_secret == .Some(k.source.clone())
+        let given: Option<ix.store.Credential> = if x.client_secret is .Some(text) && !own { .Some(r.secret_at(text)?) } else { .None }
+        let w: Vec<str> = []
+        if there is .Some(was) {
+            change_sign_in(mut tx, by, x, was, given, mut w)?
+            story.changed(.SignIn, x.id, move w)
+        } else {
+            create_sign_in(mut tx, by, x, given, mut w)?
+            story.tell(.SignIn, .Add, x.id, move w)
+        }
+    }
+    if s.is_only() {
+        for k in known {
+            if s.items.any({ x => x.id == k.id }) { continue }
+            story.entry("sign_in, ${k.id}")?
+            story.tell(.SignIn, .Remove, k.id, [k.name.clone()])
+            ix.store.delete_sign_in(mut tx, by, k.id)?
+        }
+    }
+    story.place = "sign_in"
+    let was = [x.id.clone() for x in ix.store.sign_ins(tx)?]
+    let now = in_order(was, ids)
+    if now != was {
+        ix.store.order_sign_ins(mut tx, by, now)?
+        story.changed(.SignIn, "order", ["${list_text(now)} (was ${list_text(was)})"])
+    }
+}
+
+priv fn create_sign_in(mut tx: sql.Tx, by: ix.store.Author, x: SignInPart, given: Option<ix.store.Credential>, mut w: Vec<str>)
+    needs { sql.Db } fails { sql.Error, ix.store.Refused, BadFile }
+{
+    let issuer = ix.access.issuer(x.issuer.clone() ?? fail bad("A new sign-in provider needs an issuer."))?
+    let client = x.client_id.clone() ?? fail bad("A new sign-in provider needs a client_id.")
+    let secret = given.clone() ?? fail bad("The file has to say where the client secret is: \"client_secret\": \"env:NAME\", or \"none\".")
+    let role: Option<ix.core.Role> = if x.default_role is .Some(word) { default_role(word)? } else { .None }
+    let rules = rules_of(x.rules ?? [])?
+    let domains = if x.domains is .Some(list) { list.clone() } else { [] }
+    w.push(chosen(x.name, x.id))
+    w.push("$issuer, ${if role is .Some(r) { "newcomers get the role ${r.word()}" } else { "nobody without a matching group" }}")
+    if !rules.is_empty() { w.push("rules: ${rules_text(rules)}") }
+    if x.enabled == Option.Some(false) { w.push("off") }
+    ix.store.create_sign_in(mut tx, by, id: x.id.clone(), name: chosen(x.name, x.id), issuer: issuer, client_id: client, credential: secret,
+        scopes: chosen(x.scopes, ""), groups_claim: chosen(x.groups_claim, "groups"), domains: domains,
+        default_role: role, trust_email: x.trust_email ?? false, enabled: x.enabled ?? true, rules: rules)?
+}
+
+priv fn change_sign_in(
+    mut tx: sql.Tx, by: ix.store.Author, x: SignInPart, was: ix.store.SignInRow, given: Option<ix.store.Credential>, mut w: Vec<str>,
+) needs { sql.Db } fails { sql.Error, ix.store.Refused, BadFile } {
+    let role: std.FieldPatch<ix.core.Role> = if x.default_role is .Some(word) {
+        if default_role(word)? is .Some(r) { .Set { value: r } } else { .Clear }
+    } else { .Unchanged }
+    let old = ix.store.group_rules(tx, x.id)?
+    let rules: Option<Vec<ix.store.GroupRule>> = if x.rules is .Some(list) { .Some(rules_of(list)?) } else { .None }
+    compare(mut w, "name", was.name, chosen(x.name, was.name))
+    // As it will be stored, so that another way to write the same address is no change.
+    let issuer = ix.access.issuer(chosen(x.issuer, was.issuer))?
+    compare(mut w, "issuer", was.issuer, issuer)
+    compare(mut w, "client ID", was.client_id, chosen(x.client_id, was.client_id))
+    if given is .Some(c) { compare(mut w, "client secret from", secret_text(was.source, was.kept), secret_text(c.source(), false)) }
+    let has_secret = if given is .Some(c) { !(c is .Nothing) } else { was.kept || was.source != "" }
+    if has_secret && !ix.store.is_same_origin(was.issuer, issuer) { w.push("the client secret goes to a new address") }
+    compare(mut w, "scopes", was.scopes, chosen(x.scopes, was.scopes))
+    compare(mut w, "field with groups", was.groups_claim, chosen(x.groups_claim, was.groups_claim))
+    if x.domains is .Some(now) { compare(mut w, "domains", list_text(words_in(was.domains)), list_text(now)) }
+    if x.default_role is .Some(now) { compare(mut w, "role of newcomers", or_none(was.default_role), now) }
+    compare_flag(mut w, was.trust_email, x.trust_email ?? was.trust_email, "believes addresses that are not verified", "believes verified addresses only")
+    compare_flag(mut w, was.enabled, x.enabled ?? was.enabled, "on", "off")
+    if rules is .Some(now) { compare(mut w, "rules", rules_text(old), rules_text(now)) }
+    if w.is_empty() { return }
+    ix.store.change_sign_in(mut tx, by, x.id, ix.store.SignInChange {
+        name: x.name.clone(), issuer: x.issuer.clone(), client_id: x.client_id.clone(), credential: given.clone(), scopes: x.scopes.clone(),
+        groups_claim: x.groups_claim.clone(), domains: x.domains.clone(), default_role: role, trust_email: x.trust_email, enabled: x.enabled, rules,
+    })?
+}
+
+priv fn default_role(word: str) -> Option<ix.core.Role> fails { BadFile } { if word == "none" { .None } else { .Some(role_of(word)?) } }
+
+/// In the order the database gives them back.
+priv fn rules_of(written: Vec<RulePart>) -> Vec<ix.store.GroupRule> fails { BadFile } {
+    let out: Vec<ix.store.GroupRule> = []
+    for r in written {
+        let rule = ix.store.GroupRule { group: r.group.clone(), role: chosen(r.role, ""), project: chosen(r.project, "") }
+        if out.contains(rule) { fail bad("The rule for the group ${r.group} is listed twice.") }
+        out.push(rule)
+    }
+    out.sort_by_key({ r => "${r.group}\n${r.role}\n${r.project}" })
+    out
+}
+
+priv fn rules_text(rules: Vec<ix.store.GroupRule>) -> str {
+    list_text([if r.project == "" { "group ${r.group} gives the role ${r.role}" } else { "group ${r.group} opens the project ${r.project}" } for r in rules])
+}
+
+// Notification channels
+
+/// A webhook's address is its secret, so only the place where it is may stand in a file.
+priv fn webhook(written: str) -> ix.store.Credential needs { std.sys.Env, std.sys.Fs } fails { BadFile } {
+    if written == "none" { fail bad("A channel cannot do without an address.") }
+    let c = credential(written)?
+    let url = ix.vault.read_source(written) catch { ix.vault.Sealed { why } => fail bad(why) }
+    let _ = ix.notify.place(url) catch { ix.notify.BadAddress { why } => fail bad("$written: $why") }
+    c
+}
+
+priv fn bring_channels(mut tx: sql.Tx, by: ix.store.Author, r: Ready, s: Section<ChannelPart>, mut story: Story)
+    needs { sql.Db, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, ix.store.Refused, BadFile, std.os.Errno, TooLong }
+{
+    story.place = "channels"
+    no_twins([c.name.clone() for c in s.items])?
+    let known = ix.store.channels(tx)?
+    for c in s.items {
+        story.entry("channels, ${c.name}")?
+        let address: Option<ix.store.Credential> = if c.address is .Some(text) { .Some(r.secret_at(text)?) } else { .None }
+        let w: Vec<str> = []
+        if known.find({ x => std.text.eq_fold(x.name, c.name) }) is .Some(was) {
+            compare(mut w, "name", was.name, c.name)
+            compare(mut w, "kind", was.kind, chosen(c.kind, was.kind))
+            if address is .Some(a) { compare(mut w, "address from", secret_text(was.source, was.kept), secret_text(a.source(), false)) }
+            if c.events is .Some(now) { compare(mut w, "events", list_text(words_in(was.events)), list_text(now)) }
+            compare_flag(mut w, was.enabled, c.enabled ?? was.enabled, "on", "off")
+            if w.is_empty() { continue }
+            ix.store.change_channel(mut tx, by, was.id, ix.store.ChannelChange {
+                name: .Some(c.name.clone()), kind: c.kind.clone(), address: address.clone(), events: c.events.clone(), enabled: c.enabled,
+            })?
+            story.changed(.Channels, was.name, move w)
+        } else {
+            let kind = c.kind.clone() ?? fail bad("A new channel needs a kind: slack or webhook.")
+            let place = address.clone() ?? fail bad("The file has to say where the address is: \"address\": \"env:NAME\".")
+            let events = c.events.clone() ?? fail bad("A new channel needs a list of events.")
+            w.push("$kind, address from ${place.source()}")
+            w.push("events: ${list_text(events)}")
+            ix.store.create_channel(mut tx, by, id: ix.store.new_id("chn_", by.now_ms)?, name: c.name.clone(), kind: kind, address: place,
+                events: events, enabled: c.enabled ?? true)?
+            story.tell(.Channels, .Add, c.name, move w)
+        }
+    }
+    if !s.is_only() { return }
+    for x in known {
+        if s.items.any({ c => std.text.eq_fold(c.name, x.name) }) { continue }
+        story.entry("channels, ${x.name}")?
+        story.tell(.Channels, .Remove, x.name, [])
+        ix.store.delete_channel(mut tx, by, x.id)?
+    }
+}

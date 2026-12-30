@@ -1,0 +1,210 @@
+/// Links that let somebody in once: the first owner, a person who cannot sign in, a person who is invited. A link
+/// holds 80 random bits, the database their fingerprint.
+namespace ix.access
+
+/// What a one-time code is for. Stored by name.
+priv const FIRST_OWNER: str = "setup"
+priv const SIGN_IN_LINK: str = "login"
+
+/// How long the link of `ix login` can be used: it is read in one window and opened in another.
+priv const LINK_MS: i64 = 600_000
+pub const INVITE_MS: i64 = 7 * DAY_MS
+
+/// A code as people may type it from a screen: in any case, with spaces or hyphens. The alphabet has no O, I and L.
+priv fn code_digest(text: str) -> Vec<u8> {
+    let plain: str = ""
+    for b in std.bytes.of_str(std.text.ascii_upper_str(text)) {
+        let c = match b { 'O' => '0', 'I' | 'L' => '1', _ => b }
+        if std.text.is_ascii_alnum(c) { plain.push_byte(c & 127) }
+    }
+    ix.core.Digest.of(plain).to_bytes()
+}
+
+priv fn put_code(mut tx: sql.Tx, purpose: str, person: str, now_ms: i64, expires_ms: i64) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let code = ix.store.new_code()?
+    let _ = tx.exec(sql"DELETE FROM one_time WHERE (purpose = $purpose AND person = $person) OR expires_ms <= $now_ms")?
+    let _ = tx.exec(sql"""
+        INSERT INTO one_time(sha256, purpose, person, created_ms, expires_ms)
+        VALUES(${code_digest(code)}, $purpose, $person, $now_ms, $expires_ms)
+        """)?
+    code
+}
+
+@derive(sql.Row)
+priv struct Holder { person: str }
+
+/// Whom an unused code is for.
+priv fn read_code(mut tx: sql.Tx, purpose: str, code: str, now_ms: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let found = tx.query_opt<Holder>(sql"SELECT person FROM one_time WHERE sha256 = ${code_digest(code)} AND purpose = $purpose AND expires_ms > $now_ms")?
+    if found is .Some(h) { .Some(h.person.clone()) } else { .None }
+}
+
+// The first owner
+
+pub fn has_owner(mut tx: sql.Tx) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM person WHERE role = 'owner' AND deleted_ms IS NULL")? > 0
+}
+
+/// A new code for the first owner; the one before it stops working. `.None`: there is an owner already.
+pub fn offer_setup(now_ms: i64) -> Option<str> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| -> Option<str> {
+        if has_owner(mut tx)? { return .None }
+        // It lives until it is used or replaced, however long that takes.
+        .Some(put_code(mut tx, FIRST_OWNER, "", now_ms, std.i64.MAX)?)
+    })?
+}
+
+/// Whether this is the code from the log, and still nobody owns the installation.
+pub fn check_setup(mut tx: sql.Tx, code: str, now_ms: i64) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    if has_owner(mut tx)? { fail ix.store.Refused.NotAllowed { why: "This installation already has an owner. Sign in, or ask them for an invitation." } }
+    if read_code(mut tx, FIRST_OWNER, code, now_ms)? is .None {
+        fail ix.store.Refused.NotAllowed { why: "This is not the code from the log. It changes with every start; `ix setup` prints a new one." }
+    }
+}
+
+pub struct FirstOwner {
+    pub name: str
+    pub email: str
+    pub password: str
+}
+
+/// Makes the first owner and returns their ID. `password` is hashed already.
+pub fn create_owner(mut tx: sql.Tx, by: ix.store.Author, code: str, p: FirstOwner) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno }
+{
+    check_setup(mut tx, code, by.now_ms)?
+    let _ = tx.exec(sql"DELETE FROM one_time WHERE purpose = $FIRST_OWNER")?
+    let id = ix.store.create_person(mut tx, by, name: p.name.clone(), email: p.email.clone(), role: .Owner)?
+    let _ = tx.exec(sql"UPDATE person SET password = ${p.password} WHERE id = $id")?
+    id
+}
+
+// Somebody who cannot sign in
+
+@derive(sql.Row)
+priv struct Found { id: str, name: str, role: str, active: bool }
+
+/// A link for one person, printed by `ix login` on the server itself. Suspended people get none: a link must not be
+/// a way around that.
+pub fn offer_link(by: ix.store.Author, email: str) -> (str, str)
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno }
+{
+    let address = email_of(email)?
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| -> (str, str) {
+        let p = tx.query_opt<Found>(sql"SELECT id, name, role, active FROM person WHERE email = $address AND deleted_ms IS NULL")?
+            ?? fail ix.store.Refused.NotFound { why: "Nobody here has the address $address." }
+        if !p.active { fail ix.store.Refused.NotAllowed { why: "${p.name} is suspended. An owner or admin has to lift that first." } }
+        let code = put_code(mut tx, SIGN_IN_LINK, p.id, by.now_ms, by.now_ms + LINK_MS)?
+        ix.store.audit(mut tx, by, action: "make_link", kind: "person", target: p.id.clone())?
+        (code, "${p.name} (${p.role})")
+    })?
+}
+
+/// Spends the code and says whom it lets in.
+pub fn spend_link(mut tx: sql.Tx, code: str, now_ms: i64) -> str needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let person = read_code(mut tx, SIGN_IN_LINK, code, now_ms)?
+        ?? fail ix.store.Refused.NotAllowed { why: "This link has been used already, or its ten minutes are over. Ask for a new one." }
+    let _ = tx.exec(sql"DELETE FROM one_time WHERE purpose = $SIGN_IN_LINK AND person = $person")?
+    person
+}
+
+// Invitations
+
+@derive(sql.Row, Eq, Show)
+pub struct InviteRow {
+    pub id: str
+    pub email: str
+    pub role: str
+    /// Whoever made it, as the audit log knows them, and their name.
+    pub created_by: str
+    pub made_by: str
+    pub expires_ms: i64
+}
+
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct Invite {
+    pub id: str
+    pub email: str
+    /// One of `owner`, `admin`, `member` or `viewer`.
+    pub role: str
+    /// Name of who has invited them.
+    pub created_by: str
+    pub expires_at: str
+}
+
+pub fn InviteRow.shown(i: InviteRow) -> Invite {
+    Invite { id: i.id.clone(), email: i.email.clone(), role: i.role.clone(), created_by: i.made_by.clone(), expires_at: moment(i.expires_ms) }
+}
+
+/// Invitations that can still be accepted. One counts only as long as whoever made it could make it again: a
+/// suspended admin must not leave doors behind, neither their own nor those that their token has opened.
+priv fn open_invites(mut tx: sql.Tx, now_ms: i64) -> Vec<InviteRow> needs { sql.Db } fails { sql.Error } {
+    let rows = tx.query_as<InviteRow>(sql"""
+        SELECT i.id, i.email, i.role, i.created_by, coalesce(t.name, p.name) AS made_by, i.expires_ms
+        FROM invite i
+            LEFT JOIN token t ON 'token:' || t.id = i.created_by AND t.deleted_ms IS NULL
+            JOIN person p ON p.id = coalesce(t.created_by, i.created_by) AND p.active = 1 AND p.deleted_ms IS NULL
+                AND (p.role = 'owner' OR (p.role = 'admin' AND i.role <> 'owner'))
+        WHERE i.used_ms IS NULL AND i.expires_ms > $now_ms
+        ORDER BY i.created_ms DESC, i.id
+        """)?
+    rows
+}
+
+pub fn invites(now_ms: i64) -> Vec<Invite> needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx => [i.shown() for i in open_invites(mut tx, now_ms)?] }?
+}
+
+/// Makes an invitation. Another one for the same address stops working.
+pub fn create_invite(mut tx: sql.Tx, by: ix.store.Author, email: str, role: ix.core.Role, code: str) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno }
+{
+    if tx.query_opt<Found>(sql"SELECT id, name, role, active FROM person WHERE email = $email AND deleted_ms IS NULL")? is .Some(p) {
+        fail ix.store.Refused.NameTaken { why: if p.active { "${p.name} is here already." } else { "${p.name} is here already, but suspended." } }
+    }
+    let _ = tx.exec(sql"DELETE FROM invite WHERE email = $email AND used_ms IS NULL")?
+    let id = ix.store.new_id("inv_", by.now_ms)?
+    let _ = tx.exec(sql"""
+        INSERT INTO invite(id, sha256, role, email, created_by, created_ms, expires_ms)
+        VALUES($id, ${code_digest(code)}, ${role.word()}, $email, ${by.actor}, ${by.now_ms}, ${by.now_ms + INVITE_MS})
+        """)?
+    let d = ix.store.Diff.new()
+    d.json("email", "null", std.json.encode(email))
+    d.json("role", "null", std.json.encode(role.word()))
+    ix.store.audit(mut tx, by, action: "invite", kind: "invite", target: id.clone(), changes: d.done())?
+    id
+}
+
+/// `as_owner`: whoever asks is an owner and may decide about owners.
+pub fn delete_invite(mut tx: sql.Tx, by: ix.store.Author, id: str, as_owner: bool) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let role = tx.scalar_opt<str>(sql"SELECT role FROM invite WHERE id = $id AND used_ms IS NULL")?
+        ?? fail ix.store.Refused.NotFound { why: "There is no open invitation \"$id\"." }
+    if role == ix.core.Role.Owner.word() && !as_owner { fail ix.store.Refused.NotAllowed { why: "Only an owner can take back the invitation of an owner." } }
+    let _ = tx.exec(sql"DELETE FROM invite WHERE id = $id")?
+    ix.store.audit(mut tx, by, action: "delete", kind: "invite", target: id.clone())?
+}
+
+@derive(sql.Row)
+priv struct InviteId { id: str }
+
+/// The invitation behind a code, not spent yet.
+pub fn invite_of(mut tx: sql.Tx, code: str, now_ms: i64) -> InviteRow needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let id = tx.query_opt<InviteId>(sql"SELECT id FROM invite WHERE sha256 = ${code_digest(code)}")?
+    if id is .Some(i) { for row in open_invites(mut tx, now_ms)? { if row.id == i.id { return row.clone() } } }
+    fail ix.store.Refused.NotFound { why: "This invitation has been used, taken back, or is older than seven days. Ask for a new one." }
+}
+
+/// The open invitation for an address that a sign-in provider has just confirmed: no code is needed then.
+pub fn invite_for(mut tx: sql.Tx, email: str, now_ms: i64) -> Option<InviteRow> needs { sql.Db } fails { sql.Error } {
+    for row in open_invites(mut tx, now_ms)? { if row.email == email { return .Some(row.clone()) } }
+    .None
+}
+
+/// Nobody can use it after this.
+pub fn spend_invite(mut tx: sql.Tx, id: str, person: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE invite SET used_ms = $now_ms, used_by = $person WHERE id = $id")?
+}

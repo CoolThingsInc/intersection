@@ -1,0 +1,94 @@
+/// Which request somebody means. People paste what they have: our number or the first half of it, a link to the
+/// console, the provider's number, a whole error out of a log.
+namespace ix.look
+
+/// The clues in a text, the surest first.
+@derive(Eq, Show)
+struct Clues {
+    /// Whole numbers of ours.
+    ours: Vec<str> = []
+    /// Beginnings of ours.
+    begun: Vec<str> = []
+    /// Words that could be a provider's number: `req_011CSHo…`, `chatcmpl-…`.
+    theirs: Vec<str> = []
+}
+
+priv const MARK: str = "ixr_"
+priv const DIGITS: u64 = 26
+/// A shorter beginning fits too many: the first characters are the time.
+priv const LEAST: u64 = 6
+/// A log can have thousands of words, and each is compared with every request on the way back.
+priv const MOST_WORDS: u64 = 200
+
+fn clues(text: str) -> Clues {
+    let c = Clues {}
+    for word in words(text) {
+        if (try std.text.find(word, MARK)) is .Ok(at) {
+            let digits = std.text.upper(word[at + MARK.len()..])
+            // `words` has left out whatever follows, except an underscore.
+            let stop = (try std.text.find(digits, "_")).ok() ?? digits.len()
+            let number = "$MARK${digits[..std.num.min(stop, DIGITS)]}"
+            if number.len() == MARK.len() + DIGITS { push_new(mut c.ours, number) }
+            else if number.len() >= MARK.len() + LEAST { push_new(mut c.begun, number) }
+            continue
+        }
+        let raw: [u8] = word
+        let has_digit = raw.any({ b => std.text.is_ascii_digit(b) })
+        if has_digit && word.len() >= 8 && word.len() <= 200 && c.theirs.len() < MOST_WORDS { push_new(mut c.theirs, word) }
+    }
+    c
+}
+
+/// Stretches of letters, digits, `-` and `_`.
+priv fn words(text: str) -> Vec<str> {
+    let raw: [u8] = text
+    let out: Vec<str> = []
+    let from: Option<u64> = .None
+    for i in 0..=raw.len() {
+        let inside = i < raw.len() && (std.text.is_ascii_alnum(raw[i]) || raw[i] == '-' || raw[i] == '_')
+        match from {
+            .None => if inside { from = .Some(i) },
+            .Some(start) => if !inside {
+                out.push(text[start..i].clone())
+                from = .None
+            },
+        }
+    }
+    out
+}
+
+priv fn push_new(mut list: Vec<str>, word: str) { if !list.contains(word) { list.push(word.clone()) } }
+
+@derive(Eq, Show)
+pub enum Found {
+    One { line: ix.store.RequestRow }
+    /// The beginning of a number fits these, the newest first.
+    Several { lines: Vec<ix.store.RequestRow> }
+    Nothing
+}
+
+/// How many failures are compared with a pasted text, and how much of one says enough.
+priv const FAILURES: i64 = 2_000
+priv const ENOUGH: u64 = 16
+
+pub fn find(text: str) -> Found needs { sql.Db } fails { sql.Error } {
+    let c = clues(text)
+    for number in c.ours { if ix.store.request(number, .All)? is .Some(line) { return .One { line } } }
+    for start in c.begun {
+        let lines = ix.store.requests_beginning(start, 20)?
+        if lines.len() == 1 { return .One { line: lines[0].clone() } }
+        if !lines.is_empty() { return .Several { lines } }
+    }
+    if ix.store.request_of_provider(c.theirs, .All)? is .Some(line) { return .One { line } }
+    // No number in it at all. The provider's words lead to the last request that got them.
+    let pasted = text.trim()
+    if pasted.len() < ENOUGH { return .Nothing }
+    for said in ix.store.latest_said(FAILURES)? {
+        let words = std.text.splitn(said.provider_error, ": ", 2)
+        // `overloaded_error: Overloaded`: the name of the error stands apart in what a program prints.
+        let sentence = words[words.len() - 1]
+        let same = sentence.len() >= ENOUGH && pasted.contains(sentence) || said.provider_error.contains(pasted)
+        if same && ix.store.request(said.id, .All)? is .Some(line) { return .One { line } }
+    }
+    .Nothing
+}

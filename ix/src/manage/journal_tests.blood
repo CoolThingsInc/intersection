@@ -1,0 +1,271 @@
+namespace ix.manage
+
+/// The IDs on a page and where the next one begins.
+@derive(std.Json)
+priv struct Ids { items: Vec<IdOnly>, next: Option<str> }
+
+@derive(std.Json)
+priv struct IdOnly { id: str }
+
+priv fn ids(s: http.TestServer, who: str, target: str) -> (Vec<str>, Option<str>) needs { http.Exchange } fails { std.Malformed, std.json.Bad } {
+    let p = std.json.decode<Ids>(ask(s, who, .Get, target, "").body_text()?)?
+    ([i.id.clone() for i in p.items], p.next.clone())
+}
+
+test "a list shows everything once, whatever arrives while somebody reads" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            // Many at the same instant, and clocks that went back: only the order of arrival is certain.
+            for i in 0..23 { insert(Entry { id: "old$i", at_ms: NOW - (i % 3).to_i64() })? }
+            let _ = sql"INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES('k1', 'b', 2, 'support', 1, 1), ('k2', 'B', 2, 'support', 1, 1), ('k3', 'a', 2, 'support', 1, 1)".exec()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let seen: Vec<str> = []
+                let next: Option<str> = .None
+                loop (page: u64 = 0) {
+                    let (found, after) = ids(s, "vic", "/api/requests?limit=5&cursor=${next ?? ""}")?
+                    for id in found { seen.push(id.clone()) }
+                    next = after
+                    if next is .None { break }
+                    insert(Entry { id: "new$page" })?
+                    continue(page + 1)
+                }
+                assert seen == ["old${22 - i}" for i in 0..23]
+
+                // Keys go by name, so a new one shows up in its place or not at all, and nothing repeats.
+                let (first, after) = ids(s, "vic", "/api/keys?limit=2")?
+                assert first == ["k3", "k1"]
+                let _ = sql"INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES('k0', 'A', 2, 'support', 1, 1)".exec()?
+                let (second, _) = ids(s, "vic", "/api/keys?limit=2&cursor=${after ?? ""}")?
+                assert second == ["k2", "key_ann"]
+                // By the name of the key, of its owner, of a machine and by the end of a secret.
+                let _ = sql"INSERT INTO device(id, key, kind, name, sha256, tail, created_ms) VALUES('d1', 'key_bob', 0, 'MacBook', x'01', 'x7Qp', 1)".exec()?
+                assert ids(s, "vic", "/api/keys?search=lapt")?.0 == ["key_ann", "key_bob"] && ids(s, "vic", "/api/keys?search=bob")?.0 == ["key_bob"]
+                assert ids(s, "vic", "/api/keys?search=macbook")?.0 == ["key_bob"] && ids(s, "vic", "/api/keys?search=x7qp")?.0 == ["key_bob"]
+                assert ids(s, "vic", "/api/people?search=ANN%40")?.0 == ["per_ann"] && ids(s, "vic", "/api/projects?search=sup")?.0 == ["support"]
+                // The suspended stand apart from the others, and each part has its own pages and its own total.
+                let _ = sql"UPDATE person SET active = 0 WHERE id IN ('per_ann', 'per_bob')".exec()?
+                assert ids(s, "vic", "/api/people?active=false")?.0 == ["per_ann", "per_bob"] && ids(s, "vic", "/api/people?active=")?.0.len() == 4
+                let (here, more) = ids(s, "vic", "/api/people?active=true&limit=1")?
+                assert here == ["per_alice"] && ids(s, "vic", "/api/people?active=true&limit=1&cursor=${more ?? ""}")? == (["per_vic"], .None)
+                assert ask(s, "vic", .Get, "/api/people?active=false&limit=1", "").body_text()?.contains("\"total\":2") && ids(s, "vic", "/api/people?active=false&search=bob")?.0 == ["per_bob"]
+                for wrong in ["1", "True", "no"] { assert ask(s, "vic", .Get, "/api/people?active=$wrong", "").status == 400 }
+                let _ = sql"UPDATE person SET active = 1".exec()?
+                // What the store notes for itself among the details does not hide them.
+                insert(Entry { id: "noted", state: 2, reason: .Some("provider_unreachable"), details: .Some("{\"passed_over\":true,\"why\":\"no address\"}") })?
+                assert ask(s, "vic", .Get, "/api/requests/noted", "").body_text()?.contains("\"why\":\"no address\"")
+                // Which sign-in providers open an account: those that are on.
+                let _ = sql"""
+                    INSERT INTO sign_in(id, name, issuer, client_id, scopes, groups_claim, domains, default_role, enabled, position, created_ms) VALUES
+                        ('okta', 'Okta', 'https://acme.okta.com/', 'c', 'openid', 'groups', '[]', '', 1, 1, 1), ('old', 'Old', 'https://old.example.com', 'c', 'openid', 'groups', '[]', '', 0, 2, 1)
+                    """.exec()?
+                let _ = sql"INSERT INTO identity(issuer, subject, person, created_ms, seen_ms) VALUES('https://acme.okta.com', '1', 'per_ann', 1, 1), ('https://old.example.com', '1', 'per_ann', 1, 1)".exec()?
+                assert ask(s, "vic", .Get, "/api/people/per_ann", "").body_text()?.contains("\"connected\":[\"okta\"]") && ask(s, "vic", .Get, "/api/people/per_bob", "").body_text()?.contains("\"connected\":[]")
+            }
+        }
+    }
+}
+
+test "every filter of the journal finds what a plain look finds" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            let rows: Vec<Entry> = []
+            for i in 0..180 {
+                rows.push(Entry {
+                    id: "r$i", at_ms: NOW - (i % 7).to_i64() * 86_400_000, key: if i % 3 == 0 { "key_bob" } else { "key_bot" },
+                    person: if i % 3 == 0 { .Some("per_bob") } else { .None }, project: if i % 4 == 0 { .None } else { .Some("support") },
+                    provider: if i % 5 == 0 { "groq" } else { "openai" }, model: if i % 2 == 0 { "gpt-5.5" } else { "gpt-5.4-mini" }, state: (i % 5).to_i64(),
+                })
+            }
+            for r in rows { insert(r)? }
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let check = "limit=200&"
+                for (query, keep) in [
+                    ("status=failed", 0u8), ("status=running", 1u8), ("key=key_bob", 2u8), ("person=per_bob&provider=openai", 3u8), ("project=support&status=ok", 4u8),
+                    ("model=openai%2Fgpt-5.5", 5u8), ("from=2026-12-22&to=2026-12-23", 6u8),
+                ] {
+                    let want: Vec<str> = []
+                    for r in rows {
+                        let day = (NOW - r.at_ms) / 86_400_000
+                        let fits = match keep {
+                            0 => r.state == 2,
+                            1 => r.state == 0,
+                            2 => r.key == "key_bob",
+                            3 => r.person is .Some(_) && r.provider == "openai",
+                            4 => r.project is .Some(_) && r.state == 1,
+                            5 => r.provider == "openai" && r.model == "gpt-5.5",
+                            _ => day == 1 || day == 2,
+                        }
+                        if fits { want.push(r.id.clone()) }
+                    }
+                    want.reverse()
+                    assert want.len() > 5 && ids(s, "vic", "/api/requests?$check$query")?.0 == want
+                }
+            }
+        }
+    }
+}
+
+test "ten thousand requests are looked through in a moment" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            // A day of them, up to this moment.
+            let now = std.sys.Clock.wall().ns / 1_000_000
+            sql.tx_write(|mut tx: sql.Tx| -> () {
+                for i in 0..10_000 {
+                    let _ = tx.exec(sql"""
+                        INSERT INTO request(id, started_ms, instance, key, device, project, project_from, provider, family, billing, method, path,
+                            model, stream, client, ip, session, request_bytes, recorded, state, usage_state, cost)
+                        VALUES(${"r$i"}, ${now - (10_000 - i.to_i64()) * 8_640}, 'i', 'key_bot', 'd', 'support', 1, 'openai', 'responses', 0, 'POST', '/', 'gpt-5.5', 1, 'c', '', '', 1, 0, 1, 0, 5)
+                        """)?
+                    if i % 10 == 0 {
+                        let _ = tx.exec(sql"INSERT INTO spend(scope, subject, hour, cost, tokens) VALUES(0, 'key_bot', ${now - i.to_i64() * 360_000}, 5, 5)")?
+                    }
+                }
+            })?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                for target in ["/api/state", "/api/requests", "/api/keys"] {
+                    let best: u64 = 1_000_000_000
+                    for _ in 0..5 {
+                        let from = std.sys.Clock.now()
+                        assert ask(s, "vic", .Get, target, "").status == 200
+                        best = std.num.min(best, std.sys.Clock.now() - from)
+                    }
+                    std.sys.Stdio.eprintln("$target ${best / 1000} us")
+                    assert best < 20_000_000
+                }
+            }
+        }
+    }
+}
+
+/// What a page of groups says, without what tests do not look at.
+@derive(std.Json)
+priv struct GroupsTold { items: Vec<ToldGroup>, total: ToldTotal }
+
+@derive(std.Json)
+priv struct ToldGroup { id: Option<str>, name: Option<str>, requests: i64, failed: i64, cost_nusd: i64, unpriced: i64, key: Option<IdOnly>, client: Option<str> }
+
+@derive(std.Json)
+priv struct ToldTotal { groups: i64, requests: i64, failed: i64, cost_nusd: i64, unpriced: i64 }
+
+test "requests by cost and by duration go on where the page before ended, and groups add up to the list" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            // Several cost the same or nothing that is known, and one is still running.
+            let rows: Vec<(Entry, i64, i64)> = []
+            for i in 0..40 {
+                let n = i.to_i64()
+                let (cost, lasted): (Option<i64>, Option<i64>) = (if i % 7 == 0 { .None } else { .Some((n * 3 % 5) * 1_000_000) }, .Some((n * 11 % 13) * 1_000))
+                let running = i == 17
+                let e = Entry {
+                    id: "r$i", at_ms: NOW - (40 - n) * 60_000, key: if i % 3 == 0 { "key_bob" } else { "key_bot" }, person: if i % 3 == 0 { .Some("per_bob") } else { .None },
+                    project: if i % 3 == 0 { .None } else { .Some("support") }, provider: if i % 4 == 0 { "groq" } else { "openai" }, state: if running { 0 } else if i % 6 == 1 { 2 } else { 1 },
+                    reason: if i % 6 == 1 { .Some("budget_exceeded") } else { .None }, more: if i % 6 == 1 { 2 } else { 0 },
+                    session: if i % 2 == 0 { "talk${i % 5}" } else { "" }, client: if i % 2 == 0 { "codex/1.0" } else { "curl/8" },
+                    cost: if running { .None } else { cost }, done_us: if running { .None } else { lasted },
+                }
+                insert(e)?
+                rows.push((e, if running { -1 } else { cost ?? -1 }, if running { -1 } else { lasted ?? -1 }))
+            }
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                for (sort, by, back) in [("-cost", 1u8, true), ("cost", 1u8, false), ("-duration", 2u8, true), ("duration", 2u8, false), ("started", 0u8, false), ("-started", 0u8, true)] {
+                    let want = rows.clone()
+                    want.sort_by({ (a: (Entry, i64, i64), b: (Entry, i64, i64)) -> Ordering => {
+                        if by == 0 { return if back { b.0.at_ms.cmp(a.0.at_ms) } else { a.0.at_ms.cmp(b.0.at_ms) } }
+                        let (x, y) = if by == 1 { (a.1, b.1) } else { (a.2, b.2) }
+                        // What is not known stands last either way.
+                        let ranks = if back { y.cmp(x) } else { (x < 0).cmp(y < 0).then(x.cmp(y)) }
+                        ranks.then(b.0.at_ms.cmp(a.0.at_ms))
+                    } })
+                    let seen: Vec<str> = []
+                    let next: Option<str> = .None
+                    loop {
+                        let (found, after) = ids(s, "vic", "/api/requests?limit=7&sort=$sort&cursor=${next ?? ""}")?
+                        for id in found { seen.push(id.clone()) }
+                        next = after
+                        if next is .None { break }
+                    }
+                    assert seen == [r.0.id.clone() for r in want]
+                }
+                // The newer ones do not disturb a list by cost, and a place in one list is none in another.
+                let (_, place) = ids(s, "vic", "/api/requests?limit=7&sort=-cost")?
+                for other in ["-duration", "-started"] { assert ask(s, "vic", .Get, "/api/requests?sort=$other&cursor=${place ?? ""}", "").status == 400 }
+
+                // Every group holds what it says it holds, and all of them hold everything.
+                for by in ["session", "key", "project", "person", "model", "provider", "client", "result"] {
+                    let told = std.json.decode<GroupsTold>(ask(s, "vic", .Get, "/api/requests/groups?group=$by&sort=-cost", "").body_text()?)?
+                    let (requests, failed): (i64, i64) = (0, 0)
+                    let last: i64 = std.i64.MAX
+                    for g in told.items {
+                        let of = g.id ?? "-"
+                        let inside = ids(s, "vic", "/api/requests?limit=200&group=$by&of=$of")?.0
+                        let (n, bad): (i64, i64) = (0, 0)
+                        for r in rows { if inside.any({ x => x == r.0.id }) {
+                            n += 1 + r.0.more
+                            if r.0.state == 2 { bad += 1 + r.0.more }
+                        } }
+                        assert n > 0 && (n, bad) == (g.requests, g.failed)
+                        requests += n
+                        failed += bad
+                        if g.id is .Some(_) { assert g.cost_nusd <= last; last = g.cost_nusd }
+                    }
+                    assert (requests, failed) == (54, 21) && (told.total.requests, told.total.failed, told.total.groups) == (54, 21, told.items.len().to_i64())
+                    assert told.total.unpriced == 6
+                }
+                let talks = std.json.decode<GroupsTold>(ask(s, "vic", .Get, "/api/requests/groups?group=session&limit=2", "").body_text()?)?
+                // The conversation with the latest request first. What belongs to none would be last.
+                assert talks.items[0].id == .Some("talk3") && talks.items[0].client == .Some("codex/1.0") && talks.items.len() == 2 && talks.total.groups == 6
+                let keys = std.json.decode<GroupsTold>(ask(s, "vic", .Get, "/api/requests/groups?group=key&status=failed", "").body_text()?)?
+                assert keys.total.requests == 21 && keys.items[0].name is .Some(_) && keys.items[0].client is .None
+                // A member sees sums of their own requests alone.
+                let own = std.json.decode<GroupsTold>(ask(s, "bob", .Get, "/api/requests/groups?group=key", "").body_text()?)?
+                assert [g.id.clone() for g in own.items] == [.Some("key_bob")]
+                for (query, why) in [
+                    ("requests?sort=name", "sort must be one of started, cost, duration, with - in front for the other way round."), ("requests?group=key", "group and of go together: which kind of group, and which one."),
+                    ("requests/groups?group=day", "group must be one of session, key, project, person, model, provider, client, result."),
+                    ("requests/groups", "group must be one of session, key, project, person, model, provider, client, result."),
+                ] { assert ask(s, "vic", .Get, "/api/$query", "").body_text()?.contains(why) }
+            }
+        }
+    }
+}

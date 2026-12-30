@@ -1,0 +1,338 @@
+namespace ix.usage
+
+/// What `Scan` expects next.
+@derive(Copy, Eq)
+priv enum Mode {
+    /// The outermost value, or the one after a colon.
+    Value
+    /// In a watched object: a key, a comma or the closing brace.
+    Member
+    /// In a watched list: a value, a comma or the closing bracket.
+    Item
+    Key
+    /// The rest of a key with an escape in it: it leads nowhere.
+    OddKey
+    Colon
+    /// The rest of a string.
+    Text
+    /// The rest of a number somebody waits for.
+    Digits
+    /// The rest of a literal or of a number nobody waits for.
+    Plain
+    /// The rest of a skipped object or list.
+    Nested
+    Done
+}
+
+/// The deepest place anybody watches is an argument of a tool call: eight containers down.
+priv const DEPTH: u64 = 8
+/// Longer than every watched key, every counter and every name of a model, tuned ones included.
+const PART: u64 = 128
+
+@derive(Copy)
+priv struct Level { place: Place = .Skip, list: bool = false }
+
+/// Walks one JSON text and tells `Notes` what it finds. Holds at most one short token of the text,
+/// allocates nothing and never fails: text that is not JSON just leads nowhere.
+struct Scan {
+    mode: Mode = .Value
+    /// The watched containers we are inside of, outermost first.
+    levels: [Level; 8] = [Level {}; 8]
+    level: u64 = 0
+    /// What the value being read means.
+    to: Place
+    /// A token that a chunk boundary has cut.
+    part: [u8; 128] = [0; 128]
+    part_len: u64 = 0
+    /// Open containers of the value being skipped.
+    depth: u64 = 0
+    quoted: bool = false
+    /// The last byte was a backslash that escapes the next one.
+    escaped: bool = false
+    /// Where in an escape the measured text is: 0 outside, 1 after the backslash, then 2 to 5 for
+    /// as many hex digits still to come, plus one.
+    escape: u64 = 0
+    code: u32 = 0
+}
+
+/// `root`: what the outermost value is.
+fn Scan.new(root: Place) -> Scan { Scan { to: root } }
+
+/// Starts on another text without clearing what does not need it.
+fn Scan.restart(mut s: Scan, root: Place) {
+    s.mode = .Value
+    s.level = 0
+    s.to = root
+}
+
+fn Scan.is_done(s: Scan) -> bool { s.mode is .Done }
+
+/// Reads the next piece of the text.
+fn Scan.feed(mut s: Scan, d: [u8], mut notes: Notes) {
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        match s.mode {
+            .Text => { i = s.read_text(d, i, mut notes) }
+            .Key => { i = s.read_key(d, i) }
+            .Nested => {
+                let end = s.skip_nested(d, i)
+                if s.to is .Args {
+                    // Without the closing brace, as `open` left out the opening one.
+                    notes.wrote(.Text, if s.mode is .Nested { end - i } else { end - i - 1 })
+                }
+                i = end
+            }
+            .Digits => { i = s.read_digits(d, i, mut notes) }
+            .Plain => {
+                while i < n && !ends_scalar(d[i]) { i += 1 }
+                if i < n { s.after_value() }
+            }
+            .Member => {
+                let c = d[i]
+                i += 1
+                if c == '"' {
+                    s.part_len = 0
+                    s.mode = .Key
+                } else if c == '}' {
+                    s.close(mut notes)
+                } else if c != ',' && !std.json.is_ws(c) {
+                    s.mode = .Done
+                }
+            }
+            .Item => {
+                let c = d[i]
+                if c == ']' {
+                    i += 1
+                    s.close(mut notes)
+                } else if c == ',' || std.json.is_ws(c) {
+                    i += 1
+                } else if c == '}' {
+                    // Not a list any more. Going on would mean to look at this byte for ever.
+                    s.mode = .Done
+                } else {
+                    s.to = s.levels[s.level - 1].place
+                    i = s.open(c, i, mut notes)
+                }
+            }
+            .Colon => {
+                let c = d[i]
+                i += 1
+                if c == ':' { s.mode = .Value } else if !std.json.is_ws(c) { s.mode = .Done }
+            }
+            .Value => {
+                let c = d[i]
+                if std.json.is_ws(c) { i += 1 } else { i = s.open(c, i, mut notes) }
+            }
+            .OddKey => {
+                i = s.string_end(d, i)
+                if i < n {
+                    i += 1
+                    s.mode = .Colon
+                }
+            }
+            .Done => return
+        }
+    }
+}
+
+@inline
+priv fn ends_scalar(c: u8) -> bool { c == ',' || c == '}' || c == ']' || std.json.is_ws(c) }
+
+/// Starts the value whose first byte `c` is at `i`, and answers where to read on.
+priv fn Scan.open(mut s: Scan, c: u8, i: u64, mut notes: Notes) -> u64 {
+    if (c == '{' || c == '[') && s.level < DEPTH && (s.to.is_object() || c == '[' && s.to is .Query) {
+        let list = c == '['
+        s.levels[s.level] = Level { place: s.to, list }
+        s.level += 1
+        s.mode = if list { .Item } else { .Member }
+        if list { notes.list(s.to) } else { notes.open(s.to) }
+        return i + 1
+    }
+    if c == '{' || c == '[' {
+        s.depth = 1
+        s.quoted = false
+        s.escaped = false
+        s.mode = .Nested
+        return i + 1
+    }
+    s.part_len = 0
+    if c == '"' {
+        if s.to is .Error { notes.open(.Error) }
+        s.to = s.to.as_text()
+        s.escaped = false
+        s.escape = 0
+        s.mode = .Text
+        return i + 1
+    }
+    s.mode = if (c == '-' || std.text.is_ascii_digit(c)) && s.to.is_number() { .Digits } else { .Plain }
+    i
+}
+
+/// Leaves the innermost container.
+priv fn Scan.close(mut s: Scan, mut notes: Notes) {
+    s.level -= 1
+    let left = s.levels[s.level]
+    if !left.list { notes.close(left.place) }
+    s.after_value()
+    if s.mode is .Done { notes.whole() }
+}
+
+priv fn Scan.after_value(mut s: Scan) {
+    s.mode = if s.level == 0 { .Done } else if s.levels[s.level - 1].list { .Item } else { .Member }
+}
+
+/// Adds to the token being kept. What does not fit is dropped.
+priv fn Scan.keep(mut s: Scan, piece: [u8]) {
+    let take = std.num.min(PART - s.part_len, piece.len())
+    for j in 0..take { s.part[s.part_len + j] = piece[j] }
+    s.part_len += take
+}
+
+/// Reads a key to its closing quote and looks up where it leads.
+priv fn Scan.read_key(mut s: Scan, d: [u8], from: u64) -> u64 {
+    let end = std.bytes.find_byte2(d, from, d.len(), '"', '\\')
+    if end < d.len() && d[end] == '\\' {
+        s.to = .Skip
+        s.escaped = false
+        s.mode = .OddKey
+        return end
+    }
+    let here = s.levels[s.level - 1].place
+    if end < d.len() && s.part_len == 0 {
+        s.to = here.child(d[from..end])
+    } else {
+        s.keep(d[from..end])
+        if end == d.len() { return end }
+        s.to = here.child(s.part[0..s.part_len])
+    }
+    s.mode = .Colon
+    end + 1
+}
+
+/// Reads on in a string and hands over what it says.
+priv fn Scan.read_text(mut s: Scan, d: [u8], from: u64, mut notes: Notes) -> u64 {
+    let end = s.string_end(d, from)
+    let whole = end < d.len()
+    let piece = d[from..end]
+    match s.to {
+        .Text | .Reasoning | .ReasoningContent => { notes.wrote(s.to, s.measure(piece)) }
+        .Word(slot) => {
+            if whole && s.part_len == 0 {
+                notes.word(slot, piece)
+            } else {
+                s.keep(piece)
+                if whole { notes.word(slot, s.part[0..s.part_len]) }
+            }
+        }
+        .Sign | .Query => if piece.len() > 0 { notes.sign(s.to) }
+        .ErrorText | .ErrorRaw => { notes.complaint(s.to, piece, whole) }
+        _ => {}
+    }
+    if !whole { return end }
+    s.after_value()
+    end + 1
+}
+
+/// Where the string that `d[from..]` continues has its closing quote, or the end of `d`.
+priv fn Scan.string_end(mut s: Scan, d: [u8], from: u64) -> u64 {
+    let n = d.len()
+    let i = from
+    if s.escaped {
+        s.escaped = false
+        i += 1
+    }
+    while i < n {
+        let at = std.bytes.find_byte2(d, i, n, '"', '\\')
+        if at == n || d[at] == '"' { return at }
+        if at + 1 == n {
+            s.escaped = true
+            return n
+        }
+        i = at + 2
+    }
+    n
+}
+
+/// How many bytes of UTF-8 this piece of a string stands for once its escapes are undone.
+priv fn Scan.measure(mut s: Scan, piece: [u8]) -> u64 {
+    let n = piece.len()
+    if s.escape == 0 && std.bytes.find_byte(piece, 0, n, '\\') == n { return n }
+    let total: u64 = 0
+    for c in piece {
+        if s.escape == 0 {
+            if c == '\\' { s.escape = 1 } else { total += 1 }
+        } else if s.escape == 1 {
+            if c == 'u' {
+                s.escape = 5
+                s.code = 0
+            } else {
+                s.escape = 0
+                total += 1
+            }
+        } else {
+            s.code = s.code * 16 + hex_digit(c)
+            s.escape -= 1
+            if s.escape == 1 {
+                s.escape = 0
+                // Characters beyond 0xFFFF take two such escapes and four bytes.
+                let half = s.code >= 0xD800 && s.code < 0xE000
+                total += if s.code < 0x80 { 1 } else if s.code < 0x800 || half { 2 } else { 3 }
+            }
+        }
+    }
+    total
+}
+
+priv fn hex_digit(c: u8) -> u32 {
+    if std.text.is_ascii_digit(c) { return (c - '0').to_u32() }
+    let low = c | 0x20
+    if low >= 'a' && low <= 'f' { (low - 'a').to_u32() + 10 } else { 0 }
+}
+
+/// Reads a number to the byte after it.
+priv fn Scan.read_digits(mut s: Scan, d: [u8], from: u64, mut notes: Notes) -> u64 {
+    let end = from
+    while end < d.len() && !ends_scalar(d[end]) { end += 1 }
+    if end < d.len() && s.part_len == 0 {
+        notes.number(s.to, d[from..end])
+    } else {
+        s.keep(d[from..end])
+        if end == d.len() { return end }
+        notes.number(s.to, s.part[0..s.part_len])
+    }
+    s.after_value()
+    end
+}
+
+/// Everything in a skipped value that opens, closes or hides something.
+priv const TURNS: std.bytes.ByteSet = std.bytes.ByteSet.of(b"\"{}[]")
+
+/// Skips to the end of the container `depth` counts from, whatever its strings hold.
+priv fn Scan.skip_nested(mut s: Scan, d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() {
+        if s.quoted {
+            i = s.string_end(d, i)
+            if i == d.len() { return i }
+            s.quoted = false
+            i += 1
+            continue
+        }
+        let at = TURNS.find_first(d, i) ?? return d.len()
+        i = at + 1
+        let c = d[at]
+        if c == '"' {
+            s.quoted = true
+        } else if c == '{' || c == '[' {
+            s.depth += 1
+        } else {
+            s.depth -= 1
+            if s.depth == 0 {
+                s.after_value()
+                return i
+            }
+        }
+    }
+    i
+}

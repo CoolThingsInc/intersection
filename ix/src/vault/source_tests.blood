@@ -1,0 +1,68 @@
+namespace ix.vault
+
+/// A folder of secrets the way Kubernetes mounts one, with links inside, beside the folder of a gateway.
+priv fn lay_out(top: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in ["secrets", "secrets/..v1", "secrets2", "data"] { std.sys.Fs.make_dir_all("$top/$d")? }
+    std.sys.Fs.write("$top/secrets/..v1/openai", std.bytes.of_str("allowed\n"))?
+    std.sys.Fs.symlink("..v1", "$top/secrets/..data")?
+    std.sys.Fs.symlink("..data/openai", "$top/secrets/openai")?
+    std.sys.Fs.write("$top/secrets/master", std.bytes.of_str("our own key"))?
+    std.sys.Fs.symlink("../data/note", "$top/secrets/out")?
+    std.sys.Fs.symlink("../data", "$top/secrets/folder")?
+    std.sys.Fs.symlink("master", "$top/secrets/alias")?
+    std.sys.Fs.write("$top/secrets2/openai", std.bytes.of_str("a neighbour"))?
+    std.sys.Fs.write("$top/data/note", std.bytes.of_str("ours"))?
+    std.sys.Fs.symlink("../secrets/openai", "$top/data/in")?
+}
+
+priv fn started(top: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([
+        ("IX_SECRETS_DIR", "$top/secrets"), ("IX_DATA", "$top/data"), ("IX_SECRET_KEY_FILE", "$top/secrets/master"),
+        ("IX_OIDC_ISSUER", "https://a.example.com"), ("IX_OIDC_CLIENT_ID", "c"), ("IX_OIDC_CLIENT_SECRET", "hush"), ("OPENAI_API_KEY", " sk-made-up \n"),
+    ])?
+}
+
+priv fn told(source: str) -> str needs { std.sys.Env, std.sys.Fs } { read_source(source) catch { Sealed { why } => why } }
+
+test "a secret is read from the places for secrets and from nowhere else" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        lay_out(top)?
+        provide { std.sys.Env.Fixed(started(top)?) } {
+            assert told("file:$top/secrets/openai") == "allowed" && told("env:OPENAI_API_KEY") == "sk-made-up"
+            assert told("file:$top/secrets/missing") == "The file $top/secrets/missing cannot be read: No such file or directory."
+            // Out by a link, by dots, by a name that only begins alike, our own key under two names, and what is not there.
+            for path in [
+                "secrets/out", "secrets/folder/note", "secrets/../data/note", "secrets2/openai", "data/note", "secrets/master", "secrets/alias", "data/missing",
+            ] { assert told("file:$top/$path") == "The file $top/$path is not in a folder for secrets. They are read from below /run/secrets and $top/secrets." }
+            let ours = told("env:IX_OIDC_CLIENT_SECRET")
+            assert ours == "The variable IX_OIDC_CLIENT_SECRET belongs to the gateway itself. A secret can come from any variable whose name does not begin with IX_."
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("A", "b")])?) } {
+            assert told("file:$top/secrets/openai").ends_with("They are read from below /run/secrets, or from a folder that IX_SECRETS_DIR names.")
+        }
+    }
+}
+
+test "no path that somebody makes up leads to another file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let top = std.sys.Fs.resolve(dir.path())?
+        lay_out(top)?
+        provide { std.sys.Env.Fixed(started(top)?) } {
+            let read: u64 = 0
+            verify.property(.{ name: "paths", seed: 5, trials: 3000 }) { mut t =>
+                let parts = ["..", ".", "", "secrets", "data", "folder", "openai", "master", "note", "out", "..data", "alias", "in", "\0", "secrets2"]
+                let path = "$top/secrets"
+                for _ in 0..t.uint_span(1, 5) { path = "$path/${parts[t.uint_span(0, parts.len() - 1)]}" }
+                let got = try read_source("file:$path")
+                if got.is_ok() { read += 1 }
+                got is .Err(_) || got == .Ok("allowed")
+            }
+            assert read > 20
+        }
+    }
+}

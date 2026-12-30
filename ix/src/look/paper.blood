@@ -1,0 +1,133 @@
+/// What the commands for finding out show: one request with its story, requests as they come. Everything here is
+/// made from rows of the database and has no opinion on where it is printed.
+namespace ix.look
+
+/// What a text is printed on.
+@derive(Copy, Eq, Show)
+pub struct Paper {
+    pub colours: bool = false
+    /// Characters in a line.
+    pub width: u64 = 100
+}
+
+/// A terminal narrower than this gets lines that it breaks itself.
+priv const NARROWEST: u64 = 40
+/// Nobody reads longer lines, however wide the window.
+priv const WIDEST: u64 = 160
+
+/// The terminal we write to. A file or another program gets no colours, and nothing is cut there.
+pub fn paper() -> Paper needs { std.sys.Stdio, std.sys.Tty, std.sys.Env } {
+    if !std.sys.Stdio.is_tty(1) { return Paper { width: WIDEST } }
+    let out = std.os.from_raw(1)
+    let size = (try std.sys.Tty.winsize(out)).ok()
+    // It was never ours to close.
+    let _ = std.os.into_raw(move out)
+    let columns: u64 = if size is .Some(s) && s.cols > 0 { s.cols.to_u64() } else { 80 }
+    let plain = (std.sys.Env.var("NO_COLOR") ?? "") != "" || std.sys.Env.var("TERM") == .Some("dumb")
+    Paper { colours: !plain, width: std.num.clamp(columns, NARROWEST, WIDEST) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Plain
+    Strong
+    Good
+    Bad
+    /// Worth a look, and nothing is broken.
+    Uneasy
+    /// There for whoever looks for it.
+    Quiet
+}
+
+pub fn Paper.tint(p: Paper, text: str, tone: Tone) -> str {
+    let code = match tone {
+        .Plain => return text.clone(),
+        .Strong => "1",
+        .Good => "32",
+        .Bad => "31",
+        .Uneasy => "33",
+        .Quiet => "2",
+    }
+    if p.colours { "\x1b[${code}m$text\x1b[0m" } else { text.clone() }
+}
+
+/// How many columns a text takes: characters of East Asia and pictures take two.
+pub fn columns(text: str) -> u64 { std.text.str_width(text) }
+
+/// The text in exactly `width` columns: cut with `…`, or filled up with spaces. Names come from people and from
+/// programs, so whatever would move the cursor becomes a space.
+pub fn fit(text: str, width: u64) -> str {
+    let most = width
+    let out = ix.words.clip(text, most)
+    while most > 0 && columns(out) > width {
+        most -= 1
+        out = ix.words.clip(text, most)
+    }
+    if most == 0 { out = "" }
+    for _ in columns(out)..width { out.push(" ") }
+    out
+}
+
+/// The same with the spaces in front, for numbers.
+pub fn fit_right(text: str, width: u64) -> str {
+    let taken = columns(text)
+    if taken >= width { return fit(text, width) }
+    let out = ""
+    for _ in taken..width { out.push(" ") }
+    out.push(text)
+    out
+}
+
+/// Breaks a sentence between words, into lines of at most `width` columns. A longer word, such as a link, keeps
+/// a line for itself: broken, it would lead nowhere.
+pub fn wrap(text: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        if word.is_empty() { continue }
+        if !line.is_empty() && columns(line) + 1 + columns(word) > width {
+            lines.push(std.mem.replace(mut line, ""))
+        }
+        if !line.is_empty() { line.push(" ") }
+        line.push(word)
+    }
+    if !line.is_empty() { lines.push(line) }
+    lines
+}
+
+/// A sheet that is being written.
+pub struct Sheet {
+    pub paper: Paper
+    priv out: str = ""
+}
+
+pub fn Sheet.on(p: Paper) -> Sheet { Sheet { paper: p } }
+
+pub fn Sheet.text(s: Sheet) -> str { s.out.clone() }
+
+pub fn Sheet.gap(mut s: Sheet) { s.out.push("\n") }
+
+/// One line as it is.
+pub fn Sheet.line(mut s: Sheet, text: str) {
+    s.out.push(text)
+    s.out.push("\n")
+}
+
+/// A sentence, broken where the paper ends.
+pub fn Sheet.say(mut s: Sheet, text: str, tone: Tone) { for l in wrap(text, s.paper.width) { s.line(s.paper.tint(l, tone)) } }
+
+/// `label` and what belongs to it. Further lines of the same stand under the first.
+pub fn Sheet.fact(mut s: Sheet, label: str, text: str, tone: Tone) { s.beside(s.paper.tint(fit(label, LABEL), .Quiet), LABEL, text, tone) }
+
+priv const LABEL: u64 = 11
+
+/// `text` to the right of `head`, which takes `indent` columns.
+pub fn Sheet.beside(mut s: Sheet, head: str, indent: u64, text: str, tone: Tone) {
+    let blank = ""
+    for _ in 0..indent { blank.push(" ") }
+    let first = true
+    for l in wrap(text, std.num.max(s.paper.width.saturating_sub(indent), 20)) {
+        s.line("${if first { head } else { blank }}${s.paper.tint(l, tone)}")
+        first = false
+    }
+}

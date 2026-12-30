@@ -1,0 +1,187 @@
+namespace ix.access.oidc
+
+@derive(std.Json)
+priv struct Expect { subject: str, name: str, email: str, vouch: str, hosted: str, groups: Vec<str>, left_out: bool }
+
+@derive(std.Json)
+priv struct Case { name: str, from: str, document: str, groups_claim: str, token: str, info: str, came: Expect }
+
+@derive(std.Json)
+priv struct Shapes { about: str, cases: Vec<Case> }
+
+priv fn shapes() -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.decode<Shapes>(std.sys.Fs.read_text("tests/vectors/sign-in.json")?)?.cases
+}
+
+priv const NOW: i64 = 1_798_102_931_204
+
+/// Adds what every sign-in has of its own.
+priv fn fresh(token: str) -> str { "${token[..token.len() - 1]},\"iat\":${NOW / 1000},\"exp\":${NOW / 1000 + 300},\"nonce\":\"n\"}" }
+
+priv fn jwt_of(claims: str) -> str { "e30.${std.enc.base64_str(claims, .UrlNoPad)}.c2ln" }
+
+/// Answers with one document, whoever asks.
+priv layer Library(status: u16, text: str): ix.egress.Egress {
+    fn apply(move _places: Vec<ix.egress.Destination>) {}
+    fn call(_to: str, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> ix.egress.Reply {
+        ix.egress.Reply { status, headers: [], body: std.bytes.of_str(text) }
+    }
+    fn ask(_place: ix.egress.Destination, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> ix.egress.Reply {
+        ix.egress.Reply { status, headers: [], body: std.bytes.of_str(text) }
+    }
+}
+
+priv fn provider_at(issuer: str, groups_claim: str) -> Provider {
+    Provider {
+        id: "x", name: "X", issuer: issuer.clone(), client_id: "client-1", client_secret: .None, source: "", scopes: "openid", groups_claim: groups_claim.clone(),
+        domains: "[]", default_role: "member", trust_email: false, enabled: true, endpoints: "",
+    }
+}
+
+test "every provider's own words are understood" {
+    provide { std.sys.Host } {
+        let cases = shapes()?
+        assert cases.len() == 11
+        for c in cases {
+            let issuer = text(std.json.Value.parse(c.document)?, "issuer")
+            let p = provider_at(issuer, c.groups_claim)
+            provide { Library(200, c.document) } {
+                let e = p.read_document(NOW)?
+                assert e.issuer == issuer && e.token.starts_with("https://") && e.userinfo.starts_with("https://") && e.in_header && e.in_body
+                let claims = claims_of(jwt_of(fresh(c.token)))?
+                check(claims, Expected { issuer: e.issuer.clone(), client_id: "client-1", nonce: "n", now_ms: NOW })?
+                let info: Option<std.json.Value> = if c.info == "" { .None } else { .Some(std.json.Value.parse(c.info)?) }
+                let came = read(claims, info, c.groups_claim)?
+                let said = Expect {
+                    subject: came.subject.clone(), name: came.name.clone(), email: came.email.clone(), vouch: "${came.vouch}".replace("Vouch.", ""), hosted: came.hosted.clone(),
+                    groups: came.groups.clone(), left_out: came.groups_left_out,
+                }
+                assert std.json.encode(said) == std.json.encode(c.came)
+            }
+        }
+    }
+}
+
+test "a word about one address vouches for no other" {
+    for (token, info, vouch) in [
+        ("\"email\":\"a@example.com\"", "\"email\":\"b@example.com\",\"email_verified\":true", Vouch.Silent),
+        ("\"email\":\"a@example.com\"", "\"email\":\"A@example.com\",\"email_verified\":true", .Yes),
+        ("\"email\":\"a@example.com\"", "\"email\":\"a@example.com\",\"email_verified\":false", .No),
+        ("\"email\":\"a@example.com\",\"email_verified\":true", "\"email\":\"b@example.com\",\"email_verified\":false", .Yes),
+        ("\"email\":\"\"", "\"email\":\"b@example.com\",\"email_verified\":true", .Yes),
+    ] {
+        let came = read(std.json.Value.parse("{\"sub\":\"s\",$token}")?, .Some(std.json.Value.parse("{\"sub\":\"s\",$info}")?), "groups")?
+        assert came.vouch == vouch && came.email == (if token.contains("a@") { "a@example.com" } else { "b@example.com" })
+    }
+}
+
+test "groups in every shape, and only groups" {
+    for (claims, claim, groups) in [
+        ("{\"groups\":\"one\"}", "groups", "one"), ("{\"groups\":[\"a\",\"b\",\"a\",\"\",7,null]}", "groups", "a|b"), ("{\"groups\":[{\"admin\":{\"org\":\"x\"}},{\"user\":{}}]}", "groups", "admin|user"),
+        ("{\"groups\":{\"id\":7,\"name\":\"x\"}}", "groups", ""), ("{\"groups\":null}", "groups", ""), ("{}", "groups", ""), ("{\"a\":{\"b\":{\"c\":[\"x\"]}}}", "a.b.c", "x"),
+        ("{\"a.b\":{\"c\":[\"x\"]},\"a\":{\"b\":{\"d\":1}}}", "a.b.c", "x"), ("{\"a.b.c\":[\"whole\"],\"a\":{\"b\":{\"c\":[\"path\"]}}}", "a.b.c", "whole"), ("{\"a\":{\"b\":1}}", "a.b.c", ""), ("{\"a\":[\"x\"]}", "", ""),
+        ("{\"\":[\"x\"]}", ".", ""),
+    ] { assert std.text.join(groups_of(std.json.Value.parse(claims)?, claim), "|") == groups }
+}
+
+test "a provider is asked again with the secret in the body when it does not take it in the header" {
+    provide { std.sys.Host, ix.vault.Vault.Plain } {
+        let p = provider_at("https://x.example.com", "groups")
+        p.client_secret = .Some(std.bytes.of_str("p&s:1"))
+        p.client_id = "client 1"
+        let e = Endpoints { issuer: "https://x.example.com", authorize: "", token: "https://x.example.com/t", userinfo: "", in_header: true, in_body: true, scopes: [], read_ms: 0 }
+        provide { Fussy } {
+            let a = p.redeem(e, "c", "v", "https://gw.example.com/auth/x/callback")?
+            assert text(a.token, "sub") == "s" && a.info is .None
+        }
+        // One that takes it only there is not asked a second time.
+        provide { Library(401, "{\"error\":\"invalid_client\"}") } {
+            let a: Option<Answer> = try p.redeem(e, "c", "v", "b")
+            assert a is .None
+        }
+    }
+}
+
+/// Wants the secret in the body, and written as the standard has it.
+priv layer Fussy: ix.egress.Egress {
+    fn apply(move _places: Vec<ix.egress.Destination>) {}
+    fn call(_to: str, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> ix.egress.Reply { ix.egress.Reply { status: 500, headers: [], body: [] } }
+    fn ask(_place: ix.egress.Destination, _method: str, target: str, headers: Vec<(str, str)>, body: [u8], _timeout_ms: u64) -> ix.egress.Reply {
+        let form = std.text.from_utf8_lossy(body)
+        let header = headers.any({ h => h.0 == "authorization" })
+        let fine = !header && target == "/t" && form == "grant_type=authorization_code&code=c&redirect_uri=https%3A%2F%2Fgw.example.com%2Fauth%2Fx%2Fcallback&code_verifier=v&client_id=client+1&client_secret=p%26s%3A1"
+        let answer = if fine { "{\"id_token\":\"${jwt_of("{\"sub\":\"s\"}")}\"}" } else { "{\"error\":\"invalid_client\"}" }
+        ix.egress.Reply { status: if fine { 200 } else { 401 }, headers: [], body: std.bytes.of_str(answer) }
+    }
+}
+
+/// Tokens and answers of all providers, damaged. A trap here would end every running stream.
+test "no token, document or answer breaks anything" {
+    provide { std.sys.Host } {
+        let cases = shapes()?
+        let (read_well, refused): (u64, u64) = (0, 0)
+        verify.property(seed: 17, trials: 4000) { mut t =>
+            let c = cases[t.pick(cases.len())].clone()
+            let bytes = std.bytes.of_str(if t.pick(3) == 0 && c.info != "" { c.info.clone() } else { fresh(c.token) })
+            for _ in 0..t.pick(4) {
+                if bytes.is_empty() { break }
+                let at = t.pick(bytes.len())
+                match t.pick(5) {
+                    0 => bytes[at] = b"\"\\[]{}:,0-e\x00\xff"[t.pick(13)],
+                    1 => { let _: Option<u8> = try bytes.remove(at) },
+                    2 => { let _: Option<()> = try bytes.insert(at, bytes[at]) },
+                    3 => bytes.truncate(at),
+                    _ => bytes[at] = t.pick(256).to_u8(),
+                }
+            }
+            let whole = t.pick(8) > 0
+            let token = if whole { "e30.${std.enc.base64_str(bytes, .UrlNoPad)}.c2ln" } else { std.text.from_utf8_lossy(bytes) }
+            try {
+                let claims = claims_of(token)?
+                // Whether this one fits is not the question here, only that it comes back.
+                check(claims, Expected { issuer: "https://okta.okta.com", client_id: "client-1", nonce: "n", now_ms: NOW }) ?? ()
+                let came = read(claims, .Some(claims.clone()), c.groups_claim)?
+                read_well += 1
+                std.text.char_count(came.name) <= 60 && came.name != "" && came.groups.len() <= 2_000
+            } catch {
+                Unfit { why } => {
+                    refused += 1
+                    why != ""
+                },
+            }
+        }
+        assert read_well > 1000 && refused > 500
+    }
+}
+
+test "times at the edge of numbers are times, not traps" {
+    for (exp, fits) in [("9223372036854775807", true), ("-9223372036854775808", false), ("1e300", false), ("1798103231.5", true), ("\"1798103231\"", false), ("null", false), ("99999999999999999999", false)] {
+        let claims = std.json.Value.parse("{\"iss\":\"i\",\"aud\":\"client-1\",\"sub\":\"s\",\"nonce\":\"n\",\"exp\":$exp}")?
+        assert (try check(claims, Expected { issuer: "i", client_id: "client-1", nonce: "n", now_ms: NOW })).is_ok() == fits
+    }
+}
+
+test "an ID token has to answer our own question, and cannot come from the future" {
+    let (now_s, later) = (NOW / 1000, NOW / 1000 + 300)
+    for (rest, fits) in [
+        ("\"nonce\":\"n\"", true), ("\"nonce\":\"N\"", false), ("\"nonce\":\"\"", false), ("\"nonce\":null", false), ("\"other\":\"n\"", false),
+        ("\"nonce\":\"n\",\"iat\":${now_s + 120}", true), ("\"nonce\":\"n\",\"iat\":${now_s + 121}", false),
+    ] {
+        let claims = std.json.Value.parse("{\"iss\":\"i\",\"aud\":\"client-1\",\"sub\":\"s\",\"exp\":$later,$rest}")?
+        assert (try check(claims, Expected { issuer: "i", client_id: "client-1", nonce: "n", now_ms: NOW })).is_ok() == fits
+    }
+}
+
+test "the secret of our own variables is read as it stands, and no other row gets it" {
+    let p = provider_at("https://acme.example.com", "groups")
+    provide { std.sys.Host } {
+        provide { ix.vault.Vault.Plain, std.sys.Env.Fixed(std.sys.EnvMap.from([
+            ("IX_OIDC_ISSUER", "https://acme.example.com"), ("IX_OIDC_CLIENT_ID", "gw"), ("IX_OIDC_CLIENT_SECRET", "hush"), ("IX_PROVIDER_OPENAI", "sk"),
+        ])?) } {
+            p.source = OWN_SECRET.clone()
+            assert p.secret()? == "hush"
+            p.source = "env:IX_PROVIDER_OPENAI"
+            assert (try p.secret()) is .Err(e) && e.why.contains("belongs to the gateway itself")
+        }
+    }
+}

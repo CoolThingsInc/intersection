@@ -1,0 +1,390 @@
+namespace ix.store
+
+/// Five hours ahead of UTC all year round.
+priv fn plus_5() -> ix.desk.Calendar needs { std.sys.Fs } { ix.desk.Calendar.load("/nowhere", "Asia/Karachi") ?? ix.desk.Calendar.utc() }
+priv const USD: i64 = ix.core.PICO_PER_USD
+/// 24 December 2026, 15:20 at UTC+5.
+priv const NOON: i64 = 1_798_107_600_000
+
+priv fn accepted(id: str) -> ix.core.Started {
+    ix.core.Started {
+        id: id.clone(), at_ms: NOON, key: "key_a", device: "dev_a", person: .Some("alice"), project: .Some("support-bot"),
+        project_from: .Header, provider: "anthropic", account: "acc_1", asked: "fast", family: .Messages, billing: .Subscription, method: "POST", path: "/anthropic/v1/messages",
+        model: "claude-opus-5-6", stream: true, client: "claude-cli/2.1.357", ip: "203.0.113.7", session: "s1", request_bytes: 812,
+    }
+}
+
+priv fn bill(cost: i64, tokens: i64) -> ix.core.Bill {
+    ix.core.Bill {
+        usage: .Final, tokens: ix.core.Tokens { input: tokens - 1, output: 1 }, cost: .Some(cost), charge_cost: cost, charge_tokens: tokens,
+        price_match: .Exact,
+    }
+}
+
+priv fn ended(id: str, b: ix.core.Bill) -> ix.core.Finished {
+    ix.core.Finished {
+        id: id.clone(), at_ms: NOON + 9_000, state: .Ok, http_status: 200, marks: ix.core.Marks { checked: 100, sent: 200, head: 900, done: 9_000_000 },
+        response_bytes: 5_000, served_model: "claude-opus-5-6-20261201", provider_request_id: "req_1", stop_reason: "end_turn", bill: .Some(b.clone()),
+    }
+}
+
+priv fn start(id: str) -> ix.scribe.Op { .Start { started: accepted(id) } }
+priv fn finish(id: str, b: ix.core.Bill) -> ix.scribe.Op { .Finish { started: accepted(id), finished: ended(id, b) } }
+
+priv fn put(ops: Vec<ix.scribe.Op>) -> Vec<ix.desk.Spent> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error } {
+    write(ops, "one", plus_5())?
+}
+
+/// A process of the gateway says that it lives.
+priv fn sign(instance: str, at_ms: i64) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error } {
+    let t = Totals.new(instance)
+    settle(mut t, Sign { instance: instance.clone(), started_ms: 1 }, at_ms, plus_5())?
+}
+
+/// One line of the answer as text: `NULL` where nothing is known.
+priv fn line(q: sql.Query) -> str needs { sql.Db } fails { sql.Error } {
+    let (text, params) = q.build(.Sqlite)?
+    let sql.BatchOut.Rows { rows } = sql.Db.run(.Auto, .Query, text, params, 0)? else { return "no rows" }
+    let lines: Vec<str> = []
+    for r in rows.items {
+        let cells: Vec<str> = []
+        for v in r.vals {
+            cells.push(match v { .Null => "NULL", .Int(n) => "$n", .Text(t) => t.clone(), .Bool(b) => "$b", .Real(f) => "$f", .Bytes(_) => "bytes", .Ext { .. } => "ext" })
+        }
+        lines.push(std.text.join(cells, " "))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn spending() -> str needs { sql.Db } fails { sql.Error } { line(sql"SELECT scope, subject, hour, cost, tokens FROM spend ORDER BY scope, subject, hour")? }
+priv fn days_now() -> str needs { sql.Db } fails { sql.Error } {
+    line(sql"SELECT day, key, project, provider, model, client, billing, requests, failed, unpriced, cost, saved, tokens, input, cache_read, cache_write, output FROM day ORDER BY day, key, project, provider, model")?
+}
+
+test "a request appears when it is accepted and is completed once" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let _ = sql"INSERT INTO device(id, key, kind, name, tail, created_ms) VALUES('dev_a', 'key_a', 0, 'Mac', 'x7Qp', 1)".exec()?
+        assert put([start("r1")])?.is_empty()
+        assert line(sql"SELECT id, started_ms, instance, key, device, person, project, project_from, provider, family, billing, method, path, model, stream, client, ip, session, request_bytes, recorded, state FROM request")?
+            == "r1 $NOON one key_a dev_a alice support-bot 2 anthropic messages 1 POST /anthropic/v1/messages claude-opus-5-6 1 claude-cli/2.1.357 203.0.113.7 s1 812 0 0"
+        assert line(sql"SELECT reason, http_status, ended_ms, checked_us, done_us, response_bytes, usage_state, input, cost, charge_cost, estimated FROM request")?
+            == "NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL"
+        assert sql"SELECT last_used_ms FROM device".scalar<i64>()? == NOON
+
+        let hour = NOON - 1_200_000
+        let amount = ix.desk.Amount { cost: 3 * USD, tokens: 100 }
+        let done: Vec<ix.scribe.Op> = [finish("r1", bill(3 * USD, 100))]
+        let added: Vec<ix.desk.Spent> = [
+            ix.desk.Spent { scope: .Key, subject: "key_a", hour_ms: hour, amount },
+            ix.desk.Spent { scope: .Key, subject: "key_a", hour_ms: hour, amount, part: "anthropic/claude-opus-5-6" },
+            ix.desk.Spent { scope: .Person, subject: "alice", hour_ms: hour, amount },
+            ix.desk.Spent { scope: .Person, subject: "alice", hour_ms: hour, amount, part: "anthropic/claude-opus-5-6" },
+            ix.desk.Spent { scope: .Project, subject: "support-bot", hour_ms: hour, amount },
+            ix.desk.Spent { scope: .Project, subject: "support-bot", hour_ms: hour, amount, part: "anthropic/claude-opus-5-6" },
+            ix.desk.Spent { scope: .Project, subject: "support-bot", hour_ms: hour, amount, part: "@alice" },
+        ]
+        assert put(done)? == added
+        let row = sql"SELECT state, reason, details, http_status, ended_ms, checked_us, sent_us, head_us, first_token_us, done_us, response_bytes, served_model, provider_request_id, stop_reason, provider_error, stopped_by, usage_state, input, cache_read, output, segments, cost, charge_cost, charge_tokens, price_match, tier, zone, estimated, approx, unpriced_tools FROM request"
+        let whole = "1 NULL NULL 200 ${NOON + 9_000} 100 200 900 NULL 9000000 5000 claude-opus-5-6-20261201 req_1 end_turn NULL NULL 0 99 0 1 NULL ${3 * USD} ${3 * USD} 100 exact standard NULL 0 0 0"
+        assert line(row)? == whole
+        let money = "0 key_a $hour ${3 * USD} 100\n1 alice $hour ${3 * USD} 100\n2 support-bot $hour ${3 * USD} 100"
+        assert spending()? == money
+        let day = "${plus_5().day_number(NOON)} key_a support-bot anthropic claude-opus-5-6 claude-code 1 1 0 0 ${3 * USD} 0 100 99 0 0 1"
+        assert days_now()? == day
+
+        // The commit was reported as failed, and everything comes again, in one batch or in two.
+        assert put(done)?.is_empty()
+        assert put([start("r1"), finish("r1", bill(9 * USD, 9)), finish("r1", bill(9 * USD, 9))])?.is_empty()
+        assert line(row)? == whole && spending()? == money && days_now()? == day
+        assert sql"SELECT count(*) FROM request".scalar<i64>()? == 1
+    } }
+}
+
+test "a record without its beginning is written whole, twice in one batch counts once" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let got = put([finish("r1", bill(USD, 10)), finish("r1", bill(USD, 10)), finish("r2", bill(USD, 10))])?
+        assert got.len() == 7 && got[0].amount == ix.desk.Amount { cost: 2 * USD, tokens: 20 }
+        assert line(sql"SELECT id, key, state, cost FROM request ORDER BY seq")? == "r1 key_a 1 $USD\nr2 key_a 1 $USD"
+        assert sql"SELECT requests FROM day".scalar<i64>()? == 2
+    } }
+}
+
+test "our refusal is in the journal and in no total" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let f = ix.core.Finished {
+            id: "r1", at_ms: NOON + 1, state: .Failed, reason: .Some(.BudgetExceeded), details: "{\"limit\":1}", http_status: 402,
+            marks: ix.core.Marks { checked: 90, done: 300 },
+        }
+        assert put([.Answer { started: accepted("r1"), finished: f.clone() }])?.is_empty()
+        for more in [7i64, 9, 9, 8] { let _ = put([.More { id: "r1", more }, .More { id: "nobody", more }])? }
+        assert sql"SELECT sum(more) FROM request".scalar<i64>()? == 9
+        assert line(sql"SELECT state, reason, details, http_status, sent_us, usage_state, input, cost, price_match, tier FROM request")?
+            == "2 budget_exceeded {\"limit\":1} 402 NULL NULL NULL 0 NULL NULL"
+        assert spending()? == "" && days_now()? == ""
+        // Whoever has no key of ours is nobody, and that is not an error.
+        let nobody = ix.core.Started { id: "r2", at_ms: NOON, method: "GET", path: "/" }
+        let _ = put([.Answer { started: nobody, finished: ix.core.Finished { reason: .Some(.KeyRequired), id: "r2", ..f } }])?
+        assert line(sql"SELECT key, device, person, project, provider FROM request WHERE id = 'r2'")? == "  NULL NULL "
+    } }
+}
+
+test "whoever answered in the end is in the journal and in the totals" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let _ = put([start("r1")])?
+        let who = sql"SELECT provider, account, model, asked, billing, attempts FROM request"
+        assert line(who)? == "anthropic acc_1 claude-opus-5-6 fast 1 NULL"
+        let tokens = ix.core.Tokens { input: 1, cache_read: 20, cache_write_short: 300, cache_write_long: 4_000, output: 50_000, reasoning: 9, image_input: 600_000, image_output: 7_000_000 }
+        let f = ix.core.Finished {
+            provider: "openai", account: "acc_2", model: "gpt-x", billing: .Some(.Billed), attempts: "[1]",
+            ..ended("r1", ix.core.Bill { tokens, saved: -5, ..bill(USD, 10) })
+        }
+        let _ = put([.Finish { started: accepted("r1"), finished: f }])?
+        assert line(who)? == "openai acc_2 gpt-x fast 0 [1]"
+        assert line(sql"SELECT provider, model, billing, saved, tokens, input, cache_read, cache_write, output FROM day")?
+            == "openai gpt-x 0 -5 7654321 600001 20 4300 7050000"
+    } }
+}
+
+test "a client that calls itself something new every time fills no table" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        sql.tx_write { mut tx =>
+            for i in 0..MOST_ROWS - 1 {
+                let _ = tx.exec(sql"""
+                    INSERT INTO day(day, key, project, provider, model, client, billing, requests, failed, unpriced, cost, saved, tokens, input,
+                        cache_read, cache_write, output)
+                    VALUES(${plus_5().day_number(NOON)}, 'key_a', 'support-bot', 'anthropic', 'claude-opus-5-6', ${"x$i"}, 1, 1, 0, 0, 1, 0, 2, 1, 0, 0, 1)
+                    """)?
+            }
+        }?
+        let ops: Vec<ix.scribe.Op> = []
+        for i in 0..20u64 { ops.push(.Finish { started: ix.core.Started { client: "new$i/1", ..accepted("r$i") }, finished: ended("r$i", bill(1, 2)) }) }
+        let _ = put(ops)?
+        assert line(sql"SELECT count(*), sum(requests), sum(cost) FROM day")? == "${MOST_ROWS + 1} ${MOST_ROWS + 19} ${MOST_ROWS + 19}"
+        assert line(sql"SELECT client, model, requests FROM day WHERE client IN ('new0', 'other')")? == "new0 claude-opus-5-6 1\nother other 19"
+        // Whoever was there before keeps the name, and other keys are not concerned.
+        let known = ix.core.Started { client: "x1/2", ..accepted("s1") }
+        let new = ix.core.Started { client: "y/1", key: "key_b", ..accepted("s2") }
+        let _ = put([.Finish { started: known, finished: ended("s1", bill(1, 2)) }, .Finish { started: new, finished: ended("s2", bill(1, 2)) }])?
+        assert line(sql"SELECT requests FROM day WHERE client = 'x1'")? == "2"
+        assert line(sql"SELECT requests FROM day WHERE key = 'key_b' AND client = 'y'")? == "1"
+    } }
+}
+
+test "an unknown price is counted as unknown, and the estimate only goes to the limits" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let b = ix.core.Bill {
+            usage: .Absent, tokens: ix.core.Tokens { input: 77 }, cost: .None, charge_cost: USD, charge_tokens: 500, estimated: true,
+            price_match: .Missing,
+        }
+        let _ = put([finish("r1", b)])?
+        assert line(sql"SELECT usage_state, input, output, cost, charge_cost, charge_tokens, estimated FROM request")? == "2 NULL NULL NULL $USD 500 1"
+        assert line(sql"SELECT requests, unpriced, cost, tokens FROM day")? == "1 1 0 0"
+        assert line(sql"SELECT cost, tokens FROM spend WHERE scope = 0")? == "$USD 500"
+    } }
+}
+
+test "model lists and token counting are no usage" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        for family in [ix.core.Family.Models, ix.core.Family.CountTokens] {
+            let s = ix.core.Started { family, ..accepted("r ${family.word()}") }
+            let _ = put([.Start { started: s.clone() }, .Finish { finished: ix.core.Finished { bill: .None, ..ended(s.id, bill(1, 1)) }, started: s }])?
+        }
+        assert days_now()? == "" && spending()? == ""
+        assert line(sql"SELECT state, usage_state, cost FROM request ORDER BY seq")? == "1 3 0\n1 3 0"
+        assert sql"SELECT count(*) FROM request WHERE ${sql.frag(COUNTED)}".scalar<i64>()? == 0
+    } }
+}
+
+test "a request from before midnight belongs to the day it began in" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        // 23:59 at UTC+5, and it ends two minutes later.
+        let at = NOON + 31_140_000
+        let s = ix.core.Started { at_ms: at, ..accepted("r1") }
+        let f = ix.core.Finished { at_ms: at + 120_000, ..ended("r1", bill(USD, 1)) }
+        let _ = put([.Finish { started: s, finished: f }])?
+        assert sql"SELECT hour FROM spend WHERE scope = 0".scalar<i64>()? == at - 59 * 60_000
+        assert sql"SELECT day FROM day".scalar<i64>()? == plus_5().day_number(NOON)
+        assert spent_in(.Key, "key_a", plus_5().window(.Day, at))?.cost == USD
+        assert spent_in(.Key, "key_a", plus_5().window(.Day, at + 120_000))?.cost == 0
+    } }
+}
+
+test "the money of a request that was given up is still counted when it ends, once" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        sign("one", NOON)?
+        let _ = put([start("r1")])?
+        assert bury(NOON + SILENT_MS + 1)? == 1
+        assert line(sql"SELECT state, reason, ended_ms, cost FROM request")? == "4 interrupted $NOON NULL"
+        assert put([finish("r1", bill(USD, 1))])?.len() == 7
+        assert line(sql"SELECT state, reason, cost FROM request")? == "1 NULL $USD"
+        // Its own process may also end a request as interrupted, with a bill. That is its last word.
+        let cut = ix.core.Finished { state: .Interrupted, reason: .Some(.Interrupted), ..ended("r2", bill(USD, 1)) }
+        let op: Vec<ix.scribe.Op> = [.Finish { started: accepted("r2"), finished: cut }]
+        assert put(op)?.len() == 7
+        assert put(op)?.is_empty()
+        assert sql"SELECT requests FROM day".scalar<i64>()? == 2
+    } }
+}
+
+// Garbage
+
+/// Text as strangers send it.
+priv fn text(mut t: std.Tape) -> str {
+    match t.pick(5) {
+        0 => "",
+        1 => "a\u{0}b",
+        2 => "'; DROP TABLE request; --",
+        3 => t.utf8(40),
+        _ => "key_${t.pick(3)}",
+    }
+}
+
+priv fn number(mut t: std.Tape) -> i64 {
+    match t.pick(6) { 0 => std.i64.MAX, 1 => std.i64.MIN, 2 => -1, 3 => 0, _ => t.int_span(0, 5_000_000) }
+}
+
+priv fn any_request(mut t: std.Tape, id: str) -> ix.core.Started {
+    let family: ix.core.Family = match t.pick(6) { 0 => .Models, 1 => .CountTokens, 2 => .Chat, _ => .Messages }
+    ix.core.Started {
+        id: id.clone(), at_ms: NOON + t.int_span(-200_000_000, 200_000_000), key: text(mut t), device: text(mut t),
+        person: if t.bool() { .Some(text(mut t)) } else { .None }, project: if t.bool() { .Some(text(mut t)) } else { .None },
+        provider: text(mut t), family, method: text(mut t), path: text(mut t), model: text(mut t), stream: t.bool(), client: text(mut t),
+        ip: text(mut t), session: text(mut t), request_bytes: number(mut t).to_u64(), pays_alone: t.bool(),
+    }
+}
+
+priv fn any_end(mut t: std.Tape, id: str) -> ix.core.Finished {
+    let usage: ix.core.UsageState = match t.pick(4) { 0 => .Final, 1 => .Partial, 2 => .Absent, _ => .Nothing }
+    let state: ix.core.State = match t.pick(4) { 0 => .Failed, 1 => .Cancelled, 2 => .Interrupted, _ => .Ok }
+    let b = ix.core.Bill {
+        usage, tokens: ix.core.Tokens { input: number(mut t), cache_read: number(mut t), output: number(mut t), reasoning: number(mut t), searches: number(mut t) },
+        segments: text(mut t), cost: if t.bool() { .Some(number(mut t)) } else { .None }, charge_cost: number(mut t), charge_tokens: number(mut t),
+        price_match: .Alias, tier: text(mut t), zone: text(mut t), estimated: t.bool(),
+    }
+    let marks = ix.core.Marks { checked: number(mut t).to_u64(), done: number(mut t).to_u64() }
+    ix.core.Finished {
+        id: id.clone(), at_ms: NOON + 1, state, details: text(mut t), http_status: t.pick(600).to_u16(), marks, response_bytes: number(mut t).to_u64(),
+        served_model: text(mut t), provider_request_id: text(mut t), stop_reason: text(mut t), provider_error: text(mut t),
+        bill: if t.pick(4) > 0 { .Some(b) } else { .None },
+    }
+}
+
+/// Where the totals say something else than the rows. Empty: nowhere.
+priv fn off_by() -> str needs { sql.Db } fails { sql.Error } {
+    for scope in [("NOT pays_alone", 0i64), ("NOT pays_alone AND person IS NOT NULL", 1), ("project IS NOT NULL", 2)] {
+        let rows = line(sql"SELECT coalesce(sum(charge_cost), 0), coalesce(sum(charge_tokens), 0) FROM request WHERE usage_state IS NOT NULL AND ${sql.frag(scope.0)}")?
+        let sums = line(sql"SELECT coalesce(sum(cost), 0), coalesce(sum(tokens), 0) FROM spend WHERE scope = ${scope.1}")?
+        if sums != rows { return "spend of scope ${scope.1}: $sums, rows: $rows" }
+    }
+    let rows = line(sql"SELECT count(*), coalesce(sum(state = 2), 0), coalesce(sum(cost IS NULL), 0), coalesce(sum(cost), 0) FROM request WHERE ${sql.frag(COUNTED)}")?
+    let days = line(sql"SELECT coalesce(sum(requests), 0), coalesce(sum(failed), 0), coalesce(sum(unpriced), 0), coalesce(sum(cost), 0) FROM day")?
+    if days == rows { "" } else { "days: $days, rows: $rows" }
+}
+
+/// One history on an empty journal: records in batches of drawn sizes, every batch written twice.
+/// Answers what went wrong.
+priv fn complaint(mut t: std.Tape) -> str needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error } {
+    for table in ["request", "spend", "day"] { let _ = sql"DELETE FROM ${sql.ident(table)}".exec()? }
+    let requests: Vec<ix.core.Started> = []
+    for i in 0..5u64 { requests.push(any_request(mut t, "r$i")) }
+    let batch: Vec<ix.scribe.Op> = []
+    for left in 0..t.pick(12) {
+        let started = requests[t.pick(5)].clone()
+        let finished = any_end(mut t, started.id)
+        batch.push(match t.pick(5) {
+            0 => .Start { started },
+            1 => .Answer { started, finished },
+            _ => .Finish { started, finished },
+        })
+        if left > 0 && t.bool() { continue }
+        let _ = put(batch)?
+        if !put(batch)?.is_empty() { return "the second time added something" }
+        let off = off_by()?
+        if !off.is_empty() { return off }
+        batch.clear()
+    }
+    ""
+}
+
+test "the journal takes any record, and its totals are the sum of its rows" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        verify.property(.{ name: "journal", seed: 5, trials: 60 }) { mut t =>
+            let said = try { complaint(mut t)? } catch { e => "refused: $e" }
+            t.show("said", said)
+            said.is_empty()
+        }
+    } }
+}
+
+/// An answer of a hundred tokens in the second after its first one.
+priv fn streamed(id: str, first_ms: u64) -> ix.scribe.Op {
+    let f = ended(id, ix.core.Bill { tokens: ix.core.Tokens { input: 1, output: 100 }, ..bill(1, 101) })
+    f.marks = ix.core.Marks { checked: 100, sent: 200, head: 900, first_token: first_ms * 1000, done: (first_ms + 1000) * 1000 }
+    .Finish { started: accepted(id), finished: f }
+}
+
+test "the speeds of a day add up over batches, once for every request" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let first: Vec<ix.scribe.Op> = [streamed("r1", 1000), streamed("r2", 1000), streamed("r3", 1200)]
+        let _ = put(first)?
+        assert line(sql"SELECT first_token, pace FROM day")? == "72 2 0 1 48 3"
+        // It comes again when a commit was reported as failed and was not.
+        let _ = put([streamed("r1", 1000), streamed("r2", 1000), streamed("r3", 1200)])?
+        assert line(sql"SELECT requests, first_token, pace FROM day")? == "3 72 2 0 1 48 3"
+        // One without a first token was no stream.
+        let _ = put([streamed("r4", 1100), finish("r5", bill(1, 100))])?
+        assert line(sql"SELECT requests, first_token, pace FROM day")? == "5 72 2 1 1 48 4"
+        let _ = sql"UPDATE day SET first_token = 'gone 9', pace = ''".exec()?
+        let _ = put([streamed("r6", 1000)])?
+        assert line(sql"SELECT requests, first_token, pace FROM day")? == "6 72 1 48 1"
+    } }
+}
+
+@derive(std.Json)
+priv struct Noted { passed_over: bool = false, why: str = "" }
+
+test "the mark of a last account in vain joins the details and leaves them readable" {
+    for (details, why) in [("", ""), ("{}", ""), ("{\"why\":\"no \\\"address\\\"\",\"limit\":null}", "no \"address\"")] {
+        let f = ix.core.Finished { details: details.clone(), passed_over: true, ..ended("r1", bill(0, 1)) }
+        let said = std.json.decode<Noted>(details_of(f) ?? "")?
+        assert said.passed_over && said.why == why
+        assert details_of(ix.core.Finished { passed_over: false, ..f.clone() }) == known(details)
+    }
+}
+
+priv fn begun_at(id: str, at_ms: i64, family: ix.core.Family) -> ix.core.Started { ix.core.Started { at_ms, family, ..accepted(id) } }
+
+test "a limit of a minute sees what another process let in, and not its own" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        // Running, over, refused by us, free, and a minute earlier.
+        let _ = write([
+            .Start { started: begun_at("o1", NOON, .Messages) }, .Finish { started: begun_at("o2", NOON + 59_999, .Messages), finished: ended("o2", bill(1, 2)) },
+            .Answer { started: begun_at("o3", NOON, .Messages), finished: ix.core.Finished { id: "o3", at_ms: NOON, state: .Failed, reason: .Some(.RateLimited), http_status: 429, marks: ix.core.Marks {} } },
+            .Finish { started: begun_at("o4", NOON, .CountTokens), finished: ended("o4", bill(0, 0)) }, .Start { started: begun_at("o5", NOON - 1, .Messages) },
+        ], "old", plus_5())?
+        let _ = write([.Start { started: begun_at("n1", NOON, .Messages) }], "new", plus_5())?
+        let gauges: Vec<ix.desk.Gauge> = []
+        for (scope, subject) in [(ix.core.Scope.Key, "key_a"), (.Person, "alice"), (.Project, "support-bot"), (.Key, "key_b")] {
+            gauges.push(ix.desk.Gauge { scope, subject: subject.clone(), limit: ix.core.Limit { unit: .Requests, amount: 9, period: .Minute }, window: ix.desk.Window { start_ms: 0, end_ms: 0 } })
+        }
+        read_gauges(mut gauges, NOON + 5_000, plus_5(), "new")?
+        assert [g.stored for g in gauges] == [2, 2, 2, 0]
+        assert gauges[0].window == ix.desk.Window { start_ms: NOON, end_ms: NOON + 60_000 }
+        read_gauges(mut gauges, NOON + 5_000, plus_5(), "old")?
+        assert [g.stored for g in gauges] == [1, 1, 1, 0]
+    } }
+}
+
+priv fn on(only: str) -> ix.core.Limit { ix.core.Limit { unit: .Money, amount: 1, period: .Day, only: only.clone() } }
+
+test "what some models and each person used is found again, whoever wrote it" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let _ = put([finish("r1", bill(3 * USD, 100)), .Finish { started: ix.core.Started { person: .Some("ben"), ..accepted("r2") }, finished: ended("r2", bill(USD, 10)) }])?
+        let w = plus_5().window(.Day, NOON)
+        assert used_of(.Key, "key_a", on(""), w)?.all == 4 * USD && used_of(.Key, "key_a", on("*/claude-opus*"), w)?.all == 4 * USD
+        assert used_of(.Key, "key_a", on("anthropic/*"), w)?.all == 4 * USD && used_of(.Key, "key_a", on("openai/*"), w)?.all == 0
+        assert used_of(.Key, "key_a", on("!*opus*"), w)?.all == 0 && used_of(.Key, "key_b", on("anthropic/*"), w)?.all == 0
+        let each = used_of(.Project, "support-bot", ix.core.Limit { each: .Amount, ..on("") }, w)?
+        assert each.all == 0 && each.by_person == [("alice", 3 * USD), ("ben", USD)]
+    } }
+}

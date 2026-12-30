@@ -1,0 +1,151 @@
+/// Takes the texts out of a recording, so that it can lie in a repository as a test. Every string that is not
+/// a word of the format turns into as many `x`, and nothing else moves by a byte. Names of fields stay.
+namespace ix.tape
+
+/// Fields whose strings a gateway or a program goes by.
+priv const WORDS: [str; 20] = [
+    "type", "model", "role", "object", "status", "stop_reason", "finish_reason", "finishReason", "native_finish_reason",
+    "service_tier", "serviceTier", "speed", "inference_geo", "modelVersion", "ttl", "effort", "encoding_format", "size",
+    "quality", "modality",
+]
+
+/// Header fields that say how to read a body or whom it is for. The rest can name people and machines.
+priv const PLAIN_FIELDS: [str; 11] = [
+    "content-type", "content-encoding", "content-length", "accept", "accept-encoding", "cache-control", "user-agent",
+    "anthropic-version", "anthropic-beta", "openai-beta", "retry-after",
+]
+
+pub fn without_texts(r: Recording) -> Recording fails { Unreadable } {
+    Recording { request: fill_side(r.request)?, answer: fill_side(r.answer)?, pieces: r.pieces.clone(), ending: r.ending }
+}
+
+/// Writes the files of a recording the way [[write]] does, and what the exchange used next to them.
+pub fn save(folder: str, r: Recording, used: Used) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write("$folder/request", side_bytes(r.request))?
+    std.sys.Fs.write("$folder/answer", side_bytes(r.answer))?
+    let cuts = "0 head\n"
+    for p in r.pieces { cuts.push("${p.at_us} ${p.len}\n") }
+    let end = if r.pieces.is_empty() { 0 } else { r.pieces[r.pieces.len() - 1].at_us }
+    cuts.push("$end end ${if r.ending is .Whole { "whole" } else { "broken" }}\n")
+    std.sys.Fs.write("$folder/cuts", std.bytes.of_str(cuts))?
+    std.sys.Fs.write("$folder/expect.json", std.bytes.of_str("${std.json.encode_pretty(used)}\n"))?
+}
+
+priv fn side_bytes(s: Side) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${s.first}\r\n")
+    for (name, value) in s.fields { out.push_str("$name: $value\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(s.body)
+    out.into_vec()
+}
+
+priv fn fill_side(s: Side) -> Side fails { Unreadable } {
+    let fields: Vec<(str, str)> = []
+    for (name, value) in s.fields {
+        let plain = false
+        for p in PLAIN_FIELDS { if std.text.eq_ignore_ascii_case(name, p) { plain = true } }
+        fields.push((name.clone(), if plain { value.clone() } else { "x".repeat(value.len()) }))
+    }
+    let encoding = s.field("content-encoding") ?? "identity"
+    if encoding != "identity" { fail Unreadable { why: "its body is compressed with $encoding, so its texts cannot be replaced" } }
+    let kind = std.text.ascii_lower_str(s.field("content-type") ?? "application/json")
+    let body = if s.body.is_empty() { [] }
+        else if kind.starts_with("text/event-stream") { fill_events(s.body) }
+        else if kind.starts_with("application/json") { fill_json(s.body) }
+        else { fail Unreadable { why: "its body is $kind, and texts are replaced only in JSON and in event streams" } }
+    Side { first: s.first.clone(), fields, body }
+}
+
+fn fill_events(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.bytes.find_byte(body, at, body.len(), '\n')
+        let line = std.bytes.trim_ascii_end(body[at..end])
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        let from = std.num.min(line.len(), if std.bytes.starts_with(line[std.num.min(colon + 1, line.len())..], b" ") { colon + 2 } else { colon + 1 })
+        let value = line[from..]
+        if std.bytes.starts_with(line, b"data:") {
+            out.push_bytes(line[..from])
+            out.push_bytes(if std.bytes.eq(value, b"[DONE]") { b"[DONE]".to_vec() } else { fill_json(value) })
+        } else if std.bytes.starts_with(line, b"event:") && is_plain(value) {
+            out.push_bytes(line)
+        } else if colon == 0 && line.len() > 0 {
+            // A comment stays one.
+            out.push_byte(':')
+            push_filler(mut out, line.len() - 1)
+        } else {
+            push_filler(mut out, line.len())
+        }
+        // The end of the line as it is: some send `\r\n`.
+        let next = std.num.min(end + 1, body.len())
+        out.push_bytes(body[at + line.len()..next])
+        at = next
+    }
+    out.into_vec()
+}
+
+fn fill_json(json: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    // What is not JSON may be anything, and half an event is not.
+    if !is_json(json) { push_filler(mut out, json.len()); return out.into_vec() }
+    let keep = false
+    let at: u64 = 0
+    while at < json.len() {
+        let b = json[at]
+        if b != '"' {
+            // The name that led here belongs to what has just ended, not to what comes next in a list.
+            if b == '}' || b == ']' { keep = false }
+            out.push_byte(b)
+            at += 1
+            continue
+        }
+        let end = string_end(json, at + 1)
+        let text = json[at + 1..end]
+        out.push_byte('"')
+        if is_name_of_field(json, end) {
+            keep = is_word(text)
+            out.push_bytes(text)
+        } else if keep && is_plain(text) {
+            out.push_bytes(text)
+        } else {
+            push_filler(mut out, text.len())
+        }
+        if end < json.len() { out.push_byte('"') }
+        at = end + 1
+    }
+    out.into_vec()
+}
+
+priv fn is_json(bytes: [u8]) -> bool {
+    let c = std.json.Cursor.new(bytes)
+    (try c.skip_value()) is .Ok(_) && c.at_end()
+}
+
+/// Where the string that begins at `from` has its closing quote.
+priv fn string_end(json: [u8], from: u64) -> u64 {
+    let at = from
+    while at < json.len() && json[at] != '"' { at += if json[at] == '\\' { 2 } else { 1 } }
+    std.num.min(at, json.len())
+}
+
+priv fn is_name_of_field(json: [u8], quote: u64) -> bool {
+    let at = quote + 1
+    while at < json.len() && (json[at] == ' ' || json[at] == '\n' || json[at] == '\r' || json[at] == '\t') { at += 1 }
+    at < json.len() && json[at] == ':'
+}
+
+priv fn is_word(name: [u8]) -> bool {
+    for w in WORDS { if std.bytes.eq(name, w) { return true } }
+    false
+}
+
+/// Whether this can be a word of a format. The input of a tool may have a `type` or a `status` of its own.
+priv fn is_plain(text: [u8]) -> bool {
+    for b in text { if !std.text.is_ascii_alnum(b) && b != '.' && b != '_' && b != '-' && b != '/' && b != ':' { return false } }
+    text.len() <= 64
+}
+
+priv fn push_filler(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte('x') } }

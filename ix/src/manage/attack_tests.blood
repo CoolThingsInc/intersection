@@ -1,0 +1,173 @@
+/// What an admin could try to see secrets that are only ever accepted: ways out found by a review, tried again here.
+namespace ix.manage
+
+/// Everything that would leave this computer, with every credential in it.
+priv layer Spy(heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ix.egress.Egress {
+    fn apply(move places: Vec<ix.egress.Destination>) {
+        for p in places { std.sync.Shared.with_mutex(heard, { mut v => v.push("place ${p.address} ${p.value}") }) }
+    }
+    fn call(to: str, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> ix.egress.Reply {
+        std.sync.Shared.with_mutex(heard, { mut v => v.push("call $to") })
+        ix.egress.Reply { status: 200, headers: [], body: [] }
+    }
+    fn ask(place: ix.egress.Destination, _method: str, target: str, headers: Vec<(str, str)>, body: [u8], _timeout_ms: u64) -> ix.egress.Reply {
+        let fields = std.text.join(["${h.0}: ${h.1}" for h in headers], ", ")
+        std.sync.Shared.with_mutex(heard, { mut v => v.push("ask ${place.address}$target ${place.value} [$fields] ${std.text.from_utf8_lossy(body)}") })
+        ix.egress.Reply { status: 200, headers: [], body: std.bytes.of_str("{\"data\":[{\"id\":\"m\"}]}") }
+    }
+}
+
+/// What was sent since the last look.
+priv fn sent(heard: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str { std.sync.Shared.with_mutex(heard, { mut v => { let all = std.text.join(v, "\n"); v.clear(); all } }) }
+
+priv fn all_accounts() -> Vec<ix.store.AccountRow> needs { sql.Db } fails { sql.Error } { sql.tx(|mut tx| ix.store.accounts(tx)?)? }
+
+/// Everything the gateway does by itself with what is stored: its places, and a trial of every account.
+priv fn use_all(s: http.TestServer, provider: str) needs { http.Exchange, sql.Db, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs }
+    fails { sql.Error, ix.egress.EgressError, std.Malformed }
+{
+    ix.egress.refresh()?
+    for a in all_accounts()? {
+        if a.provider == provider { let _ = told(ask(s, "ann", .Post, "/api/providers/test", "{\"id\":\"$provider\",\"account\":\"${a.id}\",\"answer\":true}"))? }
+    }
+}
+
+/// OpenAI with a typed key, one from a variable, one that is off, and a server of one's own that asks for none.
+priv fn stock_up() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE provider SET formats = '[\"chat\"]'".exec()?
+    let _ = sql"""
+        INSERT INTO account(id, provider, name, secret, source, tail, enabled, created_ms) VALUES
+            ('acc_typed', 'openai', 'Main', ${b"sk-stored-0001".to_vec()}, '', '0001', 1, 1), ('acc_named', 'openai', 'Spare', NULL, 'env:SPARE', '0002', 1, 2),
+            ('acc_off', 'openai', 'Old', ${b"sk-stored-0003".to_vec()}, '', '0003', 0, 3), ('acc_open', 'openai', 'Open', NULL, '', '', 1, 4)
+        """.exec()?
+}
+
+priv fn secrets_left() -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for a in all_accounts()? { out.push("${a.name} ${if a.has_key() { "has" } else if a.source == ix.vault.LOST { "lost" } else { "none" }}") }
+    std.text.join(out, ", ")
+}
+
+test "an admin cannot have the stored keys sent to a computer of their own" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        config.assets = "."
+        let about = About { config, prices: book, site }
+        let heard: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move heard)
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("SPARE", "sk-stored-0002")])?), ix.desk.Reload.Nothing, ix.desk.Rest.Nobody,
+            ix.vault.Vault.Plain, ix.telemetry.Telemetry.Off, Spy(heard),
+        } {
+            fresh()?
+            company()?
+            stock_up()?
+            insert(Entry { id: "used" })?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                // The keys do go to their own provider, or the rest would prove nothing.
+                use_all(s, "openai")?
+                let usual = sent(heard)
+                assert usual.contains("sk-stored-0001") && usual.contains("sk-stored-0002") && usual.contains("ask https://api.openai.com")
+
+                // Another way to write the same computer, or another path on it, takes nothing away.
+                for same in ["https://api.openai.com:443", "https://API.openai.com/v1", "https://api.openai.com"] {
+                    assert ask(s, "ann", .Patch, "/api/providers/openai", "{\"address\":\"$same\"}").status == 200
+                    assert secrets_left()? == "Main has, Spare has, Old has, Open none"
+                }
+                // Another scheme, port or host does. For an owner too: what was typed is not shown to anybody.
+                for (who, elsewhere) in [("ann", "https://evil.example"), ("ann", "http://api.openai.com"), ("ann", "https://api.openai.com:8443"), ("alice", "https://evil.example")] {
+                    let _ = sql"DELETE FROM account".exec()?
+                    let _ = sql"UPDATE provider SET address = 'https://api.openai.com' WHERE id = 'openai'".exec()?
+                    stock_up()?
+                    let shown = told(ask(s, who, .Patch, "/api/providers/openai", "{\"address\":\"$elsewhere\"}"))?
+                    assert secrets_left()? == "Main lost, Spare lost, Old lost, Open none"
+                    assert sql"SELECT count(*) FROM account WHERE secret IS NOT NULL".scalar<i64>()? == 0
+                    assert shown.starts_with("200 ") && shown.contains("\"name\":\"Main\",\"tail\":null,\"source\":null,\"weight\":1,\"enabled\":true,\"models\":null,\"state\":\"needs_key\",\"until\":null")
+                    assert shown.contains("\"name\":\"Open\",\"tail\":null,\"source\":null,\"weight\":1,\"enabled\":true,\"models\":null,\"state\":\"ok\"")
+                    // Whoever is on duty hears of the two that are on.
+                    let seen = ask(s, "vic", .Get, "/api/overview", "").body_text()?
+                    assert seen.split("account_needs_key").len() == 3 && seen.contains("{\"kind\":\"account_needs_key\",\"provider\":{\"id\":\"openai\",\"name\":\"OpenAI\"},\"account\":{\"id\":\"acc_typed\",\"name\":\"Main\"}}")
+                    let _ = sent(heard)
+                    use_all(s, "openai")?
+                    let went = sent(heard)
+                    assert !went.contains("sk-stored") && went.contains("ask $elsewhere")
+                }
+                assert told(ask(s, "ann", .Post, "/api/providers/test", "{\"id\":\"openai\",\"account\":\"acc_typed\"}"))?.contains("It needs its key again: the address of its provider has changed.")
+                // Back again brings nothing back.
+                assert ask(s, "ann", .Patch, "/api/providers/openai", "{\"address\":\"https://api.openai.com\"}").status == 200
+                assert secrets_left()? == "Main lost, Spare lost, Old lost, Open none"
+                assert sql"SELECT count(*) FROM audit WHERE target = 'acc_typed' AND changes = ${"{\"secret\":[true,\"erased\"]}"}".scalar<i64>()? == 4
+
+                // New keys can come with the new address, and only they go there.
+                let both = told(ask(s, "ann", .Patch, "/api/providers/openai", "{\"address\":\"https://new.example.com\",\"accounts\":[{\"id\":\"acc_typed\",\"secret\":\"sk-fresh-key-0009\"}]}"))?
+                assert both.contains("\"name\":\"Main\",\"tail\":\"0009\",\"source\":null,\"weight\":1,\"enabled\":true,\"models\":null,\"state\":\"ok\"")
+                assert secrets_left()? == "Main has, Spare lost, Old lost, Open none"
+                // The new server asks for none.
+                let open = told(ask(s, "ann", .Patch, "/api/providers/openai/accounts/acc_named", "{\"secret\":\"\"}"))?
+                assert open.contains("\"name\":\"Spare\",\"tail\":null,\"source\":null,\"weight\":1,\"enabled\":true,\"models\":null,\"state\":\"ok\"") && secrets_left()? == "Main has, Spare none, Old lost, Open none"
+                // Somebody else's account is not among them, and then nothing has changed.
+                let _ = sql"INSERT INTO provider(id, name, kind, address, formats, billing, prices, enabled, position, created_ms) VALUES('groq', 'Groq', 'openai', 'https://api.groq.com', '[\"chat\"]', 0, 'groq', 1, 2, 1)".exec()?
+                assert ask(s, "ann", .Patch, "/api/providers/groq", "{\"address\":\"https://evil.example\",\"accounts\":[{\"id\":\"acc_typed\",\"secret\":\"x\"}]}").status == 404
+                assert sql"SELECT address FROM provider WHERE id = 'groq'".scalar<str>()? == "https://api.groq.com"
+            }
+        }
+    }
+}
+
+test "an admin cannot have the server read its variables and files to them" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        config.assets = "."
+        let about = About { config, prices: book, site }
+        let heard: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move heard)
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("SPARE", "sk-stored-0002"), ("HOOK", "https://hooks.example.com/stored")])?),
+            ix.desk.Reload.Nothing, ix.desk.Rest.Nobody, ix.vault.Vault.Plain, ix.telemetry.Telemetry.Off, Spy(heard),
+        } {
+            fresh()?
+            company()?
+            stock_up()?
+            let _ = sql"INSERT INTO channel(id, name, kind, address, events, enabled, created_ms) VALUES('chn_1', 'Ops', 'webhook', ${b"https://old.example.com/secret-path".to_vec()}, '[]', 1, 1)".exec()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                for place in ["env:SPARE", "file:/run/secrets/openai", " env:SPARE "] {
+                    for (method, path, body) in [
+                        (http.Method.Post, "/api/providers", "{\"name\":\"X\",\"address\":\"https://evil.example\",\"account\":{\"name\":\"Main\",\"secret\":\"$place\"}}"),
+                        (.Patch, "/api/providers/openai", "{\"address\":\"https://evil.example\",\"accounts\":[{\"id\":\"acc_typed\",\"secret\":\"$place\"}]}"),
+                        (.Post, "/api/providers/openai/accounts", "{\"name\":\"X\",\"secret\":\"$place\"}"), (.Patch, "/api/providers/openai/accounts/acc_typed", "{\"secret\":\"$place\"}"),
+                        (.Post, "/api/channels", "{\"name\":\"X\",\"kind\":\"webhook\",\"url\":\"$place\"}"), (.Patch, "/api/channels/chn_1", "{\"url\":\"$place\"}"),
+                    ] { assert told(ask(s, "ann", method, path, body))? == "403 {\"error\":{\"code\":\"not_allowed\",\"message\":\"Only an owner can name a variable or a file of the server. Enter the secret itself.\"}}" }
+                }
+                for body in ["{\"address\":\"https://evil.example\",\"kind\":\"compatible\",\"account\":{\"secret\":\"env:SPARE\"}}", "{\"id\":\"openai\",\"account\":{\"secret\":\"file:/run/secrets/x\"}}"] {
+                    assert ask(s, "ann", .Post, "/api/providers/test", body).status == 403
+                }
+                // What does not count as a place is taken as a key, letter by letter, and nothing is read.
+                let _ = ask(s, "ann", .Post, "/api/providers/test", "{\"address\":\"https://evil.example:8443/hidden-path\",\"account\":{\"secret\":\" env:SPARE\"}}")
+                assert !sent(heard).contains("sk-stored")
+                // The one that went out can be found in the log, without its path. Those that were refused and the trial
+                // of a saved account did nothing worth a line.
+                let _ = ask(s, "ann", .Post, "/api/providers/test", "{\"id\":\"openai\",\"account\":\"acc_typed\"}")
+                assert sql"SELECT count(*) FROM audit".scalar<i64>()? == 1
+                assert sql"SELECT actor || ' ' || action || ' ' || target || ' ' || changes FROM audit".scalar<str>()? == "per_ann try https://evil.example:8443 {\"result\":[null,\"failed\"]}"
+                // An owner may.
+                assert ask(s, "alice", .Patch, "/api/providers/openai/accounts/acc_typed", "{\"secret\":\"env:SPARE\"}").status == 200
+                assert ask(s, "alice", .Post, "/api/channels", "{\"name\":\"X\",\"kind\":\"webhook\",\"url\":\"env:HOOK\"}").status == 201
+
+                // Another address of a channel: nothing of the old one goes there.
+                assert ask(s, "ann", .Patch, "/api/channels/chn_1", "{\"url\":\"https://evil.example/mine\"}").status == 200
+                let _ = sent(heard)
+                assert ask(s, "ann", .Post, "/api/channels/chn_1/test", "").status == 200
+                let letter = sent(heard)
+                assert letter.starts_with("ask https://evil.example/mine  [content-type: application/json] {") && !letter.contains("old.example.com") && !letter.contains("secret-path")
+            }
+        }
+    }
+}

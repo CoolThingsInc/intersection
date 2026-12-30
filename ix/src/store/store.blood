@@ -1,0 +1,345 @@
+/// One SQLite file that two versions of the gateway may write at once.
+/// This file reads what the desk needs. Records are written in `write.blood`, upkeep is in `upkeep.blood`.
+namespace ix.store
+
+/// Tells every process that something the desk goes by has changed: keys, owners, limits, projects,
+/// providers, aliases, prices, settings.
+/// Belongs in the same transaction as the change.
+pub fn bump(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"UPDATE meta SET value = value + 1 WHERE name = 'revision'")?
+}
+
+pub fn revision() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM meta WHERE name = 'revision'".scalar<i64>()?
+}
+
+@derive(sql.Row)
+priv struct LoadedDevice { id: str, key: str, sha256: Vec<u8> }
+
+@derive(sql.Row)
+priv struct LoadedKey {
+    id: str
+    name: str
+    owner_kind: i64
+    owner: str
+    enabled: bool
+    expires_ms: Option<i64>
+    providers: Option<str>
+    models: Option<str>
+    recording_until_ms: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct LoadedOwner { id: str, name: str, blocked: bool, active: bool, open: bool, access: Option<str> }
+
+@derive(sql.Row)
+priv struct LoadedProject { id: str, name: str, blocked: bool, open: bool, access: Option<str>, expires_ms: Option<i64>, pays_alone: bool }
+
+@derive(sql.Row)
+priv struct LoadedProvider {
+    id: str
+    name: str
+    kind: str
+    address: str
+    formats: str
+    paths: str
+    billing: i64
+    prices: str
+    zone: str
+    native: str
+    keeps_encoding: bool
+    headers: str
+    most_at_once: i64
+}
+
+@derive(sql.Row)
+priv struct LoadedAccount { id: str, provider: str, name: str, weight: i64, secret: Option<Vec<u8>>, source: str, models: Option<str> }
+
+@derive(sql.Row)
+priv struct LoadedPrice { model: str, same_as: Option<str>, rates: Option<str> }
+
+@derive(sql.Row)
+priv struct LoadedLimit {
+    scope: i64
+    subject: str
+    unit: i64
+    amount: i64
+    period: i64
+    raised_to: Option<i64>
+    raised_until_ms: Option<i64>
+    only_model: str
+    each_person: i64
+}
+
+@derive(sql.Row)
+priv struct LoadedPair { name: str, value: str }
+
+/// Reads everything the desk needs, as it was at one moment. What was deleted is left out.
+pub fn load_directory(now_ms: i64) -> ix.desk.Directory needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx => read_directory(tx, now_ms)? }?
+}
+
+/// Only the providers, their accounts and the owner's prices, without keys and people.
+pub fn load_providers() -> ix.desk.Directory needs { sql.Db } fails { sql.Error } {
+    let d = ix.desk.Directory.empty()
+    sql.tx { mut tx => read_providers(tx, mut d)? }?
+    d
+}
+
+priv fn read_directory(tx: sql.Tx, now_ms: i64) -> ix.desk.Directory needs { sql.Db } fails { sql.Error } {
+    let d = ix.desk.Directory.empty()
+    d.revision = tx.scalar<i64>(sql"SELECT value FROM meta WHERE name = 'revision'")?
+    for k in tx.query_as<LoadedKey>(sql"""
+        SELECT id, name, owner_kind, owner, enabled, expires_ms, providers, models, recording_until_ms FROM key WHERE deleted_ms IS NULL
+        """)? {
+        // A kind that only a newer version knows. Without its owner a key cannot be judged, so it is not here.
+        let .Some(kind) = ix.core.OwnerKind.from_number(k.owner_kind) else { continue }
+        d.keys.insert(k.id.clone(), ix.desk.KeyEntry {
+            id: k.id.clone(), name: k.name.clone(), owner: ix.core.OwnerRef { kind, id: k.owner.clone() }, enabled: k.enabled,
+            expires_ms: k.expires_ms, access: ix.core.Access { providers: providers_in(k.providers), models: patterns_in(k.models) }, recording_until_ms: k.recording_until_ms ?? 0,
+        })
+    }
+    for x in tx.query_as<LoadedDevice>(sql"SELECT id, key, sha256 FROM device WHERE deleted_ms IS NULL AND sha256 IS NOT NULL")? {
+        if !d.keys.contains(x.key) { continue }
+        if ix.core.Digest.from_bytes(x.sha256) is .Some(digest) {
+            d.devices.insert(digest, ix.desk.DeviceEntry { id: x.id.clone(), key: x.key.clone() })
+        }
+    }
+    // Somebody who was removed keeps the name, so that a key that no longer works can say whose it was.
+    for p in tx.query_as<LoadedOwner>(sql"SELECT id, name, blocked, active AND deleted_ms IS NULL AS active, 1 AS open, access FROM person")? {
+        d.people.insert(p.id.clone(), ix.desk.OwnerEntry { id: p.id.clone(), name: p.name.clone(), blocked: p.blocked, suspended: !p.active, access: access_in(p.access) ?? ix.core.Access {} })
+    }
+    for p in tx.query_as<LoadedProject>(sql"SELECT id, name, blocked, open, access, expires_ms, pays_alone FROM project WHERE deleted_ms IS NULL")? {
+        d.projects.insert(p.id.clone(), ix.desk.OwnerEntry {
+            id: p.id.clone(), name: p.name.clone(), blocked: p.blocked, members: if p.open { .None } else { .Some([]) }, access: access_in(p.access) ?? ix.core.Access {},
+            expires_ms: p.expires_ms, pays_alone: p.pays_alone,
+        })
+    }
+    for m in tx.query_as<LoadedPair>(sql"SELECT project AS name, person AS value FROM project_member")? {
+        let _ = d.projects.modify(m.name) { mut p => let_in(mut p, m.value) }
+    }
+    for l in tx.query_as<LoadedLimit>(sql"""
+        SELECT scope, subject, unit, amount, period, raised_to, raised_until_ms, only_model, each_person FROM every_limit WHERE from_settings = 0
+        ORDER BY scope, subject, unit, only_model, each_person, period
+        """)? {
+        add_limit(mut d, l, now_ms)
+    }
+    let settings = ix.settings.load_in(tx)?
+    if settings.member_access is .Some(rule) {
+        for m in tx.query_as<Ruled>(ruled())? { let _ = d.people.modify(m.id) { mut p => hold(mut p, rule) } }
+    }
+    if member_limit(settings) is .Some(l) {
+        for m in tx.query_as<Capped>(capped())? { let _ = d.people.modify(m.id) { mut p => p.limits.push(m.limit(l, now_ms)) } }
+    }
+    for r in tx.query_as<LoadedPair>(sql"SELECT remote AS name, project AS value FROM repository")? { d.repositories.insert(r.name.clone(), r.value.clone()) }
+    read_providers(tx, mut d)?
+    d
+}
+
+priv fn hold(mut p: ix.desk.OwnerEntry, rule: ix.core.Access) {
+    p.access = rule.clone()
+    p.from_settings = true
+}
+
+/// Members of a project that is open to everybody mean nothing.
+priv fn let_in(mut p: ix.desk.OwnerEntry, person: str) {
+    let .Some(list) = std.mem.replace(mut p.members, .None) else { return }
+    list.push(person.clone())
+    p.members = .Some(list)
+}
+
+/// Where requests can go, and what the models there cost when the owner has said so.
+priv fn read_providers(tx: sql.Tx, mut d: ix.desk.Directory) needs { sql.Db } fails { sql.Error } {
+    for p in tx.query_as<ProviderId>(sql"SELECT id FROM provider WHERE deleted_ms IS NULL AND enabled = 0 ORDER BY id")? { d.off.push(p.id.clone()) }
+    for p in tx.query_as<LoadedProvider>(sql"""
+        SELECT id, name, kind, address, formats, paths, billing, prices, zone, native, keeps_encoding, headers, most_at_once FROM provider
+        WHERE deleted_ms IS NULL AND enabled = 1 ORDER BY position, id
+        """)? {
+        // A provider of a kind that only a newer version knows: this one would not know how to speak to it.
+        let .Some(kind) = ix.core.Kind.from_word(p.kind) else { continue }
+        let .Some(billing) = ix.core.Billing.from_number(p.billing) else { continue }
+        let models = tx.query_as<LoadedPair>(sql"SELECT model AS name, maker AS value FROM provider_model WHERE provider = ${p.id} ORDER BY model")?
+        let makers: Map<str, str> = Map.new()
+        for m in models { if m.value != "" { makers.insert(m.name.clone(), m.value.clone()) } }
+        d.providers.push(ix.desk.ProviderEntry {
+            provider: ix.core.Provider {
+                id: p.id.clone(), name: p.name.clone(), kind, prefix: ix.core.prefix_of(kind, p.address), billing, prices: p.prices.clone(),
+                formats: std.json.decode<Vec<str>>(p.formats) ?? [], paths: paths_of(p.paths),
+                zone: ix.core.zone_of(kind, p.address, p.zone),
+                native: std.json.decode<Vec<ix.core.FormatRule>>(p.native) ?? [], keeps_encoding: p.keeps_encoding,
+                headers: headers_in(p.headers), most_at_once: std.num.max(p.most_at_once, 0).to_u64(),
+            },
+            models: [m.name.clone() for m in models], makers,
+        })
+    }
+    for a in tx.query_as<LoadedAccount>(sql"""
+        SELECT id, provider, name, weight, secret, source, models FROM account WHERE deleted_ms IS NULL AND enabled = 1 AND source <> ${ix.vault.LOST} ORDER BY created_ms, id
+        """)? {
+        let .Some(at) = d.provider_at(a.provider) else { continue }
+        d.providers[at].accounts.push(ix.desk.AccountEntry {
+            id: a.id.clone(), name: a.name.clone(), weight: std.num.max(a.weight, 0).to_u64(), credential: credential_of(a), models: patterns_in(a.models),
+        })
+    }
+    for a in tx.query_as<LoadedPair>(sql"SELECT name, targets AS value FROM alias")? {
+        d.aliases.insert(a.name.clone(), std.json.decode<Vec<ix.desk.AliasTarget>>(a.value) ?? [])
+    }
+    let known = [p.provider.clone() for p in d.providers]
+    let own = tx.query_as<LoadedPrice>(sql"SELECT model, same_as, rates FROM price")?
+    for p in own { if ix.price.Custom.from_row(p.same_as, p.rates, known) is .Some(c) { d.prices.insert(p.model.clone(), c.clone()) } }
+    // The model whose price it borrows may have one that the owner has set.
+    for p in own { if p.same_as is .Some(twin) && d.prices.get_cloned(twin) is .Some(.Own(rates)) { d.prices.insert(p.model.clone(), .Own(rates.clone())) } }
+    d.index()
+}
+
+/// `{"messages":"/anthropic/v1/messages"}`. What cannot stand in a request is left out.
+pub fn paths_of(json: str) -> Vec<(str, str)> {
+    let written = std.json.decode<Map<str, str>>(json) ?? Map.new()
+    [(format.clone(), path.clone()) for (format, path) in written.into_entries() if ix.wire.is_place(format, path)]
+}
+
+/// What tells one credential of an account from another, without opening either.
+priv fn credential_of(a: LoadedAccount) -> ix.core.Digest {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(a.source)
+    raw.push_byte(0)
+    if a.secret is .Some(sealed) { raw.push_bytes(sealed) }
+    ix.core.Digest.of(raw.view_of())
+}
+
+/// `.None`: every model. A list that cannot be read allows nothing: it was written to restrict.
+pub fn patterns_in(json: Option<str>) -> Option<Vec<str>> {
+    let .Some(text) = json else { return .None }
+    .Some(std.json.decode<Vec<str>>(text) ?? [])
+}
+
+/// The providers of a key. `.None`: every one. As with [[patterns_in]].
+pub fn providers_in(json: Option<str>) -> Option<Vec<ix.core.OpenProvider>> {
+    let .Some(text) = json else { return .None }
+    .Some(std.json.decode<Vec<ix.core.OpenProvider>>(text) ?? [])
+}
+
+/// The rule of a person or a project. `.None`: there is none. One that cannot be read opens nothing.
+pub fn access_in(json: Option<str>) -> Option<ix.core.Access> {
+    let .Some(text) = json else { return .None }
+    .Some(std.json.decode<ix.core.Access>(text) ?? ix.settings.closed())
+}
+
+/// Limits of a kind that only a newer version knows are left out: this version cannot count them.
+priv fn add_limit(mut d: ix.desk.Directory, l: LoadedLimit, now_ms: i64) {
+    let .Some(limit) = limit_in(l.unit, l.amount, l.period, l.raised_to, l.raised_until_ms, l.only_model, l.each_person, now_ms) else { return }
+    let .Some(scope) = ix.core.Scope.from_number(l.scope) else { return }
+    let _ = match scope {
+        .Key => d.keys.modify(l.subject) { mut k => k.limits.push(limit.clone()) },
+        .Person => d.people.modify(l.subject) { mut p => p.limits.push(limit.clone()) },
+        .Project => d.projects.modify(l.subject) { mut p => p.limits.push(limit.clone()) },
+    }
+}
+
+/// What the settings give to each member, for all their keys together: a member can make any number of keys.
+fn member_limit(s: ix.settings.Settings) -> Option<ix.core.Limit> {
+    if s.member_limit_nusd <= 0 { return .None }
+    .Some(ix.core.Limit { unit: .Money, amount: s.member_limit_nusd.saturating_mul(ix.core.PICO_PER_NANO), period: .Month, from_settings: true })
+}
+
+/// Somebody for whom the rule of access in the settings holds.
+@derive(sql.Row)
+struct Ruled { id: str }
+
+/// One set by hand takes its place, also a wider one. Owners and admins have none: they could lift it anyway.
+fn ruled() -> sql.Query {
+    sql"""
+    SELECT id FROM person WHERE role NOT IN (${ix.core.Role.Owner.word()}, ${ix.core.Role.Admin.word()}) AND deleted_ms IS NULL AND access IS NULL
+    """
+}
+
+/// Somebody who has that limit, and how it was raised.
+@derive(sql.Row)
+struct Capped { id: str, raised_to: Option<i64>, raised_until_ms: Option<i64> }
+
+/// A limit on money set by hand takes its place, also a higher one. Owners and admins have none: they could lift
+/// it anyway.
+fn capped() -> sql.Query {
+    sql"""
+    SELECT person.id AS id, limits.raised_to AS raised_to, limits.raised_until_ms AS raised_until_ms FROM person
+    LEFT JOIN limits ON limits.scope = ${ix.core.Scope.Person.number()} AND limits.subject = person.id AND limits.unit = ${ix.core.Unit.Money.number()}
+    WHERE person.role NOT IN (${ix.core.Role.Owner.word()}, ${ix.core.Role.Admin.word()}) AND person.deleted_ms IS NULL
+        AND (limits.subject IS NULL OR limits.from_settings = 1)
+    """
+}
+
+/// `l` as it holds for this member. The amount follows the settings, so it can have overtaken the raise.
+fn Capped.limit(m: Capped, l: ix.core.Limit, now_ms: i64) -> ix.core.Limit {
+    let until = m.raised_until_ms ?? 0
+    let raised_to: Option<i64> = if until > now_ms && m.raised_to is .Some(to) && to > l.amount { .Some(to) } else { .None }
+    ix.core.Limit { raised_to, raised_until_ms: if raised_to is .Some(_) { until } else { 0 }, ..l.clone() }
+}
+
+@derive(sql.Row, Copy)
+priv struct Sum { cost: i64, tokens: i64 }
+
+/// What an owner has spent in the hours that began in `w`, by every process, as far as it is written.
+pub fn spent_in(scope: ix.core.Scope, subject: str, w: ix.desk.Window) -> ix.desk.Amount needs { sql.Db } fails { sql.Error } {
+    let s = sql"""
+        SELECT coalesce(sum(cost), 0) AS cost, coalesce(sum(tokens), 0) AS tokens FROM spend
+        WHERE scope = ${scope.number()} AND subject = $subject AND hour >= ${w.start_ms} AND hour < ${w.end_ms}
+        """.query_one<Sum>()?
+    ix.desk.Amount { cost: s.cost, tokens: s.tokens }
+}
+
+@derive(sql.Row)
+priv struct PartSum { part: str, cost: i64, tokens: i64 }
+
+/// The same for a limit that does not count everything: what the models it is about have used, or each person.
+pub fn used_of(scope: ix.core.Scope, subject: str, limit: ix.core.Limit, w: ix.desk.Window) -> Used needs { sql.Db } fails { sql.Error } {
+    if limit.is_whole() { return Used { all: spent_in(scope, subject, w)?.of(limit.unit) } }
+    let out = Used {}
+    for r in sql"""
+        SELECT part, coalesce(sum(cost), 0) AS cost, coalesce(sum(tokens), 0) AS tokens FROM spend_part
+        WHERE scope = ${scope.number()} AND subject = $subject AND hour >= ${w.start_ms} AND hour < ${w.end_ms} GROUP BY part
+        """.query_as<PartSum>()? {
+        let n = ix.desk.Amount { cost: r.cost, tokens: r.tokens }.of(limit.unit)
+        if r.part.starts_with("@") { if !(limit.each is .No) { out.by_person.push((r.part[1..].clone(), n)) } }
+        else if limit.only != "" && ix.desk.within(limit.only, r.part) { out.all = out.all.saturating_add(n) }
+    }
+    out
+}
+
+/// `by_person`: only for a limit that each person has.
+pub struct Used { pub all: i64 = 0, pub by_person: Vec<(str, i64)> = [] }
+
+/// Requests that began in one minute, by whom they count for.
+@derive(sql.Row)
+priv struct Elsewhere { key: str, person: Option<str>, project: Option<str>, requests: i64 }
+
+/// What other processes than `instance` let in during `w`. During an upgrade two of them do for a moment. A refusal of ours
+/// is not among them, and neither is what costs nothing.
+priv fn begun_elsewhere(instance: str, w: ix.desk.Window) -> Vec<Elsewhere> needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT key, person, project, count(*) AS requests FROM request INDEXED BY request_started
+    WHERE started_ms >= ${w.start_ms} AND started_ms < ${w.end_ms} AND instance <> $instance
+        AND (state = ${ix.core.State.Running.number()} OR usage_state IS NOT NULL) AND family NOT IN ('models', 'count_tokens')
+    GROUP BY key, person, project
+    """.query_as<Elsewhere>()?
+}
+
+priv fn Elsewhere.counts_for(b: Elsewhere, g: ix.desk.Gauge) -> bool {
+    match g.scope { .Key => b.key == g.subject, .Person => b.person == .Some(g.subject.clone()), .Project => b.project == .Some(g.subject.clone()) }
+}
+
+/// Moves every gauge to the window that holds `now_ms` and reads what was spent in it. For a limit of a minute `instance` knows
+/// its own requests better than the database, so only those of the others are read.
+pub fn read_gauges(mut gauges: Vec<ix.desk.Gauge>, now_ms: i64, calendar: ix.desk.Calendar, instance: str) needs { sql.Db } fails { sql.Error } {
+    let has_rate = gauges.any({ g => g.limit.unit is .Requests })
+    let begun: Vec<Elsewhere> = if has_rate { begun_elsewhere(instance, calendar.window(.Minute, now_ms))? } else { [] }
+    for g in mut gauges {
+        g.window = calendar.window(g.limit.period, now_ms)
+        if g.limit.period is .Minute {
+            g.stored = 0
+            if g.limit.unit is .Requests { for b in begun { if b.counts_for(g) { g.stored += b.requests } } }
+            continue
+        }
+        let used = used_of(g.scope, g.subject, g.limit, g.window)?
+        g.stored = used.all
+        g.by_person = used.by_person.clone()
+    }
+}

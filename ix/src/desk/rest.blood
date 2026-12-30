@@ -1,0 +1,224 @@
+namespace ix.desk
+
+/// What does not work at the moment: an account of a provider, or only one model there.
+@derive(Eq, Show)
+pub struct Resting {
+    pub account: str
+    /// Only this model rests, as the provider knows it. `.None`: the whole account.
+    pub model: Option<str> = .None
+    pub trouble: Trouble
+    /// It has not worked since.
+    pub since_ms: i64 = 0
+    /// It is tried again after this moment.
+    pub until_ms: i64
+    /// Its provider's id and its own name, for people.
+    pub provider: str = ""
+    pub name: str = ""
+}
+
+/// What this process has found out by itself, for the console and the metrics.
+pub shareable service Rest {
+    /// Which accounts are resting.
+    fn now() -> Vec<Resting>
+    /// The disk, while it is nearly full.
+    fn low_disk() -> Option<ix.disk.Volume> { .None }
+    fn behind() -> Behind { Behind {} }
+    /// What the rules in force say to a request that one of them has refused: [[Directory.again]].
+    fn again(_b: Blocked) -> Option<Passage> { .None }
+    /// How much of a limit for a minute is used. No database knows it.
+    fn this_minute(_scope: ix.core.Scope, _id: str, _unit: ix.core.Unit) -> i64 { 0 }
+}
+
+/// How often requests had to wait because the disk was slower than the journal, in the last hours that this happened.
+@derive(Copy, Eq, Show)
+pub struct Behind {
+    /// The last time. 0: never.
+    pub last_ms: i64 = 0
+    pub waited: u64 = 0
+    /// How many of them waited too long and were refused.
+    pub refused: u64 = 0
+}
+
+/// After an hour of rest it is counted anew.
+pub const FORGIVEN_MS: i64 = 3_600_000
+
+fn Behind.note(mut b: Behind, refused: bool, now_ms: i64) {
+    if now_ms - b.last_ms > FORGIVEN_MS { b = Behind {} }
+    b.last_ms = now_ms
+    if refused { b.refused += 1 } else { b.waited += 1 }
+}
+
+/// For tests: every account is well.
+pub layer Rest.Nobody: Rest { fn now() -> Vec<Resting> { [] } }
+
+/// For whoever has only read the rules from the database and carries no requests: `ix show`.
+pub layer Rest.Read(d: Directory, now_ms: i64): Rest {
+    fn now() -> Vec<Resting> { [] }
+    fn again(b: Blocked) -> Option<Passage> { d.again(b, now_ms) }
+}
+
+/// How long to stay away, by what was answered.
+priv const HELPLESS_MS: i64 = 300_000
+priv const LIMITED_MS: i64 = 30_000
+priv const AWAY_MS: i64 = 10_000
+priv const MISSING_MS: i64 = 3_600_000
+/// A provider can ask for any time. Nobody wants an account forgotten for a week.
+priv const LONGEST_MS: i64 = 86_400_000
+/// After a rest one request tries again. The others stay away this long, unless it answers sooner.
+priv const TRIAL_MS: i64 = 10_000
+/// Models of one account that can rest for one cause at the same time. Clients choose the names, so there has to be an end.
+priv const MOST_MODELS: u64 = 100
+
+@derive(Copy)
+priv struct Nap { since_ms: i64, until_ms: i64, trouble: Trouble, credential: ix.core.Digest }
+
+/// `family`: the only kind of call that it is about. `.None`: every kind.
+priv struct Busy { model: str, family: Option<ix.core.Family>, nap: Nap }
+
+/// What did not work and has not worked since. Providers count requests for each model apart, so a limit
+/// rests one model of an account and leaves its neighbours alone. Everything else rests the account.
+pub struct Rests {
+    priv accounts: Map<str, Nap>
+    /// Out of room, by account.
+    priv models: Map<str, Vec<Busy>>
+    /// Models that an account does not have. Apart from the others, because they stay for an hour: names that exist
+    /// nowhere would soon push out every limit.
+    priv missing: Map<str, Vec<Busy>>
+}
+
+pub fn Rests.new() -> Rests { Rests { accounts: Map.new(), models: Map.new(), missing: Map.new() } }
+
+pub fn Rests.failed(mut r: Rests, a: AccountEntry, model: str, family: ix.core.Family, trouble: Trouble, now_ms: i64) {
+    let pause = match trouble {
+        .Refused | .Unpaid => HELPLESS_MS,
+        .Away => AWAY_MS,
+        .Missing => MISSING_MS,
+        .Limited { retry_after_s } => if retry_after_s == 0 { LIMITED_MS } else { millis(retry_after_s) },
+        .Overloaded { retry_after_s } => if retry_after_s == 0 { AWAY_MS } else { millis(retry_after_s) },
+    }
+    let nap = Nap { since_ms: now_ms, until_ms: now_ms + pause, trouble, credential: a.credential }
+    match trouble {
+        .Limited { .. } | .Overloaded { .. } => note(mut r.models, a.id, Busy { model: model.clone(), family: .None, nap }),
+        .Missing => note(mut r.missing, a.id, Busy { model: model.clone(), family: .Some(family), nap }),
+        .Refused | .Unpaid | .Away => {
+            if r.accounts.get_cloned(a.id) is .Some(was) && was.credential == nap.credential { nap.since_ms = was.since_ms }
+            r.accounts.insert(a.id.clone(), nap)
+        },
+    }
+}
+
+/// What a provider has asked for, as far as we go along with it.
+priv fn millis(seconds: u64) -> i64 { std.num.min(seconds, (LONGEST_MS / 1000).to_u64()).to_i64() * 1000 }
+
+/// A list that is full loses the one that would wake first.
+priv fn note(mut all: Map<str, Vec<Busy>>, account: str, move b: Busy) {
+    let list = all.remove(account) ?? []
+    match list.find_index({ x => x.model == b.model && x.family == b.family }) {
+        .Some(i) => list[i].nap = Nap { since_ms: list[i].nap.since_ms, ..b.nap },
+        .None if list.len() < MOST_MODELS => list.push(move b),
+        .None => {
+            let i = first_awake(list)
+            list[i] = move b
+        },
+    }
+    all.insert(account.clone(), list)
+}
+
+/// `list` is never empty here.
+priv fn first_awake(list: Vec<Busy>) -> u64 {
+    let first: u64 = 0
+    for i in 1..list.len() { if list[i].nap.until_ms < list[first].nap.until_ms { first = i } }
+    first
+}
+
+/// An answer as it should be: the account is well, and so is this model there for this kind of call.
+pub fn Rests.worked(mut r: Rests, account: str, model: str, family: ix.core.Family) {
+    if !r.accounts.is_empty() { let _ = r.accounts.remove(account) }
+    forget(mut r.models, account, model, family)
+    forget(mut r.missing, account, model, family)
+}
+
+priv fn forget(mut all: Map<str, Vec<Busy>>, account: str, model: str, family: ix.core.Family) {
+    if all.is_empty() { return }
+    let list = all.remove(account) ?? return
+    list.retain { b => !b.is_about(model, family) }
+    if !list.is_empty() { all.insert(account.clone(), list) }
+}
+
+priv fn Busy.is_about(b: Busy, model: str, family: ix.core.Family) -> bool { b.model == model && (b.family is .None || b.family == .Some(family)) }
+
+/// How good a choice an account is for a model at the moment.
+@derive(Copy, Eq, Show)
+pub enum Condition {
+    Well
+    /// Others go first until then.
+    Tired { until_ms: i64 }
+    /// It has said that it does not have this model, and nobody asks it before that moment while there is anybody else.
+    Without { until_ms: i64 }
+}
+
+pub fn Rests.condition(r: Rests, account: str, model: str, family: ix.core.Family, now_ms: i64) -> Condition {
+    let missing_ms = longest(r.missing, account, model, family, now_ms)
+    if missing_ms > now_ms { return .Without { until_ms: missing_ms } }
+    let until_ms = longest(r.models, account, model, family, if r.accounts.get_cloned(account) is .Some(nap) { nap.until_ms } else { now_ms })
+    if until_ms > now_ms { .Tired { until_ms } } else { .Well }
+}
+
+/// The latest end of a rest that is about this call, or `at_least`.
+priv fn longest(all: Map<str, Vec<Busy>>, account: str, model: str, family: ix.core.Family, at_least: i64) -> i64 {
+    let until_ms = at_least
+    if all.get_view(account) is .Some(list) {
+        for b in list[..] { if b.is_about(model, family) { until_ms = std.num.max(until_ms, b.nap.until_ms) } }
+    }
+    until_ms
+}
+
+/// A request for `model` is on its way to `account`. If one of them has been resting, this request finds out
+/// how it is, and those behind it do not pile up on a provider that may still be away.
+pub fn Rests.on_trial(mut r: Rests, account: str, model: str, family: ix.core.Family, now_ms: i64) {
+    if !r.accounts.is_empty() { let _ = r.accounts.modify(account) { mut nap => nap.try_again(now_ms) } }
+    ask_again(mut r.models, account, model, family, now_ms)
+    ask_again(mut r.missing, account, model, family, now_ms)
+}
+
+priv fn ask_again(mut all: Map<str, Vec<Busy>>, account: str, model: str, family: ix.core.Family, now_ms: i64) {
+    if all.is_empty() { return }
+    let list = all.remove(account) ?? return
+    for b in mut list { if b.is_about(model, family) { b.nap.try_again(now_ms) } }
+    all.insert(account.clone(), list)
+}
+
+priv fn Nap.try_again(mut nap: Nap, now_ms: i64) { if nap.until_ms <= now_ms { nap.until_ms = now_ms + TRIAL_MS } }
+
+/// The rules have changed. An account that is gone is forgotten, one with another credential starts afresh.
+pub fn Rests.follow(mut r: Rests, d: Directory) {
+    r.accounts.retain { id, nap => d.account(id) is .Some(a) && a.credential == nap.credential }
+    r.models.retain { id, list => d.account(id) is .Some(a) && list.all({ b => b.nap.credential == a.credential }) }
+    r.missing.retain { id, list => d.account(id) is .Some(a) && list.all({ b => b.nap.credential == a.credential }) }
+}
+
+/// Everything that is resting, and whatever still waits for a person although its rest is over.
+pub fn Rests.now(r: Rests, now_ms: i64) -> Vec<Resting> {
+    let out: Vec<Resting> = []
+    r.accounts.for_each { account, nap =>
+        if nap.trouble.needs_somebody() || nap.until_ms > now_ms {
+            out.push(Resting { account: account.clone(), trouble: nap.trouble, since_ms: nap.since_ms, until_ms: nap.until_ms })
+        }
+    }
+    // That a model is not there says more than that it is busy.
+    add_models(mut out, r.missing, now_ms)
+    add_models(mut out, r.models, now_ms)
+    out.sort_by { a, b => a.account.cmp(b.account).then((a.model ?? "").cmp(b.model ?? "")) }
+    out
+}
+
+/// Once for each model, whatever the kinds of call.
+priv fn add_models(mut out: Vec<Resting>, all: Map<str, Vec<Busy>>, now_ms: i64) {
+    all.for_each { account, list =>
+        for b in list {
+            let model = Option<str>.Some(b.model.clone())
+            if b.nap.until_ms <= now_ms || out.any({ x => x.account == account && x.model == model }) { continue }
+            out.push(Resting { account: account.clone(), model, trouble: b.nap.trouble, since_ms: b.nap.since_ms, until_ms: b.nap.until_ms })
+        }
+    }
+}

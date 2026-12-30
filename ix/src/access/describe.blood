@@ -1,0 +1,93 @@
+namespace ix.access
+
+/// The calls about signing in, for `ix api`. The addresses for a browser on its way to a provider and back, and SCIM,
+/// which is a standard of its own, are not among them.
+pub fn described(mut b: ix.openapi.Book) -> Vec<ix.openapi.Route> {
+    let out: Vec<ix.openapi.Route> = []
+    for p in PATHS {
+        let .Some(op) = op_of(p.call, mut b) else { continue }
+        let who: ix.openapi.Who = match p.gate { .Open => .Anybody, .Own => .Everybody, .May(what) => .May(what) }
+        out.push(ix.openapi.Route { method: p.method, path: p.path.clone(), who, op })
+    }
+    out
+}
+
+priv fn op_of(c: Call, mut b: ix.openapi.Book) -> Option<ix.openapi.Op> {
+    .Some(match c {
+        .Go | .Back | .Directory => return .None,
+        .Session => ix.openapi.Op {
+            id: "getSession", tag: "Sign-in", summary: "Who is signed in, and how one can sign in", gives: ix.openapi.of<SessionView>(mut b),
+        },
+        .Enter => ix.openapi.Op {
+            id: "signIn", tag: "Sign-in", summary: "Sign in with a password or a link", about: "Sets a cookie. Send `email` and `password`, or `code`.",
+            takes: ix.openapi.of<EnterInput>(mut b), like: r#"{"email":"alice@example.com","password":"correct horse battery staple"}"#, gives: ix.openapi.of<SessionView>(mut b),
+        },
+        .Leave => ix.openapi.Op { id: "signOut", tag: "Sign-in", summary: "Sign out", gives: ix.openapi.of<SessionView>(mut b) },
+        .Setup => ix.openapi.Op {
+            id: "setUp", tag: "Sign-in", summary: "Become the first owner", about: "With the code that `ix setup` prints. It works once.",
+            takes: ix.openapi.of<SetupInput>(mut b), like: r#"{"code":"7KQ2M9XWPD4HTR8C","name":"Alice","email":"alice@example.com","password":"correct horse battery staple","time_zone":"Europe/Berlin","public_url":"https://gw.example.com"}"#, status: 201, gives: ix.openapi.of<SessionView>(mut b),
+        },
+        .OpenInvite => ix.openapi.Op {
+            id: "openInvite", tag: "People", summary: "Look at an invitation", about: "It stays valid.", takes: ix.openapi.of<CodeInput>(mut b), like: r#"{"code":"7KQ2M9XWPD4HTR8C"}"#,
+            gives: ix.openapi.of<Invite>(mut b),
+        },
+        .Join => ix.openapi.Op {
+            id: "acceptInvite", tag: "People", summary: "Accept an invitation", takes: ix.openapi.of<JoinInput>(mut b), like: r#"{"code":"7KQ2M9XWPD4HTR8C","name":"Bob","password":"correct horse battery staple"}"#, status: 201,
+            gives: ix.openapi.of<SessionView>(mut b),
+        },
+        .Me => ix.openapi.Op {
+            id: "updateMe", tag: "Sign-in", summary: "Change one's own name or password",
+            about: "To change or remove a password takes the old one, and it ends all other sessions. People who come from a sign-in provider or a directory have no password.",
+            takes: ix.openapi.of<MeInput>(mut b), like: r#"{"name":"Alice"}"#, gives: ix.openapi.of<SessionView>(mut b),
+        },
+        .Connect => ix.openapi.Op {
+            id: "connectSignIn", tag: "Sign-in", summary: "Connect a sign-in provider to one's own account",
+            about: "Open the address in the browser that is signed in. The account there needs the same email address. Afterwards both ways lead to the same account.",
+            gives: ix.openapi.of<Address>(mut b),
+        },
+        .Disconnect => ix.openapi.Op {
+            id: "disconnectSignIn", tag: "Sign-in", summary: "Take a sign-in provider off one's own account",
+            about: "Takes the password. Whoever has none can do it within an hour of signing in. All other sessions end. The last way in stays.",
+            takes: ix.openapi.of<ProofInput>(mut b), like: r#"{"old_password":"correct horse battery staple"}"#, gives: ix.openapi.of<SessionView>(mut b),
+        },
+        .DisconnectPerson => ix.openapi.Op {
+            id: "disconnectPerson", tag: "People", summary: "Take a sign-in provider off somebody's account",
+            about: "Only in the console. All their sessions end. Their last way in stays.", status: 204,
+        },
+        .Browsers => ix.openapi.Op {
+            id: "listSessions", tag: "Sign-in", summary: "One's own sessions", gives: ix.openapi.of<Vec<BrowserSession>>(mut b),
+        },
+        .LeaveAll => ix.openapi.Op { id: "endSessions", tag: "Sign-in", summary: "End all of one's sessions, this one too", status: 204 },
+        .LeaveOne => ix.openapi.Op { id: "endSession", tag: "Sign-in", summary: "End one session", status: 204 },
+        .Invites => ix.openapi.Op { id: "listInvites", tag: "People", summary: "Invitations that are still open", gives: ix.openapi.of<Vec<Invite>>(mut b) },
+        .NewInvite => ix.openapi.Op {
+            id: "createInvite", tag: "People", summary: "Invite somebody", about: "The only answer that shows the link. It works for seven days.",
+            takes: ix.openapi.of<InviteInput>(mut b), like: r#"{"email":"bob@example.com","role":"member"}"#, status: 201, gives: ix.openapi.of<InviteLink>(mut b),
+        },
+        .GoneInvite => ix.openapi.Op { id: "deleteInvite", tag: "People", summary: "Withdraw an invitation", status: 204 },
+        .Providers => ix.openapi.Op {
+            id: "listSignIns", tag: "Sign-in", summary: "Sign-in providers and their rules", gives: ix.openapi.of<Vec<ProviderView>>(mut b),
+        },
+        .NewProvider => ix.openapi.Op {
+            id: "createSignIn", tag: "Sign-in", summary: "Add a sign-in provider", about: "It is off until a test sign-in has worked.",
+            takes: ix.openapi.of<ProviderInput>(mut b), like: r#"{"name":"Okta","issuer":"https://acme.okta.example","client_id":"0oa1b2c3d4","client_secret":"YOUR-SECRET","rules":[{"group":"llm-admins","role":"admin"},{"group":"support","project":"support"}]}"#, status: 201, gives: ix.openapi.of<ProviderView>(mut b),
+        },
+        .Provider => ix.openapi.Op {
+            id: "updateSignIn", tag: "Sign-in", summary: "Change a sign-in provider",
+            about: "With an issuer on another server the client secret is erased, unless the same call brings a new one.",
+            takes: ix.openapi.of<ProviderPatch>(mut b), like: r#"{"enabled":true}"#, gives: ix.openapi.of<ProviderView>(mut b),
+        },
+        .GoneProvider => ix.openapi.Op { id: "deleteSignIn", tag: "Sign-in", summary: "Remove a sign-in provider", status: 204 },
+        .TryProvider => ix.openapi.Op {
+            id: "testSignIn", tag: "Sign-in", summary: "Go through a sign-in once",
+            about: "Open the address in the browser that is signed in. What came of it is then in `last_test`.", gives: ix.openapi.of<Address>(mut b),
+        },
+        .Tokens => ix.openapi.Op { id: "listTokens", tag: "Settings", summary: "API tokens", gives: ix.openapi.of<Vec<Token>>(mut b) },
+        .NewToken => ix.openapi.Op {
+            id: "createToken", tag: "Settings", summary: "Create an API token",
+            about: "Only in the console: a token cannot make tokens. This is the only answer that shows the secret. A token stops when whoever made it is suspended, except one for a directory.",
+            takes: ix.openapi.of<TokenInput>(mut b), like: r#"{"name":"Terraform","role":"admin"}"#, status: 201, gives: ix.openapi.of<TokenSecret>(mut b),
+        },
+        .GoneToken => ix.openapi.Op { id: "deleteToken", tag: "Settings", summary: "Delete an API token", status: 204 },
+    })
+}

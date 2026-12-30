@@ -1,0 +1,204 @@
+/// Why a request did not end well, for whoever runs the gateway: what happened, with its names and numbers, and
+/// what to do about it. The texts for the caller are `ix.refusal`'s; these begin where those end.
+namespace ix.look
+
+@derive(Eq, Show)
+pub struct Why {
+    pub what: str
+    pub fix: str
+}
+
+/// What a refusal left in the journal: `ix.refusal.Refusal.details`.
+@derive(std.Json)
+struct Kept {
+    limit: Option<KeptLimit> = .None
+    value: Option<str> = .None
+    why: Option<str> = .None
+    tail: Option<str> = .None
+    retry_at: Option<str> = .None
+    whose: Option<KeptWhose> = .None
+}
+
+/// Whose rule of access it was. Older rows have none: then it was the key's.
+@derive(std.Json)
+struct KeptWhose {
+    kind: str = ""
+    name: str = ""
+}
+
+@derive(std.Json)
+struct KeptLimit {
+    scope: str = ""
+    name: str = ""
+    unit: str = ""
+    amount: i64 = 0
+    used: i64 = 0
+    period: str = ""
+    resets_at: str = ""
+}
+
+/// A row from a newer version may say more than we know, and one that was damaged says nothing.
+fn Kept.read(details: Option<str>) -> Kept { (try std.json.decode<Kept>(details ?? "{}")).ok() ?? Kept {} }
+
+/// The words of the story that the texts below need.
+struct Names {
+    /// In quotes: a name can be any words.
+    key: str
+    /// `Alice`, `the project Support`.
+    owner: str
+    provider: str
+    model: str
+    stopped_by: str
+    /// The device whose secret ended like the unknown one.
+    device: str
+    offset_ms: i64
+}
+
+fn why_of(reason: ix.core.Reason, kept: Kept, n: Names) -> Why {
+    let value = quoted(kept.value ?? "")
+    match reason {
+        .PathNotFound => Why {
+            what: "There is nothing at the address ${kept.value ?? "of this request"}.",
+            fix: "Correct the base address in the program. What each program needs is in the console, on the page of a key.",
+        },
+        .WebsocketNotSupported => Why {
+            what: "The program tried to open a WebSocket, and only ordinary requests are served here.",
+            fix: "Usually nothing: programs go on with ordinary requests by themselves.",
+        },
+        .KeyRequired => Why { what: "The request came without a key.", fix: "Connect the program again, or set its key." },
+        .AmbiguousKey => Why {
+            what: "The request had two different keys, and the gateway does not guess.",
+            fix: "Leave one key in the program's settings. Often the second one is an old variable, such as ANTHROPIC_API_KEY.",
+        },
+        .KeyNotFound => {
+            let which = if kept.tail is .Some(tail) { "The key ending in $tail" } else { "The key in this request" }
+            if n.device == "" {
+                Why { what: "$which is not known here.", fix: "Look which file or variable the program takes its key from, then connect the computer again." }
+            } else {
+                Why { what: "$which is no longer valid: ${n.device} was disconnected.", fix: "Connect the computer again if it should work." }
+            }
+        },
+        .KeyInactive => Why { what: "The key ${n.key} is turned off.", fix: "Turn it on in the console if it should work." },
+        .KeyExpired => Why { what: "The key ${n.key} had an end date, and it has passed.", fix: "Extend it in the console if it should work." },
+        .OwnerSuspended => Why {
+            what: "${capital(n.owner)} has lost access, and so the key ${n.key} does not work.",
+            fix: "Restore the person, or give the program a key that belongs to a project.",
+        },
+        .OwnerBlocked => Why { what: "${capital(n.owner)} is blocked, with all keys.", fix: "Unblock in the console if that was a mistake." },
+        .ProjectExpired => Why { what: "The project had an end date, and it has passed.", fix: "Extend the project in the console. Nobody has to connect again." },
+        .ProjectNotFound => Why {
+            what: "The header x-ix-project names $value, which does not exist or is closed to the key ${n.key}.",
+            fix: "Correct the short name in x-ix-project, or let this person into the project.",
+        },
+        .ProviderBlocked => closed_by(kept, n, kept.value ?? n.provider, "a provider"),
+        .BodyTooLarge => Why { what: "The request is over 64 MB.", fix: "Send fewer or smaller files, or a shorter history." },
+        .ModelUnreadable => Why { what: "The gateway could not read the request: ${kept.value ?? "it names no model"}.", fix: "Correct the request in the program that sends it." },
+        .ModelNotFound if kept.why is .Some(_) => Why {
+            what: "The provider is here, but none of its accounts may use $value.",
+            fix: "Add the model to the list of an account in the console, under Providers.",
+        },
+        .ModelNotFound => Why {
+            what: "No provider here has a model by the name $value.",
+            fix: "Correct the name, or add the provider that has it. The console lists every model under Models.",
+        },
+        .BackgroundUnsupported => Why {
+            what: "The request asked the provider to go on after its answer, and neither the result nor its cost comes back through the gateway.",
+            fix: "Send it without \"${kept.value ?? "background"}\": true. An answer that takes long is better streamed.",
+        },
+        .ModelBlocked => closed_by(kept, n, value, "a model"),
+        .ModelUnpriced => Why {
+            what: "Nobody knows what $value costs, and there is a money limit to count against.",
+            fix: "Set a price for the model in the console.",
+        },
+        .BudgetExceeded | .TokenLimited | .RateLimited => limit_reached(kept, n),
+        .Busy => Why {
+            what: if kept.why is .Some(why) { "The gateway had no place for it: $why." } else { "The gateway was answering as many requests as it can." },
+            fix: "Send it again. If this happens often, ix tail shows who sends so many at once, and ix doctor whether requests had to wait for the disk.",
+        },
+        .ProviderBusy => Why {
+            what: "${n.provider} was answering as many requests as its owner allows at once, and nobody else had the model.",
+            fix: "Send it again. The number stands at the provider in the console, under Limits.",
+        },
+        .ProviderNotConfigured => Why {
+            what: "${n.provider} has no account here that is turned on and has a key.",
+            fix: "Check its accounts in the console, under Providers.",
+        },
+        .FormatUnsupported => Why {
+            what: "${n.provider} speaks another format than the program, and that one has nothing like $value.",
+            fix: "Leave it out in the program, or choose a model that speaks the program's format.",
+        },
+        .ProviderUnreachable => Why {
+            what: "There was no answer from ${n.provider}${if kept.why is .Some(why) { ": $why" } else { "" }}.",
+            fix: "Run ix doctor: it tries every account and says where the way ends.",
+        },
+        .ProviderTimeout => Why {
+            what: "${n.provider} took the request and did not begin to answer within 15 minutes.",
+            fix: "Ask for a streamed answer, or for a smaller one.",
+        },
+        .ProviderRejected => Why { what: "${n.provider} did not accept the request.", fix: "Correct the request by what the provider says." },
+        .ProviderAuth => Why {
+            what: "${n.provider} does not accept the key of the account it was asked with.",
+            fix: "Put a working key into the account, in the console under Providers. Nothing has to change on the caller's side.",
+        },
+        .ProviderLimit => Why {
+            what: "The limit at ${n.provider} has run out. It is theirs, not one that you set here.",
+            fix: "Wait, or give this provider a second account, or an alias that goes on elsewhere.",
+        },
+        .ProviderFailed => Why {
+            what: "Something broke at ${n.provider}${if kept.why is .Some(why) { ": $why" } else { "" }}.",
+            fix: "Send it again later. An alias with a second provider would have gone on by itself.",
+        },
+        .StreamBroken => Why { what: "${n.provider} closed the connection before the answer was over.", fix: "Send the request again." },
+        .ClientLeft => Why {
+            what: "The program closed the connection before the answer was over.",
+            fix: "Usually nothing: somebody pressed Stop, or the program did not want to wait any longer.",
+        },
+        .Stopped => Why {
+            what: if n.stopped_by == "" { "The answer was cut here: its key or the owner of the key was switched off." } else { "${n.stopped_by} stopped the answer." },
+            fix: "Nothing, if that was meant.",
+        },
+        .Interrupted => Why {
+            what: "The gateway itself went down while the answer was running.",
+            fix: "Send the request again. Why it went down is in its log: docker logs intersection, or journalctl -u intersection.",
+        },
+    }
+}
+
+priv fn closed_by(kept: Kept, n: Names, what: str, other: str) -> Why {
+    let whose = kept.whose ?? KeptWhose { kind: "key" }
+    let (who, place): (str, str) = match whose.kind {
+        "person" => (whose.name.clone(), "for ${whose.name}, in the console under People"),
+        "project" => ("The project ${whose.name}", "on the page of the project"),
+        "settings" => ("Members", "for all members in the settings, or for this person alone under People"),
+        _ => ("The key ${n.key}", "on the page of the key"),
+    }
+    Why { what: "$who may not use $what.", fix: "Allow it $place, or use $other that is allowed." }
+}
+
+priv fn limit_reached(kept: Kept, n: Names) -> Why {
+    let .Some(l) = kept.limit else {
+        return Why { what: "A limit has run out.", fix: "Wait until it starts again, or raise it in the console." }
+    }
+    let spent = if l.unit != "nusd" {
+        "${ix.words.grouped(l.used)} of ${ix.words.grouped(l.amount)} ${l.unit}"
+    } else {
+        "${ix.words.dollars(l.used.saturating_mul(ix.core.PICO_PER_NANO))} of ${ix.words.dollars(l.amount.saturating_mul(ix.core.PICO_PER_NANO))}"
+    }
+    let period = ix.core.Period.from_word(l.period)
+    let window = if period is .Some(p) { " ${ix.words.window(p)}" } else { "" }
+    let at = (try std.time.parse_rfc3339(l.resets_at)).ok()
+    let again = if at is .Some(t) {
+        let ms = t.ns / 1_000_000
+        if period is .Some(.Minute) | .Some(.Hour) { "at ${ix.words.time_of_day(ms, n.offset_ms)}" } else { "on ${ix.words.day_and_time(ms, n.offset_ms)}" }
+    } else { "with the next window" }
+    let whose = match l.scope { "person" => l.name.clone(), "project" => "the project ${l.name}", _ => "the key \"${l.name}\"" }
+    Why {
+        what: "${capital(whose)} used $spent$window.",
+        fix: "It starts again $again. To go on now, raise the limit of $whose in the console.",
+    }
+}
+
+/// A sentence may begin with a name in any alphabet, so only our own words change.
+priv fn capital(text: str) -> str { if text.starts_with("the ") { "The ${text[4..]}" } else { text.clone() } }
+
+priv fn quoted(text: str) -> str { if text == "" { "something" } else { "\"$text\"" } }

@@ -1,0 +1,104 @@
+#!/usr/bin/env bun
+// Puts the static OpenSSL that `vendor/ossl` links against in its place, and compiles our own C beside it.
+//
+//   tools/openssl                              for this computer
+//   tools/openssl x86_64-unknown-linux-musl    for a build with the same `--target`
+//   tools/openssl --about                      what it is, as JSON, for the list of foreign parts in a release
+//
+// The first time takes minutes: OpenSSL is built from source. Later it comes from ~/.cache/intersection.
+// Both Linux targets use one folder, because a Blood manifest tells systems apart but not processors: run
+// this before every build for another target, and never two such builds at once in one checkout.
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtemp } from "node:fs/promises";
+import { availableParallelism, homedir } from "node:os";
+import { join } from "node:path";
+import { download, fail, repo, run, say } from "../ops/lib";
+
+// A security update is this line and its hash, from https://github.com/openssl/openssl/releases.
+// 3.5 is supported until 8 April 2030.
+const VERSION = "3.5.10", SHA256 = "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03";
+
+// A release: zig brings the C library of the target along, on any computer. Only then does it guard our C, unless told not to.
+const zig = (target: string) => ({ cc: `zig cc -target ${target} -mcpu=baseline`, ar: "zig ar", ranlib: "zig ranlib", ours: ["-fno-sanitize=all"] });
+// This computer's own Linux: the compiler that Blood needs too, and the C library that is here. A program for it can be
+// loaded at any address, so its parts have to be as well. OpenSSL sees to that itself.
+const clang = { cc: "clang", ar: "ar", ranlib: "ranlib", ours: ["-fPIC"] };
+// `15.0` is what Blood links for: without it every build prints a warning for each file.
+const targets: Record<string, { config: string; folder: string; cc: string; ar: string; ranlib: string; ours: string[] }> = {
+  "aarch64-apple-darwin": { config: "darwin64-arm64-cc", folder: "macos", cc: "cc -mmacosx-version-min=15.0", ar: "ar", ranlib: "ranlib", ours: [] },
+  "x86_64-linux": { config: "linux-x86_64", folder: "linux", ...clang },
+  "aarch64-linux": { config: "linux-aarch64", folder: "linux", ...clang },
+  "x86_64-unknown-linux-musl": { config: "linux-x86_64", folder: "linux", ...zig("x86_64-linux-musl") },
+  "aarch64-unknown-linux-musl": { config: "linux-aarch64", folder: "linux", ...zig("aarch64-linux-musl") },
+};
+
+// Only what a TLS client needs. What is not there cannot have a hole: most advisories are about these parts.
+const without = [
+  // Nothing is loaded while running: no code, no configuration file.
+  "shared", "module", "dso", "engine", "autoload-config",
+  // Protocols and formats we do not speak.
+  "quic", "dtls", "ssl3", "tls1", "tls1_1", "comp", "http", "ocsp", "cmp", "cms", "ts", "ct", "srp", "psk", "srtp", "nextprotoneg",
+  // Ciphers and hashes that no provider asks for.
+  "legacy", "gost", "sm2", "sm3", "sm4", "aria", "camellia", "cast", "des", "idea", "rc2", "rc4", "rc5", "seed", "bf", "md4", "mdc2",
+  "whirlpool", "rmd160", "siphash", "scrypt", "argon2", "ec2m", "slh-dsa",
+  "sock", "async", "deprecated", "ui-console", "tests", "apps", "docs",
+];
+// The folders are written into the library, and nothing is read from them. A real one would tell everybody who gets the
+// program what the home of its builder is called.
+const options = ["--prefix=/nowhere", "--openssldir=/nowhere", "--libdir=lib", ...without.map((w) => `no-${w}`)];
+
+const url = `https://github.com/openssl/openssl/releases/download/openssl-${VERSION}/openssl-${VERSION}.tar.gz`;
+if (process.argv[2] === "--about") {
+  console.log(JSON.stringify({ name: "OpenSSL", version: VERSION, url, sha256: SHA256, license: "Apache-2.0" }));
+  process.exit(0);
+}
+const host = `${process.arch === "arm64" ? "aarch64" : "x86_64"}-${process.platform === "darwin" ? "apple-darwin" : "linux"}`;
+const name = process.argv[2] ?? host;
+const target = targets[name] ?? fail(`${name}: this is not one of ${Object.keys(targets).join(", ")}`);
+const hash = (...parts: (string | Uint8Array)[]) => parts.reduce((h, p) => h.update(p), new Bun.CryptoHasher("sha256")).digest("hex").slice(0, 16);
+
+const cache = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "intersection", "openssl");
+const built = join(cache, `${VERSION}-${name}-${hash(JSON.stringify([{ ...target, ours: undefined }, options, SHA256]))}`);
+if (!existsSync(built)) await build();
+await place();
+
+async function build() {
+  mkdirSync(cache, { recursive: true });
+  const work = await mkdtemp(join(cache, "work-"));
+  try {
+    say(`building OpenSSL ${VERSION} for ${name}, this takes minutes`);
+    const file = `openssl-${VERSION}.tar.gz`;
+    await download(url, SHA256, join(work, file));
+    await run(["tar", "-xzf", file], { cwd: work });
+    const cwd = join(work, `openssl-${VERSION}`);
+    // Without this the hour of the build would be in it too.
+    const env = { CC: target.cc, AR: target.ar, RANLIB: target.ranlib, SOURCE_DATE_EPOCH: "0" };
+    await run(["perl", "Configure", target.config, ...options], { cwd, env });
+    await run(["make", `-j${process.env.JOBS || availableParallelism()}`, "build_libs"], { cwd, env });
+    await run(["make", "install_dev", `DESTDIR=${work}`], { cwd, env });
+    // Another checkout may have been faster.
+    if (!existsSync(built)) renameSync(join(work, "nowhere"), built);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+/** Copies the libraries and compiles our C, unless exactly this is there already. */
+async function place() {
+  // By its name from here, because this name is written into the program too.
+  const source = "vendor/ossl/c/ix_tls.c";
+  const folder = join(repo, "vendor/ossl/lib", target.folder), mark = join(folder, "made-of");
+  const made = `${built} ${hash(readFileSync(join(repo, source)))}\n`;
+  if (existsSync(mark) && readFileSync(mark, "utf8") === made) return;
+  mkdirSync(folder, { recursive: true });
+  rmSync(mark, { force: true });
+  const object = join(folder, "ix_tls.o"), library = join(folder, "libix_tls.a");
+  const strict = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2"];
+  await run([...target.cc.split(" "), ...strict, ...target.ours, `-I${built}/include`, "-c", source, "-o", object]);
+  rmSync(library, { force: true });
+  await run([...target.ar.split(" "), "rcs", library, object]);
+  rmSync(object);
+  for (const lib of ["libssl.a", "libcrypto.a"]) copyFileSync(join(built, "lib", lib), join(folder, lib));
+  writeFileSync(mark, made);
+  say(`OpenSSL ${VERSION} for ${name} is in vendor/ossl/lib/${target.folder}`);
+}

@@ -1,0 +1,207 @@
+namespace ix.wire
+
+/// The list after the filter, or why it could not be cut down.
+priv fn cut(provider: str, patterns: Vec<str>, body: [u8]) -> str {
+    let out = filter_models(provider, Sieve { rules: [patterns.clone()] }, body) catch { BadList { why } => return "bad: $why" }
+    std.text.from_utf8_lossy(out)
+}
+
+test "a list keeps what the key may use, each entry as it came" {
+    let openai = "{ \"object\": \"list\",\n \"data\" : [ {\"id\": \"gpt-6.3\",  \"created\":1e3} , {\"id\":\"o9\"},\n{\"id\":\"gpt-6.3-mini\"} ] , \"x\": [1, 2] }\n"
+    assert cut("openai", ["openai/gpt-*"], openai) == "{ \"object\": \"list\",\n \"data\" : [{\"id\": \"gpt-6.3\",  \"created\":1e3},{\"id\":\"gpt-6.3-mini\"}] , \"x\": [1, 2] }\n"
+    assert cut("openai", ["azure/*"], openai) == "{ \"object\": \"list\",\n \"data\" : [] , \"x\": [1, 2] }\n"
+    // Google writes `models/` in front of a name and has pages of its own.
+    let google = r#"{"models":[{"name":"models/gemini-3.8-pro","displayName":"Pro"},{"name":"models/gemini-3.8-flash"}],"nextPageToken":"abc"}"#
+    assert cut("gemini", ["gemini/gemini-3.8-flash"], google) == r#"{"models":[{"name":"models/gemini-3.8-flash"}],"nextPageToken":"abc"}"#
+    // The catalogue that Codex asks for.
+    let codex = r#"{"models":[{"slug":"gpt-6.3","display_name":"GPT"},{"slug":"gpt-6.3-mini"}]}"#
+    assert cut("relay", ["relay/gpt-6.3"], codex) == r#"{"models":[{"slug":"gpt-6.3","display_name":"GPT"}]}"#
+    // OpenRouter has a slash in the id and a title in `name`.
+    let router = r#"{"data":[{"id":"anthropic/claude-opus-5.6","name":"Anthropic: Claude Opus 5.6"},{"id":"openai/gpt-6.3","name":"OpenAI: GPT"}]}"#
+    assert cut("openrouter", ["openrouter/anthropic/*"], router) == r#"{"data":[{"id":"anthropic/claude-opus-5.6","name":"Anthropic: Claude Opus 5.6"}]}"#
+}
+
+/// The names that a sieve leaves of three.
+priv fn left(sieve: Sieve) -> str fails { BadList } {
+    let router = r#"{"data":[{"id":"google/gemma-4-31b-it:free"},{"id":"google/gemma-4-31b-it"},{"id":"openai/gpt-6.3"}]}"#
+    std.text.from_utf8_lossy(filter_models("openrouter", sieve, router)?).replace(r#"{"id":"#, "").replace("}", "").replace(r#"{"data":"#, "")
+}
+
+test "a list shows only what an account of the provider can answer" {
+    std.test.assert_eq("two accounts", left(Sieve { accounts: .Some([["*:free"], ["openai/*"]]) })?, r#"["google/gemma-4-31b-it:free","openai/gpt-6.3"]"#)
+    std.test.assert_eq("and a key", left(Sieve { rules: [["openrouter/google/*"]], accounts: .Some([["*:free"], ["openai/*"]]) })?, r#"["google/gemma-4-31b-it:free"]"#)
+    std.test.assert_eq("a key alone", left(Sieve { rules: [["gemma*it"]] })?, r#"["google/gemma-4-31b-it"]"#)
+}
+
+test "the page of Anthropic's list follows what is left of it" {
+    let entries = r#"[{"type":"model","id":"claude-opus-5-6"},{"type":"model","id":"claude-haiku-5-5"},{"type":"model","id":"claude-sonnet-5-5"}]"#
+    let haiku = r#"[{"type":"model","id":"claude-haiku-5-5"}]"#
+    let only: Vec<str> = ["anthropic/claude-haiku-*"]
+    assert cut("anthropic", only, "{\"data\":$entries,\"has_more\":true,\"first_id\":\"claude-opus-5-6\",\"last_id\":\"claude-sonnet-5-5\"}")
+        == "{\"data\":$haiku,\"has_more\":true,\"first_id\":\"claude-haiku-5-5\",\"last_id\":\"claude-haiku-5-5\"}"
+    // The same fields in front of the entries they depend on.
+    assert cut("anthropic", only, "{\"first_id\": \"claude-opus-5-6\", \"has_more\": true, \"data\": $entries, \"last_id\": null}")
+        == "{\"first_id\": \"claude-haiku-5-5\", \"has_more\": true, \"data\": $haiku, \"last_id\": \"claude-haiku-5-5\"}"
+    // Nobody can ask for the page behind an empty one.
+    assert cut("anthropic", [], "{\"data\":$entries,\"has_more\":true,\"first_id\":\"claude-opus-5-6\",\"last_id\":\"claude-sonnet-5-5\"}")
+        == r#"{"data":[],"has_more":false,"first_id":null,"last_id":null}"#
+}
+
+test "what cannot be read is not shown" {
+    for body in [
+        "", "null", "[]", "<html>", r#"{"data":[{"id":"a"}]"#, r#"{"data":[{"id":"a"}]}x"#, r#"{"data":[{"id":"a"},]}"#, r#"{"object":"list"}"#,
+        r#"{"data":{"id":"a"}}"#, r#"{"data":null}"#, r#"{"data":[{"id":"a"}],"data":[{"id":"b"}]}"#, r#"{"data":[],"models":[{"id":"b"}]}"#,
+    ] { assert cut("p", ["*"], body).starts_with("bad: ") }
+    // Entries without one plain name are left out, also for a key that may use everything else.
+    let odd = r#"{"data":[{},7,"a",null,{"id":7},{"id":""},{"id":"a","id":"b"},{"title":"a"},{"id":"good"}]}"#
+    assert cut("p", ["*"], odd) == r#"{"data":[{"id":"good"}]}"#
+}
+
+priv const NAMES: [str; 7] = ["a", "ab", "b", "a/b", "A", "é", "a\\u0062"]
+
+priv fn draw_entry(mut t: std.Tape) -> str {
+    let name = NAMES[t.pick(NAMES.len())].clone()
+    let key = ["id", "slug", "name", "i\\u0064", "title"][t.pick(5)].clone()
+    match t.pick(8) {
+        0 => "{\"$key\": 7}"
+        1 => "{\"$key\":\"$name\",\"$key\":\"b\"}"
+        2 => "{\"name\":\"Title\", \"id\":\"$name\"}"
+        3 => ["7", "null", "\"a\"", "[]", "{}"][t.pick(5)].clone()
+        4 => "{ \"$key\" : \"models/$name\" , \"x\":[{\"id\":\"b\"}] }"
+        _ => "{\"$key\":\"$name\"}"
+    }
+}
+
+/// A list the way providers send them, now and then with something odd in it.
+priv fn draw_page(mut t: std.Tape) -> str {
+    let entries: Vec<str> = []
+    for _ in 0..t.pick(6) { entries.push(draw_entry(mut t)) }
+    let fields: Vec<str> = ["\"${["data", "models"][t.pick(2)]}\": [ ${std.text.join(entries, " , ")} ]"]
+    for extra in ["\"object\":\"list\"", "\"has_more\": true", "\"first_id\":\"a\"", "\"last_id\" : \"b\"", "\"data\":[]", "\"x\":{\"data\":[1]}"] {
+        let rare = extra == "\"data\":[]"
+        if t.pick(if rare { 12 } else { 2 }) == 0 { fields.insert(t.pick(fields.len() + 1), extra.clone()) ?? {} }
+    }
+    " {${std.text.join(fields, ",\n")}} "
+}
+
+/// The slow way: a tree of the list before and after, and the rules one after the other.
+priv fn is_right(patterns: Vec<str>, body: str, got: str) -> bool {
+    let refused = got.starts_with("bad: ")
+    let before = (try std.json.Value.parse_bytes(body)).ok() ?? return refused
+    let std.json.Value.Object { keys, values } = before else { return refused }
+    let lists: u64 = 0
+    let kept: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i] != "data" && keys[i] != "models" { continue }
+        lists += 1
+        let v: view std.json.Value = values[i]
+        let std.json.Value.List { items } = v else { return refused }
+        for j in 0..items.len() {
+            let name = slow_name(items[j]) ?? continue
+            let plain = if name.starts_with("models/") { name["models/".len()..].clone() } else { name.clone() }
+            if !allows(patterns, "p", plain) { continue }
+            kept.push(items[j].clone())
+            names.push(move name)
+        }
+    }
+    if refused || lists != 1 { return refused && lists != 1 }
+    let after = (try std.json.Value.parse_bytes(got)).ok() ?? return false
+    let std.json.Value.Object { keys: left, values: now } = after else { return false }
+    if left.len() != keys.len() { return false }
+    for i in 0..keys.len() {
+        let v: view std.json.Value = now[i]
+        let fits = left[i] == keys[i] && match keys[i] {
+            "data" | "models" => is_list_of(v, kept)
+            "first_id" => is_edge(v, names, 0)
+            "last_id" => is_edge(v, names, names.len().saturating_sub(1))
+            "has_more" => if names.len() == 0 { v == std.json.Value.Bool(false) } else { v == values[i] }
+            _ => v == values[i]
+        }
+        if !fits { return false }
+    }
+    true
+}
+
+priv fn is_list_of(v: std.json.Value, want: Vec<std.json.Value>) -> bool {
+    let std.json.Value.List { items } = v else { return false }
+    if items.len() != want.len() { return false }
+    for i in 0..want.len() { if items[i] != want[i] { return false } }
+    true
+}
+
+/// Whether `v` is the name at `at`, or null when no names are left.
+priv fn is_edge(v: std.json.Value, names: Vec<str>, at: u64) -> bool {
+    if at < names.len() { v == std.json.Value.Str(names[at].clone()) } else { v is .Null }
+}
+
+priv fn slow_name(entry: std.json.Value) -> Option<str> {
+    let std.json.Value.Object { keys, values } = entry else { return .None }
+    for key in ["id", "slug", "name"] {
+        let found: Vec<str> = []
+        for i in 0..keys.len() { if keys[i] == key { found.push(values[i].as_str()?) } }
+        if found.len() > 1 { return .None }
+        if found.len() == 1 && found[0] != "" { return .Some(found[0].clone()) }
+    }
+    .None
+}
+
+test "the filter agrees with a tree on drawn lists" {
+    let sets: Vec<Vec<str>> = [["*"], [], ["p/a"], ["p/a*", "p/é"], ["q/*"], ["p/*b"]]
+    let (shown, refused) = (0u64, 0u64)
+    for seed in 0..6_000u64 {
+        let t = std.tape.fresh(seed)
+        let body = draw_page(mut t)
+        let patterns = sets[t.pick(sets.len())].clone()
+        let got = cut("p", patterns, body)
+        let right = is_right(patterns, body, got)
+        if !right { let _ = dbg("seed $seed: $body\n$got") }
+        assert right
+        if got.starts_with("bad: ") { refused += 1 } else { shown += 1 }
+    }
+    assert shown > 3_000 && refused > 100
+}
+
+/// Whether `word` stands in any text of `v`, however deep.
+priv fn holds(v: std.json.Value, word: str) -> bool {
+    match v {
+        .Str(s) => s.contains(word)
+        .List(items) => {
+            for i in 0..items.len() { if holds(items[i], word) { return true } }
+            false
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() { if holds(values[i], word) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+test "a damaged list never shows a model that is not allowed" {
+    let page = r#"{"object":"list","data":[{"id":"secret-1","x":1},{"id":"open-1"},{"id":"secret-2"}],"has_more":true,"first_id":"secret-1","last_id":"secret-2"}"#
+    let noise: [u8] = "{}[]:,\"\\ \n01tfn-.é"
+    let shown = 0u64
+    for seed in 0..20_000u64 {
+        let t = std.tape.fresh(seed)
+        let raw: [u8] = page
+        let body = raw.to_vec()
+        for _ in 0..1 + t.pick(3) {
+            if body.len() == 0 { break }
+            let at = t.pick(body.len())
+            match t.pick(4) {
+                0 => body.truncate(at)
+                1 => std.bytes.set_byte(mut body, at, noise[t.pick(noise.len())])
+                2 => { let _ = body.remove(at)? }
+                _ => body.insert(at, t.pick(256).to_u8())?
+            }
+        }
+        let text = cut("p", ["p/open-*"], body)
+        if text.starts_with("bad: ") { continue }
+        shown += 1
+        // A name can be damaged into something else, but no entry and no edge of the page may still carry one.
+        let tree = (try std.json.Value.parse_bytes(text)).ok() ?? continue
+        for key in ["data", "first_id", "last_id"] { assert !holds(tree.get(key) ?? continue, "secret-") }
+    }
+    assert shown > 1_000
+}

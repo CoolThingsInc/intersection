@@ -1,0 +1,240 @@
+/// Rules of access by way of the API: who sets them, what may stand in one, and what everybody sees of it.
+namespace ix.manage
+
+/// Two providers with two accounts and two models each, and one that is gone.
+priv fn suppliers() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE provider SET formats = '[\"chat\"]' WHERE id = 'openai'".exec()?
+    let _ = sql"""
+        INSERT INTO provider(id, name, kind, address, formats, billing, prices, enabled, position, created_ms, deleted_ms) VALUES
+            ('router', 'Router', 'compatible', 'https://router.example.com', '["chat"]', 0, '', 1, 2, 1, NULL), ('old', 'Old', 'compatible', 'https://old.example.com', '["chat"]', 0, '', 1, 3, 1, 5)
+        """.exec()?
+    let _ = sql"""
+        INSERT INTO account(id, provider, name, secret, tail, enabled, created_ms, models) VALUES
+            ('acc_1', 'openai', 'Main', x'01', 'x7Qp', 1, 1, NULL), ('acc_2', 'router', 'Free', x'01', 'x7Qp', 1, 1, '["*:free"]'), ('acc_3', 'router', 'Paid', x'01', 'x7Qp', 1, 2, NULL)
+        """.exec()?
+    let _ = sql"INSERT INTO provider_model(provider, model, seen_ms) VALUES('openai', 'gpt-5.5', 5), ('openai', 'gpt-5.5-mini', 5), ('router', 'x/one', 5), ('router', 'x/one:free', 5)".exec()?
+}
+
+/// The names in `GET /models`.
+priv fn models_of(s: http.TestServer, who: str, query: str) -> str needs { http.Exchange } fails { std.Malformed } {
+    let out: Vec<str> = []
+    let all = std.json.Value.parse(ask(s, who, .Get, "/api/models$query", "").body_text()?) ?? return "no JSON"
+    if all is .List { items } { for i in 0..items.len() { out.push((items[i].get("id") ?? continue).as_str() ?? "") } }
+    std.text.join(out, " ")
+}
+
+priv const ROUTER: str = "{\"providers\":[{\"id\":\"router\",\"accounts\":[\"acc_2\"]}],\"models\":null}"
+
+test "an admin says what a person and a project may use, an owner what members may, and nobody widens their own" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            suppliers()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let own = ROUTER.replace("null}", "null,\"from_settings\":false}")
+                assert ask(s, "ann", .Patch, "/api/people/per_bob", "{\"access\":$ROUTER}").body_text()?.contains("\"access\":$own")
+                assert ask(s, "bob", .Get, "/api/keys/key_bob", "").body_text()?.contains("\"providers\":null,\"models\":null,\"owner_access\":$own")
+                assert ask(s, "ann", .Patch, "/api/projects/support", "{\"access\":$ROUTER}").body_text()?.contains("\"access\":$own")
+                assert ask(s, "ann", .Get, "/api/keys/key_bot", "").body_text()?.contains("\"owner_access\":$own")
+                assert ask(s, "bob", .Get, "/api/projects/support", "").body_text()?.contains("\"access\":$own")
+                // Not one's own, and not by whoever only looks.
+                for (who, where) in [("bob", "people/per_bob"), ("vic", "people/per_vic"), ("bob", "projects/support")] { assert ask(s, who, .Patch, "/api/$where", "{\"access\":null}").status == 403 }
+                assert ask(s, "vic", .Get, "/api/audit?limit=10", "").body_text()?.contains("\"changes\":{\"access\":[null,$ROUTER]}")
+
+                // What the settings give to members: only an owner says it.
+                let mini = "{\"providers\":null,\"models\":[\"*mini\"]}"
+                assert told(ask(s, "ann", .Patch, "/api/settings", "{\"member_access\":$mini}"))?.contains("Only an owner can change member_access.")
+                assert ask(s, "alice", .Patch, "/api/settings", "{\"member_access\":$mini}").body_text()?.contains("\"member_access\":{\"providers\":null,\"models\":[\"*mini\"],\"from_settings\":false}")
+                let usual = "\"access\":{\"providers\":null,\"models\":[\"*mini\"],\"from_settings\":true}"
+                // Bob has one of his own, Vic does not, and Ann, an admin, has none.
+                assert ask(s, "ann", .Get, "/api/people/per_bob", "").body_text()?.contains("\"access\":$own")
+                assert ask(s, "ann", .Get, "/api/people/per_vic", "").body_text()?.contains(usual) && ask(s, "ann", .Get, "/api/people/per_ann", "").body_text()?.contains("\"access\":null")
+                assert ask(s, "ann", .Patch, "/api/people/per_bob", "{\"access\":null}").body_text()?.contains(usual)
+                // Two times nothing is a rule as well: it opens everything, whatever the settings say.
+                assert ask(s, "ann", .Patch, "/api/people/per_bob", "{\"access\":{\"providers\":null,\"models\":null}}").body_text()?.contains("\"access\":{\"providers\":null,\"models\":null,\"from_settings\":false}")
+                let _ = ask(s, "ann", .Patch, "/api/people/per_bob", "{\"access\":null}")
+                assert ask(s, "alice", .Patch, "/api/people/per_bob", "{\"role\":\"admin\"}").body_text()?.contains("\"access\":null")
+                assert ask(s, "alice", .Patch, "/api/people/per_bob", "{\"role\":\"member\"}").body_text()?.contains(usual)
+                // Another change of a person leaves the rule alone, and so does another setting.
+                assert ask(s, "alice", .Patch, "/api/settings", "{\"text_days\":2}").body_text()?.contains("\"models\":[\"*mini\"]")
+                assert ask(s, "alice", .Patch, "/api/settings", "{\"member_access\":null}").body_text()?.contains("\"member_access\":null")
+                assert sql"SELECT count(*) FROM setting WHERE name = 'member_access'".scalar<i64>()? == 0
+            }
+        }
+    }
+}
+
+test "a key may be wider than its owner, and only the switch for own keys closes it to a member" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            suppliers()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let _ = ask(s, "ann", .Patch, "/api/people/per_bob", "{\"access\":$ROUTER}")
+                let made = ask(s, "bob", .Post, "/api/keys", "{\"name\":\"Wide\",\"owner\":{\"kind\":\"person\",\"id\":\"per_bob\"},\"providers\":[{\"id\":\"openai\",\"accounts\":null}],\"models\":[\"*mini\"]}")
+                let wide = "\"providers\":[{\"id\":\"openai\",\"accounts\":null}],\"models\":[\"*mini\"],\"owner_access\":${ROUTER.replace("null}", "null,\"from_settings\":false}")}"
+                assert made.status == 201 && made.body_text()?.contains(wide)
+                let id = std.json.decode<Named>(made.body_text()?)?.id
+                // What holds is what both open, and here that is nothing. Once more is open to him, the key follows.
+                let d = ix.store.load_directory(NOW)?
+                assert d.keys.get_view(id) is .Some(k) && d.open_to(d.bounds(k), book).is_empty()
+                assert ask(s, "ann", .Patch, "/api/people/per_bob", "{\"access\":null}").status == 200
+                let d = ix.store.load_directory(NOW)?
+                assert d.keys.get_view(id) is .Some(k) && [o.model.clone() for o in d.open_to(d.bounds(k), book)] == ["gpt-5.5-mini"]
+                assert ask(s, "bob", .Patch, "/api/keys/$id", "{\"providers\":null}").body_text()?.contains("\"providers\":null,\"models\":[\"*mini\"]")
+                assert ask(s, "bob", .Patch, "/api/keys/$id", "{\"providers\":[],\"models\":null}").body_text()?.contains("\"providers\":[],\"models\":null")
+
+                let _ = sql"INSERT INTO setting(name, value) VALUES('own_keys', 'false')".exec()?
+                for body in ["{\"providers\":null}", "{\"providers\":[]}", "{\"models\":null}", "{\"limits\":[]}", "{\"expires_at\":null}"] { assert ask(s, "bob", .Patch, "/api/keys/$id", body).status == 403 }
+                assert ask(s, "bob", .Patch, "/api/keys/$id", "{\"name\":\"Narrow\"}").status == 200 && ask(s, "ann", .Patch, "/api/keys/$id", "{\"providers\":null}").status == 200
+            }
+        }
+    }
+}
+
+test "a rule names what is there, once, and what was there may stay" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            suppliers()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let two = "{\"id\":\"openai\",\"accounts\":null}"
+                let _ = sql"INSERT INTO alias(name, targets, created_ms) VALUES('swift', '[]', 1)".exec()?
+                let cases: Vec<(str, str)> = [
+                    ("{\"providers\":[{\"id\":\"opnai\"}]}", "The field access.providers.id names \"opnai\", and there is no such provider."),
+                    ("{\"providers\":[{\"id\":\"old\"}]}", "The field access.providers.id names \"old\", and there is no such provider."),
+                    ("{\"providers\":[$two,$two]}", "The field access.providers.id names \"openai\" twice."),
+                    ("{\"providers\":[{\"id\":\"openai\",\"accounts\":[]}]}", "The field access.providers.accounts is empty for openai. Leave the provider out, or send null for all of its accounts."),
+                    ("{\"providers\":[{\"id\":\"openai\",\"accounts\":[\"acc_2\"]}]}", "The field access.providers.accounts names \"acc_2\", and openai has no such account."),
+                    ("{\"providers\":[{\"id\":\"router\",\"accounts\":[\"acc_2\",\"acc_2\"]}]}", "The field access.providers.accounts names \"acc_2\" twice."),
+                    ("{\"models\":[\"gpt 5\"]}", "\"gpt 5\" is not a model. Write a name like gpt-6.3-astra, an alias, or a pattern like openai/* or *:free."),
+                    ("{\"models\":[\"google/*\"]}", "There is no provider \"google\". If it is the maker of a model, write */google/*."),
+                    ("{\"models\":[\"!!x\"]}", "\"!x\" is not a model. Write a name like gpt-6.3-astra, an alias, or a pattern like openai/* or *:free."),
+                    ("{\"models\":[\"!google/*\"]}", "There is no provider \"google\". If it is the maker of a model, write */google/*."),
+                    ("{\"models\":[\"!Swift\"]}", "\"swift\" is an alias, and an alias cannot be closed. Name the models it leads to."),
+                    ("{\"from_settings\":true}", "There is no field access.from_settings here."),
+                    ("{\"providers\":[{\"name\":\"openai\"}]}", "There is no field access.providers.name here."),
+                ]
+                for (rule, why) in cases {
+                    for where in ["people/per_bob", "projects/support"] {
+                        std.test.assert_eq("$where $rule", told(ask(s, "alice", .Patch, "/api/$where", "{\"access\":$rule}"))?, "400 ${std.json.encode(ProblemBody { error: Problem { code: "invalid", message: why.clone() } })}")
+                    }
+                    // The same words, with the path of a setting and of a key.
+                    if !rule.starts_with("{\"providers\":[") { continue }
+                    let setting = why.replace("access.", "member_access.")
+                    assert ask(s, "alice", .Patch, "/api/settings", "{\"member_access\":$rule}").body_text()?.contains(std.json.encode(setting))
+                    let field = why.replace("access.", "")
+                    assert ask(s, "alice", .Patch, "/api/keys/key_bot", rule).body_text()?.contains(std.json.encode(field))
+                    assert ask(s, "alice", .Post, "/api/keys", "{\"name\":\"X\",\"owner\":{\"kind\":\"project\",\"id\":\"support\"},${rule[1..]}").body_text()?.contains(std.json.encode(field))
+                }
+                assert sql"SELECT count(*) FROM audit".scalar<i64>()? == 0
+
+                // What the rule names already may go, and the rest of it can still be changed.
+                let old = "{\"providers\":[{\"id\":\"openai\",\"accounts\":null},{\"id\":\"router\",\"accounts\":[\"acc_2\",\"acc_3\"]}],\"models\":[\"router/*\",\"*mini\"]}"
+                for where in ["people/per_bob", "projects/support"] { assert ask(s, "ann", .Patch, "/api/$where", "{\"access\":$old}").status == 200 }
+                assert ask(s, "ann", .Patch, "/api/keys/key_bot", old).status == 200
+                assert ask(s, "ann", .Delete, "/api/providers/router", "").status == 204
+                let next = old.replace("\"*mini\"", "\"*nano\"")
+                for where in ["people/per_bob", "projects/support"] { assert ask(s, "ann", .Patch, "/api/$where", "{\"access\":$next}").status == 200 }
+                assert ask(s, "ann", .Patch, "/api/keys/key_bot", next).status == 200
+                assert ask(s, "ann", .Patch, "/api/people/per_ann", "{\"access\":$next}").status == 400
+                // Bob goes by the rule for every member, which names what is gone. Whoever changes one half sends the other along.
+                assert ask(s, "ann", .Patch, "/api/people/per_bob", "{\"access\":null}").status == 200
+                let usual = "{\"providers\":[{\"id\":\"openai\",\"accounts\":[\"acc_1\",\"acc_gone\"]},{\"id\":\"router\"}],\"models\":null}"
+                let _ = sql"INSERT INTO setting(name, value) VALUES('member_access', $usual)".exec()?
+                let mini = usual.replace("null}", "[\"*mini\"]}")
+                std.test.assert_eq("a member", told(ask(s, "ann", .Patch, "/api/people/per_bob", "{\"access\":$mini}"))?.contains("\"code\""), false)
+                // It never held for an admin or a project, so there it would be new.
+                for where in ["people/per_ann", "projects/support"] { assert ask(s, "ann", .Patch, "/api/$where", "{\"access\":${mini.replace(",{\"id\":\"router\"}", "")}}").status == 400 }
+            }
+        }
+    }
+}
+
+test "a member finds only what is open to them among the models, and learns whose rule has closed a request" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            suppliers()?
+            for (id, whose) in [
+                ("ixr_1", ix.refusal.Whose.Person { id: "per_bob", name: "Bob" }), ("ixr_2", .Settings), ("ixr_3", .Key { id: "key_bob", name: "Laptop" }), ("ixr_4", .Project { id: "support", name: "Support" }),
+            ] {
+                let why = ix.refusal.Refusal.ProviderBlocked { whose: whose.clone(), provider: "openai", allowed: [] }
+                insert(Entry { id: id.clone(), key: "key_bob", person: .Some("per_bob"), state: 2, reason: .Some("provider_blocked"), status: .Some(403), details: .Some(why.details()) })?
+            }
+            insert(Entry { id: "ixr_5", key: "key_bob", person: .Some("per_bob"), state: 2, reason: .Some("model_blocked"), status: .Some(403), details: .Some("{\"value\":\"openai/x\"}") })?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let all = "openai/gpt-5.5 openai/gpt-5.5-mini router/x/one router/x/one:free"
+                std.test.assert_eq("without a rule", models_of(s, "bob", "")?, all)
+                let _ = ask(s, "ann", .Patch, "/api/people/per_bob", "{\"access\":$ROUTER}")
+                std.test.assert_eq("only the open account counts", models_of(s, "bob", "")?, "router/x/one:free")
+                // Not even when one provider is asked for, of which others get everything.
+                std.test.assert_eq("a closed provider", models_of(s, "bob", "?provider=openai")?, "")
+                std.test.assert_eq("an open one", models_of(s, "bob", "?provider=router")?, "router/x/one:free")
+                for who in ["vic", "ann"] { std.test.assert_eq(who, models_of(s, who, "")?, all) }
+
+                for (id, whose) in [
+                    ("ixr_1", "{\"kind\":\"person\",\"id\":\"per_bob\",\"name\":\"Bob\"}"), ("ixr_2", "{\"kind\":\"settings\",\"id\":\"settings\",\"name\":\"Members\"}"),
+                    ("ixr_3", "{\"kind\":\"key\",\"id\":\"key_bob\",\"name\":\"Laptop\"}"), ("ixr_4", "{\"kind\":\"project\",\"id\":\"support\",\"name\":\"Support\"}"),
+                ] { assert ask(s, "bob", .Get, "/api/requests/$id", "").body_text()?.contains("\"value\":\"openai\",\"whose\":$whose") }
+                // One from before there were rules of others.
+                assert ask(s, "bob", .Get, "/api/requests/ixr_5", "").body_text()?.contains("\"value\":\"openai/x\",\"whose\":null")
+            }
+            // What holds now, by the rules of now. A process without rules cannot say.
+            let _ = sql"UPDATE provider SET formats = '[\"chat\",\"messages\"]' WHERE id = 'openai'".exec()?
+            insert(Entry { id: "ixr_6", key: "key_gone", state: 2, reason: .Some("provider_blocked"), status: .Some(403), details: .Some("{\"value\":\"openai\"}") })?
+            insert(Entry { id: "ixr_7", key: "key_bob", person: .Some("per_bob"), state: 2, reason: .Some("model_not_found"), status: .Some(404), details: .Some("{\"value\":\"openai/x\"}") })?
+            let closed = "\"now\":{\"open\":false,\"reason\":\"provider_blocked\",\"value\":\"openai\",\"whose\":{\"kind\":\"person\",\"id\":\"per_bob\",\"name\":\"Bob\"},\"list\":\"providers\"}"
+            for (rule, id, said) in [("$ROUTER", "ixr_1", closed.clone()), ("$ROUTER", "ixr_3", closed), ("null", "ixr_1", "\"now\":{\"open\":true}"), ("null", "ixr_6", "\"now\":null"), ("null", "ixr_7", "\"now\":null")] {
+                let own: Option<str> = if rule == "null" { .None } else { .Some(rule.clone()) }
+                let _ = sql"UPDATE person SET access = $own WHERE id = 'per_bob'".exec()?
+                provide { ix.desk.Rest.Read(ix.store.load_directory(NOW)?, NOW) } {
+                    provide { Console(about) } {
+                        let s = http.TestServer.new()?
+                        for who in ["bob", "ann"] {
+                            let got = ask(s, who, .Get, "/api/requests/$id", "")
+                            if id == "ixr_6" && who == "bob" { assert got.status == 404; continue }
+                            if !got.body_text()?.contains(said) { std.test.assert_eq("$who $id $rule", got.body_text()?, said) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

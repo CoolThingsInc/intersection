@@ -1,0 +1,212 @@
+/// Recorded exchanges on disk, for a key that somebody switched to recording.
+///
+/// A recording is the folder `captures/DAY/ID` with three files:
+///   request  request line and fields, an empty line, the body
+///   answer   the same for what the client got, the body without the framing it travelled in
+///   cuts     when the answer came, a line each: `1200 head`, `1350 4096` (bytes), `9000 end whole` or `end broken`
+/// Times are microseconds since the request was accepted. A recording that met a limit or a full disk is
+/// renamed to `ID.cut`: a rename needs no space, and nothing more finds its way into the folder.
+namespace ix.tape
+
+priv const DAY_MS: i64 = 86_400_000
+/// An answer may still be coming in when the day has changed, but not for longer.
+priv const UNDER_WAY_DAYS: i64 = 3
+
+/// How much one recording, and all of them together, may take.
+@derive(Copy)
+struct Limits { one: u64, all: u64 }
+
+priv const LIMITS: Limits = Limits { one: 64 << 20, all: 5 << 30 }
+
+/// Appends one piece under `root/captures`. Called by the scribe. A full disk or a limit reached
+/// marks the recording as cut and never fails.
+pub fn write(root: str, op: ix.scribe.TapeOp, now_ms: i64) needs { std.sys.Fs } { write_within(root, op, now_ms, LIMITS) }
+
+fn write_within(root: str, op: ix.scribe.TapeOp, now_ms: i64, limits: Limits) needs { std.sys.Fs } {
+    match op {
+        .Open { id, head, body } => {
+            let Some(reel) = begin(root, id, now_ms, limits) else { return }
+            let text = without_secrets(head)
+            text.push_bytes(body)
+            let _ = reel.add("request", text)
+        },
+        .Head { id, at_us, head } => {
+            let Some(reel) = under_way(root, id, now_ms, limits) else { return }
+            let _ = reel.add("answer", without_secrets(head)) && reel.add("cuts", "$at_us head\n")
+        },
+        // The bytes go first: a line in `cuts` never promises what is not there.
+        .Chunk { id, at_us, bytes } => {
+            let Some(reel) = under_way(root, id, now_ms, limits) else { return }
+            let _ = reel.add("answer", bytes) && reel.add("cuts", "$at_us ${bytes.len()}\n")
+        },
+        .Close { id, at_us, whole } => {
+            let Some(reel) = under_way(root, id, now_ms, limits) else { return }
+            let _ = reel.add("cuts", "$at_us end ${if whole { "whole" } else { "broken" }}\n")
+        },
+    }
+}
+
+/// A recording under way.
+priv struct Reel { root: str, folder: str, limits: Limits }
+
+priv fn begin(root: str, id: str, now_ms: i64, limits: Limits) -> Option<Reel> needs { std.sys.Fs } {
+    if !is_name(id) { return .None }
+    let day = "$root/captures/${day_of(now_ms)}"
+    // Whatever goes wrong with the first two shows in the third.
+    std.sys.Fs.create_dir_mode("$root/captures", 0o700) ?? ()
+    std.sys.Fs.create_dir_mode(day, 0o700) ?? ()
+    let folder = "$day/$id"
+    if (try std.sys.Fs.create_dir_mode(folder, 0o700)) is .Err(_) { return .None }
+    .Some(Reel { root: root.clone(), folder, limits })
+}
+
+/// A long answer ends on another day than it began.
+priv fn under_way(root: str, id: str, now_ms: i64, limits: Limits) -> Option<Reel> needs { std.sys.Fs } {
+    if !is_name(id) { return .None }
+    for back in 0..=UNDER_WAY_DAYS {
+        let folder = "$root/captures/${day_of(now_ms.saturating_sub(back * DAY_MS))}/$id"
+        if std.sys.Fs.exists(folder) ?? false { return .Some(Reel { root: root.clone(), folder, limits }) }
+    }
+    .None
+}
+
+/// Appends to a file of the recording. `false`: it ends here.
+priv fn Reel.add(r: Reel, file: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let room = r.limits.one.saturating_sub(weigh(r.folder))
+    let taken = take(r.root, std.num.min(bytes.len(), room), r.limits.all) ?? 0
+    if (try append("${r.folder}/$file", bytes[..taken])) is .Ok(_) && taken == bytes.len() { return true }
+    std.sys.Fs.rename(r.folder, "${r.folder}.cut") ?? ()
+    false
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Reserves up to `want` bytes of what all recordings may take and returns how many there were.
+/// The sum is kept in a file, because counting takes long. Two gateways may be adding to it at once, so it can
+/// be a little off until [[sweep]] counts again.
+priv fn take(root: str, want: u64, most: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/captures/used"), .ReadWriteCreate, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let text = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_some(fd, mut text)?
+    let used = std.num.parse_u64(std.text.from_utf8_lossy(text)) ?? weigh_all(root)
+    let got = std.num.min(want, most.saturating_sub(used))
+    let _ = std.sys.Fs.write_at(fd, 0, used_text(used.saturating_add(got)))?
+    got
+}
+
+/// Always as long, so that it is written over the last one and needs no space.
+priv fn used_text(used: u64) -> str {
+    let out = ""
+    std.text.push_u64_pad_start(mut out, used, 20, std.text.Char('0'))
+    out
+}
+
+/// How long a recording is kept. The number comes from the settings, so it can be anything.
+priv fn kept_ms(text_days: i64) -> i64 { std.num.clamp(text_days, 1, 30) * DAY_MS }
+
+/// Deletes recordings older than `text_days` and counts how much the rest take.
+pub fn sweep(root: str, text_days: i64, now_ms: i64) needs { std.sys.Fs } {
+    let last = now_ms.saturating_sub(kept_ms(text_days))
+    let last_day = day_of(last)
+    for day in folders("$root/captures") {
+        if (try std.time.parse_date(day)) is .Err(_) || day > last_day { continue }
+        let path = "$root/captures/$day"
+        // Everything of an earlier day is old enough.
+        if day < last_day { std.sys.Fs.remove_tree(path) ?? (); continue }
+        for one in folders(path) {
+            let begun = std.sys.Fs.stat("$path/$one/request") ?? continue
+            if begun.modified.ns / 1_000_000 <= last { std.sys.Fs.remove_tree("$path/$one") ?? () }
+        }
+    }
+    if std.sys.Fs.exists("$root/captures") ?? false {
+        std.sys.Fs.write_atomic("$root/captures/used", used_text(weigh_all(root))) ?? ()
+    }
+}
+
+priv fn weigh_all(root: str) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for day in folders("$root/captures") {
+        for one in folders("$root/captures/$day") { sum = sum.saturating_add(weigh("$root/captures/$day/$one")) }
+    }
+    sum
+}
+
+priv fn weigh(folder: str) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for file in ["request", "answer", "cuts"] {
+        let s = std.sys.Fs.stat("$folder/$file") ?? continue
+        sum = sum.saturating_add(s.len)
+    }
+    sum
+}
+
+priv fn folders(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(path) ?? return []
+    [e.name.clone() for e in all if e.kind is .Dir]
+}
+
+/// What is left of a recording. `Expired`: it was made, and its files are gone.
+@derive(Copy, Eq, Show)
+pub enum Kept { Nothing, Recorded { expires_ms: i64 }, Expired }
+
+/// `started_ms` finds the day's folder; `recorded` is the flag of the request's row.
+pub fn state(root: str, id: str, started_ms: i64, recorded: bool, text_days: i64, now_ms: i64) -> Kept needs { std.sys.Fs } {
+    if !recorded { return .Nothing }
+    let expires_ms = started_ms.saturating_add(kept_ms(text_days))
+    if now_ms < expires_ms && find(root, id, started_ms) is .Some(_) { .Recorded { expires_ms } } else { .Expired }
+}
+
+/// The folder of a recording that was begun at `started_ms` or, at midnight, a moment later.
+pub fn find(root: str, id: str, started_ms: i64) -> Option<str> needs { std.sys.Fs } {
+    if !is_name(id) { return .None }
+    for day in [day_of(started_ms), day_of(started_ms.saturating_add(DAY_MS))] {
+        for name in [id.clone(), "$id.cut"] {
+            let folder = "$root/captures/$day/$name"
+            if std.sys.Fs.exists(folder) ?? false { return .Some(folder) }
+        }
+    }
+    .None
+}
+
+/// One side of an exchange, without its head.
+@derive(Eq, Show)
+pub struct Text {
+    pub content_type: str
+    /// Empty when the bytes are plain. Some answers are stored as compressed as they came.
+    pub content_encoding: str = ""
+    pub bytes: Vec<u8>
+}
+
+pub fn read_request(root: str, id: str, started_ms: i64) -> Option<Text> needs { std.sys.Fs } {
+    read_text(find(root, id, started_ms)?, "request")
+}
+
+/// While the request is running: what has arrived so far.
+pub fn read_answer(root: str, id: str, started_ms: i64) -> Option<Text> needs { std.sys.Fs } {
+    read_text(find(root, id, started_ms)?, "answer")
+}
+
+priv fn read_text(folder: str, file: str) -> Option<Text> needs { std.sys.Fs } {
+    let side = read_side("$folder/$file") ?? return .None
+    let encoding = side.field("content-encoding") ?? ""
+    .Some(Text {
+        content_type: side.field("content-type") ?? "",
+        content_encoding: if encoding == "identity" { "" } else { encoding },
+        bytes: side.body,
+    })
+}
+
+/// Days as the clock in Greenwich counts them: only this module looks for the folders.
+priv fn day_of(ms: i64) -> str { std.time.format_date(std.time.utc(std.time.Timestamp { ns: ms.saturating_mul(1_000_000) }).date) }
+
+/// A number of a request becomes a file name, and some come from an address bar.
+priv fn is_name(id: str) -> bool {
+    let bytes: [u8] = id
+    for b in bytes { if !std.text.is_ascii_alnum(b) && b != '_' { return false } }
+    !id.is_empty()
+}

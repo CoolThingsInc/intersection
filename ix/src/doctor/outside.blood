@@ -1,0 +1,106 @@
+namespace ix.doctor
+
+/// An account of a provider, tried with its own key. `others`: how many of the provider's accounts work.
+pub fn judge_account(provider: str, account: str, o: ix.providers.Outcome, others: u64) -> Finding {
+    let whose = "$provider, account $account"
+    if o.message is .Some(why) {
+        return broken("account", "$whose. $why", if others == 0 {
+            "Every request to $provider fails until this is put right in the console, under Providers."
+        } else {
+            "Put it right in the console, under Providers. Until then its requests go to the other accounts of $provider."
+        })
+    }
+    let list = if o.models == 0 { "" } else { ", and has ${o.models} ${if o.models == 1 { "model" } else { "models" }}" }
+    fine("account", "$whose, is accepted$list. It took ${o.ms} ms")
+}
+
+/// Turned on, with nobody to go to.
+pub fn judge_empty_provider(provider: str) -> Finding {
+    broken("account", "$provider has no account that is turned on, so every request to it is refused.", "Add a key in the console, under Providers, or turn the provider off.")
+}
+
+/// Whether people can sign in through a provider. `reply`: what stands at its well-known address.
+pub fn judge_issuer(name: str, issuer: str, reply: Result<ix.egress.Reply, ix.egress.EgressError>) -> Finding {
+    let correct = "Check the issuer of $name in the console, under Settings. Until it answers nobody can sign in with it."
+    let r = match reply {
+        .Err(.NoAnswer { why, .. }) | .Err(.Refused { why }) => return broken("sign-in", "$name does not answer at $issuer: $why.", correct),
+        .Ok(r) => r.clone(),
+    }
+    if r.status != 200 { return broken("sign-in", "$name answers ${r.status} at $issuer, where its description should be.", correct) }
+    let told = (try std.json.decode_bytes<Description>(r.body)).ok()
+    let says = if told is .Some(d) { d.issuer.clone() } else { "" }
+    if says == "" { return broken("sign-in", "What stands at $issuer is not the description of a sign-in provider.", correct) }
+    if ix.access.issuer_key(says) != ix.access.issuer_key(issuer) {
+        return broken("sign-in", "$name calls itself $says, and here it is written $issuer. Every sign-in is refused because of that.", "Write the issuer exactly as $says.")
+    }
+    fine("sign-in", "$name answers at $issuer")
+}
+
+@derive(std.Json)
+priv struct Description { issuer: str = "" }
+
+priv const SHAKY_MS: i64 = 5_000
+priv const WRONG_MS: i64 = 60_000
+
+/// `told`: whoever sent us the time, and how far their clock is ahead of ours. `newest_ms`: when the last request
+/// was accepted, 0 without one.
+pub fn judge_clock(told: Option<(str, i64)>, newest_ms: i64, now_ms: i64) -> Finding {
+    let set = "Turn on time synchronisation on the computer that this runs on, such as chrony or systemd-timesyncd. A wrong clock starts limits at the wrong hour and makes sign-ins fail."
+    if newest_ms - now_ms > WRONG_MS {
+        return broken("clock", "The last request is from ${ix.words.took(((newest_ms - now_ms) * 1000).to_u64())} after now, so the clock was or is wrong.", set)
+    }
+    let .Some((who, ahead_ms)) = told else { return unknown("clock", "nobody outside told the time") }
+    let size = if ahead_ms < 0 { 0 - ahead_ms } else { ahead_ms }
+    let far = ix.words.took((size * 1000).to_u64())
+    let seen = "The clock here is $far ${if ahead_ms > 0 { "behind" } else { "ahead of" }} that of $who."
+    if size > WRONG_MS { broken("clock", seen, set) }
+    else if size > SHAKY_MS { soon("clock", seen, set) }
+    else { fine("clock", "the same time as at $who") }
+}
+
+/// The time in an answer's `date`, against ours.
+pub fn ahead(headers: Vec<(str, str)>, now_ms: i64) -> Option<i64> {
+    for (name, value) in headers {
+        if std.text.eq_ignore_ascii_case(name, "date") && http.parse_date(value.trim()) is .Some(at) { return .Some(at.ns / 1_000_000 - now_ms) }
+    }
+    .None
+}
+
+/// `unpriced`: models with unknown request costs in the last week, and how many such requests there were.
+/// `renews`: a newer list is asked for every day. When it is not, what went wrong the last time is no news.
+pub fn judge_prices(list: ix.providers.PricesShown, renews: bool, unpriced: Vec<(str, i64)>) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let trouble = if list.error is .Some(why) { " $why" } else { "" }
+    if !renews {
+        if list.old {
+            out.push(soon("prices", "The price list is from ${list.at}, more than a month old, and fetching a newer one is turned off.",
+                "Turn on \"Fetch new prices every day\" in the console, under Settings. IX_PRICES_URL must not be empty for that. Or upgrade from time to time: a list comes with every version."))
+        } else { out.push(fine("prices", "the price list is from ${list.at}, fetching a newer one is turned off")) }
+    } else if list.old {
+        out.push(soon("prices", "The price list is from ${list.at}, more than a month old.$trouble",
+            "The gateway fetches a newer one every day when it can. If it may not go out, upgrade it from time to time: a list comes with every version."))
+    } else if trouble != "" {
+        out.push(soon("prices", "The price list is from ${list.at}, and no newer one could be had.$trouble", "It tries again every hour. Nothing has to be done as long as the list is not old."))
+    } else { out.push(fine("prices", "the price list is from ${list.at}")) }
+    if !list.held.is_empty() {
+        out.push(soon("prices", "A newer list has prices that are hard to believe, so the old ones still count: ${few(list.held)}.",
+            "Compare them with the provider's page. If the new price is right, set it as your own in the console."))
+    }
+    if !unpriced.is_empty() {
+        out.push(soon("prices", "These models have requests with an unknown cost in the last week: ${few([("$name ($n)") for (name, n) in unpriced])}.",
+            "Look at these requests in the console or with ix show NUMBER. A missing price or missing usage can leave the cost unknown and sums incomplete. Set a price in the console only if one is missing. A price cannot recover usage the provider never sent."))
+    }
+    out
+}
+
+/// The first five, and how many are left.
+priv fn few(all: Vec<str>) -> str {
+    let more = if all.len() > 5 { " and ${all.len() - 5} more" } else { "" }
+    "${std.text.join(all[..std.num.min(all.len(), 5)].to_vec(), ", ")}$more"
+}
+
+pub fn judge_message(c: ix.store.SilentChannel) -> Finding {
+    broken("messages", "${c.name} did not take the last notification: ${c.why}", "Correct it in the console, under Settings, and press Test there. Whoever counts on it hears nothing meanwhile.")
+}
+
+pub fn judge_collector(why: str) -> Finding { soon("telemetry", "The OpenTelemetry collector did not take the last batch: $why", "Check its address and its header in the console, under Settings.") }

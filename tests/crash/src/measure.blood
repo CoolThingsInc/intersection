@@ -1,0 +1,133 @@
+namespace crash
+
+/// Requests in the file: a month of a busy installation.
+priv const MONTH: u64 = 300_000
+priv const DAY_MS: i64 = 86_400_000
+
+/// What the scribe waits for, on a full file: writing, the work of every second and that of every minute. Microseconds, median and the slowest twentieth. Then what the desk takes from a request.
+fn measure(data: str) needs { std.sys.Host } fails { sql.Error } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let calendar = ix.desk.Calendar.utc()
+    provide { sql.sqlite.Open(std.path.join(data, "ix.db"), ix.store.options()) } {
+        ix.store.migrate()?
+        let began = std.perf.now_ns()
+        for from in 0..MONTH / 500 {
+            let ops: Vec<ix.scribe.Op> = []
+            for i in 0..500u64 {
+                let n = from * 500 + i
+                ops.push(finished("fill-$n", n, now_ms - (MONTH - n).to_i64() * (30 * DAY_MS / MONTH.to_i64())))
+            }
+            let _ = ix.store.write(ops, "fill", calendar)?
+        }
+        say("filled with $MONTH requests, ${MONTH * 1_000_000_000 / (std.perf.now_ns() - began)} a second in batches of 500")
+        let (totals, sign) = (ix.store.Totals.new("me"), ix.store.Sign { instance: "me", started_ms: now_ms })
+        ix.store.settle(mut totals, sign, now_ms, calendar)?
+        for size in [1u64, 10, 100, 500, 2_000] {
+            let times: Vec<u64> = []
+            for round in 0..100u64 {
+                let ops: Vec<ix.scribe.Op> = []
+                for i in 0..size { ops.push(finished("m-$size-$round-$i", i, now_ms)) }
+                let t = std.perf.now_ns()
+                let _ = ix.store.record(mut totals, ops, calendar)?
+                times.push(std.perf.now_ns() - t)
+            }
+            show("commit of $size", times)
+        }
+        let window = calendar.window(.Month, now_ms)
+        for question in ["a month of one key", "revision", "is_alone", "stops", "settle", "bury", "provider_health", "load_directory", "sweep"] {
+            let times: Vec<u64> = []
+            for _ in 0..50 {
+                let t = std.perf.now_ns()
+                match question {
+                    "a month of one key" => { let _ = ix.store.spent_in(.Key, "k1", window)? }
+                    "revision" => { let _ = ix.store.revision()? }
+                    "is_alone" => { let _ = ix.store.is_alone("me", now_ms)? }
+                    "stops" => { let _ = ix.store.stops("me")? }
+                    "settle" => {
+                        let _ = ix.store.record(mut totals, [finished("s-${times.len()}", 1, now_ms)], calendar)?
+                        ix.store.settle(mut totals, sign, now_ms, calendar)?
+                    }
+                    "bury" => { let _ = ix.store.bury(now_ms)? }
+                    "provider_health" => { let _ = ix.store.provider_health(now_ms)? }
+                    "load_directory" => { let _ = ix.store.load_directory(now_ms)? }
+                    _ => { let _ = ix.store.sweep(30, now_ms)? }
+                }
+                times.push(std.perf.now_ns() - t)
+            }
+            show(question, times)
+        }
+        measure_desk(now_ms, calendar)?
+    }
+}
+
+/// What the gate asks about every request, through the office with its locks: 2,000 keys with two limits each
+/// and two accounts at the provider.
+priv fn measure_desk(now_ms: i64, calendar: ix.desk.Calendar) needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    sql.exec_script("""
+        INSERT INTO person(id, name, email, role, created_ms) VALUES('p1', 'Alice', 'alice@example.com', 'owner', 1);
+        INSERT INTO provider(id, name, kind, address, formats, billing, prices, enabled, position, created_ms) VALUES
+            ('openai', 'OpenAI', 'openai', 'https://api.openai.com', '["chat"]', 0, 'openai', 1, 1, 1),
+            ('router', 'Router', 'compatible', 'https://router.example.com', '["chat"]', 0, 'router', 1, 2, 1);
+        INSERT INTO account(id, provider, name, secret, tail, enabled, created_ms) VALUES
+            ('a1', 'openai', 'One', x'01', '', 1, 1), ('a2', 'openai', 'Two', x'02', '', 1, 1);
+        INSERT INTO alias(name, targets, created_ms) VALUES('fast', '[{"provider":"openai","model":"gpt-4o"}]', 1);
+        """)?
+    sql.tx_write { mut tx =>
+        for i in 0..1_500u64 {
+            let _ = tx.exec(sql"INSERT INTO provider_model(provider, model, seen_ms) VALUES('router', ${"vendor-${i % 40}/family-$i-instruct-2026"}, 1)")?
+        }
+        for i in 0..2_000u64 {
+            let _ = tx.exec(sql"INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES(${"c$i"}, ${"Customer $i"}, 1, 'p1', 1, 1)")?
+            let _ = tx.exec(sql"INSERT INTO device(id, key, kind, name, sha256, tail, created_ms) VALUES(${"d$i"}, ${"c$i"}, 0, 'x', ${ix.core.Digest.of("secret $i").to_bytes()}, 'tail', 1)")?
+            for unit in [0i64, 1] {
+                let _ = tx.exec(sql"INSERT INTO limits(scope, subject, unit, amount, period) VALUES(0, ${"c$i"}, $unit, 1000000000000000, 3)")?
+            }
+        }
+    }?
+    let t = std.perf.now_ns()
+    let d = ix.store.load_directory(now_ms)?
+    let gauges = d.gauges()
+    ix.store.read_gauges(mut gauges, now_ms, calendar, "")?
+    say("reading 2000 keys and 4000 limits: ${(std.perf.now_ns() - t) / 1000} us")
+    let list = r#"{"fetched":"2026-12-24","lists":{"openai":[{"model":"gpt-4o","in":2,"out":8}]}}"#
+    let office = ix.desk.Office.new(ix.price.Book.read(list, "{}") ?? return)
+    office.install(move d, gauges)
+    provide { ix.desk.Desk.Live(office.share()) } {
+        ask_often("path", 200_000, ix.desk.Ask { provider: "openai", format: "chat", session: "s1", model: .Some("gpt-4o") }, now_ms)
+        ask_often("alias", 200_000, ix.desk.Ask { provider: "", format: "chat", session: "s1", model: .Some("fast") }, now_ms)
+        // The costliest answer: a name that nobody has, held against 1,500 others.
+        ask_often("unknown name", 2_000, ix.desk.Ask { provider: "", format: "chat", model: .Some("vendor-7/familie-333") }, now_ms)
+        let t = std.perf.now_ns()
+        for i in 0..20_000u64 {
+            let (s, f) = request("r", i, now_ms)
+            ix.desk.Desk.start(s.clone())
+            ix.desk.Desk.finish(s, f)
+        }
+        say("start and finish: ${(std.perf.now_ns() - t) / 20_000} ns")
+    }
+    office.release()
+}
+
+priv fn ask_often(way: str, times: u64, ask: ix.desk.Ask, now_ms: i64) needs { ix.desk.Desk, std.sys.Stdio } {
+    let shown: Vec<Vec<ix.desk.Candidate>> = []
+    for i in 0..64u64 { shown.push([ix.desk.Candidate { digest: ix.core.Digest.of("secret ${i * 31}"), tail: "tail", ours: true }]) }
+    let let_in: u64 = 0
+    let t = std.perf.now_ns()
+    for i in 0..times {
+        let caller = match ix.desk.Desk.identify(shown[i & 63], now_ms) { .Ok(c) => c, .Err(_) => continue }
+        if ix.desk.Desk.admit(caller, ask, now_ms) is .Ok(_) { let_in += 1 }
+    }
+    say("identify and admit by $way: ${(std.perf.now_ns() - t) / times} ns, $let_in of $times let in")
+}
+
+priv fn show(what: str, times: Vec<u64>) needs { std.sys.Stdio } {
+    let sorted = times.clone()
+    sorted.sort()
+    say("$what: ${sorted[sorted.len() / 2] / 1000} us, ${sorted[sorted.len() * 19 / 20] / 1000} us")
+}
+
+/// The record of a request of one of three keys.
+priv fn finished(id: str, n: u64, at_ms: i64) -> ix.scribe.Op {
+    let (started, finished) = request(id, n, at_ms)
+    .Finish { started, finished }
+}

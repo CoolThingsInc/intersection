@@ -1,0 +1,29 @@
+ixr_01MAK5BKYZ0000T36PNC9AJZ88  ok  200
+
+When       Dec 24, 04:36:11 (UTC), just now
+Key        Alice's laptop, of Alice, on MacBook
+Program    curl/8.14.1, from 127.0.0.1
+Request    POST /v1/chat/completions, 79 bytes
+Model      fast, which led to anthropic/claude-haiku-5-5
+Their id   req_291d2926a1913257ed8e0c62
+
+    0.0 ms  the key, its limits and the model are checked
+    0.0 ms  sent to openai, account Old, for gpt-6-luna
+    0.2 ms  it answered 401, so it does not accept this account's key; went on to the next account
+    0.2 ms  sent to openai, account Main, for gpt-6-luna
+    0.5 ms  it answered 529, so it is overloaded; went on to the next account
+    0.5 ms  sent to anthropic, account Main, for claude-haiku-5-5
+    0.7 ms  the answer begins, 200
+    0.8 ms  the first token
+    0.8 ms  the answer is over, 577 bytes, because of stop
+
+Cost       $0.0002125, by the price list
+       1,000 input               $0.10 a million     $0.0001
+       5,000 cache read          $0.01 a million    $0.00005
+         300 cache write        $0.125 a million  $0.0000375
+          50 output              $0.50 a million   $0.000025
+          20 of them for thinking
+           The amount is close, not exact: the provider left out something that changes the price
+
+Recorded   until Dec 27, 04:36 (UTC). Play it again: ix replay ixr_01MAK5BKYZ0000T36PNC9AJZ88
+Console    https://ix.example.com/#requests/ixr_01MAK5BKYZ0000T36PNC9AJZ88

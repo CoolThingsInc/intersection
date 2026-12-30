@@ -1,0 +1,253 @@
+namespace ix.manage
+
+/// Two makers and a machine of the company's own, each with an account and a list of models.
+priv fn sellers() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM provider".exec()?
+    let _ = sql"""
+        INSERT INTO provider(id, name, kind, address, formats, billing, prices, enabled, position, created_ms) VALUES
+            ('anthropic', 'Anthropic', 'anthropic', 'https://api.anthropic.com', '["messages"]', 0, 'anthropic', 1, 1, 1),
+            ('openai', 'OpenAI', 'openai', 'https://api.openai.com', '["responses"]', 0, 'openai', 1, 2, 1),
+            ('gpu', 'Our GPU', 'compatible', 'http://gpu:8000', '["messages","responses","chat"]', 2, '', 1, 3, 1)
+        """.exec()?
+    for id in ["anthropic", "openai", "gpu"] {
+        let _ = sql"INSERT INTO account(id, provider, name, tail, enabled, created_ms) VALUES(${"acc_$id"}, $id, 'Main', '', 1, 1)".exec()?
+    }
+    let _ = sql"""
+        INSERT INTO provider_model(provider, model, seen_ms) VALUES
+            ('anthropic', 'claude-opus-5-6', 1), ('openai', 'gpt-6.1-sol', 1), ('gpu', 'qwen3-coder', 1)
+        """.exec()?
+}
+
+@derive(std.Json)
+priv struct Told { id: str, command: str = "", windows: str = "", setup: ix.programs.Setup, fits: Map<str, ix.programs.Fit> }
+
+/// The line, and the code in its command.
+priv fn told_line(r: http.TestRes) -> (Told, str) fails { std.Malformed, std.json.Bad } {
+    let line = std.json.decode<Told>(r.body_text()?)?
+    let word = line.command.split("/connect/").get_cloned(1) ?? ""
+    let code: str = word.split(" ")[0].clone()
+    (line, code)
+}
+
+/// What is on, and how: `claude-code codex:asked`.
+priv fn on(s: ix.programs.Setup) -> str {
+    let out: Vec<str> = []
+    for (id, p) in s.programs.entries() { if p.on { out.push(if p.how is .Some(how) { "$id:$how" } else { id.clone() }) } }
+    std.text.join(out, " ")
+}
+
+test "the line stays the same while its choice changes, and the script takes what is chosen when it runs" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            sellers()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let made = ask(s, "bob", .Post, "/api/keys/key_bob/connect", "")
+                assert made.status == 201
+                let (line, code) = told_line(made)?
+                assert line.command == "curl -fsS https://llm.example.com/connect/$code | sh" && line.setup.name == "acme"
+                assert line.windows == "powershell -c \"irm https://llm.example.com/connect/$code.ps1 | iex\""
+                assert on(line.setup) == "claude-code codex:default omp:own opencode:own"
+
+                let at = "/api/keys/key_bob/connect/${line.id}"
+                let first = ask(s, "bob", .Put, at, r#"{"setup":{"programs":{"omp":{"on":false},"codex":{"model":"qwen3-coder"}}}}"#)
+                assert first.status == 200 && !first.body_text()?.contains("curl")
+                let second = told_line(ask(s, "bob", .Put, at, r#"{"setup":{"programs":{"codex":{"how":"asked"}},"name":"acme-llm"}}"#))?.0
+                assert on(second.setup) == "claude-code codex:asked opencode:own" && second.setup.name == "acme-llm"
+                assert std.json.encode(second.fits).contains(r#""codex":{"state":"ready","why":null,"uses":{"model":"qwen3-coder"}}"#)
+
+                // By hand or by the script, it is the same answer, and neither uses the line up.
+                let by_hand = ask(s, "bob", .Get, at, "").body_text()?
+                let script = ask(s, "", .Get, "/connect/$code/key", "").body_text()?
+                assert by_hand.contains(r#""name":"acme-llm""#) && script == "${by_hand[..by_hand.len() - 1]},\"seconds_left\":600}"
+
+                // A refused change leaves everything as it was.
+                assert ask(s, "bob", .Put, at, r#"{"setup":{"name":"other","programs":{"codex":{"how":"now and then"}}}}"#).status == 400
+                assert ask(s, "bob", .Get, at, "").body_text()? == by_hand
+
+                assert ask(s, "", .Post, "/connect/$code/claim", "{\"name\":\"Mac\"}").status == 200
+                for method in [http.Method.Put, http.Method.Get] {
+                    assert told(ask(s, "bob", method, at, if method is .Put { "{}" } else { "" }))? == "410 {\"error\":{\"code\":\"gone\",\"message\":\"This line does not work any more. Make a new one.\"}}"
+                }
+                // The computer has what was chosen for the line, and the next line can begin with it.
+                let device = std.json.Value.parse(ask(s, "bob", .Get, "/api/keys/key_bob", "").body_text()?)?.get("devices")?.at(0)?
+                assert device.get("connect_id")?.as_str() == .Some(line.id.clone()) && device.get("tools")?.encode() == "[]"
+                std.test.assert_eq("the computer", device.get("setup")?.encode(), "{\"name\":\"acme-llm\",\"programs\":{\"claude-code\":{\"on\":true,\"model\":null,\"opus\":null,\"sonnet\":null,\"haiku\":null},\"codex\":{\"on\":true,\"how\":\"asked\",\"model\":\"qwen3-coder\"},\"omp\":{\"on\":false,\"how\":\"own\",\"model\":null,\"fast\":null},\"opencode\":{\"on\":true,\"how\":\"own\",\"model\":null}}}")
+                let mac = sql"SELECT id FROM device".scalar<str>()?
+                let (again, _) = told_line(ask(s, "bob", .Post, "/api/keys/key_bob/connect", "{\"device\":\"$mac\",\"setup\":{\"programs\":{\"omp\":{\"on\":true}}}}"))?
+                assert on(again.setup) == "claude-code codex:asked omp:own opencode:own" && again.setup.name == "acme-llm"
+
+                // A newer line takes the place of one that nobody has used.
+                assert ask(s, "bob", .Post, "/api/keys/key_bob/connect", "{}").status == 201
+                assert ask(s, "bob", .Put, "/api/keys/key_bob/connect/${again.id}", "{}").status == 410
+                assert ask(s, "ann", .Delete, "/api/keys/key_bob/devices/$mac", "").status == 204
+                assert told(ask(s, "bob", .Post, "/api/keys/key_bob/connect", "{\"device\":\"$mac\"}"))? == "404 {\"error\":{\"code\":\"not_found\",\"message\":\"This key has no device \\\"$mac\\\".\"}}"
+            }
+        }
+    }
+}
+
+test "a program that only the script knows is connected like the others" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/connect/programs")?
+        std.sys.Fs.write("${dir.path()}/connect/programs/zed.sh", b"title='Zed'")?
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            sellers()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let (line, code) = told_line(ask(s, "bob", .Post, "/api/keys/key_bob/connect", r#"{"setup":{"programs":{"zed":{"how":"in-the-panel","model":"qwen3-coder"}}}}"#))?
+                assert on(line.setup) == "claude-code codex:default omp:own opencode:own zed:in-the-panel" && line.fits.contains("zed")
+                let claimed = ask(s, "", .Post, "/connect/$code/claim", "{}").body_text()?
+                assert claimed.contains(r#""how":"in-the-panel","try":"anthropic/claude-opus-5-6","model":"gpu/qwen3-coder","offer":"#)
+                let secret: str = claimed[std.text.find(claimed, "sk-ix-")?..][..49].clone()
+                for (body, status) in [(r#"{"tools":["zed"]}"#, 204u16), (r#"{"tools":["vim"]}"#, 400)] {
+                    assert s.call(http.TestReq.put("/connect/self").bearer(secret).body_json(body)).status == status
+                }
+                let shown = ask(s, "bob", .Get, "/api/keys/key_bob", "").body_text()?
+                assert shown.contains(r#""tools":["zed"]"#) && shown.contains(r#""zed":{"on":true,"how":"in-the-panel","model":"qwen3-coder"}"#)
+            }
+        }
+    }
+}
+
+test "a choice is made by whoever may connect the key, and opens nothing" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            sellers()?
+            let _ = sql"UPDATE key SET models = '[\"gpu/*\"]' WHERE id = 'key_bot'".exec()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let (anns, _) = told_line(ask(s, "ann", .Post, "/api/keys/key_ann/connect", ""))?
+                let (bobs, _) = told_line(ask(s, "bob", .Post, "/api/keys/key_bob/connect", ""))?
+                for (who, key, line, want) in [
+                    ("bob", "key_bob", bobs.id.clone(), 200u16), ("ann", "key_bob", bobs.id.clone(), 200), ("alice", "key_ann", anns.id.clone(), 200),
+                    // For a member the keys of others do not exist, whatever line stands behind them. And no line changes hands.
+                    ("bob", "key_ann", anns.id.clone(), 404), ("bob", "key_nobody", bobs.id.clone(), 404), ("bob", "key_bob", anns.id.clone(), 410),
+                    ("vic", "key_bob", bobs.id.clone(), 403), ("", "key_bob", bobs.id.clone(), 401),
+                ] {
+                    std.test.assert_eq("$who changes $key", ask(s, who, .Put, "/api/keys/$key/connect/$line", "{}").status, want)
+                    std.test.assert_eq("$who sees $key", ask(s, who, .Get, "/api/keys/$key/connect/$line", "").status, want)
+                }
+                assert ask(s, "vic", .Post, "/api/keys/key_ann/connect", "{}").status == 403
+
+                // The key of a project, with a list of models that leaves only the company's own machine.
+                let (line, code) = told_line(ask(s, "ann", .Post, "/api/keys/key_bot/connect", r#"{"setup":{"programs":{"codex":{"model":"qwen3-coder"}}}}"#))?
+                assert on(line.setup) == "codex:default omp:own opencode:own"
+                assert std.json.encode(line.fits).starts_with(r#"{"claude-code":{"state":"needs_model","why":"No model of this key was made for Claude Code. Choose the one it should use.","#)
+                let at = "/api/keys/key_bot/connect/${line.id}"
+                assert told(ask(s, "ann", .Put, at, r#"{"setup":{"programs":{"claude-code":{"on":true,"model":"claude-opus-5-6"}}}}"#))?
+                    == "400 {\"error\":{\"code\":\"invalid\",\"message\":\"The field setup.programs.claude-code.model names \\\"claude-opus-5-6\\\", and this key has no such model for Claude Code.\"}}"
+                let whole = ask(s, "", .Get, "/connect/$code/key", "").body_text()?
+                assert whole.contains(r#""models":{"gpu/qwen3-coder":"chat"}"#) && !whole.contains("claude-opus-5-6") && !whole.contains("gpt-6.1-sol")
+                // What was open when it was chosen may be closed when the line runs.
+                let _ = sql"UPDATE key SET models = '[\"openai/*\"]' WHERE id = 'key_bot'".exec()?
+                let later = ask(s, "", .Get, "/connect/$code/key", "").body_text()?
+                assert later.contains(r#""models":{"openai/gpt-6.1-sol":"responses"}"#) && !later.contains("qwen3-coder")
+                // An alias opens what stands behind it, and only by its own name.
+                let targets = r#"[{"provider":"anthropic","model":"claude-opus-5-6"},{"provider":"gpu","model":"qwen3-coder"}]"#
+                let _ = sql"INSERT INTO alias(name, targets, created_ms) VALUES('fast', $targets, 1)".exec()?
+                let _ = sql"UPDATE key SET models = '[\"fast\"]' WHERE id = 'key_bot'".exec()?
+                let named = ask(s, "ann", .Put, at, r#"{"setup":{"programs":{"codex":{"model":"fast"}}}}"#)
+                assert named.status == 200 && ask(s, "ann", .Put, at, r#"{"setup":{"programs":{"claude-code":{"model":"claude-opus-5-6"}}}}"#).status == 400
+                let behind = ask(s, "", .Get, "/connect/$code/key", "").body_text()?
+                assert behind.contains(r#""models":{"fast":"messages"}"#) && behind.contains(r#""try":"fast","model":null,"opus":"fast","sonnet":"fast","haiku":"fast""#)
+                assert behind.contains(r#""codex":{"on":true,"state":"needs_model","why":"No model of this key was made for Codex. Choose the one it should use.","url":"https://llm.example.com/v1","how":"default","try":"fast","model":"fast""#)
+
+                for (body, why) in [
+                    (r#"{"setup":{"programs":{"vim":{"on":true}}}}"#, "There is no program \\\"vim\\\" here."),
+                    (r#"{"setup":{"programs":{"codex":{"fast":"x"}}}}"#, "There is no field setup.programs.codex.fast here."),
+                    (r#"{"setup":{"programs":{"codex":{"on":"yes"}}}}"#, "The field setup.programs.codex.on must be true or false."),
+                    (r#"{"setup":{"programs":{"codex":null}}}"#, "The field setup.programs.codex must be of another kind."),
+                    (r#"{"setup":{"programs":{"codex":{"on":true,"on":false}}}}"#, "The field setup.programs.codex.on is given twice."),
+                    (r#"{"setup":{"name":"openai"}}"#, "\\\"openai\\\" is what Codex, omp or OpenCode calls a provider of its own. Choose another name."),
+                ] {
+                    std.test.assert_eq(body, told(ask(s, "ann", .Put, at, body))?, "400 {\"error\":{\"code\":\"invalid\",\"message\":\"$why\"}}")
+                }
+
+                // By hand: the secret comes at once, and the list of machines says how it was meant.
+                let hand = ask(s, "bob", .Post, "/api/keys/key_bob/devices", r#"{"name":"Desk","setup":{"programs":{"omp":{"on":false},"opencode":{"on":false}}}}"#).body_text()?
+                assert hand.contains(r#""kind":"server","name":"Desk""#) && hand.contains(r#""setup":{"name":"acme","programs":{"claude-code":{"on":true,"#) && hand.contains(r#""opencode":{"on":false,"#)
+                assert ask(s, "bob", .Post, "/api/keys/key_bob/devices", r#"{"name":"Desk","setup":{"programs":{"omp":{"model":"gpt-9"}}}}"#).status == 400
+                assert ask(s, "bob", .Post, "/api/keys/key_bob/devices", r#"{"name":"Desk"}"#).body_text()?.contains(r#""setup":null"#)
+                assert sql"SELECT count(*) FROM device".scalar<i64>()? == 2
+            }
+        }
+    }
+}
+
+test "a key that does not work connects nothing, and its line waits" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            sellers()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let (_, bobs) = told_line(ask(s, "ann", .Post, "/api/keys/key_bob/connect", ""))?
+                let (_, bots) = told_line(ask(s, "ann", .Post, "/api/keys/key_bot/connect", ""))?
+                let where = "at https://llm.example.com/#keys/key_bob and run the line again."
+                for (code, off, on, reason, why) in [
+                    (bobs.clone(), sql"UPDATE key SET enabled = 0 WHERE id = 'key_bob'", sql"UPDATE key SET enabled = 1", "key_inactive", "Key \\\"Laptop\\\" is turned off. Turn it on $where"),
+                    (bobs.clone(), sql"UPDATE key SET expires_ms = $NOW WHERE id = 'key_bob'", sql"UPDATE key SET expires_ms = NULL", "key_expired", "Key \\\"Laptop\\\" has expired. Extend it $where"),
+                    (bobs.clone(), sql"UPDATE person SET active = 0 WHERE id = 'per_bob'", sql"UPDATE person SET active = 1", "owner_suspended", "Bob is suspended, so key \\\"Laptop\\\" does not work."),
+                    (bobs.clone(), sql"UPDATE person SET blocked = 1 WHERE id = 'per_bob'", sql"UPDATE person SET blocked = 0", "owner_blocked", "Bob is blocked, so key \\\"Laptop\\\" does not work."),
+                    (bots, sql"UPDATE project SET blocked = 1 WHERE id = 'support'", sql"UPDATE project SET blocked = 0", "owner_blocked", "Support is blocked, so key \\\"Support bot\\\" does not work."),
+                ] {
+                    let _ = off.exec()?
+                    let want = "403 {\"error\":{\"code\":\"$reason\",\"message\":\"$why\"}}"
+                    std.test.assert_eq(reason, told(ask(s, "", .Get, "/connect/$code/key", ""))?, want)
+                    std.test.assert_eq(reason, told(ask(s, "", .Post, "/connect/$code/claim", "{}"))?, want)
+                    let _ = on.exec()?
+                    assert ask(s, "", .Get, "/connect/$code/key", "").status == 200
+                }
+                assert sql"SELECT count(*) FROM device".scalar<i64>()? == 0
+
+                // A computer that is connected already hears everything all the same: otherwise it could not be let go.
+                let claimed = ask(s, "", .Post, "/connect/$bobs/claim", "{}").body_text()?
+                let secret: str = claimed[std.text.find(claimed, "sk-ix-")?..][..49].clone()
+                let _ = sql"UPDATE key SET enabled = 0".exec()?
+                let r = s.call(http.TestReq.get("/connect/self").bearer(secret))
+                assert r.status == 200 && r.body_text()?.contains(r#""state":"ready""#)
+                // A limit that is used up ends by itself, so it stops nobody from being connected.
+                let _ = sql"UPDATE key SET enabled = 1".exec()?
+                let (_, last) = told_line(ask(s, "ann", .Post, "/api/keys/key_bob/connect", ""))?
+                let _ = sql"INSERT INTO limits(scope, subject, unit, amount, period) VALUES(1, 'key_bob', 1, 0, 2)".exec()?
+                assert ask(s, "", .Get, "/connect/$last/key", "").status == 200
+            }
+        }
+    }
+}

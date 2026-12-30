@@ -1,0 +1,463 @@
+namespace ix.fake
+
+/// What a caller heard on one connection.
+priv struct Heard {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Milliseconds at which something arrived, each once.
+    at_ms: Vec<u64> = []
+    /// The other side hung up.
+    closed: bool = false
+}
+
+/// Sends `request` to a fresh fake in simulated time and listens until the answer is whole, the fake hangs
+/// up or two hours have passed.
+priv fn talk(request: [u8]) -> Heard needs { Answers, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let s = Server.open(9000)?
+    defer Server.close(move s)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(9000), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.send(fd, request)?
+    let heard = Heard {}
+    listen_to(mut s, fd, mut heard)?
+    heard
+}
+
+priv fn listen_to(mut s: Server, fd: std.os.Fd, mut heard: Heard) needs { Answers, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    while !heard.closed && !heard.is_whole() && std.sys.Clock.now() - start < 7_200_000_000_000 {
+        s.turn(60_000)?
+        loop {
+            match (try std.sys.Net.recv_upto(fd, mut heard.bytes, 1 << 20)) {
+                .Ok(n) => {
+                    if n == 0 { heard.closed = true; break }
+                    let ms = (std.sys.Clock.now() - start) / 1_000_000
+                    if !heard.at_ms.contains(ms) { heard.at_ms.push(ms) }
+                },
+                .Err(_) => break,
+            }
+        }
+    }
+}
+
+/// The answer as an HTTP client reads it, once all of it is here.
+priv fn Heard.reply(h: Heard) -> Option<http.Reply> { try http.parse_reply(h.bytes, false) }
+
+priv fn Heard.is_whole(h: Heard) -> bool { h.reply() is .Some(_) }
+
+priv fn Heard.text(h: Heard) -> str { std.text.from_utf8_lossy(h.bytes) }
+
+/// The answer with its framing taken off. A broken one gives what had arrived.
+priv fn Heard.body(h: Heard) -> str {
+    if h.reply() is .Some(r) { return std.text.from_utf8_lossy(r.body) }
+    let raw = h.bytes.view_of()
+    let from = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+    let out = std.bytes.Bytes.new()
+    let d = http.ChunkedDecoder.new()
+    let _ = try d.feed(raw[std.num.min(from + 4, raw.len())..], mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn post(path: str, body: str) -> str {
+    "POST $path HTTP/1.1\r\nHost: fake\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn ask(model: str, stream: bool) -> str {
+    post("/v1/messages", "{\"model\":\"$model\",\"stream\":$stream,\"messages\":[]}")
+}
+
+/// Every path a provider has, with a body that asks for a stream or not.
+priv fn calls(model: str, stream: bool) -> Vec<(ix.core.Family, str)> {
+    let body = "{\"model\":\"$model\",\"stream\":$stream,\"stream_options\":{\"include_usage\":true},\"input\":\"ping\"}"
+    let gemini = if stream { ":streamGenerateContent?alt=sse" } else { ":generateContent" }
+    [
+        (.Messages, post("/v1/messages?beta=true", body)),
+        (.Responses, post("/openai/v1/responses", body)),
+        (.Chat, post("/v1/chat/completions", body)),
+        (.Embeddings, post("/v1/embeddings", body)),
+        (.ImagesGenerate, post("/v1/images/generations", body)),
+        (.ImagesEdit, post("/v1/images/edits", body)),
+        (.Gemini, post("/v1beta/models/$model$gemini", "{\"contents\":[]}")),
+        (.Gemini, post("/v1/models/$model$gemini", "{\"contents\":[]}")),
+    ]
+}
+
+/// The JSON texts of an answer: the data of its events, or its only one.
+priv fn texts(body: str) -> Vec<str> {
+    if !body.contains("data: ") { return [body.clone()] }
+    [std.text.trim(line[6..]) for line in body.lines() if line.starts_with("data: ") && !line.contains("[DONE]")]
+}
+
+/// Adds the numbers an SDK would read. Written against the providers' documents, not against `speak.blood`.
+priv fn read_usage(family: ix.core.Family, body: str) -> ix.core.Tokens fails { std.json.Bad } {
+    let t = ix.core.Tokens {}
+    for text in texts(body) {
+        let root = std.json.Cursor.new(text)
+        let at = root.opt_field("response")? ?? root.opt_field("message")? ?? root
+        if family is .Gemini {
+            let .Some(u) = root.opt_field("usageMetadata")? else { continue }
+            t.cache_read = u.i64_or("cachedContentTokenCount", 0)?
+            t.input = u.i64_or("promptTokenCount", 0)? - t.cache_read
+            t.reasoning = u.i64_or("thoughtsTokenCount", 0)?
+            t.output = u.i64_or("candidatesTokenCount", 0)? + t.reasoning
+            continue
+        }
+        let .Some(u) = at.opt_field("usage")? else { continue }
+        if u.kind()? is .Null { continue }
+        match family {
+            .Messages => {
+                t.input = u.i64_or("input_tokens", t.input)?
+                t.cache_read = u.i64_or("cache_read_input_tokens", t.cache_read)?
+                if u.opt_field("cache_creation")? is .Some(w) {
+                    t.cache_write_short = w.i64_or("ephemeral_5m_input_tokens", 0)?
+                    t.cache_write_long = w.i64_or("ephemeral_1h_input_tokens", 0)?
+                }
+                t.output = u.i64_or("output_tokens", t.output)?
+                if u.opt_field("output_tokens_details")? is .Some(o) { t.reasoning = o.i64_or("thinking_tokens", 0)? }
+            },
+            .Responses => {
+                let details = u.field("input_tokens_details")?
+                let written = details.field("cache_write_tokens_details")?
+                t.cache_read = details.field("cached_tokens")?.as_i64()?
+                t.cache_write_short = written.field("ttl_30m_tokens")?.as_i64()?
+                t.cache_write_long = written.field("ttl_12h_tokens")?.as_i64()?
+                t.input = u.field("input_tokens")?.as_i64()? - t.cache_read - t.cache_write_short - t.cache_write_long
+                t.output = u.field("output_tokens")?.as_i64()?
+                t.reasoning = u.field("output_tokens_details")?.field("reasoning_tokens")?.as_i64()?
+            },
+            .Chat => {
+                let details = u.field("prompt_tokens_details")?
+                t.cache_read = details.field("cached_tokens")?.as_i64()?
+                t.cache_write_short = details.field("cache_write_tokens")?.as_i64()?
+                t.input = u.field("prompt_tokens")?.as_i64()? - t.cache_read - t.cache_write_short
+                t.output = u.field("completion_tokens")?.as_i64()?
+                t.reasoning = u.field("completion_tokens_details")?.field("reasoning_tokens")?.as_i64()?
+            },
+            .Embeddings => t.input = u.field("total_tokens")?.as_i64()?,
+            _ => {
+                let details = u.field("input_tokens_details")?
+                t.input = details.field("text_tokens")?.as_i64()?
+                t.image_input = details.field("image_tokens")?.as_i64()?
+                t.image_output = u.field("output_tokens")?.as_i64()?
+            },
+        }
+    }
+    t
+}
+
+test "every API answers in JSON its own readers understand, with the usage it promises" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        for stream in [false, true] {
+            for (family, request) in calls("fake-ok", stream) {
+                let heard = talk(request)?
+                assert heard.text().starts_with("HTTP/1.1 200 OK\r\n") && heard.is_whole()
+                assert read_usage(family, heard.body())? == used(family)
+                assert heard.body().contains("fake-ok") || family is .ImagesGenerate | .ImagesEdit
+            }
+        }
+    }
+}
+
+test "streams end the way each API ends them" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        let ends: Vec<(str, str)> = [
+            ("/v1/messages", "data: {\"type\":\"message_stop\"}\n\n"), ("/v1/chat/completions", "data: [DONE]\n\n"),
+        ]
+        for (path, end) in ends {
+            assert talk(post(path, "{\"model\":\"m\",\"stream\":true}"))?.body().ends_with(end)
+        }
+        let responses = talk(post("/v1/responses", "{\"model\":\"m\",\"stream\":true}"))?.body()
+        let events = texts(responses)
+        assert events[events.len() - 1].starts_with("{\"type\":\"response.completed\",\"sequence_number\":18,")
+        // Chat tells its usage only to those who ask.
+        assert !talk(post("/v1/chat/completions", "{\"model\":\"m\",\"stream\":true}"))?.body().contains("usage")
+        // Without `alt=sse` Gemini streams one JSON array.
+        let list = talk(post("/v1beta/models/m:streamGenerateContent", "{}"))?.body()
+        assert std.json.Cursor.new(list).index(10)?.field("usageMetadata")?.field("totalTokenCount")?.as_i64()? == 6_050
+    }
+}
+
+test "OpenRouter names its price and says that it is busy" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        let body = talk(post("/api/v1/chat/completions", "{\"model\":\"anthropic/fake-ok\",\"stream\":true}"))?.body()
+        assert body.starts_with(": OPENROUTER PROCESSING\n\n") && body.contains("\"cost\":0.012345,")
+    }
+}
+
+test "the same request gets the same bytes, another one gets another number" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        for (_, request) in calls("fake-ok", true) { assert std.bytes.eq(talk(request)?.bytes, talk(request)?.bytes) }
+        assert !std.bytes.eq(talk(ask("claude", true))?.bytes, talk(ask("claudf", true))?.bytes)
+    }
+}
+
+test "every trick in the list is one, and a misspelled one is refused by name" {
+    for trick in TRICKS { assert Act.of(trick.model) is .Some(_) }
+    assert Act.of("claude-opus-5-6") == .Some(.Answer)
+    assert Act.of("anthropic/fake-slow-15m") == .Some(.Slow { ms: 900_000 })
+    assert Act.of("fake-big-64mb") == .Some(.Big { bytes: 67_108_864 })
+    let wrong = [
+        "fake-", "fake-sttaus-429", "fake-status-200", "fake-status-600", "fake-slow-", "fake-slow-5", "fake-slow-61m", "fake-slow--1s",
+        "fake-slow-99999999999999999999s", "fake-big-65mb", "fake-big-mb", "fake-cut-after-x",
+    ]
+    for name in wrong { assert Act.of(name) == .None }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        let heard = talk(ask("fake-sttaus-429", true))?.text()
+        assert heard.starts_with("HTTP/1.1 404 ") && heard.contains("has no model fake-sttaus-429. It has fake-ok, fake-slow-200ms,")
+    }
+}
+
+test "slow, late and silent answers keep to their clocks" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        // The head after 200 ms and 17 events after 200 ms each, the last one together with the end.
+        assert talk(ask("fake-slow-200ms", true))?.at_ms == [200 * i for i in 1..19]
+        assert talk(ask("fake-late-60s", true))?.at_ms == [60_000]
+        let silent = talk(ask("fake-silent-60s", true))?
+        assert silent.at_ms == [0, 60_000] && silent.is_whole()
+        assert talk(ask("fake-silent-60s", false))?.at_ms == [0, 60_000]
+    }
+}
+
+test "a refusal speaks the language of its API" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        let messages = talk(post("/v1/messages", "{\"model\":\"fake-status-429\"}"))?.text()
+        let from = (messages.find("request-id: ") ?? 0) + 12
+        let id: view str = messages[from..from + 28]
+        assert id.starts_with("req_") && messages == """
+            HTTP/1.1 429 Too Many Requests\r
+            content-type: application/json\r
+            content-length: 169\r
+            request-id: $id\r
+            retry-after: 30\r
+            \r
+            {"type":"error","error":{"type":"rate_limit_error","message":"The fake provider refuses with 429, as fake-status-429 asks."},"request_id":"$id"}
+            """
+        let chat = talk(post("/v1/chat/completions", "{\"model\":\"fake-status-503\"}"))?.body()
+        assert chat == "{\"error\":{\"message\":\"The fake provider refuses with 503, as fake-status-503 asks.\",\"type\":\"server_error\",\"param\":null,\"code\":null}}"
+        let gemini = talk(post("/v1beta/models/fake-status-403:generateContent", "{}"))?.body()
+        assert gemini == "{\"error\":{\"code\":403,\"message\":\"The fake provider refuses with 403, as fake-status-403 asks.\",\"status\":\"PERMISSION_DENIED\"}}"
+        assert talk(post("/v1/messages", "{\"model\":\"fake-status-529\"}"))?.text().starts_with("HTTP/1.1 529 Overloaded\r\n")
+    }
+}
+
+test "a cut answer has its first events and no end" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        let whole = talk(ask("fake-ok", true))?.body().split("\n\n")
+        let cut = talk(ask("fake-cut-after-3", true))?
+        assert cut.closed && !cut.is_whole() && !cut.text().contains("\r\n0\r\n")
+        let got = cut.body().split("\n\n")
+        assert got.len() == 4 && got[1] == whole[1] && got[2] == whole[2] && got[3] == ""
+        // Even a stream whose last event has come is cut when its framing has no end.
+        let late = talk(ask("fake-cut-after-1000", true))?
+        assert late.closed && !late.is_whole() && late.body().contains("message_stop")
+        // Half of a JSON body, whatever the number.
+        for name in ["fake-cut-after-1", "fake-cut-after-3"] {
+            for (_, request) in calls(name, false) {
+                let half = talk(request)?
+                assert half.closed && !half.is_whole() && half.text().starts_with("HTTP/1.1 200 ")
+            }
+        }
+        let gone = talk(ask("fake-hang-up", true))?
+        assert gone.closed && gone.bytes.is_empty()
+    }
+}
+
+test "an error inside a stream follows some of the answer and ends it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        let wants: Vec<(str, str)> = [
+            ("/v1/messages", "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"),
+            ("/v1/chat/completions", "data: {\"error\":{\"message\":\"The server had an error while processing your request.\",\"type\":\"server_error\",\"param\":null,\"code\":null}}\n\n"),
+        ]
+        for (path, end) in wants {
+            let heard = talk(post(path, "{\"model\":\"fake-error-event\",\"stream\":true}"))?
+            assert heard.is_whole() && heard.text().starts_with("HTTP/1.1 200 ") && heard.body().ends_with(end)
+        }
+        let responses = talk(post("/v1/responses", "{\"model\":\"fake-error-event\",\"stream\":true}"))?.body()
+        assert responses.contains("event: response.created\n") && responses.contains("\"type\":\"response.failed\",\"sequence_number\":4,")
+        for (family, request) in calls("fake-error-event", true) {
+            // Embeddings have no streams.
+            if family is .Embeddings { continue }
+            let heard = talk(request)?
+            assert heard.is_whole() && heard.body().contains("\"error\":{") && read_usage(family, heard.body())? != used(family)
+        }
+        let list = std.json.Cursor.new(talk(post("/v1beta/models/fake-error-event:streamGenerateContent", "{}"))?.body())
+        assert list.index(4)?.field("error")?.field("code")?.as_i64()? == 503
+        assert talk(ask("fake-error-event", false))?.text().starts_with("HTTP/1.1 500 ")
+    }
+}
+
+test "without usage there is no number to be found" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        for stream in [false, true] {
+            for (family, request) in calls("fake-no-usage", stream) {
+                let heard = talk(request)?
+                assert heard.is_whole() && read_usage(family, heard.body())? == ix.core.Tokens {}
+            }
+        }
+    }
+}
+
+test "a big answer has the size it was asked for" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        for stream in [false, true] {
+            let heard = talk(ask("fake-big-1mb", stream))?
+            let n = heard.body().len()
+            assert heard.is_whole() && n > 1 << 20 && n < (1 << 20) + 20_000
+        }
+        let image = talk(post("/v1/images/generations", "{\"model\":\"fake-big-1mb\",\"stream\":true}"))?
+        assert texts(image.body())[1].len() > 1 << 20
+    }
+}
+
+test "a compressed answer holds the plain one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        let r = http.parse_reply(talk(ask("fake-gzip", true))?.bytes, false)?
+        assert http.reply_header(r, "content-encoding")? == "gzip"
+        let packed = r.body.view_of()
+        let plain = std.compress.deflate.inflate_raw(packed[10..packed.len() - 8], 1 << 20)?
+        assert std.text.from_utf8_lossy(plain).ends_with("data: {\"type\":\"message_stop\"}\n\n")
+        // The last eight bytes are what `gunzip` checks: the sum and the length.
+        let tail = std.bytes.Reader.new(packed[packed.len() - 8..])
+        assert tail.u32_le() == .Some(std.hash.crc32(plain)) && tail.u32_le() == .Some(plain.len().to_u32())
+    }
+}
+
+test "lists of models take the shape the caller knows" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        let openai = talk("GET /v1/models HTTP/1.1\r\nHost: fake\r\n\r\n")?.body()
+        assert std.json.Cursor.new(openai).field("data")?.index(0)?.field("id")?.as_str()? == "claude-opus-5-6"
+        let anthropic = talk("GET /v1/models?limit=1000 HTTP/1.1\r\nHost: fake\r\nanthropic-version: 2023-06-01\r\n\r\n")?.body()
+        assert std.json.Cursor.new(anthropic).field("last_id")?.as_str()? == "fake-gzip"
+        let gemini = talk("GET /v1beta/models HTTP/1.1\r\nHost: fake\r\n\r\n")?.body()
+        assert std.json.Cursor.new(gemini).field("models")?.index(6)?.field("name")?.as_str()? == "models/fake-ok"
+        let one = talk("GET /v1/models/fake-ok HTTP/1.1\r\nHost: fake\r\n\r\n")?.body()
+        assert std.json.Cursor.new(one).field("id")?.as_str()? == "fake-ok"
+        assert talk("GET /v1/models/nothing HTTP/1.1\r\nHost: fake\r\n\r\n")?.text().starts_with("HTTP/1.1 404 ")
+        // Google's clients ask where everybody asks, and only the header with their key is their own.
+        let google = "HTTP/1.1\r\nHost: fake\r\nx-goog-api-key: k\r\n\r\n"
+        assert talk("GET /v1/models $google")?.body() == gemini
+        let entry = talk("GET /v1/models/fake-ok $google")?.body()
+        assert std.json.Cursor.new(entry).field("name")?.as_str()? == "models/fake-ok"
+        let missing = talk("GET /v1/models/nothing $google")?.body()
+        assert std.json.Cursor.new(missing).field("error")?.field("status")?.as_str()? == "NOT_FOUND"
+    }
+}
+
+test "embeddings come one per text, as numbers or as OpenAI's SDK wants them" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        let three = talk(post("/v1/embeddings", "{\"model\":\"m\",\"input\":[\"a\",\"b\",\"c\"],\"encoding_format\":\"base64\"}"))?.body()
+        let last = std.json.Cursor.new(three).field("data")?.index(2)?
+        assert last.field("index")?.as_u64()? == 2 && last.field("embedding")?.as_str()? == "d9aIPnfWCD+zQU0/"
+        let tokens = talk(post("/v1/embeddings", "{\"model\":\"m\",\"input\":[1,2,3]}"))?.body()
+        assert tokens.contains("0.26726124") && !tokens.contains("\"index\":1")
+    }
+}
+
+test "a picture is edited by form too" {
+    let form = "--b\r\ncontent-disposition: form-data; name=\"image\"; filename=\"a.png\"\r\n\r\nPNG\r\n--b\r\ncontent-disposition: form-data; name=\"model\"\r\n\r\nfake-status-400\r\n--b--\r\n"
+    let request = "POST /v1/images/edits HTTP/1.1\r\nHost: fake\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: ${form.len()}\r\n\r\n$form"
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        assert talk(request)?.text().starts_with("HTTP/1.1 400 ")
+    }
+}
+
+/// Answers with the model it was asked for.
+priv layer Parrot: Answers {
+    fn answer(req: http.Request) -> Vec<Step> { refused(req, 400, "<${model_of(req)}>") }
+}
+
+test "the model of a request is the one it asks for, not one it mentions" {
+    let mentions = "\"tools\":[{\"name\":\"spawn\",\"model\":\"small\",\"description\":\"small is enough, \\\"model\\\":\\\"small\\\"\"}]"
+    let form = "--b\r\ncontent-disposition: form-data; name=\"prompt\"\r\n\r\nsmall\r\n--b\r\ncontent-disposition: form-data; name=\"model\"\r\n\r\nlarge\r\n--b--\r\n"
+    let cases = [
+        ("/v1/responses", "{$mentions,\"model\":\"large\",\"input\":\"small\"}", "large"),
+        ("/v1/messages", "{\"model\":\"large\",$mentions}", "large"),
+        ("/v1/chat/completions", "{\"model\":\"small\"}", "small"),
+        ("/v1/embeddings", "{\"model\":\"large\",\"input\":[\"small\"]}", "large"),
+        ("/v1beta/models/large:generateContent", "{\"contents\":\"small\"}", "large"),
+        ("/v1/models/large:streamGenerateContent", "{\"contents\":\"small\"}", "large"),
+        ("/v1/images/edits", form, "large"),
+        ("/v1/chat/completions", "{$mentions}", ""), ("/v1/chat/completions", "{\"model\":", ""), ("/v1/files", "{\"model\":\"small\"}", ""),
+    ]
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Parrot } {
+        for (path, body, model) in cases {
+            let kind = if body.starts_with("--b") { "multipart/form-data; boundary=b" } else { "application/json" }
+            let heard = talk("POST $path HTTP/1.1\r\nHost: fake\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+            std.test.assert_eq("$path $body", heard.body().contains("<$model>"), true)
+        }
+    }
+}
+
+test "whoever is refused reads it in the words of his API" {
+    // What only Google, only OpenAI and only Anthropic say.
+    let words = ["\"status\":\"INVALID_ARGUMENT\"", "\"param\":null", "\"request_id\":"]
+    let cases: Vec<(str, str, u64)> = [
+        ("POST /v1/models/m:countTokens", "", 0), ("GET /v1/models", "x-goog-api-key: k\r\n", 0), ("GET /v1beta/models/m", "", 0),
+        // Not a call: some names of models have a colon in them.
+        ("GET /v1/models/llama4:8b", "", 1), ("GET /v1/models/llama4:8b", "anthropic-version: 2023-06-01\r\n", 2),
+    ]
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Parrot } {
+        for (line, fields, whose) in cases {
+            let body = talk("$line HTTP/1.1\r\nHost: fake\r\nContent-Length: 0\r\n$fields\r\n")?.body()
+            for i in 0..words.len() { std.test.assert_eq("$line $fields ${words[i]}", body.contains(words[i]), i == whose) }
+        }
+    }
+}
+
+test "one caller's silence is not another's, and a caller who leaves frees his place" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        let s = Server.open(9000)?
+        defer Server.close(move s)
+        let quiet = std.sys.Net.connect(std.sys.SocketAddr.localhost(9000), .None)?
+        defer std.sys.Net.close_quiet(move quiet)
+        std.sys.Net.send(quiet, ask("fake-silent-15m", true))?
+        s.turn(10)?
+        s.turn(10)?
+        let quick = std.sys.Net.connect(std.sys.SocketAddr.localhost(9000), .None)?
+        defer std.sys.Net.close_quiet(move quick)
+        std.sys.Net.set_nonblocking(quick, true)?
+        for _ in 0..2 {
+            // Twice on one connection.
+            std.sys.Net.send(quick, ask("fake-ok", true))?
+            let heard = Heard {}
+            listen_to(mut s, quick, mut heard)?
+            assert heard.is_whole() && heard.at_ms == [0]
+        }
+        assert s.talks.len() == 2 && s.talks[0].at < s.talks[0].steps.len()
+        std.sys.Net.shutdown_write(quiet)?
+        s.turn(10)?
+        assert s.talks[0].fd is .None
+        std.sys.Net.shutdown_write(quick)?
+        s.turn(10)?
+        assert s.talks[1].fd is .None
+    }
+}
+
+test "a socket that takes little at a time still gets every byte" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        std.sim.Env.seed(seed)
+        let plain = talk(ask("fake-big-100kb", true))?.bytes
+        std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3 })
+        assert std.bytes.eq(talk(ask("fake-big-100kb", true))?.bytes, plain)
+    }
+}
+
+test "no request brings the fake down" {
+    let paths = ["/", "", "/v1/messages", "/v1/responses", "/v1beta/models/:", "/v1beta/models/a:b:c", "/v1beta/models/%", "/v1/images/edits", "/api/v1/chat/completions", "/v1/models/", "/v1/embeddings", "//messages"]
+    let bodies = ["", "{", "{}", "[]", "null", "{\"model\":1}", "{\"model\":\"fake-\"}", "{\"model\":\"привет/\"}", "{\"model\":\"m\",\"input\":[[],[1]]}", "{\"model\":\"m\",\"input\":{}}", "{\"model\":\"m\",\"stream\":null}", "{\"model\":\"m\",\"model\":\"n\"}", "name=\"model\"\r\n\r\n"]
+    let types = ["application/json", "multipart/form-data; boundary=x", ""]
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, Answers.Fake } {
+        verify.property(.{ name: "garbage", seed: 3, trials: 400 }) { mut t =>
+            let body = std.bytes.Bytes.new()
+            body.push_str(bodies[t.pick(bodies.len())])
+            if t.pick(3) == 0 { for _ in 0..t.pick(40) { body.push_byte(t.pick(256).to_u8()) } }
+            let request = std.bytes.Bytes.new()
+            request.push_str("${["POST", "GET", "PUT"][t.pick(3)]} ${paths[t.pick(paths.len())]} HTTP/1.1\r\nHost: x\r\nContent-Type: ${types[t.pick(3)]}\r\nContent-Length: ${body.len()}\r\n\r\n")
+            request.push_bytes(body)
+            if t.pick(4) == 0 { request.truncate(t.pick(request.len())); request.push_str("\r\n\r\n") }
+            // A request cut short may wait for the rest of itself; one that is whole gets an answer.
+            let heard = (try talk(request)).ok()
+            heard is .Some(h) && (h.is_whole() || h.closed || h.bytes.is_empty())
+        }
+    }
+}

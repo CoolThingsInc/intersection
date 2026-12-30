@@ -1,0 +1,225 @@
+namespace ix.access
+
+/// Gives somebody these groups the way a sign-in does, and tells what they are afterwards:
+/// `admin okta/llm-admins support,own`.
+priv fn grouped(person: str, origin: str, groups: Vec<str>) -> str needs { sql.Db, std.sys.Random } fails { sql.Error } {
+    let by = author_of("sign_in:$origin")
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        put_groups(mut tx, person, origin, groups)?
+        settle(mut tx, by, person)?
+    })?
+    standing(person)?
+}
+
+priv fn standing(person: str) -> str needs { sql.Db } fails { sql.Error } {
+    let s = sql"SELECT role, role_sign_in, role_group, origin FROM person WHERE id = $person".query_as<Standing>()?
+    let projects = words(sql"SELECT project AS text FROM project_member WHERE person = $person ORDER BY project".query_as<Word>()?)
+    "${s[0].role} ${s[0].role_sign_in}/${s[0].role_group} ${std.text.join(projects, ",")}"
+}
+
+test "the strongest role of all groups wins, and every project a group opens is open" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        rule("okta", "support", "viewer", "")?
+        rule("okta", "llm-admins", "admin", "")?
+        rule("okta", "support", "", "support")?
+        rule("okta", "llm-admins", "", "secret")?
+        rule("okta", "future", "superuser", "")?
+        rule("okta", "ghosts", "", "deleted")?
+        turn_page()?
+        assert grouped("per_bob", "okta", ["support", "llm-admins", "everybody"])? == "admin okta/llm-admins secret,support"
+        assert deeds()? == ["sign_in:okta change per_bob {\"role\":[\"member\",\"admin\"],\"projects\":[[],[\"secret\",\"support\"]]}"]
+        // Coming again with the same groups changes nothing and says nothing.
+        assert grouped("per_bob", "okta", ["llm-admins", "support"])? == "admin okta/llm-admins secret,support"
+        assert deeds()?.len() == 1
+        // A role that this version does not know and a project that is gone give nothing.
+        assert grouped("per_vic", "okta", ["future", "ghosts"])? == "viewer / "
+        // Groups are compared as they are written.
+        assert grouped("per_vic", "okta", ["LLM-Admins", "support "])? == "viewer / "
+    }
+}
+
+test "a role from a group goes with the group, a role given by hand stays" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        provider("strict", "https://strict.example.com", "")?
+        provider("readers", "https://readers.example.com", "viewer")?
+        for p in ["okta", "strict", "readers"] {
+            rule(p, "admins", "admin", "")?
+            rule(p, "admins", "", "support")?
+        }
+        // Back to what the provider gives everybody, or to a member where it gives nothing.
+        assert grouped("per_bob", "readers", ["admins"])? == "admin readers/admins support"
+        assert grouped("per_bob", "readers", [])? == "viewer / "
+        assert grouped("per_bob", "strict", ["admins"])? == "admin strict/admins support"
+        assert grouped("per_bob", "strict", [])? == "member / "
+        // Two providers: the group of the other one still counts.
+        assert grouped("per_bob", "okta", ["admins"])? == "admin okta/admins support"
+        assert grouped("per_bob", "strict", ["admins"])? == "admin okta/admins support"
+        assert grouped("per_bob", "okta", [])? == "admin strict/admins support"
+        // Ann was made an admin by hand. No group takes that away.
+        assert grouped("per_ann", "okta", [])? == "admin / "
+        assert grouped("per_ann", "okta", ["others"])? == "admin / "
+    }
+}
+
+test "groups make and unmake owners only when a rule says owner, and never the last one" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        rule("okta", "staff", "member", "")?
+        turn_page()?
+        // Alice is in a group with a rule, but nothing is said about owners.
+        assert grouped("per_alice", "okta", ["staff"])? == "owner / "
+        rule("okta", "owners", "owner", "")?
+        // Now something is, and she is the last one.
+        assert grouped("per_alice", "okta", ["staff"])? == "owner / "
+        assert grouped("per_ann", "okta", ["owners", "staff"])? == "owner okta/owners "
+        assert grouped("per_alice", "okta", ["staff"])? == "member okta/staff "
+        assert grouped("per_ann", "okta", [])? == "owner / "
+        // A suspended owner is no help to anybody.
+        let _ = sql"UPDATE person SET role = 'owner', active = 0 WHERE id = 'per_bob'".exec()?
+        assert grouped("per_ann", "okta", ["staff"])? == "owner / "
+        assert deeds()? == ["sign_in:okta change per_ann {\"role\":[\"admin\",\"owner\"]}", "sign_in:okta change per_alice {\"role\":[\"owner\",\"member\"]}"]
+    }
+}
+
+test "a project that a rule names belongs to the groups, others stay with whoever chose the members" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        rule("okta", "support", "", "support")?
+        let _ = sql"INSERT INTO project_member(project, person) VALUES('support', 'per_bob'), ('own', 'per_bob')".exec()?
+        assert grouped("per_bob", "okta", [])? == "member / own"
+        assert grouped("per_bob", "okta", ["support"])? == "member / own,support"
+        // Nobody becomes a member of a project that is deleted.
+        let _ = sql"UPDATE project SET deleted_ms = 5 WHERE id = 'support'".exec()?
+        let _ = sql"DELETE FROM project_member".exec()?
+        assert grouped("per_bob", "okta", ["support"])? == "member / "
+    }
+}
+
+test "groups of the directory count for every provider, by name and by number" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        provider("entra", "https://login.microsoftonline.com/t/v2.0", "member")?
+        rule("okta", "Engineers", "admin", "")?
+        rule("entra", "02bd9fd6-8f93-4758-87c3-1fb73740a315", "", "support")?
+        let _ = sql"""
+            INSERT INTO directory_group(id, name, external_id, created_ms, changed_ms)
+            VALUES('grp_1', 'Engineers', '02bd9fd6-8f93-4758-87c3-1fb73740a315', 1, 1), ('grp_2', 'Others', NULL, 1, 1)
+            """.exec()?
+        assert grouped("per_bob", "scim", ["Engineers", "Others"])? == "admin okta/Engineers support"
+        assert grouped("per_bob", "scim", ["Others"])? == "member / "
+        // Somebody else's provider does not make a group of the same name count.
+        assert grouped("per_bob", "entra", ["Engineers"])? == "member / "
+    }
+}
+
+test "changed rules and a removed provider reach everybody at once" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        rule("okta", "leads", "admin", "")?
+        assert grouped("per_bob", "okta", ["leads", "staff"])? == "admin okta/leads "
+        assert grouped("per_vic", "okta", ["staff"])? == "viewer / "
+        turn_page()?
+        let by = author_of("per_alice")
+        let _ = sql"DELETE FROM group_rule".exec()?
+        rule("okta", "staff", "viewer", "")?
+        sql.tx_write(|mut tx: sql.Tx| apply_rules(mut tx, by, "okta")?)?
+        assert standing("per_bob")? == "viewer okta/staff " && standing("per_vic")? == "viewer okta/staff " && standing("per_ann")? == "admin / "
+        assert deeds()? == ["per_alice change per_bob {\"role\":[\"admin\",\"viewer\"]}"]
+        // Removed with its rules: nobody keeps what its groups gave, and nothing of them is left.
+        let _ = sql"INSERT INTO identity(issuer, subject, person, created_ms, seen_ms) VALUES('https://acme.okta.com', 's', 'per_bob', 1, 1)".exec()?
+        let _ = sql"DELETE FROM group_rule".exec()?
+        let _ = sql"DELETE FROM sign_in".exec()?
+        sql.tx_write(|mut tx: sql.Tx| apply_rules(mut tx, by, "okta")?)?
+        assert standing("per_bob")? == "member / "
+        assert sql"SELECT (SELECT count(*) FROM person_group) + (SELECT count(*) FROM identity)".scalar<i64>()? == 0
+    }
+}
+
+priv fn stays_open(closes: bool = false) -> bool needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| keep_owner_in(mut tx, closes)?)?
+        true
+    } catch { ix.store.Refused.InUse { .. } => false, _ => ? }
+}
+
+test "passwords can be switched off only when an owner has come another way" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        assert passwords()? == Passwords { left: 3, locked: true }
+        assert stays_open()?
+        let _ = sql"INSERT INTO setting(name, value) VALUES('passwords', 'false')".exec()?
+        assert !stays_open()?
+        // An admin is not enough, nor an owner through a provider that is switched off or that nobody has set up.
+        let _ = sql"INSERT INTO identity(issuer, subject, person, created_ms, seen_ms) VALUES('https://acme.okta.com', 'ann', 'per_ann', 1, 1)".exec()?
+        let _ = sql"INSERT INTO identity(issuer, subject, person, created_ms, seen_ms) VALUES('https://elsewhere.example.com', 'alice', 'per_alice', 1, 1)".exec()?
+        assert !stays_open()?
+        let _ = sql"INSERT INTO identity(issuer, subject, person, created_ms, seen_ms) VALUES('https://acme.okta.com', 'alice', 'per_alice', 1, 1)".exec()?
+        assert stays_open()? && passwords()? == Passwords { left: 3, locked: false }
+        // The issuer may be written with a slash at the end.
+        let _ = sql"UPDATE sign_in SET issuer = 'https://acme.okta.com/'".exec()?
+        assert stays_open()?
+        let _ = sql"UPDATE sign_in SET enabled = 0".exec()?
+        assert !stays_open()?
+        let _ = sql"UPDATE sign_in SET enabled = 1".exec()?
+        let _ = sql"UPDATE person SET active = 0 WHERE id = 'per_alice'".exec()?
+        assert !stays_open()?
+
+        // Passwords are on again and no owner has come any other way. Closing a provider is fine as long as one of them
+        // has a password that works, and any other change in any case.
+        let _ = sql"DELETE FROM setting".exec()?
+        let _ = sql"DELETE FROM identity".exec()?
+        let _ = sql"UPDATE person SET active = 1".exec()?
+        assert stays_open(true)? && passwords()?.left == 3
+        let _ = sql"UPDATE person SET origin = 'scim' WHERE id = 'per_alice'".exec()?
+        assert !stays_open(true)? && stays_open()? && passwords()?.left == 2
+        let _ = sql"UPDATE person SET origin = '', password = NULL WHERE id = 'per_alice'".exec()?
+        assert !stays_open(true)? && stays_open()?
+        // Before there is an owner nobody can be shut out.
+        let _ = sql"DELETE FROM person WHERE id = 'per_alice'".exec()?
+        assert stays_open(true)?
+    }
+}
+
+/// People, groups and rules at random against the rules of the chapter, written down a second time as simply as
+/// possible.
+test "whatever the groups and rules, everybody gets exactly what they say and an owner is left" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        let roles = ["owner", "admin", "member", "viewer"]
+        let (moved, kept, opened): (u64, u64, u64) = (0, 0, 0)
+        verify.property(seed: 11, trials: 250) { mut t =>
+            let _ = sql"DELETE FROM group_rule".exec()?
+            let rules: Vec<(str, str)> = []
+            for g in ["a", "b", "c"] { if t.pick(2) == 0 { rules.push((g.clone(), roles[t.pick(4)].clone())) } }
+            for r in rules { rule("okta", r.0, r.1, "")? }
+            let open_to = ["a", "b", "c"][t.pick(3)].clone()
+            rule("okta", open_to, "", "support")?
+            for person in ["per_alice", "per_ann", "per_bob"] {
+                let before = standing(person)?
+                let by_group = !before.contains(" / ")
+                let owners = sql"SELECT count(*) FROM person WHERE role = 'owner'".scalar<i64>()?
+                let groups: Vec<str> = []
+                for g in ["a", "b", "c", "x"] { if t.pick(2) == 0 { groups.push(g.clone()) } }
+                let after = grouped(person, "okta", groups)?
+
+                let best: Option<str> = .None
+                for role in roles { if best is .None && rules.any({ r => r.1 == role && groups.contains(r.0) }) { best = .Some(role.clone()) } }
+                let was: str = before[..before.find(" ")?].clone()
+                let want = if best is .Some(b) { b } else if by_group { "member" } else { was.clone() }
+                if was == "owner" && want != "owner" && (owners == 1 || !rules.any({ r => r.1 == "owner" })) {
+                    want = "owner"
+                    kept += 1
+                }
+                assert after.starts_with("$want ")
+                assert after.ends_with(" support") == groups.contains(open_to)
+                if want != was { moved += 1 }
+                if groups.contains(open_to) { opened += 1 }
+                assert sql"SELECT count(*) FROM person WHERE role = 'owner'".scalar<i64>()? > 0
+            }
+            true
+        }
+        assert moved > 50 && kept > 20 && opened > 50
+    }
+}

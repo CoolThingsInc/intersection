@@ -1,0 +1,496 @@
+/// What is known of models besides their price: who made one, in which formats it is offered, what it can. All of it
+/// comes from the data that `tools/facts.ts` writes, and nothing from the beginning of a name.
+namespace ix.price
+
+/// Instead of the name of a list: that of whoever made the model.
+pub const MAKER: str = "maker"
+
+/// One model at one provider, as far as the catalogue knows them.
+pub struct Look {
+    /// Who made it, in the words of the catalogue.
+    pub maker: Option<str> = .None
+    /// The formats in which this provider offers it, the recommended one first. Empty: in none of ours. `.None`: the
+    /// catalogue does not know the provider, or not this model there.
+    pub here: Option<Vec<str>> = .None
+    /// The same at its maker's.
+    pub at_maker: Option<Vec<str>> = .None
+    /// Of a model that the catalogue does not know yet: what this maker recommends for most of his models that write.
+    pub usual: Option<str> = .None
+    pub card: Card = Card {}
+}
+
+/// A model at the provider with the list `list`. `said`: whom the provider names as its maker, for a model that the
+/// catalogue does not know.
+pub fn Book.look(b: Book, list: str, model: str, said: str) -> Look {
+    let c: view Catalogue = b.catalogue
+    let offer = c.offer(list, model)
+    let at: Option<u32> = .None
+    if offer is .Some(o) && o.known != NOBODY { at = .Some(o.known) } else if c.find(model) is .Some(found) { at = .Some(found.0) }
+    // Several makers use this name, and the provider says which one it is.
+    if at is .None && c.word(said) is .Some(m) { at = c.named.get_cloned("${c.makers[m.to_u64()].word}/${ix.wire.common_name(model)}") }
+    let out = Look {}
+    if offer is .Some(o) { out.here = .Some(c.formats[o.formats.to_u64()].clone()) }
+    let maker: Option<u32> = .None
+    // One that others run and its maker does not is known, and what he does with the rest says nothing of it.
+    let is_new = true
+    let traits: Option<u32> = if offer is .Some(o) { .Some(o.traits) } else { .None }
+    if at is .Some(i) {
+        let k: view Known = c.known[i.to_u64()]
+        maker = .Some(k.maker)
+        is_new = k.is_own && k.formats == NOBODY
+        if traits is .None { traits = .Some(k.traits) }
+        if k.formats != NOBODY { out.at_maker = .Some(c.formats[k.formats.to_u64()].clone()) }
+        if k.is_own { out.card.at_maker = .Some(k.name.clone()) }
+        if !k.family.is_empty() { out.card.family = .Some(k.family.clone()) }
+        if !k.released.is_empty() { out.card.released = .Some(k.released.clone()) }
+    } else {
+        maker = c.word(prefix_of(model))
+        if maker is .None { maker = c.word(said) }
+    }
+    if traits is .Some(t) { c.traits[t.to_u64()].tell(mut out.card) }
+    if maker is .Some(m) {
+        let who: view Maker = c.makers[m.to_u64()]
+        out.maker = .Some(who.word.clone())
+        if is_new && !who.usual.is_empty() { out.usual = .Some(who.usual.clone()) }
+    }
+    out
+}
+
+/// Which words of a provider's own list name a maker, and whom. `rows`: his models, each with its `owned_by`.
+///
+/// Gateways write all kinds of things there. So a word counts only when it stands on a model that the catalogue knows,
+/// and is right on every one of them.
+pub fn Book.owners(b: Book, rows: Vec<(str, str)>) -> Map<str, str> {
+    let c: view Catalogue = b.catalogue
+    let right: Map<str, bool> = Map.new()
+    for r in rows {
+        let maker = c.word(r.1) ?? continue
+        let (at, _) = c.find(r.0) ?? continue
+        let agrees = c.known[at.to_u64()].maker == maker
+        right.insert(r.1.clone(), agrees && (right.get(r.1) ?? true))
+    }
+    let out: Map<str, str> = Map.new()
+    for word in right.keys_view() {
+        let maker = c.word(word) ?? continue
+        let name = c.makers[maker.to_u64()].word.clone()
+        let is_habit = name == HABIT && rows.all({ r => r.1 == word })
+        if (right.get(word) ?? false) && !is_habit { out.insert(word.clone(), name) }
+    }
+    out
+}
+
+/// The models of one family that came out together.
+pub struct Release {
+    pub day: str
+    /// As [[ix.wire.common_name]] writes them, and special editions last.
+    pub names: Vec<str>
+    /// Whoever made them serves one of them himself.
+    pub is_served: bool
+}
+
+/// The releases of a family from [[Card.family]], the newest first. An edition carries on the name of another model and
+/// belongs to its day: `gpt-6.2-sol-healthcare` came a week after `gpt-6.2-sol`, and it is not the next Sol.
+pub fn Book.releases(b: Book, family: str) -> Vec<Release> {
+    let all: Vec<(u64, str, str, bool)> = []
+    for k in b.catalogue.known {
+        if family.is_empty() || k.family != family || k.released.is_empty() { continue }
+        let name = ix.wire.common_name(k.name)
+        all.push((name.len(), name, k.released.clone(), k.is_own))
+    }
+    all.sort()
+    let out: Vec<Release> = []
+    for one in all {
+        let day = if all.find({ x => carries_on(one.1, x.1) }) is .Some(base) { base.2 } else { one.2.clone() }
+        if out.find_index({ r => r.day == day }) is .Some(i) {
+            if !out[i].names.contains(one.1) { out[i].names.push(one.1.clone()) }
+            out[i].is_served = out[i].is_served || one.3
+        } else { out.push(Release { day, names: [one.1.clone()], is_served: one.3 }) }
+    }
+    out.sort_by_key({ r => r.day.clone() })
+    out.reverse()
+    out
+}
+
+/// Whether `name` is `base` and a word more. With a number more it is another version: `claude-opus-5-6`.
+priv fn carries_on(name: str, base: str) -> bool {
+    let (all, from) = (std.bytes.of_str(name), base.len())
+    if !name.starts_with(base) || all.len() < from + 2 { return false }
+    all[from] == '-' && all[from + 1] >= 'a' && all[from + 1] <= 'z'
+}
+
+/// What LiteLLM and others write on every model, whoever made it.
+priv const HABIT: str = "openai"
+priv const NOBODY: u32 = 0xffff_ffff
+
+/// What each bit of [[Traits]] stands for.
+priv const SENSES: [str; 6] = ["text", "image", "pdf", "audio", "video", "embedding"]
+priv const LEVELS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+/// More than any model reads. What is beyond is a mistake in the data.
+priv const MOST_TOKENS: i64 = 1_000_000_000
+
+struct Catalogue {
+    /// Each maker once. Everything else names him by his place here.
+    priv makers: Vec<Maker>
+    /// Every word for a maker, in small letters: `qwen` and `alibaba` are the same one.
+    priv words: Map<str, u32>
+    priv known: Vec<Known>
+    /// By the common name. A name that several makers use stands here once for each, as `maker/name`.
+    priv named: Map<str, u32>
+    /// What each provider offers, by his own names.
+    priv offers: Map<str, Map<str, Offer>>
+    /// Each set of traits and each list of formats once: most models share theirs with others.
+    priv traits: Vec<Traits>
+    priv formats: Vec<Vec<str>>
+    priv providers: Set<str>
+}
+
+priv struct Maker { word: str, list: str = "", usual: str = "" }
+
+/// A model, whoever serves it.
+priv struct Known {
+    maker: u32
+    /// What its maker calls it.
+    name: str
+    /// Its maker serves it himself, so it stands on his list under this name.
+    is_own: bool = false
+    /// Those in which he does. `NOBODY`: not known.
+    formats: u32 = NOBODY
+    traits: u32
+    family: str = ""
+    released: str = ""
+}
+
+/// A model at one provider. `known` may be `NOBODY`.
+@derive(Copy)
+priv struct Offer { known: u32, formats: u32, traits: u32 }
+
+/// Zero where nobody says anything.
+@derive(Copy, Eq, Hash)
+priv struct Traits { context: i64 = 0, output: i64 = 0, reads: u8 = 0, makes: u8 = 0, levels: u8 = 0, reasons: Option<bool> = .None, tools: Option<bool> = .None }
+
+fn Catalogue.empty() -> Catalogue {
+    Catalogue {
+        makers: [], words: Map.new(), known: [], named: Map.new(), offers: Map.new(), traits: [Traits {}], formats: [[]], providers: Set.new(),
+    }
+}
+
+priv fn Catalogue.word(c: Catalogue, said: str) -> Option<u32> { if said.is_empty() { .None } else { c.words.get_cloned(std.text.ascii_lower_str(said)) } }
+
+priv fn Catalogue.offer(c: Catalogue, list: str, model: str) -> Option<Offer> { c.offers.get_view(list)?.get_cloned(model) }
+
+/// The model that `name` means, whoever offers it, and how sure that is.
+fn Catalogue.find(c: Catalogue, name: str) -> Option<(u32, ix.core.PriceMatch)> {
+    let common = ix.wire.common_name(name)
+    if c.named.get_cloned(common) is .Some(at) { return .Some((at, .Exact)) }
+    if c.word(prefix_of(name)) is .Some(m) && c.named.get_cloned("${c.makers[m.to_u64()].word}/$common") is .Some(at) { return .Some((at, .Exact)) }
+    let (base, level) = split_effort(name)?
+    let (at, _) = c.find(base)?
+    if c.traits[c.known[at.to_u64()].traits.to_u64()].allows(level) { .Some((at, .Suffix)) } else { .None }
+}
+
+/// `name` on the list `list` without the effort at its end, when the rest is a model that has this effort.
+fn Catalogue.without_effort(c: Catalogue, list: str, name: str) -> Option<str> {
+    let (base, level) = split_effort(name)?
+    let traits = if c.offer(list, base) is .Some(o) { o.traits } else { c.known[c.find(base)?.0.to_u64()].traits }
+    if c.traits[traits.to_u64()].allows(level) { .Some(base) } else { .None }
+}
+
+/// The list of whoever made `name`, what it is called there, and how sure that is.
+fn Catalogue.at_maker(c: Catalogue, name: str) -> Option<(str, str, ix.core.PriceMatch)> {
+    let (at, how) = c.find(name)?
+    let k: view Known = c.known[at.to_u64()]
+    if k.is_own { .Some((c.makers[k.maker.to_u64()].list.clone(), k.name.clone(), how)) } else { .None }
+}
+
+/// Whether the maker of `name` offers it in `format` himself. True as long as nobody knows better.
+fn Catalogue.is_offered(c: Catalogue, name: str, format: str) -> bool {
+    let .Some((at, _)) = c.find(name) else { return true }
+    let formats = c.known[at.to_u64()].formats
+    formats == NOBODY || c.formats[formats.to_u64()].contains(format)
+}
+
+/// Whether a caller may write `level` behind the name. In parentheses it is never a part of the name.
+priv fn Traits.allows(t: Traits, level: Option<str>) -> bool {
+    let .Some(word) = level else { return true }
+    if word == "thinking" || word == "tiered" { return t.reasons ?? false }
+    for i in 0..LEVELS.len() { if LEVELS[i] == word { return t.levels >> i.to_u8() & 1 == 1 } }
+    false
+}
+
+priv fn Traits.tell(t: Traits, mut card: Card) {
+    if t.context > 0 { card.context_tokens = .Some(t.context) }
+    if t.output > 0 { card.output_tokens = .Some(t.output) }
+    if t.reads != 0 { card.reads = .Some(words_of(t.reads, SENSES)) }
+    if t.makes != 0 { card.makes = .Some(words_of(t.makes, SENSES)) }
+    if t.levels != 0 { card.effort = .Some(words_of(t.levels, LEVELS)) }
+    card.reasons = t.reasons
+    card.tools = t.tools
+}
+
+priv fn words_of(bits: u8, all: [str]) -> Vec<str> { [all[i].clone() for i in 0..all.len() if bits >> i.to_u8() & 1 == 1] }
+
+/// What it does not know it leaves out: a newer list may have words that this version cannot use.
+priv fn bits_of(words: str, all: [str]) -> u8 {
+    let bits: u8 = 0
+    for w in words.split(" ") { for i in 0..all.len() { if all[i] == w { bits = bits | 1 << i.to_u8() } } }
+    bits
+}
+
+/// What stands before the first slash.
+priv fn prefix_of(name: str) -> str { name[..std.text.find(name, "/") ?? 0].clone() }
+
+/// Facts as they are written down. What is left out is as it was.
+@derive(std.Json)
+struct FactsRow {
+    context: Option<i64>
+    output: Option<i64>
+    reads: Option<str>
+    makes: Option<str>
+    reasons: Option<bool>
+    effort: Option<str>
+    tools: Option<bool>
+}
+
+@derive(std.Json)
+struct ModelRow {
+    @std.Json(flatten: true)
+    facts: FactsRow
+    family: str = ""
+    released: str = ""
+}
+
+@derive(std.Json)
+struct OfferRow {
+    model: str = ""
+    /// `anthropic/claude-opus-5-6`. Left out where the provider calls it that himself.
+    @std.Json(rename: "is") means: Option<str>
+    speaks: str = ""
+    @std.Json(flatten: true)
+    facts: FactsRow
+}
+
+priv fn Traits.changed(t: Traits, by: FactsRow) -> Traits {
+    Traits {
+        context: tokens(by.context) ?? t.context, output: tokens(by.output) ?? t.output,
+        reads: if by.reads is .Some(w) { bits_of(w, SENSES) } else { t.reads },
+        makes: if by.makes is .Some(w) { bits_of(w, SENSES) } else { t.makes },
+        levels: if by.effort is .Some(w) { bits_of(w, LEVELS) } else { t.levels },
+        reasons: if by.reasons is .Some(r) { .Some(r) } else { t.reasons }, tools: if by.tools is .Some(x) { .Some(x) } else { t.tools },
+    }
+}
+
+priv fn tokens(n: Option<i64>) -> Option<i64> { if n is .Some(x) && x > 0 && x <= MOST_TOKENS { n } else { .None } }
+
+/// Puts a catalogue together. `text`: the file that `s` was read from. `spelled`: more words for makers. `lists`: the prices
+/// beside it, because a name that has only a price is known too. What only `older` knows stays: somebody may still use it.
+///
+/// Models and offers are read one by one: what is built up as a whole and freed again stays with the process, here one
+/// or two megabytes of its forty.
+fn catalogue_of(text: [u8], s: File, spelled: Map<str, str>, lists: Map<str, List>, older: Catalogue) -> Catalogue fails { std.json.Bad } {
+    let d = Draft { c: Catalogue.empty(), traits: Map.new(), formats: Map.new(), names: Map.new() }
+    let places: Map<str, u32> = Map.new()
+    if std.json.Cursor.new(text).opt_field("models")? is .Some(models) {
+        while models.next_field()? is .Some(f) {
+            let id = f.key_str()?
+            let row = std.json.decode_bytes<ModelRow>(f.value.raw()?)?
+            let slash = std.text.find(id, "/") ?? 0
+            if slash == 0 || slash + 1 == id.len() { continue }
+            places.insert(id.clone(), d.add(Known {
+                maker: d.maker(id[..slash].clone()), name: id[slash + 1..].clone(), traits: d.traits_at(Traits {}.changed(row.facts)),
+                family: row.family.clone(), released: row.released.clone(),
+            }))
+        }
+    }
+    if std.json.Cursor.new(text).opt_field("offers")? is .Some(offers) {
+        while offers.next_field()? is .Some(f) { d.take_list(f.key_str()?, f.value, places)? }
+    }
+    for word in s.makers.keys_view() { if s.makers.get_cloned(word) is .Some(maker) { d.also(word, maker) } }
+    for word in spelled.keys_view() { if spelled.get_cloned(word) is .Some(maker) { d.also(word, maker) } }
+    d.take_older(older)
+    d.take_priced(lists)
+    d.note_usual()
+    d.settle_names()
+    for id in s.providers.split(" ") { if !id.is_empty() { d.c.providers.insert(id.clone()) } }
+    if d.c.providers.is_empty() { d.c.providers = older.providers.clone() }
+    d.c
+}
+
+/// A catalogue in the making, and where each thing in it already stands.
+priv struct Draft {
+    c: Catalogue
+    traits: Map<Traits, u32>
+    formats: Map<str, u32>
+    /// By the common name, all that have it, each with the date that stands behind it.
+    names: Map<str, Vec<(u32, str)>>
+}
+
+priv fn Draft.traits_at(mut d: Draft, t: Traits) -> u32 {
+    if d.traits.get_cloned(t) is .Some(at) { return at }
+    let at = d.c.traits.len().to_u32()
+    d.c.traits.push(t)
+    d.traits.insert(t, at)
+    at
+}
+
+/// `speaks`: words divided by spaces.
+priv fn Draft.formats_at(mut d: Draft, speaks: str) -> u32 {
+    if d.formats.get_cloned(speaks) is .Some(at) { return at }
+    let at = d.c.formats.len().to_u32()
+    d.c.formats.push([w.clone() for w in speaks.split(" ") if !w.is_empty()])
+    d.formats.insert(speaks.clone(), at)
+    at
+}
+
+priv fn Draft.maker(mut d: Draft, word: str) -> u32 {
+    let small = std.text.ascii_lower_str(word)
+    if d.c.words.get_cloned(small) is .Some(at) { return at }
+    let at = d.c.makers.len().to_u32()
+    d.c.makers.push(Maker { word: small.clone() })
+    d.c.words.insert(small.clone(), at)
+    at
+}
+
+/// Another word for a maker. One that is a maker himself stays one.
+priv fn Draft.also(mut d: Draft, word: str, maker: str) {
+    let small = std.text.ascii_lower_str(word)
+    if !small.is_empty() && !maker.is_empty() && !d.c.words.contains(small) {
+        let at = d.maker(maker)
+        d.c.words.insert(small.clone(), at)
+    }
+}
+
+priv fn Draft.add(mut d: Draft, move k: Known) -> u32 {
+    let at = d.c.known.len().to_u32()
+    d.name(at, k.name)
+    d.c.known.push(k)
+    at
+}
+
+/// Lets a model be found by `name`.
+priv fn Draft.name(mut d: Draft, at: u32, name: str) { d.names.push_entry(ix.wire.common_name(name), (at, name[dateless(name)..].clone())) }
+
+/// The model of `maker` that already has this name, with this date.
+priv fn Draft.place(d: Draft, maker: u32, name: str) -> Option<u32> {
+    let all = d.names.get_view(ix.wire.common_name(name))?
+    let date = name[dateless(name)..]
+    .Some(all.find({ x => d.c.known[x.0.to_u64()].maker == maker && x.1 == date })?.0)
+}
+
+/// `offered`: `{"maker": "anthropic", "models": […]}`, the maker only on a list of his own.
+priv fn Draft.take_list(mut d: Draft, list: str, offered: std.json.Cursor, places: Map<str, u32>) fails { std.json.Bad } {
+    let whose: str = if offered.opt_field("maker")? is .Some(m) { m.as_str()? } else { "" }
+    let is_own = whose != ""
+    let maker = if is_own { d.maker(whose) } else { NOBODY }
+    if is_own {
+        d.c.makers[maker.to_u64()].list = list.clone()
+        d.also(list, whose)
+    }
+    let all: Map<str, Offer> = Map.new()
+    let .Some(rows) = offered.opt_field("models")? else { return }
+    while rows.next_elem()? is .Some(one) {
+        let row = std.json.decode_bytes<OfferRow>(one.raw()?)?
+        let id = row.means ?? if is_own { "$whose/${row.model}" } else { row.model }
+        let known = places.get(id) ?? NOBODY
+        let base = if known == NOBODY { Traits {} } else { d.c.traits[d.c.known[known.to_u64()].traits.to_u64()] }
+        let offer = Offer { known, formats: d.formats_at(row.speaks), traits: d.traits_at(base.changed(row.facts)) }
+        if known != NOBODY && d.c.known[known.to_u64()].maker == maker {
+            // Several names may mean one model. The one that is its own speaks for it, and all of them find it.
+            if row.means is .None || !d.c.known[known.to_u64()].is_own {
+                d.c.known[known.to_u64()].name = row.model.clone()
+                d.c.known[known.to_u64()].is_own = true
+                d.c.known[known.to_u64()].formats = offer.formats
+            }
+            if d.place(maker, row.model) is .None { d.name(known, row.model) }
+        }
+        all.insert(row.model.clone(), offer)
+    }
+    d.c.offers.insert(list.clone(), all)
+}
+
+/// What has a price on its maker's own list stands on it, also when only we have put it there. And other names of a model.
+priv fn Draft.take_priced(mut d: Draft, lists: Map<str, List>) {
+    for i in 0..d.c.makers.len() {
+        let maker = i.to_u32()
+        let list = lists.get_view(d.c.makers[i].list) ?? continue
+        for model in list.models.keys_view() {
+            // Some makers run a few models of others too.
+            if d.c.offer(d.c.makers[i].list, model) is .Some(o) && o.known != NOBODY && d.c.known[o.known.to_u64()].maker != maker { continue }
+            let at = d.place(maker, model) ?? d.add(Known { maker, name: model.clone(), traits: d.traits_at(Traits {}) })
+            if d.c.known[at.to_u64()].is_own { continue }
+            d.c.known[at.to_u64()].name = model.clone()
+            d.c.known[at.to_u64()].is_own = true
+        }
+        for name in list.aliases.keys_view() {
+            let to = list.aliases.get_view(name) ?? continue
+            if d.place(maker, name) is .None && d.place(maker, to) is .Some(at) { d.name(at, name) }
+        }
+    }
+}
+
+priv fn Draft.take_older(mut d: Draft, older: Catalogue) {
+    // Where each of its models stands now.
+    let now: Vec<u32> = []
+    for k in older.known {
+        let was: view Maker = older.makers[k.maker.to_u64()]
+        let maker = d.maker(was.word)
+        if d.c.makers[maker.to_u64()].list.is_empty() { d.c.makers[maker.to_u64()].list = was.list.clone() }
+        now.push(d.place(maker, k.name) ?? d.add(Known {
+            maker, name: k.name.clone(), is_own: k.is_own, formats: if k.formats == NOBODY { NOBODY } else { d.formats_at(std.text.join(older.formats[k.formats.to_u64()], " ")) },
+            traits: d.traits_at(older.traits[k.traits.to_u64()]), family: k.family.clone(), released: k.released.clone(),
+        }))
+    }
+    for list in older.offers.keys_view() {
+        let had = older.offers.get_view(list) ?? continue
+        let has = d.c.offers.take_or(list, Map.new())
+        for model in had.keys_view() {
+            let o = had.get(model) ?? continue
+            if has.contains(model) { continue }
+            has.insert(model.clone(), Offer {
+                known: if o.known == NOBODY { NOBODY } else { now[o.known.to_u64()] },
+                formats: d.formats_at(std.text.join(older.formats[o.formats.to_u64()], " ")), traits: d.traits_at(older.traits[o.traits.to_u64()]),
+            })
+        }
+        d.c.offers.insert(list.clone(), has)
+    }
+}
+
+/// What each maker recommends for most of his models that write. Good for one that is too new for the catalogue.
+priv fn Draft.note_usual(mut d: Draft) {
+    let counts: Vec<Vec<(str, u64)>> = [[] for _ in d.c.makers]
+    for k in d.c.known {
+        if k.formats == NOBODY || !d.c.traits[k.traits.to_u64()].writes() { continue }
+        let first = d.c.formats[k.formats.to_u64()].get_cloned(0) ?? continue
+        let own: view Vec<(str, u64)> = counts[k.maker.to_u64()]
+        if own.find_index({ c => c.0 == first }) is .Some(i) { counts[k.maker.to_u64()][i].1 += 1 } else { counts[k.maker.to_u64()].push((first, 1)) }
+    }
+    for i in 0..counts.len() {
+        let most: u64 = 0
+        for c in counts[i] {
+            if c.1 > most {
+                most = c.1
+                d.c.makers[i].usual = c.0.clone()
+            }
+        }
+    }
+}
+
+priv fn Traits.writes(t: Traits) -> bool { t.makes & 1 == 1 }
+
+/// Of several that differ only in their date, the one without a date stands for all of them. A name that several makers
+/// use tells nothing alone.
+priv fn Draft.settle_names(mut d: Draft) {
+    for common in d.names.keys_view() {
+        let all = (d.names.get_view(common) ?? continue).view_of()
+        let makers: Vec<u32> = []
+        for x in all {
+            let m = d.c.known[x.0.to_u64()].maker
+            if !makers.contains(m) { makers.push(m) }
+        }
+        for m in makers {
+            let best: Option<u32> = .None
+            for x in all { if d.c.known[x.0.to_u64()].maker == m && (best is .None || x.1 == "") { best = .Some(x.0) } }
+            let key = if makers.len() == 1 { common.clone() } else { "${d.c.makers[m.to_u64()].word}/$common" }
+            if best is .Some(at) { d.c.named.insert(key, at) }
+        }
+    }
+}

@@ -1,0 +1,246 @@
+/// The setup part of the API, in whole answers: field by field what the console's types say
+/// (`console/src/api/types.ts`).
+namespace ix.manage
+
+/// Takes every letter, but the address that ends with `gone` is.
+priv layer Post(): ix.egress.Egress {
+    fn apply(move _places: Vec<ix.egress.Destination>) {}
+    fn call(_to: str, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> ix.egress.Reply {
+        ix.egress.Reply { status: 500, headers: [], body: [] }
+    }
+    fn ask(_place: ix.egress.Destination, _method: str, target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> ix.egress.Reply {
+        ix.egress.Reply { status: if target.ends_with("/gone") { 404 } else { 200 }, headers: [], body: std.bytes.of_str("no_team") }
+    }
+}
+
+priv layer Worn(): ix.desk.Rest {
+    fn now() -> Vec<ix.desk.Resting> {
+        [
+            ix.desk.Resting { account: "acc_slow", trouble: .Away, until_ms: NOW + 60_000, since_ms: NOW },
+            ix.desk.Resting { account: "acc_busy", model: .Some("gpt-4o"), trouble: .Limited { retry_after_s: 60 }, until_ms: NOW + 60_000, since_ms: NOW },
+            ix.desk.Resting { account: "acc_busy", model: .Some("o9"), trouble: .Missing, until_ms: NOW + 60_000, since_ms: NOW },
+            ix.desk.Resting { account: "acc_bad", trouble: .Refused, until_ms: NOW + 60_000, since_ms: NOW },
+            ix.desk.Resting { account: "acc_poor", trouble: .Unpaid, until_ms: NOW + 60_000, since_ms: NOW },
+        ]
+    }
+}
+
+/// Everything after the counts, which are tested where they are made.
+priv fn head(shown: str) -> str { std.text.splitn(shown, ",\"trouble\":", 2)[0].clone() }
+
+priv fn id_after(text: str, mark: str) -> str {
+    let rest = std.text.splitn(text, mark, 2)
+    if rest.len() < 2 { "" } else { std.text.splitn(rest[1], "\"", 2)[0].clone() }
+}
+
+test "a provider from its preset to its end" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        config.assets = "."
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            std.sys.Env.Fixed(std.sys.EnvMap.from([("SPARE", "sk-made-up-spare-0002")])?), ix.desk.Reload.Nothing, ix.desk.Rest.Nobody,
+            ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off,
+        } {
+            fresh()?
+            company()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let shown = told(ask(s, "ann", .Post, "/api/providers", "{\"name\":\"DeepSeek\",\"preset\":\"deepseek\",\"address\":\"https://api.deepseek.com\",\"billing\":\"billed\",\"account\":{\"name\":\"Main\",\"secret\":\" sk-made-up-main-0001 \",\"weight\":1}}"))?
+                let main = id_after(shown, "\"accounts\":[{\"id\":\"")
+                assert head(shown) == "201 {\"id\":\"deepseek\",\"name\":\"DeepSeek\",\"kind\":\"compatible\",\"address\":\"https://api.deepseek.com\",\"formats\":[\"messages\",\"responses\",\"chat\"],\"paths\":{\"chat\":\"/chat/completions\",\"messages\":\"/anthropic/v1/messages\",\"models\":\"/models\",\"responses\":\"/responses\"},\"untested\":false,\"news\":null,\"billing\":\"billed\",\"prices\":\"deepseek\",\"zone\":null,\"native\":[],\"keeps_encoding\":false,\"headers\":[],\"most_at_once\":0,\"proxy\":null,\"enabled\":true,\"position\":2,\"models\":0,\"models_at\":null,\"accounts\":[{\"id\":\"$main\",\"name\":\"Main\",\"tail\":\"0001\",\"source\":null,\"weight\":1,\"enabled\":true,\"models\":null,\"state\":\"ok\",\"until\":null,\"resting\":[],\"requests\":0,\"failed\":0}]"
+                assert shown.contains("}],\"trouble\":null,\"health\":{\"step_minutes\":30,\"to\":\"") && shown.contains("},\"day\":{\"cost_nusd\":0,") && shown.contains("},\"month\":{\"cost_nusd\":0,")
+                // Sealed for its own row, without the spaces around it.
+                assert std.bytes.to_str(sql"SELECT secret FROM account WHERE id = $main".scalar<Vec<u8>>()?)? == "sk-made-up-main-0001"
+
+                let second = told(ask(s, "alice", .Post, "/api/providers/deepseek/accounts", "{\"name\":\"Reserve\",\"secret\":\"env:SPARE\",\"weight\":0}"))?
+                assert second.starts_with("201 ") && second.contains("\"name\":\"Reserve\",\"tail\":\"0002\",\"source\":\"env:SPARE\",\"weight\":0,")
+                assert !second.contains("sk-made-up")
+                assert told(ask(s, "alice", .Post, "/api/providers/deepseek/accounts", "{\"name\":\"Third\",\"secret\":\"env:NOWHERE\"}"))? == "400 {\"error\":{\"code\":\"invalid\",\"message\":\"The variable NOWHERE is not set.\"}}"
+                let split = told(ask(s, "ann", .Post, "/api/providers/deepseek/accounts", "{\"name\":\"Third\",\"secret\":\"sk-made up\"}"))?
+                assert split.starts_with("400 ") && !split.contains("sk-made")
+
+                // A new key takes the place of the old one, and everything else stays.
+                let renewed = told(ask(s, "ann", .Patch, "/api/providers/deepseek/accounts/$main", "{\"secret\":\"sk-made-up-newer-0003\"}"))?
+                assert renewed.starts_with("200 ") && renewed.contains("\"name\":\"Main\",\"tail\":\"0003\",\"source\":null,\"weight\":1,\"enabled\":true")
+                assert told(ask(s, "ann", .Patch, "/api/providers/deepseek/accounts/$main", "{\"enabled\":false}"))?.contains("\"enabled\":false,\"models\":null,\"state\":\"off\"")
+                // What it may be asked for. `*` is everything, and nothing at all is no list.
+                for (given, shown) in [("[\"*:free\",\"google/*\"]", "[\"*:free\",\"google/*\"]"), ("[\"*\"]", "null"), ("[\"deepseek-chat\"]", "[\"deepseek-chat\"]"), ("null", "null")] {
+                    assert told(ask(s, "ann", .Patch, "/api/providers/deepseek/accounts/$main", "{\"models\":$given}"))?.contains("\"enabled\":false,\"models\":$shown,")
+                }
+                for given in ["[]", "[\"a b\"]", "[\"\"]", "\"*\""] { assert ask(s, "ann", .Patch, "/api/providers/deepseek/accounts/$main", "{\"models\":$given}").status == 400 }
+                let few = told(ask(s, "ann", .Post, "/api/providers/deepseek/accounts", "{\"name\":\"Few\",\"secret\":\"\",\"models\":[\"*:free\"]}"))?
+                assert few.starts_with("201 ") && few.contains("\"name\":\"Few\",\"tail\":null,\"source\":null,\"weight\":1,\"enabled\":true,\"models\":[\"*:free\"],")
+                // An account is reached through its own provider only.
+                assert ask(s, "ann", .Delete, "/api/providers/openai/accounts/$main", "").status == 404 && ask(s, "ann", .Patch, "/api/providers/openai/accounts/$main", "{}").status == 404
+
+                let moved = told(ask(s, "ann", .Patch, "/api/providers/deepseek", "{\"position\":1,\"prices\":null,\"zone\":\"eu\"}"))?
+                assert moved.contains("\"prices\":null,\"zone\":\"eu\",\"native\":[],\"keeps_encoding\":false,\"headers\":[],\"most_at_once\":0,\"proxy\":null,\"enabled\":true,\"position\":1,")
+                assert ask(s, "ann", .Get, "/api/providers", "").body_text()?.starts_with("[{\"id\":\"deepseek\"")
+                assert ask(s, "ann", .Get, "/api/presets", "").body_text()?.contains("{\"id\":\"xai\",\"name\":\"xAI\",\"kind\":\"compatible\",\"address\":\"https://api.x.ai\",")
+                for n in ["0", "3", "-9223372036854775808", "9223372036854775807"] { assert ask(s, "ann", .Patch, "/api/providers/deepseek", "{\"position\":$n}").status == 400 }
+
+                assert told(ask(s, "ann", .Post, "/api/providers", "{\"name\":\"deepseek\",\"preset\":\"deepseek\"}"))?.starts_with("409 {\"error\":{\"code\":\"name_taken\"")
+                let alias = "{\"targets\":[{\"provider\":\"deepseek\",\"model\":\"deepseek-chat\"},{\"provider\":\"openai\",\"model\":\"gpt-5.5\"}]}"
+                assert told(ask(s, "ann", .Put, "/api/aliases/fast", alias))? == "200 {\"name\":\"fast\",${alias[1..]}"
+                assert told(ask(s, "bob", .Get, "/api/aliases", ""))? == "200 [{\"name\":\"fast\",${alias[1..]}]"
+                assert ask(s, "ann", .Put, "/api/aliases/slow", "{\"targets\":[]}").status == 400
+                assert told(ask(s, "ann", .Delete, "/api/providers/deepseek", ""))?.starts_with("409 {\"error\":{\"code\":\"in_use\"")
+                assert told(ask(s, "ann", .Delete, "/api/aliases/fast", ""))? == "204 " && told(ask(s, "ann", .Delete, "/api/providers/deepseek", ""))? == "204 "
+                assert sql"SELECT count(*) FROM account WHERE secret IS NOT NULL".scalar<i64>()? == 0
+                // Nothing that was typed as a secret is in the log of who did what.
+                assert sql"SELECT count(*) FROM audit WHERE changes LIKE '%made-up%'".scalar<i64>()? == 0 && sql"SELECT count(*) FROM audit".scalar<i64>()? == 15
+            }
+        }
+    }
+}
+
+test "an address that no preset knows, and a provider that is half made" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        config.assets = "."
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(), Worn(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off,
+        } {
+            fresh()?
+            company()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let own = told(ask(s, "ann", .Post, "/api/providers", "{\"name\":\"Our GPU\",\"address\":\"http://gpu:8000\",\"billing\":\"free\",\"account\":{\"name\":\"Main\",\"secret\":\"\",\"weight\":1}}"))?
+                assert own.starts_with("201 {\"id\":\"our-gpu\",\"name\":\"Our GPU\",\"kind\":\"compatible\",\"address\":\"http://gpu:8000\",\"formats\":[\"chat\",\"embeddings\"],\"paths\":{},\"untested\":true,\"news\":null,\"billing\":\"free\",\"prices\":null,")
+                assert own.contains("\"tail\":null,\"source\":null")
+                // Whoever names the formats knows them, and so does a preset.
+                assert told(ask(s, "ann", .Post, "/api/providers", "{\"name\":\"Known\",\"address\":\"http://known:8000\",\"formats\":[\"chat\",\"embeddings\"]}"))?.contains("\"formats\":[\"chat\",\"embeddings\"],\"paths\":{},\"untested\":false,")
+                // Letters of another alphabet make no address, so the preset gives the ID.
+                assert told(ask(s, "ann", .Post, "/api/providers", "{\"name\":\"Оллама\",\"preset\":\"ollama\",\"address\":\"http://ollama:11434\"}"))?.starts_with("201 {\"id\":\"ollama\",\"name\":\"Оллама\"")
+                for (body, why) in [
+                    ("{\"name\":\"Оллама\",\"address\":\"http://a:1\"}", "The name needs a Latin letter"), ("{\"name\":\"X\"}", "A provider needs an address."),
+                    ("{\"name\":\"X\",\"preset\":\"vllm\"}", "vLLM needs its address, like http://vllm:8000."),
+                    ("{\"name\":\"X\",\"address\":\"http://a:1\",\"billing\":\"barter\"}", "Billing is billed, subscription or free."),
+                    ("{\"name\":\"X\",\"address\":\"javascript:1\"}", "is not an address"), ("{\"name\":\"X\",\"address\":\"http://a:1\",\"kind\":\"openai\"}", "There is no field kind here."),
+                ] {
+                    let said = told(ask(s, "ann", .Post, "/api/providers", body))?
+                    assert said.starts_with("400 ") && said.contains(why)
+                }
+                assert ask(s, "ann", .Post, "/api/providers", "{\"name\":\"X\",\"preset\":\"nobody\"}").status == 404
+                // The account is wrong, so there is no provider either.
+                assert ask(s, "ann", .Post, "/api/providers", "{\"name\":\"X\",\"address\":\"http://a:1\",\"account\":{\"name\":\"Main\",\"weight\":-1}}").status == 400
+                assert ask(s, "ann", .Get, "/api/providers", "").body_text()?.contains("\"id\":\"x\"") == false
+
+                let _ = sql"INSERT INTO account(id, provider, name, tail, enabled, created_ms) VALUES('acc_slow', 'openai', 'Slow', '', 1, 1), ('acc_bad', 'openai', 'Bad', '', 1, 2), ('acc_poor', 'openai', 'Poor', '', 1, 3), ('acc_busy', 'openai', 'Busy', '', 1, 4)".exec()?
+                let _ = sql"INSERT INTO provider_model(provider, model, seen_ms) VALUES('openai', 'a', 5000), ('openai', 'b', 9000)".exec()?
+                let list = ask(s, "vic", .Get, "/api/providers", "").body_text()?
+                assert list.contains("\"models\":2,\"models_at\":\"1970-01-01T00:00:09Z\"")
+                assert list.contains("\"name\":\"Slow\",\"tail\":null,\"source\":null,\"weight\":1,\"enabled\":true,\"models\":null,\"state\":\"resting\",\"until\":\"2026-12-24T09:03:11.204Z\",\"resting\":[]")
+                // One model of it is busy, the account goes on.
+                assert list.contains("\"name\":\"Busy\",\"tail\":null,\"source\":null,\"weight\":1,\"enabled\":true,\"models\":null,\"state\":\"ok\",\"until\":null,\"resting\":[{\"model\":\"gpt-4o\",\"until\":\"2026-12-24T09:03:11.204Z\",\"why\":\"limited\"},{\"model\":\"o9\",\"until\":\"2026-12-24T09:03:11.204Z\",\"why\":\"missing\"}]")
+                assert list.contains("\"state\":\"refused\",\"until\":null") && list.contains("\"state\":\"unpaid\",\"until\":null")
+            }
+        }
+    }
+}
+
+test "a channel is told, and copies of the database are listed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        config.assets = "."
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.desk.Rest.Nobody, ix.vault.Vault.Plain, ix.telemetry.Telemetry.Off, Post(),
+        } {
+            fresh()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let made = told(ask(s, "ann", .Post, "/api/channels", "{\"name\":\"#llm-alerts\",\"events\":[\"limit_reached\"],\"kind\":\"slack\",\"url\":\"https://hooks.slack.com/services/made-up\"}"))?
+                let id = id_after(made, "\"id\":\"")
+                assert made == "201 {\"id\":\"$id\",\"name\":\"#llm-alerts\",\"kind\":\"slack\",\"events\":[\"limit_reached\"],\"enabled\":true,\"last_error\":null}"
+                assert told(ask(s, "ann", .Post, "/api/channels/$id/test", ""))? == "200 {\"ok\":true,\"message\":null}"
+                assert ask(s, "ann", .Patch, "/api/channels/$id", "{\"url\":\"https://hooks.slack.com/services/gone\"}").status == 200
+                assert told(ask(s, "ann", .Post, "/api/channels/$id/test", ""))? == "200 {\"ok\":false,\"message\":\"It answered 404. no_team\"}"
+                let _ = sql"UPDATE channel SET last_error = 'It answered 404.'".exec()?
+                assert told(ask(s, "ann", .Patch, "/api/channels/$id", "{\"enabled\":false}"))?.ends_with("\"enabled\":false,\"last_error\":\"It answered 404.\"}")
+                // The error was the old address's.
+                let renewed = told(ask(s, "ann", .Patch, "/api/channels/$id", "{\"url\":\"https://hooks.slack.com/services/newer\"}"))?
+                assert renewed.ends_with("\"enabled\":false,\"last_error\":null}")
+                assert told(ask(s, "ann", .Get, "/api/channels", ""))? == "200 [${renewed[4..]}]"
+                assert ask(s, "ann", .Post, "/api/channels", "{\"name\":\"X\",\"kind\":\"slack\",\"url\":\"hooks\"}").status == 400
+                assert ask(s, "ann", .Post, "/api/channels/chn_nobody/test", "").status == 404
+                assert told(ask(s, "ann", .Delete, "/api/channels/$id", ""))? == "204 " && ask(s, "ann", .Delete, "/api/channels/$id", "").status == 404
+                assert sql"SELECT count(*) FROM audit WHERE changes LIKE '%hooks%'".scalar<i64>()? == 0
+
+                assert told(ask(s, "alice", .Get, "/api/backups", ""))? == "200 []" && ask(s, "ann", .Get, "/api/backups", "").status == 403
+                let copy = told(ask(s, "alice", .Post, "/api/backups", ""))?
+                assert copy.starts_with("201 {\"name\":\"by-hand-2026-12-24T09-02-11.db\",\"at\":\"") && copy.ends_with(",\"ok\":true}")
+                assert told(ask(s, "alice", .Get, "/api/backups", ""))? == "200 [${copy[4..]}]"
+                assert sql"SELECT target FROM audit WHERE target_kind = 'backup'".scalar<str>()? == "by-hand-2026-12-24T09-02-11.db"
+            }
+        }
+    }
+}
+
+/// Bodies that would succeed, by the end of the path.
+priv const SETUP_BODIES: [(str, str); 6] = [
+    ("/providers", "{\"name\":\"X\",\"preset\":\"openai\",\"prices\":null,\"paths\":{\"messages\":\"/a/v1/messages\"},\"account\":{\"name\":\"Main\",\"secret\":\"sk-1\",\"weight\":2}}"),
+    ("/providers/{id}", "{\"name\":\"Y\",\"address\":\"https://a.example.com/v1\",\"formats\":[\"chat\"],\"zone\":\"eu\",\"enabled\":true,\"position\":1}"),
+    ("/accounts", "{\"name\":\"Spare\",\"secret\":\"file:/nowhere\",\"weight\":1,\"enabled\":false}"),
+    ("/accounts/{account}", "{\"name\":\"Other\",\"secret\":\"env:NOWHERE\",\"weight\":9223372036854775807}"),
+    ("/aliases/{name}", "{\"targets\":[{\"provider\":\"openai\",\"model\":\"gpt-5.5\"}]}"),
+    ("/channels", "{\"name\":\"C\",\"kind\":\"webhook\",\"url\":\"https://a.example.com/x\",\"events\":[\"limit_near\"]}"),
+]
+
+/// Real bodies, damaged. Whatever arrives gets an answer that is no failure of ours.
+test "no body and no path can break the setup calls" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        config.assets = "."
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Door(), ix.desk.Reload.Nothing, ix.desk.Rest.Nobody,
+            ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off,
+        } {
+            fresh()?
+            company()?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                let (good, bad): (u64, u64) = (0, 0)
+                verify.property(.{ name: "setup garbage", seed: 11, trials: 200 }) { mut t =>
+                    let rule = SETUP[t.uint_span(0, SETUP.len() - 1)]
+                    // Copies need another process and take no body.
+                    if rule.path == "/api/backups" { return true }
+                    let names = ["openai", "x", "%00", "..%2f", "%c3%28", "a%20b", "fast"]
+                    let target = rule.path.clone()
+                    for hole in ["{id}", "{account}", "{name}"] { target = target.replace(hole, names[if t.uint_span(0, 1) == 0 { 0u64 } else { t.uint_span(0, names.len() - 1) }]) }
+                    let fits = "{}"
+                    for (end, body) in SETUP_BODIES { if rule.path.ends_with(end) { fits = body.clone() } }
+                    let raw = std.bytes.of_str(fits)
+                    for _ in 0..t.uint_span(0, 2) {
+                        if raw.is_empty() { break }
+                        let at = t.uint_span(0, raw.len() - 1)
+                        match t.uint_span(0, 2) {
+                            0 => raw[at] = t.uint_span(0, 255).to_u8(),
+                            1 => raw.truncate(at),
+                            _ => { let _ = (try raw.remove(at)).ok() },
+                        }
+                    }
+                    let r = s.call(http.TestReq.new(rule.method, target).bearer("alice").header("content-type", "application/json").body_bytes(raw))
+                    if r.status < 300 { good += 1 } else { bad += 1 }
+                    r.status < 500
+                }
+                // Both ends are reached, or the test would prove nothing.
+                assert good > 20 && bad > 20
+            }
+        }
+    }
+}

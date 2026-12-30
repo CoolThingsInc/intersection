@@ -1,0 +1,164 @@
+/// `GET /usage`: what was spent between two days of the company, broken down by one thing and inside it by another.
+namespace ix.manage
+
+@derive(std.Json, ix.openapi.Described)
+pub struct Usage {
+    from: str
+    to: str
+    /// One of `project`, `person`, `key`, `model`, `provider` or `client`. What the rows are.
+    group: str
+    total: Sums
+    /// One of `hour` or `day`. What a point of `series` stands for.
+    step: str
+    /// Points without requests are there too.
+    series: Vec<Point>
+    /// The most expensive first.
+    rows: Vec<Row>
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Point {
+    /// When its hour or day begins.
+    at: str
+    cost_nusd: i64
+    requests: i64
+    failed: i64
+}
+
+/// `id` is `null` for what belongs to no project, or, among people, to keys of projects.
+@derive(std.Json, ix.openapi.Described)
+priv struct Row {
+    id: Option<str>
+    name: Option<str>
+    @std.Json(flatten: true)
+    sum: Sums
+    /// The models of the row. Of a model: its keys.
+    parts: Vec<Part>
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Part {
+    id: str
+    name: str
+    @std.Json(flatten: true)
+    sum: Sums
+}
+
+@derive(Copy, Eq)
+priv enum Group { Project, Person, Key, Model, Provider, Client }
+
+priv const GROUPS: [(str, Group); 6] =
+    [("project", .Project), ("person", .Person), ("key", .Key), ("model", .Model), ("provider", .Provider), ("client", .Client)]
+
+priv fn group_of(word: str) -> Group fails { ix.store.Refused } {
+    for (name, g) in GROUPS { if name == word { return g } }
+    fail ix.store.Refused.Invalid { why: "group must be project, person, key, model, provider or client." }
+}
+
+/// A person is found through their keys.
+priv fn Group.column(g: Group) -> ix.store.By {
+    match g { .Project => .Project, .Person | .Key => .Key, .Model => .Model, .Provider => .Provider, .Client => .Client }
+}
+
+/// While it is being added up.
+priv struct Pile { sum: Sum, parts: Map<str, Sum> }
+
+priv const MOST_DAYS: i64 = 400
+/// The rest of the parts is small, and a model that a thousand customers use has a thousand.
+priv const MOST_PARTS: u64 = 50
+
+pub fn usage(h: Here, sight: ix.store.Sight, query: str) -> Usage needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let given = http.Form.parse(query)
+    let (from, to, word) = (value(given, "from") ?? "", value(given, "to") ?? "", value(given, "group") ?? "")
+    let by = group_of(word)?
+    let inside: ix.store.By = if by is .Model { .Key } else { .Model }
+    let (first, last) = (day_of(from, "from")?, day_of(to, "to")?)
+    if last < first { fail ix.store.Refused.Invalid { why: "The first day comes after the last one." } }
+    if last - first >= MOST_DAYS { fail ix.store.Refused.Invalid { why: "The period is longer than $MOST_DAYS days." } }
+    let (provider, model) = model_asked(given)?
+    let portion = ix.store.Portion { project: value(given, "project"), person: value(given, "person"), key: value(given, "key"), provider, model }
+
+    let names = ix.store.names()?
+    let total = Sum.new()
+    let piles: Map<str, Pile> = Map.new()
+    for r in ix.store.day_sums(first, last, by.column(), inside, portion, sight)? {
+        total.take(r)
+        let at = piles.ensure(if by is .Person { names.person_with(r.one) } else { r.one.clone() }, Pile { sum: Sum.new(), parts: Map.new() })
+        let all = piles.values_view_mut()
+        all[at].sum.take(r)
+        let part = all[at].parts.ensure(r.two.clone(), Sum.new())
+        let parts = all[at].parts.values_view_mut()
+        parts[part].take(r)
+    }
+
+    // Requests are not kept for ever. Before that only whole days are known, and zeros by the hour would lie.
+    let hourly = first == last && first > h.calendar.day_number(h.now_ms) - h.settings.request_days
+    let series = if hourly { by_hour(h, first, portion, sight)? } else { by_day(h, first, last, portion, sight)? }
+    Usage {
+        from, to, group: word, total: total.shown(), step: if hourly { "hour" } else { "day" }, series,
+        rows: rows(move piles, by, names)?,
+    }
+}
+
+/// Every day has its point, also one without requests. Days to come have none.
+priv fn by_day(h: Here, first: i64, last: i64, p: ix.store.Portion, sight: ix.store.Sight) -> Vec<Point> needs { sql.Db } fails { sql.Error } {
+    let daily: Vec<Tally> = Vec.filled((last - first + 1).to_u64(), Tally {})
+    for r in ix.store.day_sums(first, last, .Day, .Nothing, p, sight)? { daily[(r.day - first).to_u64()].take(r) }
+    let out: Vec<Point> = []
+    for t in daily {
+        let at = h.calendar.day(first + out.len().to_i64()).start_ms
+        if at > h.now_ms { break }
+        out.push(Point { at: instant_text(at), cost_nusd: nano(t.cost), requests: t.requests, failed: t.failed })
+    }
+    out
+}
+
+/// A day has 23, 24 or 25 of them.
+priv fn by_hour(h: Here, day: i64, p: ix.store.Portion, sight: ix.store.Sight) -> Vec<Point> needs { sql.Db } fails { sql.Error } {
+    let w = h.calendar.day(day)
+    let out: Vec<Point> = []
+    let at = w.start_ms
+    while at < w.end_ms && at <= h.now_ms {
+        out.push(Point { at: instant_text(at), cost_nusd: 0, requests: 0, failed: 0 })
+        at += 3_600_000
+    }
+    for x in ix.store.hours(w.start_ms, w.end_ms, p, sight)? {
+        let i = x.hour.to_u64()
+        if i < out.len() { out[i] = Point { at: out[i].at.clone(), cost_nusd: nano(x.cost), requests: x.requests, failed: x.failed } }
+    }
+    out
+}
+
+/// `2026-12-01` as the number of a day. Years far away would overflow the clock.
+pub fn day_of(text: str, field: str) -> i64 fails { ix.store.Refused } {
+    let d = (try std.time.parse_date(text)).ok() ?? fail ix.store.Refused.Invalid { why: "$field must be a day like 2026-12-24." }
+    if d.year < 2000 || d.year > 2200 { fail ix.store.Refused.Invalid { why: "The year in $field is out of range." } }
+    std.time.days_from_civil(d)
+}
+
+priv fn rows(move piles: Map<str, Pile>, by: Group, names: ix.store.Names) -> Vec<Row> needs { sql.Db } fails { sql.Error } {
+    let providers: Map<str, str> = if by is .Provider { ix.store.setup_names()? } else { Map.new() }
+    let out: Vec<Row> = []
+    for (id, p) in piles.into_entries() {
+        let nobody = id == ""
+        let name: str = match by {
+            .Project => names.projects.get_cloned(id) ?? id.clone(),
+            .Person => names.people.get_cloned(id) ?? id.clone(),
+            .Key => names.key_name(id),
+            .Provider => providers.get_cloned(id) ?? id.clone(),
+            .Model | .Client => id.clone(),
+        }
+        let parts: Vec<Part> = []
+        for (part, s) in p.parts.entries() {
+            if part == "" { continue }
+            parts.push(Part { id: part.clone(), name: if by is .Model { names.key_name(part) } else { part.clone() }, sum: s.shown() })
+        }
+        parts.sort_by_key(|x| (-x.sum.cost_nusd, x.id.clone()))
+        parts.truncate(MOST_PARTS)
+        out.push(Row {
+            id: if nobody { .None } else { .Some(id.clone()) }, name: if nobody { .None } else { .Some(name) }, sum: p.sum.shown(), parts,
+        })
+    }
+    out.sort_by_key(|x| (x.id is .None, -x.sum.cost_nusd, x.id.clone()))
+    out
+}

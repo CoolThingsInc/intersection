@@ -1,0 +1,12 @@
+namespace ix.disk
+
+test "little is left: below 500 MB, on a small disk below five percent" {
+    let (mb, gb): (u64, u64) = (1 << 20, 1 << 30)
+    let rows: [(u64, u64, bool); 8] = [
+        (460 * gb, 20 * gb, false), (460 * gb, 499 * mb, true), (10 * gb, 501 * mb, false), (10 * gb, 499 * mb, true),
+        (gb, 52 * mb, false), (gb, 51 * mb, true), (gb, 0, true),
+        // Nobody could say how large it is.
+        (0, 0, false),
+    ]
+    for (size, free, low) in rows { std.test.assert_eq("$free of $size", Volume { kind: "", free, size }.is_low(), low) }
+}

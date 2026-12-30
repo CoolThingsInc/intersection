@@ -1,0 +1,302 @@
+/// Brings what has happened to the collector that an owner has named: a trace of every request, and the audit log.
+/// A collector can be slow or away. Then requests wait here, the oldest are dropped, and nobody else notices.
+namespace ix.telemetry
+
+/// What the header fields for the collector are sealed for.
+pub const HEADERS: str = "otlp headers"
+
+/// How the egress calls the collector when it says what went wrong.
+priv const PLACE: str = "otlp"
+priv const ROUND_S: u64 = 5
+/// Requests in one body, and how large it may be before the last of them is added.
+priv const BATCH: u64 = 500
+const MOST_BYTES: u64 = 2_000_000
+/// Lines of the audit log in one body.
+priv const DEEDS: i64 = 200
+priv const TIMEOUT_MS: u64 = 10_000
+/// Whoever stops the gateway does not wait long for a collector.
+priv const LAST_TIMEOUT_MS: u64 = 3_000
+/// Pauses grow up to this. The collector can ask for a longer one.
+priv const MOST_PAUSE_S: u64 = 30
+priv const MOST_ASKED_S: u64 = 300
+
+struct Exporter {
+    config: ix.core.Config
+    /// Requests that the collector has not taken yet.
+    batch: Vec<Span> = []
+    /// Before the next try. 0: the last one went well.
+    pause_s: u64 = 0
+}
+
+/// Works until [[Instruments.retire]], then sends what is left, if the collector takes it at once. Runs on a thread
+/// of its own.
+pub fn export(t: Instruments, config: ix.core.Config)
+    needs { ix.egress.Egress, ix.vault.Vault, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let x = Exporter { config: config.clone() }
+    t.inside.with { i =>
+        loop {
+            let leaves = i.leave.is_set()
+            x.round(i, if leaves { LAST_TIMEOUT_MS } else { TIMEOUT_MS })
+            if leaves && (x.pause_s > 0 || x.batch.is_empty() && i.spans.len() == 0) { break }
+            if x.pause_s > 0 { let _ = i.leave.wait_timeout(x.pause_s * 1_000_000_000) }
+            // What has waited out a pause is not waited for once more.
+            x.gather(i, if x.pause_s > 0 { 0 } else { ROUND_S * 1_000_000_000 })
+        }
+        i.meters.exports_lost.add(x.batch.len() + i.spans.len())
+    }
+}
+
+/// Nothing more will happen: [[export]] finishes.
+pub fn Instruments.retire(t: Instruments) {
+    t.inside.with { i =>
+        i.spans.close()
+        i.leave.notify_all()
+    }
+}
+
+/// Waits until enough requests have ended or the time is over.
+fn Exporter.gather(mut x: Exporter, i: Inside, wait_ns: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + wait_ns
+    while x.batch.len() < BATCH {
+        let .Ok(p) = i.spans.recv_timeout(until.saturating_sub(std.sys.Clock.now())) else { return }
+        x.batch.push(p)
+    }
+}
+
+/// Opens the database only for one delivery: settings and names are the latest then, and no connection is kept.
+fn Exporter.round(mut x: Exporter, i: Inside, timeout_ms: u64)
+    needs { ix.egress.Egress, ix.vault.Vault, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    try {
+        provide { sql.sqlite.Open(std.path.join(x.config.data, "ix.db"), ix.store.options()) } { x.deliver(i, timeout_ms)? }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("ix: cannot read what goes to the OpenTelemetry collector: $e")
+            x.pause_s = MOST_PAUSE_S
+        },
+    }
+}
+
+priv fn Exporter.deliver(mut x: Exporter, i: Inside, timeout_ms: u64)
+    needs { sql.Db, sql.sqlite.Sqlite, ix.egress.Egress, ix.vault.Vault, std.sys.Fs } fails { sql.Error }
+{
+    let s = ix.settings.load()?
+    i.wanted.store(!s.otlp_url.is_empty(), .Release)
+    if s.otlp_url.is_empty() {
+        x.batch.clear()
+        while i.spans.try_recv().is_ok() {}
+        x.pause_s = 0
+        return forget()?
+    }
+    let answer: Answer = match (try way(s, x.config)) {
+        .Ok(w) => {
+            let first = x.send_requests(i, w, timeout_ms)?
+            // One failure is enough to know that nobody is there.
+            if first is .Later { .. } { first } else {
+                let second = send_deeds(i, w, timeout_ms)?
+                if second.why() == "" { first } else { second }
+            }
+        },
+        // Somebody has to repair the settings. Until then it is as if the collector were away.
+        .Err(Unsent { why }) => .Later { why },
+    }
+    x.pause_s = if answer is .Later { asked_s, .. } {
+        std.num.max(std.num.min(asked_s, MOST_ASKED_S), std.num.clamp(x.pause_s * 2, 1, MOST_PAUSE_S))
+    } else { 0 }
+    note_error(s, answer.why())?
+}
+
+/// `.Later` leaves in the batch what was not taken.
+fn Exporter.send_requests(mut x: Exporter, i: Inside, w: Way, timeout_ms: u64) -> Answer
+    needs { sql.Db, ix.egress.Egress, std.sys.Fs } fails { sql.Error }
+{
+    let last: Answer = .Taken {}
+    if x.batch.is_empty() { return last }
+    let names = Names { journal: ix.store.names()?, kinds: kinds()? }
+    while !x.batch.is_empty() {
+        let (body, n) = x.body(w, names)
+        let answer = send(w, "traces", body, timeout_ms)
+        if answer is .Later { .. } { return answer }
+        i.meters.exports_lost.add(answer.lost(n))
+        let seen: u64 = 0
+        x.batch.retain({ _ =>
+            seen += 1
+            seen > n
+        })
+        if answer.why() != "" { last = answer }
+    }
+    last
+}
+
+/// As many of the oldest requests as fit into one body, and how many that is.
+priv fn Exporter.body(x: Exporter, w: Way, names: Names) -> (str, u64) needs { std.sys.Fs } {
+    let spans: Vec<str> = []
+    let bytes: u64 = 0
+    for p in x.batch {
+        if bytes > MOST_BYTES { break }
+        let s = p.started
+        let root = x.config.data
+        let texts = if w.texts && s.recorded {
+            Texts { asked: ix.tape.read_request(root, s.id, s.at_ms), answered: ix.tape.read_answer(root, s.id, s.at_ms) }
+        } else { Texts {} }
+        let one = span_of(p, names, texts)
+        bytes += one.len()
+        spans.push(one)
+    }
+    (traces(w.name, spans), spans.len())
+}
+
+@derive(sql.Row)
+priv struct KindRow { id: str, kind: str }
+
+priv fn kinds() -> Map<str, ix.core.Kind> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, ix.core.Kind> = Map.new()
+    for r in sql"SELECT id, kind FROM provider".query_as<KindRow>()? { if ix.core.Kind.from_word(r.kind) is .Some(k) { out.insert(r.id.clone(), k) } }
+    out
+}
+
+/// The audit log goes on where it stopped, also after a restart. It begins with what is done after somebody has named
+/// a collector.
+fn send_deeds(i: Inside, w: Way, timeout_ms: u64) -> Answer
+    needs { sql.Db, sql.sqlite.Sqlite, ix.egress.Egress } fails { sql.Error }
+{
+    let last: Answer = .Taken {}
+    let mark = sql"SELECT value FROM setting WHERE name = 'otlp_audit'".scalar_opt<str>()? ?? ""
+    let known: Option<i64> = try std.num.parse_i64(mark)
+    let Some(after) = known else {
+        keep("otlp_audit", "${sql"SELECT coalesce(max(id), 0) FROM audit".scalar<i64>()?}")?
+        return last
+    }
+    loop {
+        let lines = sql"SELECT id, at_ms, actor, ip, action, target_kind, target, changes FROM audit WHERE id > $after ORDER BY id LIMIT $DEEDS".query_as<ix.store.AuditLine>()?
+        if lines.is_empty() { return last }
+        let (names, tokens) = (ix.store.names()?, ix.store.token_names()?)
+        let records: Vec<str> = [deed_of(l, names, tokens) for l in lines]
+        let answer = send(w, "logs", logs(w.name, records), timeout_ms)
+        if answer is .Later { .. } { return answer }
+        // Some collectors take traces only, Langfuse for one. That is no error, and nothing is lost: the audit log
+        // is kept here for ever.
+        if !(answer is .Refused { status, .. } && status is 404 | 405 | 501) {
+            i.meters.exports_lost.add(answer.lost(lines.len()))
+            if answer.why() != "" { last = answer }
+        }
+        for l in lines { after = l.id }
+        keep("otlp_audit", "$after")?
+    }
+}
+
+/// Where a collector is and what it wants to hear, as somebody entered them together.
+struct Way { origin: str, base: str, headers: Vec<(str, str)>, texts: bool, name: str }
+
+/// Why nothing can be sent, in a sentence for a person.
+@derive(Eq, Show)
+pub struct Unsent { pub why: str }
+
+fn way(s: ix.settings.Settings, config: ix.core.Config) -> Way needs { ix.vault.Vault } fails { Unsent } {
+    let (origin, path) = ix.core.split_address(s.otlp_url)
+    // Manuals give the address with the path for traces or without it.
+    let base: str = if path.ends_with("/v1/traces") { path[..path.len() - 10].clone() } else { path }
+    let fields: Vec<(str, str)> = []
+    if !s.otlp_headers.is_empty() {
+        let sealed = std.enc.base64_decode_vec(s.otlp_headers, .Standard) catch { _ => fail Unsent { why: "The headers are damaged. Enter them again." } }
+        let typed = ix.vault.Vault.open(HEADERS, sealed) catch { ix.vault.Sealed { why } => fail Unsent { why: "The headers cannot be opened. $why" } }
+        fields = headers(typed) catch { BadHeaders { why } => fail Unsent { why } }
+    }
+    fields.push(("content-type", "application/json"))
+    Way { origin, base, headers: fields, texts: s.otlp_texts, name: if s.name.is_empty() { config.name.clone() } else { s.name.clone() } }
+}
+
+/// What a collector made of a body.
+@derive(Eq, Show)
+enum Answer {
+    /// All of it but `lost`; `why` says what was wrong with those.
+    Taken { lost: u64 = 0, why: str = "" }
+    /// It will not take this body tomorrow either.
+    Refused { status: u16, why: str }
+    /// It is away or busy, and may have said for how long.
+    Later { why: str, asked_s: u64 = 0 }
+}
+
+priv fn Answer.why(a: Answer) -> str {
+    match a { .Taken { why, .. } => why.clone(), .Refused { why, .. } => why.clone(), .Later { why, .. } => why.clone() }
+}
+
+/// How many of `n` are gone for good.
+priv fn Answer.lost(a: Answer, n: u64) -> u64 {
+    match a { .Taken { lost, .. } => std.num.min(lost, n), .Refused { .. } => n, .Later { .. } => 0 }
+}
+
+priv fn Way.place(w: Way) -> ix.egress.Destination { ix.egress.Destination { id: PLACE, address: w.origin.clone() } }
+
+priv fn send(w: Way, signal: str, body: str, timeout_ms: u64) -> Answer needs { ix.egress.Egress } {
+    // The place goes with every call: looked up by name, it could be another one by now, and get these headers.
+    outcome(try ix.egress.Egress.ask(w.place(), "POST", "${w.base}/v1/$signal", w.headers, body, timeout_ms))
+}
+
+priv fn outcome(answer: Result<ix.egress.Reply, ix.egress.EgressError>) -> Answer {
+    match answer {
+        .Ok(reply) => judge(reply),
+        .Err(.NoAnswer { why, .. }) | .Err(.Refused { why }) => .Later { why: ix.words.clip(why, 200) },
+    }
+}
+
+/// Which answers are worth another try: https://opentelemetry.io/docs/specs/otlp/#otlphttp-response
+fn judge(reply: ix.egress.Reply) -> Answer {
+    if reply.status >= 200 && reply.status < 300 { return rejected(reply.body) ?? .Taken {} }
+    let why = std.text.trim("It answered ${reply.status}. ${ix.words.clip(std.text.from_utf8_lossy(reply.body), 100)}")
+    if !(reply.status is 429 | 502 | 503 | 504) { return .Refused { status: reply.status, why } }
+    let asked_s: u64 = 0
+    for (name, value) in reply.headers { if std.text.ascii_lower_str(name) == "retry-after" { asked_s = std.num.parse_u64(value.trim()) ?? 0 } }
+    .Later { why, asked_s }
+}
+
+/// `{"partialSuccess":{"rejectedSpans":"3","errorMessage":"…"}}` under a status of 200. `.None`: nothing is missing.
+priv fn rejected(body: [u8]) -> Option<Answer> {
+    try {
+        let part = std.json.Cursor.new(body).opt_field("partialSuccess")? ?? return .None
+        let lost: u64 = 0
+        for name in ["rejectedSpans", "rejectedLogRecords"] {
+            // A whole number is a text here, but not every collector knows that.
+            let Some(n) = part.opt_field(name)? else { continue }
+            lost = if n.kind()? is .Str { std.num.parse_u64(n.as_str()?) ?? 0 } else { n.as_u64()? }
+        }
+        if lost == 0 { return .None }
+        .Some(.Taken { lost, why: std.text.trim("It did not take everything. ${ix.words.clip(part.opt_str("errorMessage")? ?? "", 100)}") })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// The console shows it next to the address. Empty: all is well.
+priv fn note_error(was: ix.settings.Settings, why: str) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    if was.otlp_error != why { keep("otlp_error", std.json.encode(why))? }
+}
+
+/// Rows of ours among the settings. Nobody changes them in the console, so they are not in the audit log.
+priv fn keep(name: str, value: str) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    ix.store.durable()?
+    let _ = sql"INSERT INTO setting(name, value) VALUES($name, $value) ON CONFLICT(name) DO UPDATE SET value = excluded.value".exec()?
+}
+
+/// Without a collector there is nothing to say about it. What is done from now on does not go to the next one.
+priv fn forget() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    if sql"SELECT count(*) FROM setting WHERE name IN ('otlp_audit', 'otlp_error')".scalar<i64>()? == 0 { return }
+    ix.store.durable()?
+    let _ = sql"DELETE FROM setting WHERE name IN ('otlp_audit', 'otlp_error')".exec()?
+}
+
+/// Sends one trace now and says whether it has arrived.
+pub fn try_out(config: ix.core.Config, now_ms: i64)
+    needs { sql.Db, sql.sqlite.Sqlite, ix.vault.Vault, ix.egress.Egress } fails { sql.Error, Unsent }
+{
+    let s = ix.settings.load()?
+    if s.otlp_url.is_empty() { fail Unsent { why: "Enter an address first." } }
+    let w = way(s, config)?
+    let names = Names { journal: ix.store.Names { people: Map.new(), projects: Map.new(), keys: Map.new() }, kinds: Map.new() }
+    let p = Span {
+        started: ix.core.Started { id: "test $now_ms", at_ms: now_ms, family: .Chat, method: "POST", path: "/", model: "test" },
+        finished: ix.core.Finished { id: "test $now_ms", at_ms: now_ms, state: .Ok, marks: ix.core.Marks {} },
+    }
+    let answer = send(w, "traces", traces(w.name, [span_of(p, names, Texts {})]), TIMEOUT_MS)
+    if answer.why() != "" { fail Unsent { why: answer.why() } }
+    note_error(s, "")?
+}

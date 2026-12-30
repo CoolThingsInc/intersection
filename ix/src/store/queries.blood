@@ -1,0 +1,820 @@
+/// What the console reads. Rows come out as they are stored: `ix.manage` adds names, windows and words.
+/// Every query that shows somebody's keys, requests or usage takes a [[Sight]], so a member's restriction is a
+/// condition in the database and not a filter on a page.
+namespace ix.store
+
+/// Whose keys, requests and usage somebody may see and touch.
+@derive(Eq, Show)
+pub enum Sight { All, Own { person: str } }
+
+/// A condition over the table `key`.
+fn own_keys(s: Sight) -> sql.Query {
+    match s {
+        .All => sql.frag("1 = 1"),
+        .Own { person } => sql"(owner_kind = 1 AND owner = $person)",
+    }
+}
+
+/// A condition over any table with a column `key`.
+fn of_own_keys(s: Sight) -> sql.Query {
+    match s {
+        .All => sql.frag("1 = 1"),
+        .Own { person } => sql"key IN (SELECT id FROM key WHERE owner_kind = 1 AND owner = $person)",
+    }
+}
+
+/// A condition over the table `project`: a person sees the ones that are open to them.
+priv fn open_projects(s: Sight) -> sql.Query {
+    match s {
+        .All => sql.frag("1 = 1"),
+        .Own { person } => sql"(open = 1 OR id IN (SELECT project FROM project_member WHERE person = $person))",
+    }
+}
+
+/// Also people who have left: their keys and their past are still here.
+@derive(sql.Row, Eq, Show)
+pub struct PersonRow {
+    pub id: str
+    pub name: str
+    pub email: str
+    pub role: str
+    pub active: bool
+    pub blocked: bool
+    pub origin: str
+    /// Whose group rule gave the role. Empty: it was given by hand.
+    pub role_sign_in: str
+    pub role_group: str
+    pub seen_ms: Option<i64>
+    /// Their own rule of access, from [[access_in]]. What holds for them says [[access_of]].
+    pub access: Option<str>
+}
+
+pub fn people(sight: Sight) -> Vec<PersonRow> needs { sql.Db } fails { sql.Error } {
+    let who = match sight { .All => sql.frag("1 = 1"), .Own { person } => sql"id = $person" }
+    sql"""
+    SELECT id, name, email, role, active, blocked, origin, role_sign_in, role_group, seen_ms, access
+    FROM person WHERE deleted_ms IS NULL AND $who
+    """.query_as<PersonRow>()?
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct GroupRow {
+    pub person: str
+    pub name: str
+}
+
+pub fn groups() -> Vec<GroupRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT person, name FROM person_group ORDER BY person, name".query_as<GroupRow>()?
+}
+
+/// The sign-in providers, of those switched on, that open each account: `name` is their ID.
+pub fn connected() -> Vec<GroupRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT i.person, s.id AS name FROM identity i JOIN sign_in s ON i.issuer = rtrim(s.issuer, '/')
+        WHERE s.enabled = 1 ORDER BY i.person, s.position, s.id
+        """.query_as<GroupRow>()?
+}
+
+pub fn sign_in_names() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    for r in sql"SELECT id, name FROM sign_in".query_as<NameRow>()? { out.insert(r.id.clone(), r.name.clone()) }
+    out
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct ProjectRow {
+    pub id: str
+    pub name: str
+    pub blocked: bool
+    pub open: bool
+    pub access: Option<str>
+    pub expires_ms: Option<i64>
+    pub pays_alone: bool
+}
+
+pub fn projects(sight: Sight) -> Vec<ProjectRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, blocked, open, access, expires_ms, pays_alone FROM project WHERE deleted_ms IS NULL AND ${open_projects(sight)}".query_as<ProjectRow>()?
+}
+
+pub fn project(id: str) -> Option<ProjectRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name, blocked, open, access, expires_ms, pays_alone FROM project WHERE deleted_ms IS NULL AND id = $id".query_opt<ProjectRow>()?
+}
+
+pub fn members(project: str) -> Vec<NameRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT p.id AS id, p.name AS name FROM project_member m JOIN person p ON p.id = m.person WHERE m.project = $project ORDER BY p.name, p.id
+    """.query_as<NameRow>()?
+}
+
+@derive(sql.Row)
+priv struct RemoteRow { remote: str }
+
+pub fn repositories(project: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT remote FROM repository WHERE project = $project ORDER BY remote".query_as<RemoteRow>()?
+    [r.remote.clone() for r in rows]
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct KeyRow {
+    pub id: str
+    pub name: str
+    pub owner_kind: i64
+    pub owner: str
+    pub enabled: bool
+    pub created_ms: i64
+    pub expires_ms: Option<i64>
+    /// JSON list of `ix.core.OpenProvider`.
+    pub providers: Option<str>
+    /// JSON list of patterns.
+    pub models: Option<str>
+    pub recording_until_ms: Option<i64>
+}
+
+pub fn keys(sight: Sight) -> Vec<KeyRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT id, name, owner_kind, owner, enabled, created_ms, expires_ms, providers, models, recording_until_ms
+    FROM key WHERE deleted_ms IS NULL AND ${own_keys(sight)}
+    """.query_as<KeyRow>()?
+}
+
+/// Disconnected ones too: a key was last used when any of its devices was.
+@derive(sql.Row, Eq, Show)
+pub struct DeviceRow {
+    pub id: str
+    pub kind: i64
+    pub name: str
+    pub tail: str
+    /// JSON list of programs.
+    pub tools: str
+    pub connect: Option<str>
+    /// `ix.programs.Chosen`. `.None`: nobody knows how it was set up.
+    pub setup: Option<str>
+    pub created_ms: i64
+    pub last_used_ms: Option<i64>
+    pub deleted_ms: Option<i64>
+    /// Its secret can be copied again.
+    pub kept: bool
+}
+
+pub fn devices(key: str) -> Vec<DeviceRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT id, kind, name, tail, tools, connect, setup, created_ms, last_used_ms, deleted_ms, secret IS NOT NULL AS kept
+    FROM device WHERE key = $key ORDER BY created_ms, id
+    """.query_as<DeviceRow>()?
+}
+
+/// What a search looks at in the devices of a key.
+@derive(sql.Row, Eq, Show)
+pub struct DeviceWords {
+    pub key: str
+    pub name: str
+    pub tail: str
+}
+
+pub fn device_words(sight: Sight) -> Vec<DeviceWords> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT key, name, tail FROM device WHERE deleted_ms IS NULL AND ${of_own_keys(sight)}".query_as<DeviceWords>()?
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct LimitRow {
+    pub scope: i64
+    pub subject: str
+    pub unit: i64
+    pub amount: i64
+    pub period: i64
+    pub raised_to: Option<i64>
+    pub raised_until_ms: Option<i64>
+    /// Nobody has set it for this person: the settings give it to each member.
+    pub from_settings: bool
+    /// `ix.core.Limit`: `only` and `each`.
+    pub only_model: str
+    pub each_person: i64
+}
+
+priv fn row_of(person: str, l: ix.core.Limit) -> LimitRow {
+    LimitRow {
+        scope: ix.core.Scope.Person.number(), subject: person.clone(), unit: l.unit.number(), amount: l.amount, period: l.period.number(),
+        raised_to: l.raised_to, raised_until_ms: if l.raised_to is .Some(_) { .Some(l.raised_until_ms) } else { .None }, from_settings: l.from_settings,
+        only_model: l.only.clone(), each_person: l.each.number(),
+    }
+}
+
+/// `.None`: of a kind that only a newer version knows.
+fn limit_in(unit: i64, amount: i64, period: i64, raised_to: Option<i64>, raised_until_ms: Option<i64>, only: str, each: i64, now_ms: i64) -> Option<ix.core.Limit> {
+    let until = raised_until_ms ?? 0
+    .Some(ix.core.Limit {
+        unit: ix.core.Unit.from_number(unit)?, amount, period: ix.core.Period.from_number(period)?, raised_to: if until > now_ms { raised_to } else { .None },
+        raised_until_ms: until, only: only.clone(), each: ix.core.Each.from_number(each)?,
+    })
+}
+
+/// The limits in force for one owner, money first.
+pub fn limits(scope: ix.core.Scope, subject: str, s: ix.settings.Settings, now_ms: i64) -> Vec<LimitRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT scope, subject, unit, amount, period, raised_to, raised_until_ms, from_settings, only_model, each_person FROM every_limit
+        WHERE scope = ${scope.number()} AND subject = $subject AND from_settings = 0 ORDER BY unit, only_model, each_person, period
+        """.query_as<LimitRow>()?
+    let out: Vec<LimitRow> = []
+    if scope is .Person && member_limit(s) is .Some(l) {
+        for m in sql"${capped()} AND person.id = $subject".query_as<Capped>()? { out.push(row_of(m.id, m.limit(l, now_ms))) }
+    }
+    // Equal parts depend on the limit of the whole project and on how many people it has.
+    if rows.any({ r => r.each_person == ix.core.Each.Equal.number() }) {
+        let people = sql"SELECT count(*) FROM project_member WHERE project = $subject".scalar<i64>()?
+        let all: Vec<ix.core.Limit> = []
+        for r in rows { if limit_in(r.unit, r.amount, r.period, r.raised_to, r.raised_until_ms, r.only_model, r.each_person, now_ms) is .Some(l) { all.push(l) } }
+        for l in ix.core.parted(all, people.to_u64()) { out.push(LimitRow { scope: scope.number(), subject: subject.clone(), ..row_of("", l) }) }
+        return out
+    }
+    out.append_move(rows)
+    out
+}
+
+/// Every limit in force, for a look at who comes close to one. Not those that each person of a project has.
+pub fn all_limits(s: ix.settings.Settings, now_ms: i64) -> Vec<LimitRow> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT scope, subject, unit, amount, period, raised_to, raised_until_ms, from_settings, only_model, each_person FROM every_limit
+        WHERE from_settings = 0 AND each_person = 0
+        """.query_as<LimitRow>()?
+    if member_limit(s) is .Some(l) { for m in capped().query_as<Capped>()? { rows.push(row_of(m.id, m.limit(l, now_ms))) } }
+    rows
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct RunningRow {
+    pub key: str
+    pub person: Option<str>
+    pub project: Option<str>
+    pub requests: i64
+}
+
+pub fn running(sight: Sight) -> Vec<RunningRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT key, person, project, count(*) AS requests FROM request INDEXED BY request_running
+    WHERE state = 0 AND ${own_requests(sight)} GROUP BY key, person, project
+    """.query_as<RunningRow>()?
+}
+
+/// What was used since some day under one kind of billing.
+@derive(sql.Row, Copy, Eq, Show)
+pub struct TotalRow {
+    pub billing: i64
+    pub cost: i64
+    pub requests: i64
+    pub unpriced: i64
+}
+
+pub fn key_total(key: str, first_day: i64) -> Vec<TotalRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT billing, sum(cost) AS cost, sum(requests) AS requests, sum(unpriced) AS unpriced FROM day
+    WHERE key = $key AND day >= $first_day GROUP BY billing
+    """.query_as<TotalRow>()?
+}
+
+/// [[TotalRow]] of one key among many.
+@derive(sql.Row, Eq, Show)
+pub struct KeyTotalRow {
+    pub key: str
+    pub billing: i64
+    pub cost: i64
+}
+
+pub fn key_costs(first_day: i64, sight: Sight) -> Vec<KeyTotalRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT key, billing, sum(cost) AS cost FROM day WHERE day >= $first_day AND ${of_own_keys(sight)} GROUP BY key, billing".query_as<KeyTotalRow>()?
+}
+
+/// When a key was last used, with any of its machines. Keys that nobody has used are not here.
+@derive(sql.Row, Eq, Show)
+pub struct LastUseRow {
+    pub key: str
+    pub last_ms: i64
+}
+
+pub fn last_uses(sight: Sight) -> Vec<LastUseRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT key, max(last_used_ms) AS last_ms FROM device WHERE last_used_ms IS NOT NULL AND ${of_own_keys(sight)} GROUP BY key".query_as<LastUseRow>()?
+}
+
+/// Somebody who sees only their own gets the part that their keys used.
+pub fn project_total(project: str, first_day: i64, sight: Sight) -> Vec<TotalRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT billing, sum(cost) AS cost, sum(requests) AS requests, sum(unpriced) AS unpriced FROM day
+    WHERE project = $project AND day >= $first_day AND ${of_own_keys(sight)} GROUP BY billing
+    """.query_as<TotalRow>()?
+}
+
+/// What limits compare: charges of the hours that began in `from_ms..to_ms`.
+@derive(sql.Row, Copy, Eq, Show)
+pub struct Spent {
+    pub cost: i64
+    pub tokens: i64
+}
+
+pub fn spent(scope: i64, subject: str, from_ms: i64, to_ms: i64) -> Spent needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT coalesce(sum(cost), 0) AS cost, coalesce(sum(tokens), 0) AS tokens FROM spend
+    WHERE scope = $scope AND subject = $subject AND hour >= $from_ms AND hour < $to_ms
+    """.query_one<Spent>()?
+}
+
+/// Something with a name.
+@derive(sql.Row, Eq, Show)
+pub struct NameRow {
+    pub id: str
+    pub name: str
+}
+
+/// Names and owners, deleted ones too: old requests still show them.
+pub struct Names {
+    pub people: Map<str, str>
+    pub projects: Map<str, str>
+    pub keys: Map<str, NamedKey>
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct NamedKey {
+    pub id: str
+    pub name: str
+    pub owner_kind: i64
+    pub owner: str
+}
+
+pub fn names() -> Names needs { sql.Db } fails { sql.Error } {
+    let out = Names { people: Map.new(), projects: Map.new(), keys: Map.new() }
+    for r in sql"SELECT id, name FROM person".query_as<NameRow>()? { out.people.insert(r.id.clone(), r.name.clone()) }
+    for r in sql"SELECT id, name FROM project".query_as<NameRow>()? { out.projects.insert(r.id.clone(), r.name.clone()) }
+    for r in sql"SELECT id, name, owner_kind, owner FROM key".query_as<NamedKey>()? { out.keys.insert(r.id.clone(), r.clone()) }
+    out
+}
+
+pub fn Names.owner_name(n: Names, kind: i64, id: str) -> str {
+    let known = if kind == ix.core.OwnerKind.Person.number() { n.people.get_cloned(id) } else { n.projects.get_cloned(id) }
+    known ?? id.clone()
+}
+
+/// The person whose key it is, or nobody: a project's key counts as the project.
+pub fn Names.person_with(n: Names, key: str) -> str {
+    if n.keys.get_view(key) is .Some(k) && k.owner_kind == ix.core.OwnerKind.Person.number() { k.owner.clone() } else { "" }
+}
+
+pub fn Names.key_name(n: Names, key: str) -> str { if n.keys.get_view(key) is .Some(k) { k.name.clone() } else { key.clone() } }
+
+/// What requests are listed by. `Arrival` is the order in which they were written down.
+@derive(Copy, Eq, Show)
+pub enum JournalBy { Arrival, Cost, Duration }
+
+/// What requests are put together by.
+@derive(Copy, Eq, Show)
+pub enum GroupBy { Session, Key, Project, Person, Model, Provider, Client, Result }
+
+/// Which requests to list. Everything given has to match.
+pub struct JournalFilter {
+    pub state: Option<ix.core.State> = .None
+    pub key: Option<str> = .None
+    pub person: Option<str> = .None
+    pub project: Option<str> = .None
+    pub provider: Option<str> = .None
+    /// As asked for or as answered.
+    pub model: Option<str> = .None
+    pub from_ms: Option<i64> = .None
+    pub to_ms: Option<i64> = .None
+    /// Only one group of [[request_groups]], by its ID.
+    pub part: Option<(GroupBy, str)> = .None
+    pub by: JournalBy = .Arrival
+    /// The latest, the dearest or the longest first.
+    pub back: bool = true
+    /// Only what stands after this request: its [[JournalFilter.rank]] and its `seq`.
+    pub after: Option<(i64, i64)> = .None
+    pub limit: i64 = 50
+}
+
+/// One line of the journal.
+@derive(sql.Row, Eq, Show)
+pub struct RequestRow {
+    pub seq: i64
+    pub id: str
+    pub started_ms: i64
+    pub state: i64
+    pub reason: Option<str>
+    pub http_status: Option<i64>
+    pub provider: str
+    pub model: str
+    pub key: str
+    pub project: Option<str>
+    pub cost: Option<i64>
+    pub billing: i64
+    pub ended_ms: Option<i64>
+    pub done_us: Option<i64>
+    /// Refusals like this one that came after it and were not written.
+    pub more: i64
+    /// How the provider's explanation begins.
+    pub provider_said: Option<str>
+}
+
+const LINE: str = "seq, id, started_ms, state, reason, http_status, provider, model, key, project, cost, billing, ended_ms, done_us, more, substr(provider_error, 1, 300) AS provider_said"
+
+/// A condition over the table `request`. A request with an unknown key is nobody's.
+priv fn own_requests(s: Sight) -> sql.Query {
+    match s { .All => sql.frag("1 = 1"), .Own { person } => sql"person = $person" }
+}
+
+/// What the list is sorted by, as a number. Whatever has no cost or no end stands last either way. The same as [[rank_column]].
+pub fn JournalFilter.rank(f: JournalFilter, r: RequestRow) -> i64 {
+    let known: Option<i64> = match f.by {
+        .Arrival => return 0,
+        .Cost => r.cost,
+        .Duration => if r.state < 1 || r.state > 3 { .None } else if r.done_us is .Some(us) { .Some(us) } else if r.ended_ms is .Some(at) { .Some(at.saturating_sub(r.started_ms).saturating_mul(1000)) } else { .None },
+    }
+    known ?? (if f.back { -1 } else { std.i64.MAX })
+}
+
+priv fn rank_column(by: JournalBy, back: bool) -> sql.Query {
+    let last = sql.frag(if back { "-1" } else { "9223372036854775807" })
+    match by {
+        .Arrival => sql.frag("0"),
+        .Cost => sql"coalesce(cost, $last)",
+        .Duration => sql"coalesce(CASE WHEN state IN (1, 2, 3) THEN coalesce(done_us, (ended_ms - started_ms) * 1000) END, $last)",
+    }
+}
+
+/// Empty: it belongs to none.
+priv fn group_column(by: GroupBy) -> sql.Query {
+    match by {
+        .Session => sql.frag("session"),
+        .Key => sql.frag("key"),
+        .Project => sql.frag("coalesce(project, '')"),
+        .Person => sql.frag("coalesce(person, '')"),
+        // A request that we refused before we knew its provider has a model alone.
+        .Model => sql.frag("CASE WHEN provider = '' OR model = '' THEN model ELSE provider || '/' || model END"),
+        .Provider => sql.frag("provider"),
+        .Client => sql.frag("client"),
+        .Result => sql.frag("coalesce(reason, CASE state WHEN 0 THEN 'running' WHEN 1 THEN 'ok' WHEN 2 THEN 'failed' WHEN 3 THEN 'cancelled' ELSE 'interrupted' END)"),
+    }
+}
+
+/// By number of arrival, or by what [[JournalFilter.by]] says, and what is equal there the latest first.
+pub fn journal(f: JournalFilter, sight: Sight) -> Vec<RequestRow> needs { sql.Db } fails { sql.Error } {
+    if f.by is .Arrival && !(f.state is .Some(.Failed)) { return journal_page(f, sight)? }
+    // Any number can have failed, and their index goes by time. No index knows costs.
+    let (first, end) = journal_span()?
+    let out: Vec<RequestRow> = []
+    let pieces = Pieces.cut(std.num.max(f.from_ms ?? first, first), std.num.min(f.to_ms ?? end, end), MANY)?
+    while pieces.next() is .Some((a, b)) {
+        let rows = journal_page(JournalFilter { from_ms: .Some(a), to_ms: .Some(b), ..f.clone() }, sight) catch { e => { pieces.halve(e)?; continue } }
+        out.append_move(move rows)
+        // What is behind the page now stays there, and a journal has many pieces.
+        out.sort_by({ (a: RequestRow, b: RequestRow) -> Ordering => {
+            if f.by is .Arrival { return if f.back { b.seq.cmp(a.seq) } else { a.seq.cmp(b.seq) } }
+            let ranks = if f.back { f.rank(b).cmp(f.rank(a)) } else { f.rank(a).cmp(f.rank(b)) }
+            ranks.then(b.seq.cmp(a.seq))
+        } })
+        out.truncate(f.limit.to_u64())
+    }
+    out
+}
+
+/// Everything but the state and the place in the list.
+priv fn asked_for(f: JournalFilter, sight: Sight) -> sql.Query {
+    sql.and_all([
+        own_requests(sight),
+        sql.opt(f.key, |x| sql"key = $x"),
+        sql.opt(f.person, |x| sql"person = $x"),
+        sql.opt(f.project, |x| sql"project = $x"),
+        sql.opt(f.provider, |x| sql"provider = $x"),
+        sql.opt(f.model, |x| sql"(model = $x OR served_model = $x)"),
+        sql.opt(f.from_ms, |x| sql"started_ms >= $x"),
+        sql.opt(f.to_ms, |x| sql"started_ms < $x"),
+        sql.opt(f.part, |x| sql"${group_column(x.0)} = ${x.1}"),
+    ])
+}
+
+priv fn journal_page(f: JournalFilter, sight: Sight) -> Vec<RequestRow> needs { sql.Db } fails { sql.Error } {
+    // Without the hint the few running and failed ones are looked for among all.
+    let (hint, state) = match f.state {
+        .Some(.Running) => (sql.frag("INDEXED BY request_running"), sql.frag("state = 0")),
+        .Some(.Failed) => (sql.frag("INDEXED BY request_failed"), sql.frag("state = 2")),
+        .Some(s) => (sql.frag(if f.by is .Arrival { "" } else { "INDEXED BY request_started" }), sql"state = ${s.number()}"),
+        .None => (sql.frag(if f.by is .Arrival { "" } else { "INDEXED BY request_started" }), sql.frag("")),
+    }
+    let rank = rank_column(f.by, f.back)
+    let (order, after) = match (f.by, f.back) {
+        (.Arrival, true) => (sql.frag("seq DESC"), sql.opt(f.after, |x| sql"seq < ${x.1}")),
+        (.Arrival, false) => (sql.frag("seq"), sql.opt(f.after, |x| sql"seq > ${x.1}")),
+        (_, true) => (sql"$rank DESC, seq DESC", sql.opt(f.after, |x| sql"($rank < ${x.0} OR $rank = ${x.0} AND seq < ${x.1})")),
+        (_, false) => (sql"$rank, seq DESC", sql.opt(f.after, |x| sql"($rank > ${x.0} OR $rank = ${x.0} AND seq < ${x.1})")),
+    }
+    let filter = sql.where_all([state, asked_for(f, sight), after])
+    sql"SELECT ${sql.frag(LINE)} FROM request $hint $filter ORDER BY $order LIMIT ${f.limit}".query_as<RequestRow>()?
+}
+
+/// Requests that have something in common, added up. Money in picodollars.
+@derive(sql.Row, Eq, Show)
+pub struct RequestGroupRow {
+    /// Empty: those that belong to none.
+    pub id: str
+    /// Refusals that were counted and not written are among them.
+    pub requests: i64
+    pub failed: i64
+    pub cost: i64
+    /// How many have ended and nobody knows their cost.
+    pub unpriced: i64
+    pub first_ms: i64
+    pub last_ms: i64
+    /// Of one of them.
+    pub key: str
+    pub client: str
+}
+
+/// In no order. Of the filter its order, its place and its limit do not matter.
+pub fn request_groups(by: GroupBy, f: JournalFilter, sight: Sight) -> Vec<RequestGroupRow> needs { sql.Db } fails { sql.Error } {
+    let (first, end) = journal_span()?
+    let out: Vec<RequestGroupRow> = []
+    let at: Map<str, u64> = Map.new()
+    let state = sql.opt(f.state, |s| sql"state = ${s.number()}")
+    let pieces = Pieces.cut(std.num.max(f.from_ms ?? first, first), std.num.min(f.to_ms ?? end, end), MANY)?
+    while pieces.next() is .Some((a, b)) {
+        let filter = sql.where_all([state.clone(), asked_for(JournalFilter { from_ms: .Some(a), to_ms: .Some(b), ..f.clone() }, sight)])
+        let rows = sql"""
+            SELECT ${group_column(by)} AS id, sum(1 + more) AS requests, sum(CASE WHEN state = 2 THEN 1 + more ELSE 0 END) AS failed,
+                sum(coalesce(cost, 0)) AS cost, sum(CASE WHEN state <> 0 AND cost IS NULL THEN 1 ELSE 0 END) AS unpriced,
+                min(started_ms) AS first_ms, max(started_ms) AS last_ms, max(key) AS key, max(client) AS client
+            FROM request INDEXED BY request_started $filter GROUP BY 1
+            """.query_as<RequestGroupRow>() catch { e => { pieces.halve(e)?; continue } }
+        for r in rows {
+            if at.get_cloned(r.id) is .Some(i) {
+                let x = out[i].clone()
+                out[i] = RequestGroupRow {
+                    id: x.id.clone(), requests: x.requests + r.requests, failed: x.failed + r.failed, cost: x.cost.saturating_add(r.cost), unpriced: x.unpriced + r.unpriced,
+                    first_ms: std.num.min(x.first_ms, r.first_ms), last_ms: std.num.max(x.last_ms, r.last_ms),
+                    key: if r.key > x.key { r.key.clone() } else { x.key.clone() }, client: if r.client > x.client { r.client.clone() } else { x.client.clone() },
+                }
+            } else {
+                at.insert(r.id.clone(), out.len())
+                out.push(r.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Those that have been running longest.
+pub fn longest_running(limit: i64, sight: Sight) -> Vec<RequestRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT ${sql.frag(LINE)} FROM request INDEXED BY request_running WHERE state = 0 AND ${own_requests(sight)}
+    ORDER BY started_ms LIMIT $limit
+    """.query_as<RequestRow>()?
+}
+
+/// Whether anybody has ever sent a request. Days stay when requests are deleted.
+pub fn is_used() -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT EXISTS(SELECT 1 FROM request) OR EXISTS(SELECT 1 FROM day)".scalar<bool>()?
+}
+
+/// When the first person came. `.None`: nobody has yet.
+pub fn founded_ms() -> Option<i64> needs { sql.Db } fails { sql.Error } { sql"SELECT min(created_ms) FROM person".scalar<Option<i64>>()? }
+
+/// The rest of one request.
+@derive(sql.Row, Eq, Show)
+pub struct RequestDetailRow {
+    pub method: str
+    pub path: str
+    pub client: str
+    pub session: str
+    pub recorded: bool
+    /// See [[ix.desk.OwnerEntry.pays_alone]].
+    pub pays_alone: bool
+    pub details: Option<str>
+    pub checked_us: Option<i64>
+    pub sent_us: Option<i64>
+    pub head_us: Option<i64>
+    pub first_token_us: Option<i64>
+    pub account: str
+    pub asked: str
+    /// JSON list of the attempts before the last.
+    pub attempts: Option<str>
+    pub provider_request_id: Option<str>
+    pub provider_error: Option<str>
+    pub stopped_by: Option<str>
+    pub usage_state: Option<i64>
+    pub input: Option<i64>
+    pub cache_read: Option<i64>
+    pub cache_write_short: Option<i64>
+    pub cache_write_long: Option<i64>
+    pub output: Option<i64>
+    pub reasoning: Option<i64>
+    pub image_input: Option<i64>
+    pub image_output: Option<i64>
+    pub searches: Option<i64>
+    pub audio_input: Option<i64>
+    pub audio_output: Option<i64>
+    pub audio_ms: Option<i64>
+    pub characters: Option<i64>
+    pub price_match: Option<str>
+    pub estimated: Option<bool>
+    pub approx: Option<bool>
+}
+
+/// By our number, or else by the provider's: people paste what their program printed.
+pub fn request(number: str, sight: Sight) -> Option<RequestRow> needs { sql.Db } fails { sql.Error } {
+    let line = sql.frag(LINE)
+    if sql"SELECT $line FROM request WHERE id = $number AND ${own_requests(sight)}".query_opt<RequestRow>()? is .Some(r) { return .Some(r) }
+    // Only we begin numbers like this.
+    if number.starts_with("ixr_") { return .None }
+    request_of_provider([number.clone()], sight)?
+}
+
+/// The latest request that got one of these numbers from its provider, who may repeat a number for a request sent twice.
+/// Walks back from the newest: what a program has just printed is found at once, and what was never here takes a look
+/// at every row.
+pub fn request_of_provider(numbers: Vec<str>, sight: Sight) -> Option<RequestRow> needs { sql.Db } fails { sql.Error } {
+    if numbers.is_empty() { return .None }
+    sql"""
+    SELECT ${sql.frag(LINE)} FROM request WHERE ${sql.in_list(sql.frag("provider_request_id"), numbers)}
+        AND ${own_requests(sight)} ORDER BY seq DESC LIMIT 1
+    """.query_opt<RequestRow>()?
+}
+
+pub fn request_detail(id: str) -> RequestDetailRow needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT method, path, client, session, recorded, pays_alone, details, checked_us, sent_us, head_us, first_token_us, account, asked, attempts, provider_request_id,
+        provider_error, stopped_by, usage_state, input, cache_read, cache_write_short, cache_write_long, output,
+        reasoning, image_input, image_output, searches, audio_input, audio_output, audio_ms, characters, price_match, estimated, approx
+    FROM request WHERE id = $id
+    """.query_one<RequestDetailRow>()?
+}
+
+/// Accounts by number, deleted ones too.
+pub fn account_names() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    for r in sql"SELECT id, name FROM account".query_as<NameRow>()? { out.insert(r.id.clone(), r.name.clone()) }
+    out
+}
+
+/// Providers, accounts and channels by number, as far as their rows are there: a provider and an account stay
+/// after they are deleted.
+pub fn setup_names() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    for r in sql"""
+        SELECT id, name FROM provider UNION ALL SELECT id, name FROM channel
+        UNION ALL SELECT a.id, a.name || ' of ' || p.name FROM account a JOIN provider p ON p.id = a.provider
+        """.query_as<NameRow>()? {
+        out.insert(r.id.clone(), r.name.clone())
+    }
+    out
+}
+
+/// In the owner's order.
+pub fn provider_names() -> Vec<NameRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, name FROM provider WHERE deleted_ms IS NULL ORDER BY position, id".query_as<NameRow>()?
+}
+
+/// Aliases whose requests go elsewhere while this provider is in trouble: it is their first target and not the only one.
+pub fn aliases_led_by(provider: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for a in sql"SELECT name AS id, targets AS name FROM alias ORDER BY name".query_as<NameRow>()? {
+        let targets = (try std.json.decode<Vec<ix.desk.AliasTarget>>(a.name)).ok() ?? []
+        if targets.len() > 1 && targets[0].provider == provider { out.push(a.id.clone()) }
+    }
+    out
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct UnpricedRow {
+    pub provider: str
+    pub model: str
+    pub requests: i64
+}
+
+/// Models with unknown request costs since `first_day`, counting only those requests, the busiest first.
+pub fn unpriced_models(first_day: i64) -> Vec<UnpricedRow> needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT provider, model, sum(unpriced) AS requests FROM day WHERE day >= $first_day AND unpriced > 0
+    GROUP BY provider, model ORDER BY requests DESC
+    """.query_as<UnpricedRow>()?
+}
+
+pub fn provider_ids() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = provider_names()?
+    [r.id.clone() for r in rows]
+}
+
+/// One line of the audit log.
+@derive(sql.Row, Eq, Show)
+pub struct AuditLine {
+    pub id: i64
+    pub at_ms: i64
+    pub actor: str
+    pub ip: str
+    pub action: str
+    pub target_kind: str
+    pub target: str
+    pub changes: str
+}
+
+pub struct AuditFilter {
+    pub actor: Option<str> = .None
+    pub from_ms: Option<i64> = .None
+    pub to_ms: Option<i64> = .None
+    pub before: Option<i64> = .None
+    pub limit: i64 = 50
+}
+
+/// Newest first.
+pub fn audit_lines(f: AuditFilter) -> Vec<AuditLine> needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all([
+        sql.opt(f.actor, |x| sql"actor = $x"),
+        sql.opt(f.from_ms, |x| sql"at_ms >= $x"),
+        sql.opt(f.to_ms, |x| sql"at_ms < $x"),
+        sql.opt(f.before, |x| sql"id < $x"),
+    ])
+    sql"SELECT id, at_ms, actor, ip, action, target_kind, target, changes FROM audit $filter ORDER BY id DESC LIMIT ${f.limit}".query_as<AuditLine>()?
+}
+
+/// Machines by number, each with its key. A connect line bears the name of the machine that used it, or else of its key.
+pub fn machine_names() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    for r in sql"SELECT c.id AS id, k.name AS name FROM connect c JOIN key k ON k.id = c.key".query_as<NameRow>()? { out.insert(r.id.clone(), r.name.clone()) }
+    for r in sql"""
+        SELECT d.connect AS id, d.name || ' of ' || k.name AS name FROM device d JOIN key k ON k.id = d.key WHERE d.connect IS NOT NULL
+        UNION ALL SELECT d.id, d.name || ' of ' || k.name FROM device d JOIN key k ON k.id = d.key
+        """.query_as<NameRow>()? {
+        out.insert(r.id.clone(), r.name.clone())
+    }
+    out
+}
+
+/// Who stopped a request, as ID and name: a person or an API token. `.None`: nobody, or whoever switched its key off.
+pub fn stopper(d: RequestDetailRow, names: Names) -> Option<(str, str)> needs { sql.Db } fails { sql.Error } {
+    let by = d.stopped_by ?? ""
+    if by == "" { return .None }
+    if by.starts_with("token:") {
+        let id: str = by[6..].clone()
+        let name = token_names()?.get_cloned(id) ?? id.clone()
+        return .Some((id, name))
+    }
+    let name = names.owner_name(ix.core.OwnerKind.Person.number(), by)
+    .Some((by.clone(), name))
+}
+
+pub fn token_names() -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    for r in sql"SELECT id, name FROM token".query_as<NameRow>()? { out.insert(r.id.clone(), r.name.clone()) }
+    out
+}
+
+/// A connect line that nobody has used yet: its key, and what was chosen for it, as `ix.programs.Chosen` writes it.
+@derive(sql.Row, Eq, Show)
+pub struct LineRow {
+    pub key: str
+    pub setup: Option<str>
+    pub expires_ms: i64
+}
+
+pub fn open_line(code: ix.core.Digest, now_ms: i64) -> Option<LineRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT key, setup, expires_ms FROM connect WHERE sha256 = ${code.to_bytes()} AND used_ms IS NULL AND expires_ms > $now_ms".query_opt<LineRow>()?
+}
+
+/// The same by the ID of the line, for whoever has made it.
+pub fn line_of_key(tx: sql.Tx, key: str, line: str, now_ms: i64) -> Option<LineRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<LineRow>(sql"SELECT key, setup, expires_ms FROM connect WHERE id = $line AND key = $key AND used_ms IS NULL AND expires_ms > $now_ms")?
+}
+
+/// The machine that a secret belongs to, also when its key no longer works.
+@derive(sql.Row, Eq, Show)
+pub struct MachineRow {
+    pub id: str
+    pub key: str
+    /// As in [[DeviceRow]].
+    pub tools: str
+    pub setup: Option<str>
+}
+
+pub fn machine(secret: ix.core.Digest) -> Option<MachineRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, key, tools, setup FROM device WHERE sha256 = ${secret.to_bytes()} AND deleted_ms IS NULL".query_opt<MachineRow>()?
+}
+
+/// How far back questions about one machine go. They come right after its request, and there is an index only by time.
+priv const LATELY_MS: i64 = 3_600_000
+
+/// The latest request of a machine in the last hour that has ended well or badly. One that the machine itself gave up
+/// says nothing.
+pub fn last_ended(m: MachineRow, now_ms: i64) -> Option<RequestRow> needs { sql.Db } fails { sql.Error } {
+    latest_of(m, now_ms, sql"state IN (${ix.core.State.Ok.number()}, ${ix.core.State.Failed.number()})")?
+}
+
+/// When a machine sent its latest request, a refused one too. `.None`: not within the last hour.
+pub fn last_sent_ms(m: MachineRow, now_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    latest_of(m, now_ms, sql.frag("1 = 1"))?.map({ move r => r.started_ms })
+}
+
+priv fn latest_of(m: MachineRow, now_ms: i64, fits: sql.Query) -> Option<RequestRow> needs { sql.Db } fails { sql.Error } {
+    let last: Option<RequestRow> = .None
+    let pieces = Pieces.cut(now_ms - LATELY_MS, now_ms + 1, MANY)?
+    while pieces.next() is .Some((a, b)) {
+        let rows = sql"""
+            SELECT ${sql.frag(LINE)} FROM request INDEXED BY request_started
+            WHERE started_ms >= $a AND started_ms < $b AND device = ${m.id} AND $fits ORDER BY started_ms DESC, seq DESC LIMIT 1
+            """.query_as<RequestRow>() catch { e => { pieces.halve(e)?; continue } }
+        for r in rows { last = .Some(r.clone()) }
+    }
+    last
+}

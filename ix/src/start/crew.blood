@@ -1,0 +1,125 @@
+/// Who runs behind the port, and what to do when somebody ends. No system calls here, so every order of
+/// events can be tested.
+///
+/// Usually one gateway serves. During an upgrade the new one starts beside it, and only when it says that it
+/// is ready is the old one asked to finish. If the new one ends before that, the old one simply goes on.
+namespace ix.start
+
+/// How many starts in a row may fail before anybody was ever ready. After that the container ends, because
+/// whoever runs it looks at containers that end, not at what one says.
+priv const HOPELESS: u64 = 8
+
+/// A gateway that lived this long was well: its end is a new trouble, not the old one again.
+priv const WELL_NS: u64 = 60_000_000_000
+
+priv const LONGEST_PAUSE_NS: u64 = 5_000_000_000
+
+@derive(Copy, Eq, Show)
+pub struct Gateway {
+    pub pid: i32
+    born_ns: u64
+}
+
+@derive(Eq, Show)
+pub enum Deed {
+    /// Start a gateway at this time of the monotonic clock.
+    Start { at_ns: u64 }
+    /// Ask these to finish what they answer and end. `replaced`: another gateway already takes connections on
+    /// this same port, so nobody has to be warned. A warning would even harm: a balancer would hear it from
+    /// the port and leave the new gateway alone too.
+    Finish { pids: Vec<i32>, replaced: bool }
+    /// End with this status.
+    Leave { status: u8 }
+    Nothing
+}
+
+@derive(Eq, Show)
+pub struct Crew {
+    /// Takes new connections.
+    pub serving: Vec<Gateway> = []
+    /// Started beside those that serve and not ready yet.
+    pub coming: Option<Gateway> = .None
+    /// Asked to finish. They may take an hour.
+    pub finishing: Vec<i32> = []
+    failures: u64 = 0
+    was_ready: bool = false
+    leaving: bool = false
+}
+
+/// Takes over from the supervisor this process was before an upgrade.
+pub fn Crew.of(serving: Vec<i32>, move finishing: Vec<i32>, now_ns: u64) -> Crew {
+    Crew {
+        serving: [Gateway { pid, born_ns: now_ns } for pid in serving],
+        finishing,
+        // They did serve, so there is something to go back to.
+        was_ready: !serving.is_empty(),
+    }
+}
+
+pub fn Crew.started(mut c: Crew, pid: i32, now_ns: u64) { c.coming = .Some(Gateway { pid, born_ns: now_ns }) }
+
+/// The gateway that was coming says it is ready.
+pub fn Crew.ready(mut c: Crew) -> Deed {
+    let .Some(new) = c.coming else { return .Nothing }
+    let old = [g.pid for g in c.serving]
+    c.coming = .None
+    c.serving = [new]
+    c.was_ready = true
+    if old.is_empty() { return .Nothing }
+    for p in old { c.finishing.push(p) }
+    .Finish { pids: old, replaced: true }
+}
+
+/// The program is asked to end. The second time nobody waits for answers any more: a gateway that is asked
+/// twice leaves at once.
+pub fn Crew.leave(mut c: Crew) -> Deed {
+    c.leaving = true
+    let all = [g.pid for g in c.serving]
+    if c.coming is .Some(g) { all.push(g.pid) }
+    for p in c.finishing { all.push(p) }
+    if all.is_empty() { .Leave { status: 0 } } else { .Finish { pids: all, replaced: false } }
+}
+
+/// A child ended. `status` is `.None` when a signal killed it.
+pub fn Crew.ended(mut c: Crew, pid: i32, status: Option<u8>, now_ns: u64) -> Deed {
+    if c.drop_finishing(pid) { return c.after_loss() }
+    if c.coming is .Some(g) && g.pid == pid {
+        c.coming = .None
+        if c.leaving { return c.after_loss() }
+        // The one before still serves, and starting the same program again would end the same way.
+        if !c.serving.is_empty() { return .Nothing }
+        return c.again(status, now_ns.saturating_sub(g.born_ns), now_ns)
+    }
+    let gone: Option<Gateway> = .None
+    let left: Vec<Gateway> = []
+    for g in c.serving { if g.pid == pid { gone = .Some(g) } else { left.push(g) } }
+    // An orphan of somebody else's: a container's first process inherits those.
+    let .Some(g) = gone else { return .Nothing }
+    c.serving = left
+    if c.leaving { return c.after_loss() }
+    if !c.serving.is_empty() || c.coming is .Some(_) { return .Nothing }
+    c.again(status, now_ns.saturating_sub(g.born_ns), now_ns)
+}
+
+priv fn Crew.drop_finishing(mut c: Crew, pid: i32) -> bool {
+    let before = c.finishing.len()
+    c.finishing = [p for p in c.finishing if p != pid]
+    c.finishing.len() < before
+}
+
+priv fn Crew.after_loss(c: Crew) -> Deed {
+    let nobody = c.serving.is_empty() && c.coming is .None && c.finishing.is_empty()
+    if c.leaving && nobody { .Leave { status: 0 } } else { .Nothing }
+}
+
+/// The first new start is at once, because people wait. Then the pauses grow.
+priv fn Crew.again(mut c: Crew, status: Option<u8>, lived_ns: u64, now_ns: u64) -> Deed {
+    // Wrong settings do not get better by trying again.
+    if status == .Some(2) { return .Leave { status: 2 } }
+    c.failures = if lived_ns >= WELL_NS { 1 } else { c.failures.saturating_add(1) }
+    if !c.was_ready && c.failures >= HOPELESS { return .Leave { status: 1 } }
+    let pause = if c.failures <= 1 { 0 } else {
+        std.num.min(100_000_000 << std.num.min(c.failures - 2, 6), LONGEST_PAUSE_NS)
+    }
+    .Start { at_ns: now_ns.saturating_add(pause) }
+}

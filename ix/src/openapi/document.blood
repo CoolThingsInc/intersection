@@ -1,0 +1,130 @@
+namespace ix.openapi
+
+/// One call as people and programs see it.
+pub struct Op {
+    /// Its name in generated clients. It stays, whatever happens to the summary.
+    pub id: str
+    pub tag: str
+    /// A few words for a list.
+    pub summary: str
+    /// What the summary does not say. Empty: nothing.
+    pub about: str = ""
+    /// Schema of the body: [[of]]. `.None`: it takes none.
+    pub takes: Option<str> = .None
+    /// A body that works, as JSON.
+    pub like: str = ""
+    pub status: u16 = 200
+    /// Schema of the answer. `.None`: there is none, or it is not JSON.
+    pub gives: Option<str> = .None
+    /// Type of an answer that is not JSON.
+    pub gives_type: str = ""
+}
+
+/// Who may make a call.
+@derive(Copy)
+pub enum Who {
+    /// No sign-in is needed.
+    Anybody
+    /// Whoever is signed in. The answer holds only what they may see.
+    Everybody
+    May(ix.core.Permission)
+}
+
+pub struct Route {
+    pub method: http.Method
+    /// As the router has it: `/api/keys/{id}`.
+    pub path: str
+    /// Names of its query parameters, with spaces between.
+    pub query: str = ""
+    pub who: Who
+    pub op: Op
+}
+
+/// A parameter of the query means the same wherever it stands. One of the path is called by what stands before it too:
+/// `keys/id` in `/api/keys/{id}`.
+pub struct Parameter {
+    pub name: str
+    pub schema: str
+    pub about: str
+    /// Empty: there is no example.
+    pub like: str = ""
+}
+
+pub struct Tag { pub name: str, pub about: str }
+
+/// The words around the calls.
+pub struct Cover {
+    pub title: str
+    pub version: str
+    pub about: str
+    pub server: str
+    pub tags: Vec<Tag>
+    pub parameters: Vec<Parameter>
+    /// Schema of every error.
+    pub error: str
+}
+
+/// The whole description as one JSON text. The same program always prints the same bytes.
+pub fn document(c: Cover, routes: Vec<Route>, b: Book) -> str {
+    let paths: Vec<str> = []
+    let known: Vec<str> = []
+    for r in routes {
+        let shown = shown_path(r.path)
+        if known.contains(shown) { continue }
+        known.push(shown.clone())
+        let calls = ["${std.json.encode(std.text.ascii_lower_str(http.method_name(x.method)))}:${call(c, x)}" for x in routes if shown_path(x.path) == shown]
+        paths.push("${std.json.encode(shown)}:{${std.text.join(calls, ",")}}")
+    }
+    let tags = ["{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.about)}}" for t in c.tags]
+    let head = "\"openapi\":\"3.1.0\",\"info\":{\"title\":${std.json.encode(c.title)},\"version\":${std.json.encode(c.version)},\"description\":${std.json.encode(c.about)}}"
+    let ways = "\"token\":{\"type\":\"http\",\"scheme\":\"bearer\",\"description\":\"An API token, ixa_…\"},\"session\":{\"type\":\"apiKey\",\"in\":\"cookie\",\"name\":\"ix_session\"}"
+    let parts = [
+        head, "\"servers\":[{\"url\":${std.json.encode(c.server)}}]", "\"security\":[{\"token\":[]},{\"session\":[]}]", "\"tags\":[${std.text.join(tags, ",")}]",
+        "\"paths\":{${std.text.join(paths, ",")}}", "\"components\":{\"securitySchemes\":{$ways},\"schemas\":${b.json()}}",
+    ]
+    "{${std.text.join(parts.to_vec(), ",")}}"
+}
+
+/// `/api/prices/{provider}/*model` is written `/api/prices/{provider}/{model}`.
+pub fn shown_path(path: str) -> str { std.text.join([if p.starts_with("*") { "{${p[1..]}}" } else { p.clone() } for p in path.split("/")], "/") }
+
+priv fn call(c: Cover, r: Route) -> str {
+    let o = r.op
+    let parts: Vec<str> = [
+        "\"operationId\":${std.json.encode(o.id)}", "\"tags\":[${std.json.encode(o.tag)}]", "\"summary\":${std.json.encode(o.summary)}",
+    ]
+    if o.about != "" { parts.push("\"description\":${std.json.encode(o.about)}") }
+    let roles: Vec<str> = match r.who {
+        .Anybody => [],
+        .Everybody => [x.word() for x in ix.core.ROLES],
+        .May(p) => [x.word() for x in ix.core.ROLES if x.may(p)],
+    }
+    if r.who is .Anybody { parts.push("\"security\":[]") }
+    parts.push("\"x-ix-roles\":${std.json.encode(roles)}")
+    let places: Vec<str> = []
+    let before: str = ""
+    for p in shown_path(r.path).split("/") {
+        if p.starts_with("{") { places.push(parameter(c, p[1..p.len() - 1], "$before/${p[1..p.len() - 1]}", "path")) } else { before = p.clone() }
+    }
+    // A word can mean something of its own for one list: `projects/state`.
+    for name in r.query.split(" ") {
+        let own = "$before/$name"
+        if name != "" { places.push(parameter(c, name, if c.parameters.any({ p => p.name == own }) { own } else { name.clone() }, "query")) }
+    }
+    if !places.is_empty() { parts.push("\"parameters\":[${std.text.join(places, ",")}]") }
+    if o.takes is .Some(schema) { parts.push("\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":$schema${if o.like == "" { "" } else { ",\"example\":${o.like}" }}}}}") }
+    let answer = if o.gives is .Some(schema) { ",\"content\":{\"application/json\":{\"schema\":$schema}}" }
+        else if o.gives_type != "" { ",\"content\":{${std.json.encode(o.gives_type)}:{}}" } else { "" }
+    let good = "\"${o.status}\":{\"description\":${std.json.encode(if o.status == 204 { "Done" } else if o.status == 201 { "Made" } else { "The answer" })}$answer}"
+    let bad = "\"default\":{\"description\":\"It did not work, and why\",\"content\":{\"application/json\":{\"schema\":${c.error}}}}"
+    parts.push("\"responses\":{$good,$bad}")
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// `known`: how [[Cover.parameters]] calls it.
+priv fn parameter(c: Cover, name: str, known: str, place: str) -> str {
+    let p = c.parameters.find({ p => p.name == known }) ?? Parameter { name: known.clone(), schema: "{\"type\":\"string\"}", about: "" }
+    let about = if p.about == "" { "" } else { ",\"description\":${std.json.encode(p.about)}" }
+    let like = if p.like == "" { "" } else { ",\"example\":${std.json.encode(p.like)}" }
+    "{\"name\":${std.json.encode(name)},\"in\":\"$place\",\"required\":${place == "path"},\"schema\":${p.schema}$about$like}"
+}

@@ -1,0 +1,320 @@
+/// The answer of Messages for a client of Responses, piece by piece as it comes.
+namespace ix.translate
+
+/// The item that the client reads now.
+priv enum Part {
+    Nothing
+    Text
+    Thinking { signature: str }
+    Hidden { data: str }
+    Call { id: str, tool: Named }
+}
+
+/// A stream of Messages on its way to a client of Responses.
+struct Items {
+    /// How the program calls its tools.
+    names: Vec<Named>
+    at_s: i64
+    id: str = ""
+    model: str = ""
+    open: Part = .Nothing
+    /// All of the open item so far: its words, thoughts or arguments.
+    text: std.bytes.Bytes
+    told: bool = false
+    /// The items that are over. The last event repeats them all.
+    done: Vec<str> = []
+    seq: i64 = 0
+    begun: bool = false
+    ended: bool = false
+    stop: str = ""
+    spent: Spent = Spent {}
+}
+
+@derive(Copy)
+priv struct Spent {
+    input: i64 = 0
+    read: i64 = 0
+    wrote: i64 = 0
+    output: i64 = 0
+    thought: i64 = 0
+}
+
+fn Items.new(move names: Vec<Named>, at_s: i64) -> Items { Items { names, at_s, text: std.bytes.Bytes.new() } }
+
+/// The numbers that this piece names. Anthropic says them again at the end, and the later ones count.
+priv fn Spent.take(mut s: Spent, usage: Option<std.json.Cursor>) fails { std.json.Bad } {
+    let .Some(u) = usage else { return }
+    if u.opt_field("input_tokens")? is .Some(_) { s.input = number(u, "input_tokens")? }
+    if u.opt_field("cache_read_input_tokens")? is .Some(_) { s.read = number(u, "cache_read_input_tokens")? }
+    if u.opt_field("cache_creation_input_tokens")? is .Some(_) { s.wrote = number(u, "cache_creation_input_tokens")? }
+    if u.opt_field("output_tokens")? is .Some(_) { s.output = number(u, "output_tokens")? }
+    if inside(u, "output_tokens_details")? is .Some(d) { s.thought = number(d, "thinking_tokens")? }
+}
+
+/// Anthropic counts what came from a cache beside the input, OpenAI among it.
+priv fn Spent.told(s: Spent) -> str {
+    let input = s.input + s.read + s.wrote
+    "{\"input_tokens\":$input,\"input_tokens_details\":{\"cached_tokens\":${s.read},\"cache_write_tokens\":${s.wrote}},\"output_tokens\":${s.output},\"output_tokens_details\":{\"reasoning_tokens\":${s.thought}},\"total_tokens\":${input + s.output}}"
+}
+
+priv fn response_id(id: str) -> str { if id.starts_with("msg_") { "resp_${id["msg_".len()..]}" } else { "resp_$id" } }
+
+/// The number of an item: the same answer always gives the same one.
+priv fn Items.item_id(s: Items, kind: str) -> str { "${kind}_${s.id["resp_".len()..]}_${s.done.len()}" }
+
+/// The answer as a whole. `state`: `in_progress`, `completed`, `incomplete` or `failed`.
+priv fn Items.response(s: Items, state: str, error: str) -> str {
+    let reason = if s.stop == "refusal" { "content_filter" } else { "max_output_tokens" }
+    let missing = if state == "incomplete" { "{\"reason\":\"$reason\"}" } else { "null" }
+    let usage = if state == "in_progress" { "null" } else { s.spent.told() }
+    "{\"id\":${quoted(s.id)},\"object\":\"response\",\"created_at\":${s.at_s},\"status\":\"$state\",\"error\":$error,\"incomplete_details\":$missing,\"instructions\":null,\"metadata\":{},\"model\":${quoted(s.model)},\"output\":[${std.text.join(s.done, ",")}],\"parallel_tool_calls\":true,\"temperature\":null,\"tool_choice\":\"auto\",\"tools\":[],\"top_p\":null,\"usage\":$usage}"
+}
+
+/// Whether the model has said all it wanted.
+priv fn is_cut(stop: str) -> bool { stop == "max_tokens" || stop == "model_context_window_exceeded" || stop == "refusal" }
+
+priv fn Items.send(mut s: Items, name: str, fields: str, mut out: std.bytes.Bytes) {
+    out.push_str("event: $name\ndata: {\"type\":\"$name\",\"sequence_number\":${s.seq}$fields}\n\n")
+    s.seq += 1
+}
+
+priv fn message_item(id: str, state: str, content: str) -> str {
+    "{\"type\":\"message\",\"id\":${quoted(id)},\"status\":\"$state\",\"role\":\"assistant\",\"content\":[$content]}"
+}
+
+priv fn output_text(text: str) -> str { "{\"type\":\"output_text\",\"annotations\":[],\"text\":${quoted(text)}}" }
+
+priv fn reasoning_item(id: str, text: str, sealed_: str) -> str {
+    let summary = if text.is_empty() { "" } else { "{\"type\":\"summary_text\",\"text\":${quoted(text)}}" }
+    "{\"type\":\"reasoning\",\"id\":${quoted(id)},\"summary\":[$summary],\"encrypted_content\":${if sealed_.is_empty() { "null" } else { quoted(sealed_) }}}"
+}
+
+/// A call in the words of the program that has offered the tool. `input`: the object that Claude has made.
+priv fn call_item(id: str, call: str, tool: Named, state: str, input: str) -> str fails { std.json.Bad } {
+    let space = if tool.space.is_empty() { "" } else { ",\"namespace\":${quoted(tool.space)}" }
+    let head = "\"id\":${quoted(id)},\"call_id\":${quoted(call)},\"status\":\"$state\""
+    match tool.kind {
+        .Function => "{\"type\":\"function_call\",$head,\"name\":${quoted(tool.name)}$space,\"arguments\":${quoted(input)}}",
+        .Custom => "{\"type\":\"custom_tool_call\",$head,\"name\":${quoted(tool.name)}$space,\"input\":${quoted(if input.is_empty() { "" } else { word(std.json.Cursor.new(input), "input")? })}}",
+        .Search => "{\"type\":\"tool_search_call\",$head,\"execution\":\"client\",\"arguments\":${if input.is_empty() { "{}" } else { input }}}",
+    }
+}
+
+priv fn call_kind(tool: Named) -> str { match tool.kind { .Function => "fc", .Custom => "ctc", .Search => "tsc" } }
+
+/// A tool that nobody has offered keeps the name that the model gave it.
+priv fn Items.tool(s: Items, flat: str) -> Named {
+    for n in s.names { if n.flat == flat { return n.clone() } }
+    Named { flat: flat.clone(), name: flat.clone() }
+}
+
+fn Items.take(mut s: Items, data: [u8], mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    if s.ended { return }
+    let e = std.json.Cursor.new(data)
+    match word(e, "type")? {
+        "message_start" => {
+            let m = e.field("message")?
+            s.begun = true
+            s.id = response_id(word(m, "id")?)
+            s.model = word(m, "model")?
+            s.spent.take(inside(m, "usage")?)?
+            let whole = s.response("in_progress", "null")
+            s.send("response.created", ",\"response\":$whole", mut out)
+            s.send("response.in_progress", ",\"response\":$whole", mut out)
+        },
+        "content_block_start" => s.begin_item(e.field("content_block")?, mut out)?,
+        "content_block_delta" => s.delta(e.field("delta")?, mut out)?,
+        "content_block_stop" => s.end_item(mut out)?,
+        "message_delta" => {
+            if inside(e, "delta")? is .Some(d) { s.stop = word(d, "stop_reason")? }
+            s.spent.take(inside(e, "usage")?)?
+        },
+        "message_stop" => {
+            s.end_item(mut out)?
+            let state = if is_cut(s.stop) { "incomplete" } else { "completed" }
+            let whole = s.response(state, "null")
+            s.send("response.$state", ",\"response\":$whole", mut out)
+            s.ended = true
+        },
+        "error" => {
+            let (_, code, message) = trouble(500, inside(e, "error")? ?? e)?
+            let whole = s.response("failed", "{\"code\":\"$code\",\"message\":${quoted(message)}}")
+            s.send("response.failed", ",\"response\":$whole", mut out)
+            s.ended = true
+        },
+        // Nothing for the client, but its patience ends when it hears nothing at all.
+        "ping" => s.send("keepalive", "", mut out),
+        _ => (),
+    }
+}
+
+priv fn Items.added(mut s: Items, item: str, mut out: std.bytes.Bytes) {
+    s.send("response.output_item.added", ",\"output_index\":${s.done.len()},\"item\":$item", mut out)
+}
+
+/// The place of an event inside the open item.
+priv fn Items.at(s: Items, kind: str) -> str { ",\"item_id\":${quoted(s.item_id(kind))},\"output_index\":${s.done.len()}" }
+
+priv fn Items.begin_item(mut s: Items, block: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    s.end_item(mut out)?
+    s.text.clear()
+    s.told = false
+    match word(block, "type")? {
+        "text" => {
+            s.open = .Text
+            s.added(message_item(s.item_id("msg"), "in_progress", ""), mut out)
+            s.send("response.content_part.added", "${s.at("msg")},\"content_index\":0,\"part\":${output_text("")}", mut out)
+            s.say(word(block, "text")?, mut out)
+        },
+        "thinking" => {
+            s.open = .Thinking { signature: word(block, "signature")? }
+            s.added(reasoning_item(s.item_id("rs"), "", ""), mut out)
+            s.think(word(block, "thinking")?, mut out)
+        },
+        "redacted_thinking" => {
+            s.open = .Hidden { data: word(block, "data")? }
+            s.added(reasoning_item(s.item_id("rs"), "", ""), mut out)
+        },
+        "tool_use" => {
+            let tool = s.tool(word(block, "name")?)
+            let id = word(block, "id")?
+            s.added(call_item(s.item_id(call_kind(tool)), id, tool, "in_progress", "")?, mut out)
+            s.open = .Call { id, tool }
+        },
+        _ => (),
+    }
+}
+
+priv fn Items.say(mut s: Items, text: str, mut out: std.bytes.Bytes) {
+    if text.is_empty() { return }
+    s.text.push_str(text)
+    s.send("response.output_text.delta", "${s.at("msg")},\"content_index\":0,\"delta\":${quoted(text)}", mut out)
+}
+
+priv fn Items.think(mut s: Items, text: str, mut out: std.bytes.Bytes) {
+    if text.is_empty() { return }
+    if !s.told { s.send("response.reasoning_summary_part.added", "${s.at("rs")},\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}", mut out) }
+    s.told = true
+    s.text.push_str(text)
+    s.send("response.reasoning_summary_text.delta", "${s.at("rs")},\"summary_index\":0,\"delta\":${quoted(text)}", mut out)
+}
+
+priv fn Items.delta(mut s: Items, d: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    match word(d, "type")? {
+        "text_delta" => s.say(word(d, "text")?, mut out),
+        "thinking_delta" => s.think(word(d, "thinking")?, mut out),
+        "signature_delta" => if s.open is .Thinking { signature } { s.open = .Thinking { signature: "$signature${word(d, "signature")?}" } },
+        "input_json_delta" => {
+            let piece = word(d, "partial_json")?
+            if piece.is_empty() { return }
+            s.text.push_str(piece)
+            // The text of the other tools stands inside an object, so it goes out as a whole.
+            if s.open is .Call { tool, .. } && tool.kind is .Function { s.send("response.function_call_arguments.delta", "${s.at("fc")},\"delta\":${quoted(piece)}", mut out) }
+        },
+        _ => (),
+    }
+}
+
+priv fn Items.end_item(mut s: Items, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let open = std.mem.replace<Part>(mut s.open, .Nothing)
+    let text = std.text.from_utf8_lossy(s.text.view_of())
+    let item: str = match open {
+        .Nothing => return,
+        .Text => {
+            s.send("response.output_text.done", "${s.at("msg")},\"content_index\":0,\"text\":${quoted(text)}", mut out)
+            s.send("response.content_part.done", "${s.at("msg")},\"content_index\":0,\"part\":${output_text(text)}", mut out)
+            message_item(s.item_id("msg"), "completed", output_text(text))
+        },
+        .Thinking { signature } => {
+            if s.told {
+                s.send("response.reasoning_summary_text.done", "${s.at("rs")},\"summary_index\":0,\"text\":${quoted(text)}", mut out)
+                s.send("response.reasoning_summary_part.done", "${s.at("rs")},\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":${quoted(text)}}", mut out)
+            }
+            reasoning_item(s.item_id("rs"), text, if signature.is_empty() { "" } else { "$SIGNED$signature" })
+        },
+        .Hidden { data } => reasoning_item(s.item_id("rs"), "", "$HIDDEN$data"),
+        .Call { id, tool } => {
+            // A tool without arguments gets no pieces at all.
+            let input = if text.trim().is_empty() { "{}" } else { text }
+            match tool.kind {
+                .Function => s.send("response.function_call_arguments.done", "${s.at("fc")},\"arguments\":${quoted(input)}", mut out),
+                .Custom => {
+                    let said = quoted(word(std.json.Cursor.new(input), "input")?)
+                    s.send("response.custom_tool_call_input.delta", "${s.at("ctc")},\"delta\":$said", mut out)
+                    s.send("response.custom_tool_call_input.done", "${s.at("ctc")},\"input\":$said", mut out)
+                },
+                .Search => (),
+            }
+            call_item(s.item_id(call_kind(tool)), id, tool, "completed", input)?
+        },
+    }
+    s.send("response.output_item.done", ",\"output_index\":${s.done.len()},\"item\":$item", mut out)
+    s.done.push(item)
+}
+
+/// A whole answer that was not asked for as a stream.
+fn message_to_response(body: [u8], names: Vec<Named>, at_s: i64) -> str fails { std.json.Bad } {
+    let m = std.json.Cursor.new(body)
+    let s = Items.new(names.clone(), at_s)
+    s.id = response_id(word(m, "id")?)
+    s.model = word(m, "model")?
+    s.stop = word(m, "stop_reason")?
+    s.spent.take(inside(m, "usage")?)?
+    let blocks = m.field("content")?
+    while blocks.next_elem()? is .Some(b) {
+        let item: str = match word(b, "type")? {
+            "text" => message_item(s.item_id("msg"), "completed", output_text(word(b, "text")?)),
+            "thinking" => reasoning_item(s.item_id("rs"), word(b, "thinking")?, "$SIGNED${word(b, "signature")?}"),
+            "redacted_thinking" => reasoning_item(s.item_id("rs"), "", "$HIDDEN${word(b, "data")?}"),
+            "tool_use" => {
+                let tool = s.tool(word(b, "name")?)
+                call_item(s.item_id(call_kind(tool)), word(b, "id")?, tool, "completed", text_of(b.field("input")?)?)?
+            },
+            _ => continue,
+        }
+        s.done.push(item)
+    }
+    s.response(if is_cut(s.stop) { "incomplete" } else { "completed" }, "null")
+}
+
+/// An error of Anthropic in the words of OpenAI: its type, its code and what it says.
+priv fn trouble(status: u16, why: std.json.Cursor) -> (str, str, str) fails { std.json.Bad } {
+    let kind = word(why, "type")?
+    let told = word(why, "message")?
+    let message = if told.is_empty() { "The provider gave no reason." } else { told }
+    // Codex shortens the conversation by itself when it reads this code, and only then.
+    if is_too_long("", message) { return ("invalid_request_error", "context_length_exceeded", message) }
+    let (type_, code) = match kind {
+        "rate_limit_error" => ("rate_limit_error", "rate_limit_exceeded"),
+        "billing_error" => ("insufficient_quota", "insufficient_quota"),
+        "overloaded_error" => ("server_error", "server_is_overloaded"),
+        "authentication_error" => ("authentication_error", "invalid_api_key"),
+        "permission_error" => ("permission_error", "permission_denied"),
+        "not_found_error" => ("invalid_request_error", "model_not_found"),
+        "invalid_request_error" | "request_too_large" => ("invalid_request_error", "invalid_request"),
+        _ => if status >= 400 && status < 500 { ("invalid_request_error", "invalid_request") } else { ("server_error", "server_error") },
+    }
+    (type_, code, message)
+}
+
+/// Chat has the errors of OpenAI already. Only the code that Codex waits for is missing with most.
+fn error_of_chat(status: u16, body: [u8]) -> str {
+    let told: Option<(str, str)> = try {
+        let e = inside(std.json.Cursor.new(body), "error")?
+        if e is .Some(why) { .Some((word(why, "code")?, word(why, "message")?)) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+    let .Some((code, message)) = told else { return error_to_responses(status, body) }
+    if is_too_long(code, message) { return "{\"error\":{\"message\":${quoted(message)},\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"context_length_exceeded\"}}" }
+    std.text.from_utf8_lossy(body)
+}
+
+/// A whole error of the provider. What is no JSON, a page of a proxy for one, goes on as words.
+fn error_to_responses(status: u16, body: [u8]) -> str {
+    let (type_, code, message) = try {
+        let e = std.json.Cursor.new(body)
+        trouble(status, inside(e, "error")? ?? e)?
+    } catch {
+        std.json.Bad { .. } => ("server_error", "server_error", std.text.from_utf8_lossy(body[..std.num.min(body.len(), 2_000)])),
+    }
+    "{\"error\":{\"message\":${quoted(message)},\"type\":\"$type_\",\"param\":null,\"code\":\"$code\"}}"
+}

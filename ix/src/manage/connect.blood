@@ -1,0 +1,123 @@
+/// The line that connects a computer, and what is chosen for it before it runs. The line itself is told once and stays the
+/// same: the script asks for the choice at the moment it runs.
+namespace ix.manage
+
+/// How long a line can be used.
+priv const LINE_MS: i64 = 600_000
+
+/// A line that nobody has used yet, with the choice.
+@derive(std.Json, ix.openapi.Described)
+priv struct ConnectLine {
+    id: str
+    expires_at: str
+    setup: ix.programs.Setup
+    /// By the name of the program, as in `Setup`.
+    fits: Map<str, ix.programs.Fit>
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Connect {
+    @std.Json(flatten: true)
+    line: ConnectLine
+    /// What to run in the terminal of the computer, on macOS and Linux. Only this answer has it: the gateway does not keep
+    /// the code.
+    command: str
+    /// The same for Windows. It starts PowerShell itself, so nobody has to know which window is which.
+    windows: str
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct ConnectInput {
+    /// ID of a computer of this key. The choice begins with what is set up there.
+    device: Option<str> = .None
+    setup: ix.programs.SetupPatch = ix.programs.SetupPatch {}
+}
+
+/// What the key has for the programs. `.None`: it is gone.
+pub fn kit(a: About, h: Here, key: str) -> Option<ix.programs.Kit> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let at = ix.programs.Place { name: h.name.clone(), public_url: h.public_url.clone(), assets: a.config.assets.clone(), scripts: a.site.programs.clone() }
+    ix.programs.Kit.read(key, at, a.prices, h.now_ms)?
+}
+
+/// The same for somebody who may see only some of the keys.
+priv fn seen_kit(a: About, h: Here, reach: ix.store.Sight, key: str) -> ix.programs.Kit
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, ix.store.Refused }
+{
+    let none = ix.store.Refused.NotFound { why: "There is no key \"$key\"." }
+    if !ix.store.keys(reach)?.any({ k => k.id == key }) { fail none }
+    kit(a, h, key)? ?? fail none
+}
+
+/// What a body asks for: `base`, what is set up on the computer it names, and `given`, what it chooses itself.
+priv struct Wish {
+    base: Option<ix.programs.Chosen> = .None
+    given: Option<std.json.Value> = .None
+}
+
+priv fn wish(key: str, body: [u8]) -> Wish needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    if body.is_empty() { return Wish {} }
+    let id = read<ConnectInput>(body)?.device ?? return Wish { given: part(body, "setup") }
+    for d in ix.store.devices(key)? {
+        if d.id == id && d.deleted_ms is .None { return Wish { base: .Some(ix.programs.Chosen.of_device(d.setup, words(d.tools))), given: part(body, "setup") } }
+    }
+    fail ix.store.Refused.NotFound { why: "This key has no device \"$id\"." }
+}
+
+/// `was`: what has been chosen so far.
+priv fn Wish.over(w: Wish, k: ix.programs.Kit, was: ix.programs.Chosen, book: ix.price.Book) -> ix.programs.Chosen fails { ix.store.Refused } {
+    let base = if w.base is .Some(b) { b.clone() } else { was.clone() }
+    if w.given is .Some(given) { k.change(base, given, book)? } else { base }
+}
+
+pub fn open_line(a: About, h: Here, by: ix.store.Author, reach: ix.store.Sight, key: str, body: [u8]) -> http.Response
+    needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, ix.store.Refused, std.os.Errno }
+{
+    let k = seen_kit(a, h, reach, key)?
+    let chosen = wish(key, body)?.over(k, ix.programs.Chosen.nothing(), a.prices)?
+    let code = ix.store.new_code()?
+    let expires_ms = h.now_ms + LINE_MS
+    let id = sql.tx_write(|mut tx: sql.Tx| ix.store.open_connect(mut tx, by, key, reach, ix.core.Digest.of(code), chosen.text(), expires_ms)?)?
+    let address = "${h.public_url}/connect/$code"
+    http.Response.json(201, Connect { line: line_view(k, id, chosen, expires_ms), command: "curl -fsS $address | sh", windows: "powershell -c \"irm $address.ps1 | iex\"" })
+}
+
+/// Two changes at once wait for each other, so that neither loses what the other has chosen.
+pub fn change_line(a: About, h: Here, reach: ix.store.Sight, key: str, line: str, body: [u8]) -> http.Response
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, ix.store.Refused }
+{
+    let k = seen_kit(a, h, reach, key)?
+    let w = wish(key, body)?
+    let done = sql.tx_write(|mut tx: sql.Tx| -> Option<(ix.programs.Chosen, i64)> {
+        let now = ix.store.line_of_key(tx, key, line, h.now_ms)? ?? return .None
+        let chosen = w.over(k, ix.programs.Chosen.read(now.setup), a.prices)?
+        ix.store.put_choice(mut tx, line, chosen.text())?
+        .Some((chosen, now.expires_ms))
+    })?
+    let (chosen, expires_ms) = done ?? return line_gone()
+    http.Response.json(200, line_view(k, line, chosen, expires_ms))
+}
+
+/// What the script would be told now, for whoever sets the programs up by hand.
+pub fn show_line(a: About, h: Here, reach: ix.store.Sight, key: str, line: str) -> http.Response
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, ix.store.Refused }
+{
+    let k = seen_kit(a, h, reach, key)?
+    let now = sql.tx { mut tx => ix.store.line_of_key(tx, key, line, h.now_ms)? }? ?? return line_gone()
+    http.Response.json(200, k.access(ix.programs.Chosen.read(now.setup)))
+}
+
+/// The choice for a machine that somebody sets up by hand, as it is stored.
+pub fn by_hand(a: About, h: Here, reach: ix.store.Sight, key: str, given: std.json.Value) -> str
+    needs { sql.Db, std.sys.Fs } fails { sql.Error, ix.store.Refused }
+{
+    let k = seen_kit(a, h, reach, key)?
+    std.json.encode(k.setup(k.change(ix.programs.Chosen.nothing(), given, a.prices)?))
+}
+
+priv fn line_view(k: ix.programs.Kit, id: str, chosen: ix.programs.Chosen, expires_ms: i64) -> ConnectLine {
+    ConnectLine { id: id.clone(), expires_at: instant_text(expires_ms), setup: k.setup(chosen), fits: k.fits(chosen) }
+}
+
+/// Used, too old, or another one has taken its place. Which of these it is nobody keeps.
+priv fn line_gone() -> http.Response { problem(410, "gone", "This line does not work any more. Make a new one.") }

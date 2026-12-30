@@ -1,0 +1,456 @@
+namespace ix.usage
+
+// Counters a provider can name: places in `Counts`.
+priv const INPUT: u64 = 0
+priv const CACHE_READ: u64 = 1
+priv const CACHE_WRITE: u64 = 2
+/// Parts of `CACHE_WRITE`, by how long the cache lives.
+priv const WRITE_SHORT: u64 = 3
+priv const WRITE_LONG: u64 = 4
+priv const OUTPUT: u64 = 5
+priv const THINKING: u64 = 6
+/// What the provider itself says everything adds up to.
+priv const TOTAL: u64 = 7
+priv const IMAGE_INPUT: u64 = 8
+priv const IMAGE_OUTPUT: u64 = 9
+/// Gemini: prompts of server-side tools, not a part of `INPUT`.
+priv const TOOL_PROMPT: u64 = 10
+priv const SEARCHES: u64 = 11
+priv const FETCHES: u64 = 12
+priv const CODE_RUNS: u64 = 13
+/// Tokens of images that a Responses model had drawn by its tool.
+priv const TOOL_IMAGES: u64 = 14
+/// Gemini: the answer to the question how many tokens a prompt has. Not usage.
+priv const COUNTED: u64 = 15
+/// Sound in or out. It has prices of its own, which our list has only for models that do nothing else.
+priv const AUDIO: u64 = 16
+/// How long a sound lasted, in milliseconds.
+priv const SOUND_MS: u64 = 17
+priv const COUNTERS: u64 = 18
+
+/// Short texts worth keeping.
+@derive(Copy, Eq)
+priv enum Slot {
+    /// `type` of an event or of a whole answer.
+    Kind
+    Model
+    Stop
+    /// Why it stopped in more detail: a refusal's category, the reason of an incomplete response.
+    Detail
+    Tier
+    Speed
+    Zone
+    /// Names of an error, best first.
+    ErrorCode
+    ErrorStatus
+    ErrorType
+    ErrorNumber
+    /// Of an entry in `usage.iterations`.
+    RoundModel
+    SvgModel
+    DeclinedModel
+    DeclinedCategory
+    Modality
+    ItemType
+    Environment
+    PromptBlock
+}
+
+/// Where the scanner is in a provider's JSON, or what the value there means. An array stands for its
+/// elements: `choices` and each of its members are both `Choice`.
+@derive(Copy, Eq)
+enum Place {
+    /// Nothing below matters, so it is skipped without being read.
+    Skip
+    // Anthropic Messages
+    Message
+    /// `message` inside `message_start`.
+    Opening
+    Delta
+    Block
+    Declined
+    Answering
+    Trigger
+    StopDetails
+    ServerTools
+    /// An entry of `usage.iterations`.
+    Round
+    WriteSplit
+    // OpenAI Responses
+    ResponseEvent
+    /// `response` inside an event. Its output repeats what the deltas already brought.
+    ResponseInEvent
+    ResponseBody
+    Item
+    ItemInBody
+    ItemPart
+    ItemEnvironment
+    Incomplete
+    ToolUsage
+    SearchTool
+    ImageTool
+    // OpenAI Chat Completions and Embeddings
+    Chat
+    /// Groq's own fields: a stream has its usage here.
+    Groq
+    Choice
+    /// Moonshot repeats the plain sums inside the last choice, without the cache.
+    ChoiceUsage
+    ChatMessage
+    /// Text, or a list of parts with text.
+    Prose
+    ToolCall
+    Function
+    // OpenAI Images
+    Images
+    Image
+    Svg
+    /// What was said, written down or read aloud: a body or an event.
+    Sound
+    // Rerankers
+    Ranks
+    /// `meta` of Cohere, and `billed_units` in it.
+    RanksMeta
+    // Gemini
+    Gemini
+    Candidate
+    GeminiContent
+    GeminiPart
+    GeminiCall
+    GeminiCode
+    GeminiInline
+    Grounding
+    PromptFeedback
+    GeminiUsage
+    /// Tokens of one kind of input or output: text, image, audio.
+    InputModality
+    OutputModality
+    /// An answer that costs nothing: a list of models, a count of tokens. Only its end matters.
+    Other
+    // Shared
+    Usage
+    InputDetails
+    OutputDetails
+    Error
+    ErrorMeta
+    /// The whole body of an answer with an error status.
+    ErrorBody
+    ErrorDetail
+    // Values
+    /// A counter, by its place in `Counts`.
+    Number(u64)
+    Word(Slot)
+    /// What the model wrote. Only its length is kept.
+    Text
+    /// Two names for the same thoughts; some providers send both.
+    Reasoning
+    ReasoningContent
+    /// Arguments of a tool: text, or an object of which the length is kept.
+    Args
+    /// Proof that the answer has begun, without text: a tool's name, an image.
+    Sign
+    ErrorText
+    /// The upstream provider's own error, as a reseller passes it on.
+    ErrorRaw
+    /// What the provider charged in dollars, or an object that has it as its total.
+    Cost
+    /// The same at xAI, in ticks: ten billion to the dollar.
+    Ticks
+    /// A length of time, with a fraction.
+    Seconds
+    /// A search by Gemini. The answer does not say what it cost.
+    Query
+}
+
+/// Where `key` leads. Keys written with escapes lead nowhere.
+fn Place.child(from: Place, key: [u8]) -> Place {
+    match from {
+        .Message => {
+            if is(key, "type") { return .Word(.Kind) }
+            if is(key, "delta") { return .Delta }
+            if is(key, "content_block") || is(key, "content") { return .Block }
+            if is(key, "usage") { return .Usage }
+            if is(key, "message") { return .Opening }
+            if is(key, "model") { return .Word(.Model) }
+            if is(key, "stop_reason") { return .Word(.Stop) }
+            if is(key, "stop_details") { return .StopDetails }
+            if is(key, "error") { return .Error }
+        }
+        .Opening => {
+            if is(key, "model") { return .Word(.Model) }
+            if is(key, "usage") { return .Usage }
+        }
+        .Delta => {
+            if is(key, "text") || is(key, "thinking") || is(key, "partial_json") { return .Text }
+            if is(key, "stop_reason") { return .Word(.Stop) }
+            if is(key, "stop_details") { return .StopDetails }
+        }
+        .Block => {
+            if is(key, "text") || is(key, "thinking") { return .Text }
+            if is(key, "name") { return .Sign }
+            if is(key, "input") { return .Args }
+            // A model that declined and the one that took over.
+            if is(key, "from") { return .Declined }
+            if is(key, "to") { return .Answering }
+            if is(key, "trigger") { return .Trigger }
+        }
+        .Declined => if is(key, "model") { return .Word(.DeclinedModel) }
+        .Answering => if is(key, "model") { return .Word(.Model) }
+        .Trigger => if is(key, "category") { return .Word(.DeclinedCategory) }
+        .StopDetails => if is(key, "category") { return .Word(.Detail) }
+        .ServerTools => {
+            if is(key, "web_search_requests") { return .Number(SEARCHES) }
+            if is(key, "web_fetch_requests") { return .Number(FETCHES) }
+            if is(key, "code_execution_requests") { return .Number(CODE_RUNS) }
+        }
+        .Round => {
+            if is(key, "model") { return .Word(.RoundModel) }
+            return tokens(key)
+        }
+        .WriteSplit => {
+            if is(key, "ephemeral_5m_input_tokens") || is(key, "ttl_30m_tokens") { return .Number(WRITE_SHORT) }
+            if is(key, "ephemeral_1h_input_tokens") || is(key, "ttl_12h_tokens") { return .Number(WRITE_LONG) }
+        }
+        .ResponseEvent => {
+            if is(key, "type") { return .Word(.Kind) }
+            if is(key, "delta") { return .Text }
+            if is(key, "response") { return .ResponseInEvent }
+            if is(key, "item") { return .Item }
+            if is(key, "error") { return .Error }
+            // Of an `error` event, where they stand on their own.
+            if is(key, "message") { return .ErrorText }
+            if is(key, "code") { return .Word(.ErrorCode) }
+        }
+        .ResponseInEvent => {
+            if is(key, "output") { return .Item }
+            return response(key)
+        }
+        .ResponseBody => {
+            if is(key, "output") { return .ItemInBody }
+            return response(key)
+        }
+        .Item => {
+            if is(key, "type") { return .Word(.ItemType) }
+            if is(key, "name") { return .Sign }
+            if is(key, "environment") { return .ItemEnvironment }
+        }
+        .ItemInBody => {
+            if is(key, "content") || is(key, "summary") { return .ItemPart }
+            if is(key, "arguments") || is(key, "input") || is(key, "code") { return .Text }
+            return Place.Item.child(key)
+        }
+        .ItemPart => if is(key, "text") || is(key, "refusal") { return .Text }
+        .ItemEnvironment => if is(key, "type") { return .Word(.Environment) }
+        .Incomplete => if is(key, "reason") { return .Word(.Detail) }
+        .ToolUsage => {
+            if is(key, "web_search") { return .SearchTool }
+            if is(key, "image_gen") { return .ImageTool }
+        }
+        .SearchTool => if is(key, "num_requests") { return .Number(SEARCHES) }
+        .ImageTool => if is(key, "total_tokens") { return .Number(TOOL_IMAGES) }
+        .Chat => {
+            if is(key, "choices") { return .Choice }
+            if is(key, "model") { return .Word(.Model) }
+            if is(key, "usage") { return .Usage }
+            if is(key, "service_tier") { return .Word(.Tier) }
+            if is(key, "x_groq") { return .Groq }
+            if is(key, "error") { return .Error }
+        }
+        .Groq => {
+            if is(key, "usage") { return .Usage }
+            if is(key, "error") { return .Error }
+        }
+        .Choice => {
+            if is(key, "delta") || is(key, "message") { return .ChatMessage }
+            if is(key, "finish_reason") { return .Word(.Stop) }
+            if is(key, "usage") { return .ChoiceUsage }
+            if is(key, "error") { return .Error }
+        }
+        .ChatMessage => {
+            if is(key, "content") { return .Prose }
+            if is(key, "reasoning") { return .Reasoning }
+            if is(key, "reasoning_content") { return .ReasoningContent }
+            if is(key, "tool_calls") { return .ToolCall }
+            if is(key, "refusal") { return .Text }
+        }
+        .Prose => if is(key, "text") || is(key, "refusal") { return .Text }
+        .ToolCall => if is(key, "function") || is(key, "custom") { return .Function }
+        .Function => {
+            if is(key, "arguments") || is(key, "input") { return .Text }
+            if is(key, "name") { return .Sign }
+        }
+        .Images => {
+            if is(key, "type") { return .Word(.Kind) }
+            if is(key, "b64_json") { return .Sign }
+            if is(key, "data") { return .Image }
+            if is(key, "model") { return .Word(.Model) }
+            if is(key, "usage") { return .Usage }
+            if is(key, "svg_usage") { return .Svg }
+            if is(key, "error") { return .Error }
+        }
+        .Sound => {
+            if is(key, "type") { return .Word(.Kind) }
+            if is(key, "text") || is(key, "delta") { return .Text }
+            if is(key, "model") { return .Word(.Model) }
+            if is(key, "usage") { return .Usage }
+            // Of the verbose form. OpenAI repeats it as usage, Groq does not.
+            if is(key, "duration") { return .Seconds }
+            if is(key, "error") { return .Error }
+        }
+        .Ranks => {
+            if is(key, "model") { return .Word(.Model) }
+            if is(key, "usage") { return .Usage }
+            if is(key, "meta") { return .RanksMeta }
+            if is(key, "error") { return .Error }
+        }
+        .RanksMeta => if is(key, "billed_units") { return .Usage }
+        .Image => if is(key, "b64_json") || is(key, "url") { return .Sign }
+        .Svg => {
+            if is(key, "model") { return .Word(.SvgModel) }
+            if is(key, "reasoning_tokens") { return .Number(THINKING) }
+            return tokens(key)
+        }
+        .Gemini => {
+            if is(key, "candidates") { return .Candidate }
+            if is(key, "usageMetadata") { return .GeminiUsage }
+            if is(key, "modelVersion") { return .Word(.Model) }
+            if is(key, "promptFeedback") { return .PromptFeedback }
+            if is(key, "totalTokens") { return .Number(COUNTED) }
+            if is(key, "error") { return .Error }
+        }
+        .Candidate => {
+            if is(key, "content") { return .GeminiContent }
+            if is(key, "finishReason") { return .Word(.Stop) }
+            if is(key, "groundingMetadata") { return .Grounding }
+        }
+        .GeminiContent => if is(key, "parts") { return .GeminiPart }
+        .GeminiPart => {
+            if is(key, "text") { return .Text }
+            if is(key, "functionCall") { return .GeminiCall }
+            if is(key, "executableCode") { return .GeminiCode }
+            if is(key, "inlineData") { return .GeminiInline }
+        }
+        .GeminiCall => {
+            if is(key, "name") { return .Sign }
+            if is(key, "args") { return .Args }
+        }
+        .GeminiCode => if is(key, "code") { return .Text }
+        .GeminiInline => if is(key, "data") { return .Sign }
+        .Grounding => if is(key, "webSearchQueries") { return .Query }
+        .PromptFeedback => if is(key, "blockReason") { return .Word(.PromptBlock) }
+        .GeminiUsage => {
+            if is(key, "promptTokenCount") { return .Number(INPUT) }
+            if is(key, "cachedContentTokenCount") { return .Number(CACHE_READ) }
+            if is(key, "candidatesTokenCount") { return .Number(OUTPUT) }
+            if is(key, "thoughtsTokenCount") { return .Number(THINKING) }
+            if is(key, "toolUsePromptTokenCount") { return .Number(TOOL_PROMPT) }
+            if is(key, "totalTokenCount") { return .Number(TOTAL) }
+            if is(key, "promptTokensDetails") { return .InputModality }
+            if is(key, "candidatesTokensDetails") { return .OutputModality }
+            if is(key, "serviceTier") { return .Word(.Tier) }
+        }
+        .InputModality | .OutputModality => {
+            if is(key, "modality") { return .Word(.Modality) }
+            if is(key, "tokenCount") { return .Number(OUTPUT) }
+        }
+        .Usage => {
+            if is(key, "server_tool_use") { return .ServerTools }
+            if is(key, "iterations") { return .Round }
+            if is(key, "service_tier") { return .Word(.Tier) }
+            if is(key, "speed") { return .Word(.Speed) }
+            if is(key, "inference_geo") { return .Word(.Zone) }
+            if is(key, "cost") { return .Cost }
+            if is(key, "cost_in_usd_ticks") { return .Ticks }
+            if is(key, "search_units") { return .Number(SEARCHES) }
+            // OpenAI and Mistral.
+            if is(key, "seconds") || is(key, "prompt_audio_seconds") { return .Seconds }
+            return tokens(key)
+        }
+        .ChoiceUsage => return tokens(key),
+        .Cost => if is(key, "total_cost") { return .Cost }
+        .InputDetails => {
+            if is(key, "cached_tokens") { return .Number(CACHE_READ) }
+            // Alibaba names its writes both ways.
+            if is(key, "cache_write_tokens") || is(key, "cache_creation_input_tokens") { return .Number(CACHE_WRITE) }
+            if is(key, "cache_write_tokens_details") || is(key, "cache_creation") { return .WriteSplit }
+            if is(key, "image_tokens") { return .Number(IMAGE_INPUT) }
+            if is(key, "audio_tokens") { return .Number(AUDIO) }
+        }
+        .OutputDetails => {
+            if is(key, "reasoning_tokens") || is(key, "thinking_tokens") { return .Number(THINKING) }
+            if is(key, "image_tokens") { return .Number(IMAGE_OUTPUT) }
+            if is(key, "audio_tokens") { return .Number(AUDIO) }
+        }
+        .ErrorBody => {
+            if is(key, "error") { return .Error }
+            // NVIDIA sends `title` and `detail`, FastAPI servers send `detail` or a bare `message`.
+            if is(key, "title") { return .Word(.ErrorType) }
+            return Place.Error.child(key)
+        }
+        .Error => {
+            if is(key, "message") { return .ErrorText }
+            if is(key, "code") { return .Word(.ErrorCode) }
+            if is(key, "type") { return .Word(.ErrorType) }
+            if is(key, "status") { return .Word(.ErrorStatus) }
+            if is(key, "detail") { return .ErrorDetail }
+            if is(key, "metadata") { return .ErrorMeta }
+        }
+        .ErrorMeta => {
+            if is(key, "raw") { return .ErrorRaw }
+            if is(key, "error_type") { return .Word(.ErrorType) }
+        }
+        .ErrorDetail => if is(key, "msg") || is(key, "message") { return .ErrorText }
+        .Skip | .Other | .Number(_) | .Word(_) | .Text | .Reasoning | .ReasoningContent | .Args | .Sign | .ErrorText
+            | .ErrorRaw | .Ticks | .Seconds | .Query => {}
+    }
+    .Skip
+}
+
+/// Counters under both vendors' names: only the arithmetic in `Notes.parts` tells them apart.
+priv fn tokens(key: [u8]) -> Place {
+    if is(key, "input_tokens") || is(key, "prompt_tokens") { return .Number(INPUT) }
+    if is(key, "output_tokens") || is(key, "completion_tokens") { return .Number(OUTPUT) }
+    if is(key, "total_tokens") { return .Number(TOTAL) }
+    if is(key, "input_tokens_details") || is(key, "input_token_details") || is(key, "prompt_tokens_details") { return .InputDetails }
+    if is(key, "output_tokens_details") || is(key, "completion_tokens_details") { return .OutputDetails }
+    if is(key, "cache_read_input_tokens") { return .Number(CACHE_READ) }
+    if is(key, "cache_creation_input_tokens") { return .Number(CACHE_WRITE) }
+    if is(key, "cache_creation") { return .WriteSplit }
+    .Skip
+}
+
+/// The fields a response has both on its own and inside an event.
+priv fn response(key: [u8]) -> Place {
+    if is(key, "usage") { return .Usage }
+    if is(key, "model") { return .Word(.Model) }
+    if is(key, "status") { return .Word(.Stop) }
+    if is(key, "service_tier") { return .Word(.Tier) }
+    if is(key, "incomplete_details") { return .Incomplete }
+    if is(key, "tool_usage") { return .ToolUsage }
+    if is(key, "error") { return .Error }
+    .Skip
+}
+
+@inline
+priv fn is(key: [u8], want: str) -> bool { std.bytes.eq(key, want) }
+
+/// What a text means where an object or a list may stand as well.
+fn Place.as_text(p: Place) -> Place {
+    match p {
+        .Prose | .Args => .Text,
+        .Error | .ErrorDetail => .ErrorText,
+        _ => p,
+    }
+}
+
+/// Whether anybody waits for a number here.
+fn Place.is_number(p: Place) -> bool { p is .Number(_) | .Cost | .Ticks | .Seconds | .Word(.ErrorCode) }
+
+/// Whether an object at this place is read at all.
+fn Place.is_object(p: Place) -> bool {
+    match p {
+        .Skip | .Number(_) | .Word(_) | .Text | .Reasoning | .ReasoningContent | .Args | .Sign | .ErrorText
+            | .ErrorRaw | .Ticks | .Seconds | .Query => false,
+        _ => true,
+    }
+}

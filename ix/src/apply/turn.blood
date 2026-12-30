@@ -1,0 +1,34 @@
+/// How long one run may keep everybody else from writing. A gateway that cannot write for long ends itself with every
+/// running answer, and the same file takes a loaded computer three times as long as a free one. So the clock decides.
+namespace ix.apply
+
+/// The work has lasted too long and is taken back.
+struct TooLong { why: str }
+
+/// One transaction, from the moment it has the database.
+@derive(Copy)
+struct Turn {
+    /// By the clock that only runs forward. `.None`: no gateway is running, so nobody waits.
+    priv ends_ns: Option<u64>
+    /// Entries that were begun.
+    priv done: i64
+}
+
+fn Turn.start(gateway: bool, ms: u64) -> Turn needs { std.sys.Clock } {
+    Turn { ends_ns: if gateway { .Some(std.sys.Clock.now() + ms * 1_000_000) } else { .None }, done: 0 }
+}
+
+/// Without a gateway, or for work that is short by itself.
+fn Turn.endless() -> Turn { Turn { ends_ns: .None, done: 0 } }
+
+priv fn Turn.is_over(t: Turn) -> bool needs { std.sys.Clock } {
+    if t.ends_ns is .Some(end) { std.sys.Clock.now() >= end } else { false }
+}
+
+/// Before each entry.
+fn Turn.step(mut t: Turn) needs { std.sys.Clock } fails { TooLong } {
+    if t.is_over() {
+        fail TooLong { why: "This is too much at once for a running gateway, which cannot write meanwhile: ${ix.store.MOST_HELD_MS / 1000} seconds were enough for ${ix.words.grouped(t.done)} entries." }
+    }
+    t.done += 1
+}

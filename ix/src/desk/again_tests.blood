@@ -1,0 +1,143 @@
+/// What the journal says today about a request that a rule has refused. The company is the one of the other tests here.
+namespace ix.desk
+
+/// The journal's line about a refused request.
+priv fn line_of(r: Rules, key: str, a: Ask, why: ix.refusal.Refusal) -> Blocked {
+    let copy = r.clone()
+    let placed = copy.placed(caller(r, key), a) ?? Admission { project: .None, project_from: .Nowhere }
+    let front = if a.provider == "" { "" } else { "/${a.provider}" }
+    Blocked {
+        key: key.clone(), method: if a.is_list() { "GET" } else { "POST" }, path: "$front/v1/${if a.is_list() { "models" } else { "chat/completions" }}",
+        model: (a.model ?? "").clone(), project: placed.project.clone(), project_from: placed.project_from,
+        closed: if why is .ModelBlocked { model, .. } { .Some(model.clone()) } else { .None },
+    }
+}
+
+/// Whether these patterns open a model, `openai/gpt-6.3`, or anything of a provider, `openai`.
+priv fn opens(list: Vec<str>, value: str) -> bool {
+    let slash = value.find("/") ?? return ix.wire.allows_provider(list, value)
+    ix.wire.allows(list, value[..slash], value[slash + 1..])
+}
+
+/// What `Allow` of the console does with what `now` says: this value in this list of this rule.
+priv fn allowed(a: ix.core.Access, value: str, by_models: bool) -> ix.core.Access {
+    let out = a.clone()
+    if by_models {
+        let was = a.models.clone() ?? []
+        // Whatever closes it goes. Without anything left there is no list, and one that only closes opens the rest by itself.
+        let list = [p.clone() for p in was if !p.starts_with("!") || opens([p.clone()], value)]
+        if list.is_empty() && !was.is_empty() { out.models = .None; return out }
+        if !opens(list, value) { list.push(if value.contains("/") { value.clone() } else { "$value/*" }) }
+        out.models = .Some(list)
+        return out
+    }
+    let id: str = value.split("/")[0].clone()
+    let list = [p.clone() for p in a.providers.clone() ?? [] if p.id != id]
+    list.push(ix.core.OpenProvider { id, accounts: .None })
+    out.providers = .Some(list)
+    out
+}
+
+fn Rules.allow(mut r: Rules, why: ix.refusal.Refusal) {
+    let (whose, value) = match why {
+        .ProviderBlocked { whose, provider, .. } => (whose.clone(), provider.clone()),
+        .ModelBlocked { whose, model, .. } => (whose.clone(), model.clone()),
+        _ => return,
+    }
+    let by_models = why.is_by_models()
+    match whose {
+        .Key { id, .. } => { let _ = r.directory.keys.modify(id) { mut k => k.access = allowed(k.access, value, by_models) } },
+        .Person { id, .. } => { let _ = r.directory.people.modify(id) { mut p => p.access = allowed(p.access, value, by_models) } },
+        .Settings => { let _ = r.directory.people.modify("alice") { mut p => p.access = allowed(p.access, value, by_models) } },
+        .Project { id, .. } => { let _ = r.directory.projects.modify(id) { mut p => p.access = allowed(p.access, value, by_models) } },
+    }
+}
+
+/// `closed`: the refusal as somebody reads it. `none`: nobody can say.
+priv fn read(p: Option<Passage>) -> str {
+    match p {
+        .None => "none",
+        .Some(.Open) => "open",
+        .Some(.Closed { why }) => {
+            let text = why.text(ix.refusal.Wording { public_url: "", calendar: Calendar.utc() }, "")
+            "${if why.is_by_models() { "models" } else { "providers" }}: ${text[..std.text.find(text, ". ") ?? text.len()]}"
+        },
+    }
+}
+
+/// Every answer from the refusal on, with `Allow` pressed after each, until nothing is closed. The request itself has to agree.
+priv fn steps(r: Rules, key: str, a: Ask) -> Vec<str> {
+    let why = refused(r, key, a) ?? return ["it passes"]
+    let line = line_of(r, key, a, why)
+    let (now, out): (Rules, Vec<str>) = (r.clone(), [])
+    for _ in 0..8u64 {
+        let found = now.directory.again(line, NOW)
+        out.push(read(found))
+        let .Some(.Closed { why }) = found else { break }
+        now.allow(why)
+    }
+    out.push(if refused(now, key, a) is .Some(why) { why.reason().code() } else { "passes" })
+    out
+}
+
+test "allowing what is closed now ends with a request that passes" {
+    let r = rules()
+    r.hold_key("mine", rule("-", "*mini"))
+    std.test.assert_eq("the common address", steps(r, "mine", chat("openai/gpt-6.3")), ["models: Key Key mine cannot use openai/gpt-6.3", "open", "passes"])
+    std.test.assert_eq("the provider's own", steps(r, "mine", ask("openai", "gpt-6.3")), ["models: Key Key mine cannot use openai/gpt-6.3", "open", "passes"])
+    // The key's models have nothing at the provider, and that comes before what its owner may not.
+    r.hold_key("mine", rule("-", "openai/*"))
+    r.hold_person("alice", rule("openai", "-"))
+    std.test.assert_eq("nothing in reach", steps(r, "mine", ask("anthropic", "claude-x")), ["models: Key Key mine cannot use anthropic", "providers: Alice cannot use anthropic", "open", "passes"])
+    // Two rules, each with an account of its own.
+    let r = two_accounts()
+    r.hold_key("mine", rule("openai:free", "-"))
+    r.hold_person("alice", rule("openai:paid", "-"))
+    std.test.assert_eq("nothing in common", steps(r, "mine", ask("openai", "x:free")), ["providers: Alice cannot use openai: the account free is closed to them", "open", "passes"])
+    r.hold_person("alice", rule("-", "-"))
+    std.test.assert_eq("only a closed account has it", steps(r, "mine", ask("openai", "x")), ["providers: Key Key mine cannot use openai/x: the account paid is closed to it", "open", "passes"])
+    r.hold_key("mine", rule("openai:gone", "-"))
+    std.test.assert_eq("the open account is gone", steps(r, "mine", chat("openai/x")), ["providers: Key Key mine cannot use openai: the accounts free and 1 more are closed to it", "open", "passes"])
+}
+
+test "a closed model may be another one than the request asked for" {
+    let r = rules()
+    r.hold_person("alice", rule("-", "claude-*"))
+    let a = Ask { others: ["gpt-4o"], ..ask("anthropic", "claude-opus") }
+    std.test.assert_eq("one beside it", steps(r, "mine", a), ["models: Alice cannot use anthropic/gpt-4o", "open", "passes"])
+    // Behind an alias nobody knows whether it led there or the request named it. While both would pass or neither, that is no matter.
+    r.alias("fast", [("anthropic", "secret")])
+    r.hold_person("alice", rule("-", "claude-*"))
+    std.test.assert_eq("behind an alias", steps(r, "mine", chat("fast")), ["models: Alice cannot use anthropic/secret", "open", "passes"])
+    let why = refused(r, "mine", chat("fast")) ?? { assert false; return }
+    let line = line_of(r, "mine", chat("fast"), why)
+    r.hold_person("alice", rule("-", "fast"))
+    std.test.assert_eq("only the alias is open", read(r.directory.again(line, NOW)), "none")
+}
+
+test "what cannot be said is not said" {
+    let r = rules()
+    r.hold_key("mine", rule("openai", "-"))
+    let a = Ask { project_header: .Some("website"), ..ask("gemini", "m") }
+    let why = refused(r, "mine", a) ?? { assert false; return }
+    let line = line_of(r, "mine", a, why)
+    std.test.assert_eq("before", read(r.directory.again(line, NOW)), "providers: Key Key mine cannot use gemini")
+    // Its project has a rule as well.
+    r.hold_key("mine", rule("-", "-"))
+    r.hold_project("website", rule("openai", "-"))
+    std.test.assert_eq("the project", read(r.directory.again(line, NOW)), "providers: Project Website cannot use gemini")
+    r.hold_project("website", rule("-", "-"))
+    std.test.assert_eq("open", read(r.directory.again(line, NOW)), "open")
+    let off = r.clone()
+    let _ = off.directory.keys.modify("mine") { mut k => k.enabled = false }
+    std.test.assert_eq("the key is off", read(off.directory.again(line, NOW)), "none")
+    let away = r.clone()
+    let _ = away.directory.projects.modify("website") { mut p => p.members = .Some([]) }
+    std.test.assert_eq("the project is closed", read(away.directory.again(line, NOW)), "none")
+    let bare = r.clone()
+    bare.directory.providers[2].accounts = []
+    std.test.assert_eq("no account is on", read(bare.directory.again(line, NOW)), "none")
+    std.test.assert_eq("the key is gone", read(r.directory.again(Blocked { key: "deleted", ..line.clone() }, NOW)), "none")
+    std.test.assert_eq("the provider is gone", read(r.directory.again(Blocked { path: "/deleted/v1/chat/completions", ..line.clone() }, NOW)), "none")
+    std.test.assert_eq("the name was cut", read(r.directory.again(Blocked { model: "m".repeat(MOST_KEPT), ..line.clone() }, NOW)), "none")
+}

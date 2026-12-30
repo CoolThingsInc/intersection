@@ -1,0 +1,143 @@
+namespace ix.programs
+
+/// Everything that goes into the settings of the programs, as it is written there, for the script and for whoever does it by
+/// hand. So neither of them needs rules of its own.
+@derive(std.Json, ix.openapi.Described)
+pub struct Access {
+    /// What the key is called.
+    key: str
+    /// What the gateway is called inside the programs.
+    name: str
+    /// By the name of the program, as in `Setup`.
+    programs: Map<str, ProgramAccess>
+    /// Every model of the key that can hold a conversation, as the common address calls it, with the format it was made for:
+    /// `messages`, `responses`, `chat` or `gemini`. In the order of `GET /v1/models`.
+    models: Map<str, str>
+}
+
+/// A field that the program has no use for is not there. Models are named as they are written into its settings, for `how`
+/// other than `instead`.
+@derive(std.Json, ix.openapi.Described)
+pub struct ProgramAccess {
+    on: bool
+    /// One of `ready`, `needs_model` or `no_model`. The same as in `Fit`.
+    state: str
+    /// Why it is not ready, in a sentence for people.
+    why: Option<str>
+    /// Where it sends its questions. For a program with several formats: those in Responses and Chat.
+    url: str
+    /// The same for Messages.
+    @std.Json(omit_empty: true)
+    messages_url: Option<str>
+    /// The same for Gemini.
+    @std.Json(omit_empty: true)
+    gemini_url: Option<str>
+    @std.Json(omit_empty: true)
+    how: Option<str>
+    /// A cheap model to ask the program a question with. `null`: there is nothing to try it with.
+    @std.Json(rename: "try")
+    trial: Option<str>
+    /// Its main model. `null`: the one that it takes by itself or has already. So below.
+    @std.Json(omit_empty: true)
+    model: Option<Option<str>>
+    @std.Json(omit_empty: true)
+    opus: Option<Option<str>>
+    @std.Json(omit_empty: true)
+    sonnet: Option<Option<str>>
+    @std.Json(omit_empty: true)
+    haiku: Option<Option<str>>
+    @std.Json(omit_empty: true)
+    fast: Option<Option<str>>
+    /// The main model for a program that has none yet: the one that does the most here, or else the newest of the big ones.
+    /// Without one OpenCode works with a free model of its own makers, and what a person writes goes there.
+    @std.Json(omit_empty: true)
+    offer: Option<Option<str>>
+    /// The other way. `null`: the key has nothing to put in the place of its `anthropic` and `openai`.
+    @std.Json(omit_empty: true)
+    instead: Option<Option<Instead>>
+    /// The smallest window, in tokens, among the models here that the program does not know by itself. `null`: there are none,
+    /// or nobody knows their windows.
+    @std.Json(omit_empty: true)
+    context: Option<Option<i64>>
+    /// Claude Code: none of the models that it will use is Anthropic's.
+    @std.Json(omit_empty: true)
+    foreign: Option<bool>
+}
+
+/// The models of a program that is set up behind the names it has itself, in its own words: `anthropic/claude-opus-5-6`. What
+/// it does not know by itself is `null`. The way can still change in the terminal, so both are told.
+@derive(std.Json, ix.openapi.Described)
+pub struct Instead {
+    /// Any of `anthropic` or `openai`.
+    providers: Vec<str>
+    @std.Json(rename: "try")
+    trial: Option<str>
+    model: Option<str>
+    @std.Json(omit_empty: true)
+    fast: Option<Option<str>>
+    offer: Option<str>
+}
+
+pub fn Kit.access(k: Kit, c: Chosen) -> Access {
+    let models: Map<str, str> = Map.new()
+    for m in k.models { models.insert(m.id.clone(), m.native.clone()) }
+    let programs: Map<str, ProgramAccess> = Map.new()
+    for p in k.programs { programs.insert(p.id.clone(), if p.format == "" { k.with_all(c, p) } else { k.with_one(c, p) }) }
+    Access { key: k.key.clone(), name: c.name() ?? k.name, programs, models }
+}
+
+/// A program that speaks one format and asks for models of its maker by itself.
+priv fn Kit.with_one(k: Kit, c: Chosen, p: Program) -> ProgramAccess {
+    let u = k.uses(c, p)
+    let told: Vec<Model> = []
+    for x in u.models { if x.1 is .Some(name) && k.found(k.askable(p), name) is .Some(m) { told.push(m) } }
+    // Its main model is always one of the others, so they decide whether something of its own is left to it.
+    let takes_its_own = u.models.view_of()[1..].any({ m => m.1 is .None })
+    // Where nothing was made for the program, it can only be tried with what somebody has chosen.
+    let trial: Option<str> = if k.small(k.natives(p)) is .Some(m) { .Some(m.written()) } else { u.models[0].1.clone() }
+    ProgramAccess {
+        on: u.on, state: k.state(p).word(), why: k.why(p), url: "${k.at.public_url}${if p.format == "messages" { p.messages } else { "/v1" }}",
+        messages_url: .None, gemini_url: .None, how: u.way(), trial, model: u.model("model"), opus: u.model("opus"), sonnet: u.model("sonnet"),
+        haiku: u.model("haiku"), fast: .None, offer: .None, instead: .None, context: .Some(narrowest(p, told)),
+        foreign: if u.models.len() > 1 { .Some(!takes_its_own && told.all({ m => p.is_strange(m) })) } else { .None },
+    }
+}
+
+/// A program that works with every model, each in its own format.
+priv fn Kit.with_all(k: Kit, c: Chosen, p: Program) -> ProgramAccess {
+    let s = k.settled(c, p)
+    let known = k.at_home()
+    let providers = k.homes()
+    let (model, fast) = (k.chosen(c, p, "model"), k.chosen(c, p, "fast"))
+    let has_fast = s.model("fast") is .Some(_)
+    ProgramAccess {
+        on: s.on, state: k.state(p).word(), why: k.why(p), url: "${k.at.public_url}/v1", messages_url: .Some("${k.at.public_url}${p.messages}"),
+        gemini_url: .Some("${k.at.public_url}/v1beta"), how: s.way(), trial: id_of(k.small(k.natives(p))), model: .Some(id_of(model)), opus: .None, sonnet: .None,
+        haiku: .None, fast: if has_fast { .Some(id_of(fast)) } else { .None }, offer: .Some(id_of(k.big(k.natives(p)))),
+        instead: .Some(if providers.is_empty() { .None } else {
+            .Some(Instead {
+                providers, trial: home_name(k.small(known)), model: home_name(model), fast: if has_fast { .Some(home_name(fast)) } else { .None },
+                offer: home_name(k.big(known)),
+            })
+        }),
+        context: .None, foreign: .None,
+    }
+}
+
+priv fn id_of(m: Option<Model>) -> Option<str> { .Some(m?.id.clone()) }
+
+priv fn home_name(m: Option<Model>) -> Option<str> { m?.at_home() }
+
+/// Whether somebody else than the program's own makers has made it. When nobody knows who has, it counts as theirs if it is
+/// asked in the format it was given: `prod-claude` at Azure.
+priv fn Program.is_strange(p: Program, m: Model) -> bool { m.maker != p.maker && (m.maker != "" || m.native != p.format) }
+
+/// The smallest window among those that the program does not know by their names. An alias tells it nothing either.
+priv fn narrowest(p: Program, models: Vec<Model>) -> Option<i64> {
+    let out: Option<i64> = .None
+    for m in models {
+        if m.provider != "" && !p.is_strange(m) { continue }
+        if m.card.context_tokens is .Some(n) && n < (out ?? std.i64.MAX) { out = .Some(n) }
+    }
+    out
+}

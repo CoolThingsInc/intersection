@@ -1,0 +1,95 @@
+namespace ix.manage
+
+/// What no answer may be without, whoever asks and whatever comes of it. `.None`: all of it is there.
+/// `is_file`: it comes from the console's own folder.
+priv fn open_door(r: http.TestRes, is_file: bool) -> Option<str> {
+    if r.header("x-content-type-options") != .Some("nosniff") { return .Some("a browser may guess what it is") }
+    let policy = std.text.join(r.headers_all("content-security-policy"), "; ")
+    let rules: Vec<str> = [x.trim() for x in policy.split(";")]
+    for must in ["default-src 'none'", "frame-ancestors 'none'"] { if !rules.contains(must) { return .Some("no $must") } }
+    if !is_file { return if rules.contains("sandbox") { .None } else { .Some("it could act as a page of ours") } }
+    for must in ["base-uri 'none'", "object-src 'none'"] { if !rules.contains(must) { return .Some("no $must") } }
+    if policy.contains("script-src 'self'") && !policy.contains("script-src 'self' 'unsafe") && !policy.contains("*") { .None } else { .Some("scripts from anywhere") }
+}
+
+/// Tries every door as an owner, as a member and as a stranger.
+priv fn knock(calls: Vec<(http.Method, str)>) needs { http.Exchange, std.sys.Stdio } fails { http.RouteConflict } {
+    let s = http.TestServer.new()?
+    for (method, path) in calls {
+        let target = path.replace("{id}", "key_bot").replace("{side}", "answer").replace("{device}", "dev_1").replace("{connect}", "con_1").replace("{account}", "acc_1").replace("{name}", "fast").replace("{provider}", "openai").replace("*model", "a/b")
+        for who in ["alice", "bob", ""] {
+            let q = http.TestReq.new(method, target).header("content-type", "application/json").body_text("{}")
+            let trouble = open_door(s.call(if who == "" { q } else { q.bearer(who) }), ["/", "/index.html", "/theme.js"].any({ x => x == path }))
+            if trouble is .Some(why) { std.sys.Stdio.eprintln("${http.method_name(method)} $target: $why") }
+            assert trouble is .None
+        }
+    }
+}
+
+test "every answer of every route is guarded" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/console")?
+        std.sys.Fs.write("${dir.path()}/console/index.html", b"<!doctype html><script src=\"/theme.js\"></script>")?
+        std.sys.Fs.write("${dir.path()}/console/theme.js", b"1")?
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            let (_, routes) = described()
+            let calls: Vec<(http.Method, str)> = [(r.method, r.path.clone()) for r in routes]
+            let known = calls.len()
+            let others: Vec<(http.Method, str)> = [
+                (.Get, "/auth/okta"), (.Get, "/auth/okta/callback?state=x&code=y"),
+                (.Get, "/scim/v2/Users"), (.Post, "/scim/v2/Users"), (.Put, "/scim/v2/Users/1"), (.Patch, "/scim/v2/Users/1"), (.Delete, "/scim/v2/Users/1"),
+                (.Get, "/connect"), (.Get, "/connect.ps1"), (.Get, "/connect/undo"), (.Get, "/connect/undo.ps1"), (.Get, "/connect/self"), (.Put, "/connect/self"), (.Delete, "/connect/self"), (.Get, "/connect/project/support"),
+                (.Put, "/connect/project/support/repository"), (.Get, "/connect/7KQ2M9XWPD4HTR8C"), (.Get, "/connect/7KQ2M9XWPD4HTR8C/key"), (.Post, "/connect/7KQ2M9XWPD4HTR8C/claim"),
+            ]
+            for o in others { calls.push(o.clone()) }
+            // A route that nobody wrote down here has to fail, not to be forgotten.
+            assert calls.len().to_u32() == RULED + ix.access.ROUTES + ix.site.ROUTES && known > 70
+            for lost in ["/api/nope", "/nope", "/docs/nope", "/", "/index.html", "/theme.js", "/api/requests/%00/text/answer"] { calls.push((.Get, lost.clone())) }
+            // What asks the database is answered by a clerk, what lies at hand by the hall: two ways out of the same server.
+            provide { Console(about) } { knock(calls)? }
+            provide { Hall(about.site) } { knock(calls)? }
+        }
+    }
+}
+
+test "a page that a client or a provider has sent never opens on the address where owners are signed in" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (config, book, site) = (settings(dir.path()), prices()?, ix.site.Files.read(dir.path())?)
+        let page = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"<script src=https://evil.example/x.js></script>\"}]}"
+        let ops: Vec<ix.scribe.TapeOp> = [
+            .Open { id: "ixr_evil", head: std.bytes.of_str("POST /openai/v1/chat/completions HTTP/1.1\r\ncontent-type: text/html\r\n"), body: std.bytes.of_str(page) },
+            .Head { id: "ixr_evil", at_us: 5, head: std.bytes.of_str("HTTP/1.1 200\r\ncontent-type: text/html; charset=utf-7\r\ncontent-encoding: x-made-up\r\n") },
+            .Chunk { id: "ixr_evil", at_us: 9, bytes: std.bytes.of_str(page) }, .Close { id: "ixr_evil", at_us: 10, whole: true },
+        ]
+        for op in ops { ix.tape.write(config.data, op, NOW) }
+        let about = About { config, prices: book, site }
+        provide {
+            sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000), Still(NOW), Dice(std.sync.Atomic.new(0)), Door(),
+            ix.desk.Reload.Nothing, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere, ix.telemetry.Telemetry.Off, ix.desk.Rest.Nobody,
+        } {
+            fresh()?
+            company()?
+            insert(Entry { id: "ixr_evil" })?
+            provide { Console(about) } {
+                let s = http.TestServer.new()?
+                for (side, kind) in [("request", "text/html"), ("answer", "text/html; charset=utf-7")] {
+                    let r = ask(s, "alice", .Get, "/api/requests/ixr_evil/text/$side", "")
+                    assert r.status == 200 && r.body_text()? == page && r.header("content-type") == .Some("text/plain; charset=utf-8")
+                    assert r.headers_all("content-disposition") == ["attachment; filename=\"ixr_evil-$side.txt\""] && r.headers_all("x-ix-recorded-type") == [kind.clone()]
+                    assert open_door(r, false) is .None && r.header("content-encoding") is .None
+                }
+            }
+        }
+    }
+}

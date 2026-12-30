@@ -1,0 +1,212 @@
+/// Reads what a provider says about usage while its answer passes by. Never changes or delays the answer.
+namespace ix.usage
+
+/// Tokens billed at one model's prices. Most answers have one part. Anthropic's advisor, compaction and
+/// fallback add more, and one model can have several: each call has a prompt, and a price, of its own.
+@derive(Eq, Show)
+pub struct Part {
+    /// Empty when the answer does not name it: it is the model that was asked for.
+    pub model: str
+    pub tokens: ix.core.Tokens
+    /// Used but not billed by the provider's own rules: a blocked prompt, a refusal before any output.
+    pub free: bool = false
+}
+
+/// What an answer says of tokens that were written to a cache. A gateway that translates loses a part of it.
+@derive(Copy, Eq, Show)
+pub enum CacheWrites {
+    /// How many, and how long they live. Or that there were none.
+    Told
+    /// How many, but not how long they live.
+    NoLifetime
+    /// Nothing, in an answer of the Responses API.
+    Unsaid
+}
+
+/// What an answer turned out to say.
+@derive(Eq, Show)
+pub struct Reading {
+    pub state: ix.core.UsageState
+    pub parts: Vec<Part> = []
+    /// The model that answered.
+    pub model: str = ""
+    pub stop_reason: str = ""
+    /// `standard`, `priority`, `flex`, `fast`, …
+    pub tier: str = "standard"
+    pub zone: str = ""
+    /// Picodollars, when the provider itself names the price.
+    pub provider_cost: Option<i64> = .None
+    pub approx: bool = false
+    /// Whether that matters depends on the model, and [[ix.price.Book.bill]] decides it.
+    pub cache_writes: CacheWrites = .Told
+    pub unpriced_tools: bool = false
+    /// The answer reached its own end: the terminal event, or a whole JSON body. Also true for answers
+    /// with an error status and for those we cannot read: nothing in them says that they were cut.
+    pub complete: bool = false
+    /// The provider reported an error inside a 200 stream.
+    pub failed: bool = false
+    /// The provider's words about an error, up to 2 KB.
+    pub error: str = ""
+    /// Text, thinking and tool arguments that passed, in bytes: the base of an estimate. Of a compressed answer it is
+    /// itself an estimate, and rather too high.
+    pub output_bytes: u64 = 0
+}
+
+/// What the body looks like.
+@derive(Copy, Eq)
+priv enum Shape {
+    /// Nothing but white space so far.
+    Unknown
+    Json
+    Events
+    /// An error status: its first bytes are kept and read at the end.
+    Refusal
+    /// Compressed.
+    Unreadable
+}
+
+/// The part of a line of an event stream we are in.
+@derive(Copy, Eq)
+priv enum Line {
+    Start
+    /// The field's name, as far as it has matched `data:`.
+    Name { matched: u64 }
+    Data
+    /// A field without usage in it, or a comment.
+    Skip
+}
+
+/// One per answer, fed with every byte in order, at any cuts.
+pub struct Observer {
+    priv shape: Shape
+    priv line: Line = .Start
+    /// A `\r` ended the last line, so a `\n` right after it belongs to it.
+    priv after_cr: bool = false
+    priv scan: Scan
+    priv notes: Notes
+    /// The status is an error.
+    priv refused: bool
+    /// The beginning of an error's body.
+    priv head: std.bytes.Bytes
+    /// Bytes of a compressed answer that have passed, and how many of text to see behind each.
+    priv packed: u64 = 0
+    priv text_in_one: u64
+}
+
+/// How much text stands behind one compressed byte of a whole body. Of zstd and gzip, on prose in two languages, code
+/// and JSON, it was 2.5 to 4.9. In a stream every event is packed by itself, and there it was 0.2 to 0.9.
+priv const MOST_PACKED: u64 = 5
+
+/// Enough for the words of any error we have seen, with the fields around them.
+priv const HEAD: u64 = 4096
+
+/// `content_type` only helps to guess at a compressed answer. Otherwise the first byte decides, because Gemini sends
+/// errors as JSON under `text/event-stream`.
+pub fn Observer.new(family: ix.core.Family, status: u16, content_type: str, content_encoding: str) -> Observer {
+    let plain = content_encoding.is_empty() || std.text.eq_ignore_ascii_case(content_encoding, "identity")
+    let refusal = status >= 400
+    let is_stream = content_type.len() >= STREAM.len() && std.bytes.eq_ignore_ascii_case(content_type, 0, STREAM.len(), STREAM)
+    // Sound itself, or subtitles. No byte of it says what it cost.
+    let is_other = family is .Speech | .Transcribe && !is_stream && !std.text.ascii_lower_str(content_type).contains("json")
+    Observer {
+        shape: if !plain { .Unreadable } else if refusal { .Refusal } else if is_other { .Unreadable } else { .Unknown },
+        scan: Scan.new(.Skip),
+        notes: Notes.new(family),
+        head: std.bytes.Bytes.with_capacity(if refusal { HEAD } else { 0 }),
+        refused: refusal,
+        text_in_one: if refusal || !writes_text(family) { 0 } else if is_stream { 1 } else { MOST_PACKED },
+    }
+}
+
+priv const STREAM: str = "text/event-stream"
+
+/// Pictures and vectors say nothing about tokens by their size.
+priv fn writes_text(family: ix.core.Family) -> bool { family is .Messages | .Responses | .Compact | .Chat | .Gemini }
+
+pub fn Observer.feed(mut o: Observer, chunk: [u8]) {
+    if o.shape is .Unknown {
+        let first = std.json.skip_ws(chunk, 0)
+        if first == chunk.len() { return }
+        o.shape = if chunk[first] == '{' || chunk[first] == '[' { .Json } else { .Events }
+        o.notes.events = o.shape is .Events
+        o.scan.restart(root(o.notes.family, o.notes.events))
+    }
+    match o.shape {
+        .Json => { o.scan.feed(chunk, mut o.notes) }
+        .Events => { o.read_lines(chunk) }
+        .Refusal => { o.head.push_bytes(chunk[0..std.num.min(chunk.len(), HEAD - o.head.len())]) }
+        .Unreadable => { o.packed += chunk.len() }
+        .Unknown => {}
+    }
+}
+
+/// The first piece of text, thinking or tool call has passed.
+pub fn Observer.has_output(o: Observer) -> bool { o.notes.has_output }
+
+pub fn Observer.finish(o: Observer) -> Reading {
+    match o.shape {
+        .Refusal => Reading { state: .Nothing, complete: true, error: error_words(o.head) },
+        .Unreadable => Reading { state: if o.refused { .Nothing } else { .Absent }, complete: true, output_bytes: o.packed * o.text_in_one },
+        .Unknown | .Json | .Events => o.notes.reading(),
+    }
+}
+
+/// What the outermost value of an answer is, in a body or in one event.
+priv fn root(family: ix.core.Family, events: bool) -> Place {
+    match family {
+        .Messages => .Message,
+        .Responses | .Compact => if events { .ResponseEvent } else { .ResponseBody },
+        .Chat | .Embeddings => .Chat,
+        .ImagesGenerate | .ImagesEdit => .Images,
+        .Speech | .Transcribe => .Sound,
+        .Rerank => .Ranks,
+        .Gemini | .GeminiOther => .Gemini,
+        .CountTokens | .Models => .Other,
+    }
+}
+
+/// Finds the `data` lines. Names of events are not needed: the data repeats them.
+/// https://html.spec.whatwg.org/multipage/server-sent-events.html
+priv fn Observer.read_lines(mut o: Observer, d: [u8]) {
+    let n = d.len()
+    let i: u64 = 0
+    while i < n {
+        match o.line {
+            .Start => {
+                let c = d[i]
+                let rest_of_end = c == '\n' && o.after_cr
+                o.after_cr = c == '\r'
+                if c == '\n' || c == '\r' {
+                    i += 1
+                    // A blank line ends the event. What it left unfinished stays unfinished.
+                    if !rest_of_end { o.scan.restart(root(o.notes.family, true)) }
+                } else {
+                    o.line = .Name { matched: 0 }
+                }
+            }
+            .Name { matched } => {
+                if d[i] != DATA[matched] {
+                    o.line = .Skip
+                } else {
+                    i += 1
+                    if matched + 1 < DATA.len() {
+                        o.line = .Name { matched: matched + 1 }
+                    } else {
+                        o.line = .Data
+                        if o.scan.is_done() { o.scan.restart(root(o.notes.family, true)) }
+                    }
+                }
+            }
+            .Data | .Skip => {
+                let end = std.bytes.find_byte2(d, i, n, '\n', '\r')
+                if o.line is .Data { o.scan.feed(d[i..end], mut o.notes) }
+                if end == n { return }
+                o.after_cr = d[end] == '\r'
+                o.line = .Start
+                i = end + 1
+            }
+        }
+    }
+}
+
+priv const DATA: [u8; 5] = b"data:"

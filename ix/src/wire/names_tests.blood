@@ -1,0 +1,88 @@
+namespace ix.wire
+
+test "a name finds a model by any spelling that means it" {
+    let rows: Vec<(str, str, Option<Spelling>)> = [
+        ("gpt-6.1", "gpt-6.1", .Some(.Same)), ("gpt-6.1", "gpt-6.1-2026-05-01", .Some(.Same)), ("gpt-6.1-2026-05-01", "gpt-6.1", .Some(.Same)),
+        ("Qwen4-Max", "qwen4-max", .Some(.Case)), ("claude-opus-5.6", "claude-opus-5-6", .Some(.Version)), ("claude-opus-5-6", "claude-opus-5.6", .Some(.Version)),
+        ("Claude-Opus-5.6", "claude-opus-5-6-20261101", .Some(.Version)), ("gemini-3-8-flash", "gemini-3.8-flash", .Some(.Version)),
+        ("gpt-oss-120b", "openai/gpt-oss-120b", .Some(.Maker)), ("claude-opus-5-6", "anthropic/claude-opus-5.6", .Some(.Maker)),
+        ("GLM-5.3-Flash", "accounts/z-ai/models/glm-5-3-flash", .Some(.Maker)), ("openai/gpt-oss-120b", "OpenAI/gpt-oss-120b", .Some(.Case)),
+        ("gpt-oss-120b:free", "openai/gpt-oss-120b:free", .Some(.Maker)),
+        // Another model, and often another price.
+        ("gpt-oss-120b", "openai/gpt-oss-120b:free", .None), ("gpt-oss-120b:free", "openai/gpt-oss-120b", .None), ("gpt-oss", "gpt-oss-120b", .None),
+        ("claude-opus", "claude-opus-5-6", .None), ("claude-opus-5-6-fast", "claude-opus-5-6", .None), ("gpt-5", "gpt-5.5", .None), ("", "gpt-5", .None),
+        // A dot is a dash only in a version.
+        ("gpt.oss-120b", "gpt-oss-120b", .None), ("gpt-6.", "gpt-6-", .None), ("a.1", "a-1", .None),
+        // Whoever names a maker means that one, and a maker is no model.
+        ("meta/llama-4", "nvidia/llama-4", .None), ("openai/gpt-oss-120b", "gpt-oss-120b", .None), ("openai", "openai/gpt-oss-120b", .None), ("", "openai/", .Some(.Maker)),
+    ]
+    for r in rows { std.test.assert_eq("${r.0} for ${r.1}", spelling(r.0, r.1), r.2) }
+}
+
+test "a provider gets the name it knows, with the day that the client wants" {
+    assert as_listed("Claude-Opus-5.6", "anthropic/claude-opus-5-6-20260801") == "anthropic/claude-opus-5-6"
+    assert as_listed("claude-opus-5.6-20261101", "claude-opus-5-6") == "claude-opus-5-6-20261101"
+    assert as_listed("gpt-oss-120b", "openai/gpt-oss-120b") == "openai/gpt-oss-120b"
+}
+
+/// The rules in plain words, one after the other.
+priv fn slow_spelling(asked: str, listed: str) -> Option<Spelling> {
+    let a = ix.price.without_date(asked) ?? asked.clone()
+    let l = ix.price.without_date(listed) ?? listed.clone()
+    if a == l { return .Some(.Same) }
+    if std.text.ascii_lower_str(a) == std.text.ascii_lower_str(l) { return .Some(.Case) }
+    if dashed(a) == dashed(l) { return .Some(.Version) }
+    let parts = l.split("/")
+    if !a.contains("/") && parts.len() > 1 && dashed(a) == dashed(parts[parts.len() - 1]) { .Some(.Maker) } else { .None }
+}
+
+priv fn dashed(name: str) -> str {
+    let out = std.text.ascii_lower_str(name)
+    // Twice: a digit can stand between two dots.
+    for _ in 0..2 { for a in 0..10u64 { for b in 0..10u64 { out = out.replace("$a.$b", "$a-$b") } } }
+    out
+}
+
+test "spellings agree with their plain definition, and all of a model share one plain name" {
+    let seen: Map<str, u64> = Map.new()
+    for seed in 0..60_000u64 {
+        let t = std.tape.fresh(seed)
+        let word = draw_word(mut t, if t.bool() { "aA1.-" } else { "11.-" }, 5)
+        if word.is_empty() { continue }
+        // Mostly the same name written anew, or the rare cases would never meet.
+        let asked: str = if t.pick(6) == 0 { draw_word(mut t, "aA1.-/", 5) } else { respelled(mut t, word) }
+        let listed: str = "${["", "", "maker/", "a/1/"][t.pick(4)]}${respelled(mut t, word)}"
+        let got = spelling(asked, listed)
+        std.test.assert_eq("$asked for $listed", got, slow_spelling(asked, listed))
+        let _ = seen.insert(std.text.show(got), (seen.get_cloned(std.text.show(got)) ?? 0) + 1)
+        // Models are looked up by their plain names, so these have to agree wherever a spelling does.
+        if got is .Some(_) { std.test.assert_eq("$asked and $listed", common_name(asked), common_name(listed)) }
+        if !asked.contains("/") && common_name(asked) == common_name(listed) { std.test.assert_eq("$asked for $listed", got is .Some(_), true) }
+        let sent = as_listed(asked, listed)
+        std.test.assert_eq("$asked as $listed", spelling(sent, listed), .Some(.Same))
+        // A name that is nothing but a day has none.
+        std.test.assert_eq("the day of $asked", sent.ends_with("-20261101"), asked.ends_with("-20261101") && asked != "-20261101")
+    }
+    assert seen.len() == 5
+    seen.for_each { what, n => std.test.assert_eq("$what, $n times", n > 200, true) }
+}
+
+priv fn respelled(mut t: std.Tape, word: str) -> str {
+    let raw: [u8] = word
+    let out = std.bytes.Bytes.new()
+    for c in raw {
+        out.push_byte(match t.pick(6) { 0 => std.text.ascii_lower(c), 1 | 2 if c == '.' => '-', 1 | 2 if c == '-' => '.', _ => c })
+    }
+    "${out.into_str_lossy()}${if t.pick(4) == 0 { "-20261101" } else { "" }}"
+}
+
+test "whatever stands in a name, reading it cannot end the process" {
+    verify.property(.{ name: "a drawn name", seed: 11, trials: 20_000 }) { mut t =>
+        let (a, b) = (t.utf8(24), t.utf8(24))
+        let _ = common_name(a)
+        let _ = as_listed(a, b)
+        let _ = spelling(a, b)
+        let _ = allows([b.clone()], a, b)
+        spelling(a, a) == .Some(.Same)
+    }
+}

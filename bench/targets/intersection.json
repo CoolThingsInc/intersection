@@ -1,0 +1,40 @@
+{
+  "name": "intersection",
+  "note": "ix start as in the image, 20 keys with a money and a token limit each, text recording off",
+  "cmd": [
+    "${BENCH_WORK}/bin/ix",
+    "start"
+  ],
+  "env": {
+    "IX_DATA": "${BENCH_WORK}/run/intersection/data",
+    "IX_ASSETS": "${BENCH_APP}",
+    "IX_LISTEN": "18164",
+    "IX_PUBLIC_URL": "http://127.0.0.1:18164",
+    "IX_PRICES_URL": ""
+  },
+  "dir": "${BENCH_WORK}/run/intersection",
+  "prepare": [
+    "mkdir",
+    "${BENCH_WORK}/run/intersection/data"
+  ],
+  "setup": [
+    "bun",
+    "setup.ts",
+    "intersection"
+  ],
+  "health": "/healthz",
+  "keys": "${BENCH_WORK}/run/intersection/keys",
+  "url": "http://127.0.0.1:18164",
+  "headers": {
+    "Authorization": "Bearer {key}"
+  },
+  "ship": [
+    "${BENCH_WORK}/bin/ix"
+  ],
+  "image": "${BENCH_IMAGE}",
+  "journal": [
+    "sqlite3",
+    "${BENCH_WORK}/run/intersection/data/ix.db",
+    "select count(*), sum(input), sum(cache_read), sum(output), sum(cost) from request where state = 1"
+  ]
+}

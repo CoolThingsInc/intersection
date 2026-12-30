@@ -1,0 +1,272 @@
+/// Responses to Chat Completions, for the many who speak nothing else. A client of Messages comes here too, by way of
+/// Responses.
+namespace ix.translate
+
+/// Thoughts that anybody can read have no signature. In its place stands the field in which the provider gave them, because
+/// some want them back there while a tool is used: `reasoning_content`, `reasoning`.
+priv const WORDS: str = "words"
+
+/// The signature for such thoughts.
+fn worded(field: str) -> str { sealed(WORDS, field) }
+
+/// The field, if these are such thoughts.
+fn field_of(signature: str) -> Option<str> {
+    let (id, field) = unsealed(signature)?
+    if id == WORDS && (field == "reasoning_content" || field == "reasoning") { .Some(field) } else { .None }
+}
+
+/// The conversation as Chat wants it.
+priv struct Lines {
+    list: Vec<str> = []
+    /// What the program has said before anybody else. Some models take it only there, and only once.
+    system: Vec<str> = []
+    /// What the model has said, thought and called since the last time that somebody else spoke.
+    said: Vec<str> = []
+    calls: Vec<str> = []
+    thought: str = ""
+    field: str = ""
+    /// Pictures that tools have brought. Chat takes only words from a tool, so they come right behind the answers.
+    seen: Vec<str> = []
+    late: Vec<str> = []
+    late_names: Vec<Named> = []
+    dropped: Vec<str> = []
+}
+
+priv fn Lines.model_ends(mut l: Lines) {
+    if l.said.is_empty() && l.calls.is_empty() { return }
+    let thought = if l.thought.is_empty() { "" } else { ",\"${l.field}\":${quoted(l.thought)}" }
+    let calls = if l.calls.is_empty() { "" } else { ",\"tool_calls\":[${std.text.join(l.calls, ",")}]" }
+    l.list.push("{\"role\":\"assistant\",\"content\":${if l.said.is_empty() { "null" } else { quoted(std.text.join(l.said, "\n\n")) }}$thought$calls}")
+    l.said = []
+    l.calls = []
+    l.thought = ""
+}
+
+priv fn Lines.tools_end(mut l: Lines) {
+    if l.seen.is_empty() { return }
+    l.list.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"This is what the tool has shown:\"},${std.text.join(l.seen, ",")}]}")
+    l.seen = []
+}
+
+priv fn Lines.answer(mut l: Lines, call: str, text: str) {
+    l.model_ends()
+    l.list.push("{\"role\":\"tool\",\"tool_call_id\":${quoted(call)},\"content\":${quoted(text)}}")
+}
+
+priv fn Lines.call(mut l: Lines, id: str, flat: str, input: str) {
+    l.tools_end()
+    l.calls.push("{\"id\":${quoted(id)},\"type\":\"function\",\"function\":{\"name\":${quoted(flat)},\"arguments\":${quoted(input)}}}")
+}
+
+/// Declares the tools of an item with the others, and answers their names.
+priv fn Lines.more_tools(mut l: Lines, item: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<Named> = []
+    let list: Vec<str> = if item.opt_field("tools")? is .Some(t) && t.kind()? is .Array { chat_tools(t, "", mut names, mut l.dropped)? } else { [] }
+    for i in 0..names.len() {
+        if l.late_names.any({ n => n.flat == names[i].flat }) { continue }
+        l.late_names.push(names[i].clone())
+        l.late.push(list[i].clone())
+    }
+    names.map({ n => n.flat.clone() })
+}
+
+/// Responses to Chat.
+fn responses_to_chat(body: [u8], to: Able) -> Turned fails { std.json.Bad, Untranslatable } {
+    let ask = std.json.Cursor.new(body)
+    let dropped: Vec<str> = []
+    let lines = Lines {}
+    let own_words = word(ask, "instructions")?
+    if !own_words.trim().is_empty() { lines.system.push(own_words) }
+    let input = ask.field("input")?
+    if input.kind()? is .Str { lines.list.push("{\"role\":\"user\",\"content\":${quoted(input.as_str()?)}}") } else {
+        while input.next_elem()? is .Some(item) { line_in(mut lines, item)? }
+    }
+    lines.model_ends()
+    lines.tools_end()
+
+    let names: Vec<Named> = []
+    let list: Vec<str> = if ask.opt_field("tools")? is .Some(t) && t.kind()? is .Array { chat_tools(t, "", mut names, mut dropped)? } else { [] }
+    for i in 0..lines.late.len() {
+        let late = lines.late_names[i].clone()
+        if names.any({ n => n.flat == late.flat }) { continue }
+        names.push(late)
+        list.push(lines.late[i].clone())
+    }
+
+    for d in lines.dropped { if !dropped.contains(d) { dropped.push(d.clone()) } }
+
+    let w = std.json.Writer.with_capacity(body.len() + 512)
+    w.begin_object()
+    w.key("model")
+    w.str(to.model)
+    let told: Vec<str> = if lines.system.is_empty() { [] } else { ["{\"role\":\"system\",\"content\":${quoted(std.text.join(lines.system, "\n\n"))}}"] }
+    for l in lines.list { told.push(l.clone()) }
+    w.key("messages")
+    w.raw("[${std.text.join(told, ",")}]")?
+    if !list.is_empty() {
+        w.key("tools")
+        w.raw("[${std.text.join(list, ",")}]")?
+        chat_choice(mut w, ask, names, mut dropped)?
+    }
+    let effort: Option<str> = if inside(ask, "reasoning")? is .Some(r) { nearest(word(r, "effort")?, to.efforts) } else { .None }
+    // The newest of them call tools in Chat only when they do not think.
+    if is_theirs(to.model) && !list.is_empty() && to.efforts.contains("none") {
+        if effort != .Some("none") { dropped.push("reasoning.effort") }
+        effort = .Some("none")
+    }
+    if effort is .Some(step) { w.key("reasoning_effort"); w.str(step) }
+    if inside(ask, "text")? is .Some(t) {
+        if inside(t, "format")? is .Some(f) { chat_form(mut w, f)? }
+        if !word(t, "verbosity")?.is_empty() { dropped.push("text.verbosity") }
+    }
+    let own = ask
+    while own.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        let is_null = f.value.kind()? is .Null
+        match name {
+            "model" | "input" | "instructions" | "tools" | "tool_choice" | "parallel_tool_calls" | "reasoning" | "text" => (),
+            "max_output_tokens" => if !is_null { w.key(longest_field(to.model)); w.i64(f.value.as_i64()?) },
+            "stream" => if f.value.kind()? is .Bool && f.value.as_bool()? {
+                w.key("stream")
+                w.bool(true)
+                // Without this nobody says at the end what was used.
+                w.key("stream_options")
+                w.raw("{\"include_usage\":true}")?
+            },
+            "temperature" | "top_p" => if !is_null { w.key(name); w.raw(text_of(f.value)?)? },
+            "previous_response_id" | "conversation" | "prompt" => if !is_null { fail Untranslatable { what: name } },
+            _ => if !UNHEARD.any({ s => s == name }) && !is_null { dropped.push(name) },
+        }
+    }
+    w.end_object()
+    let out: [u8] = w.finish()
+    Turned { body: out.to_vec(), dropped, names }
+}
+
+/// Whether it is one of OpenAI's own models that think, whoever sells it.
+priv fn is_theirs(model: str) -> bool {
+    let parts = model.split("/")
+    let name = parts[parts.len() - 1]
+    ["o1", "o3", "o4"].any({ p => name.starts_with(p) }) || name.starts_with("gpt-") && !["gpt-oss", "gpt-4", "gpt-3"].any({ p => name.starts_with(p) })
+}
+
+/// They refuse the name that everybody else knows.
+priv fn longest_field(model: str) -> str { if is_theirs(model) { "max_completion_tokens" } else { "max_tokens" } }
+
+priv fn line_in(mut l: Lines, item: std.json.Cursor) fails { std.json.Bad, Untranslatable } {
+    let kind = word(item, "type")?
+    match kind {
+        "" | "message" => {
+            let (words, pictures) = chat_parts(item.field("content")?)?
+            let text = std.text.join(words, "\n\n")
+            match word(item, "role")? {
+                "assistant" => {
+                    l.tools_end()
+                    if !text.is_empty() { l.said.push(text) }
+                },
+                "system" | "developer" => if !text.is_empty() {
+                    l.model_ends()
+                    l.tools_end()
+                    if l.list.is_empty() { l.system.push(text) } else { l.list.push("{\"role\":\"user\",\"content\":${quoted("<system-reminder>\n$text\n</system-reminder>")}}") }
+                },
+                _ => {
+                    l.model_ends()
+                    l.tools_end()
+                    if pictures.is_empty() { l.list.push("{\"role\":\"user\",\"content\":${quoted(text)}}") } else {
+                        let all: Vec<str> = if text.is_empty() { [] } else { [text_block(text)] }
+                        for p in pictures { all.push(p.clone()) }
+                        l.list.push("{\"role\":\"user\",\"content\":[${std.text.join(all, ",")}]}")
+                    }
+                },
+            }
+        },
+        "function_call" => {
+            let input = word(item, "arguments")?
+            l.call(word(item, "call_id")?, flat_name(word(item, "namespace")?, word(item, "name")?), if input.trim().is_empty() { "{}" } else { input })
+        },
+        "custom_tool_call" => l.call(word(item, "call_id")?, flat_name(word(item, "namespace")?, word(item, "name")?), "{\"input\":${quoted(word(item, "input")?)}}"),
+        "tool_search_call" => l.call(word(item, "call_id")?, SEARCH, if inside(item, "arguments")? is .Some(a) { text_of(a)? } else { "{}" }),
+        "function_call_output" | "custom_tool_call_output" => {
+            let (words, pictures) = chat_parts(item.field("output")?)?
+            l.answer(word(item, "call_id")?, if words.is_empty() && !pictures.is_empty() { "A picture, see below." } else { std.text.join(words, "\n") })
+            for p in pictures { l.seen.push(p.clone()) }
+        },
+        // Newer models of OpenAI get their tools as a part of the conversation.
+        "additional_tools" => { let _ = l.more_tools(item)? },
+        "tool_search_output" => {
+            let told = l.more_tools(item)?
+            l.answer(word(item, "call_id")?, if told.is_empty() { "No tools were found." } else { "These tools are available now: ${std.text.join(told, ", ")}" })
+        },
+        "reasoning" => {
+            let seal = word(item, "encrypted_content")?
+            if field_of(if seal.starts_with(SIGNED) { seal[SIGNED.len()..].clone() } else { sealed(word(item, "id")?, seal) }) is .Some(field) && item.opt_field("summary")? is .Some(list) {
+                l.model_ends()
+                l.tools_end()
+                l.field = field
+                while list.next_elem()? is .Some(p) { l.thought = "${l.thought}${word(p, "text")?}" }
+            }
+        },
+        "web_search_call" | "file_search_call" | "image_generation_call" => (),
+        _ => fail Untranslatable { what: "an item of the type $kind" },
+    }
+}
+
+/// The words of a message or of what a tool has answered, and everything that is not words.
+priv fn chat_parts(content: std.json.Cursor) -> (Vec<str>, Vec<str>) fails { std.json.Bad, Untranslatable } {
+    let words: Vec<str> = []
+    let others: Vec<str> = []
+    if content.kind()? is .Str { return ([content.as_str()?], others) }
+    let at = content
+    while at.next_elem()? is .Some(p) {
+        let kind = word(p, "type")?
+        match kind {
+            "input_text" | "output_text" | "text" | "summary_text" => {
+                let said = word(p, "text")?
+                if !said.is_empty() { words.push(said) }
+            },
+            "refusal" => words.push(word(p, "refusal")?),
+            "input_image" => {
+                let url = word(p, "image_url")?
+                if url.is_empty() { fail Untranslatable { what: "an image that lies in the files of OpenAI" } }
+                others.push("{\"type\":\"image_url\",\"image_url\":{\"url\":${quoted(url)}}}")
+            },
+            "input_file" => {
+                let data = word(p, "file_data")?
+                if data.is_empty() { fail Untranslatable { what: "a file that is only named" } }
+                others.push("{\"type\":\"file\",\"file\":{\"filename\":${quoted(word(p, "filename")?)},\"file_data\":${quoted(data)}}}")
+            },
+            _ => fail Untranslatable { what: "a part of the type $kind" },
+        }
+    }
+    (words, others)
+}
+
+/// The tools of a list in the words of Chat, which knows functions only.
+priv fn chat_tools(list: std.json.Cursor, space: str, mut names: Vec<Named>, mut dropped: Vec<str>) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    for t in offered(list, space, mut names, mut dropped)? {
+        out.push("{\"type\":\"function\",\"function\":{\"name\":${quoted(t.flat)}${if t.about.is_empty() { "" } else { ",\"description\":${quoted(t.about)}" }},\"parameters\":${t.schema}}}")
+    }
+    out
+}
+
+priv fn chat_choice(mut w: std.json.Writer, ask: std.json.Cursor, names: Vec<Named>, mut dropped: Vec<str>) fails { std.json.Bad, Untranslatable } {
+    let (how, named) = choice_of(ask, names, mut dropped)?
+    if how == "tool" {
+        w.key("tool_choice")
+        w.raw("{\"type\":\"function\",\"function\":{\"name\":${quoted(named)}}}")?
+    } else if how != "auto" { w.key("tool_choice"); w.str(if how == "any" { "required" } else { how }) }
+    if ask.opt_field("parallel_tool_calls")? is .Some(p) && p.kind()? is .Bool && !p.as_bool()? { w.key("parallel_tool_calls"); w.bool(false) }
+}
+
+/// The form in which the answer has to come.
+priv fn chat_form(mut w: std.json.Writer, f: std.json.Cursor) fails { std.json.Bad } {
+    match word(f, "type")? {
+        "json_object" => { w.key("response_format"); w.raw("{\"type\":\"json_object\"}")? },
+        "json_schema" => {
+            w.key("response_format")
+            w.raw("{\"type\":\"json_schema\",\"json_schema\":{\"name\":${quoted(word(f, "name")?)},\"schema\":${text_of(f.field("schema")?)?}${if f.opt_field("strict")? is .Some(s) { ",\"strict\":${text_of(s)?}" } else { "" }}}}")?
+        },
+        _ => (),
+    }
+}

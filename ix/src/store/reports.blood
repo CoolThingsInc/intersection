@@ -1,0 +1,146 @@
+/// What was spent and how fast it went: the table `day`, which is kept for ever, and for a part of a day the requests
+/// themselves, which are not.
+namespace ix.store
+
+/// Which part of the spending somebody asks about. Nothing set: all of it.
+@derive(Eq, Show)
+pub struct Portion {
+    pub project: Option<str> = .None
+    pub person: Option<str> = .None
+    pub key: Option<str> = .None
+    pub provider: Option<str> = .None
+    pub model: Option<str> = .None
+}
+
+/// As a condition. The tables `day` and `request` call these columns the same.
+priv fn within(p: Portion, sight: Sight) -> sql.Query {
+    sql.and_all([
+        of_own_keys(sight),
+        sql.opt(p.project, |x| sql"project = $x"),
+        sql.opt(p.person, |x| of_own_keys(.Own { person: x.clone() })),
+        sql.opt(p.key, |x| sql"key = $x"),
+        sql.opt(p.provider, |x| sql"provider = $x"),
+        sql.opt(p.model, |x| sql"model = $x"),
+    ])
+}
+
+/// What a report is broken down by.
+@derive(Copy, Eq, Show)
+pub enum By { Nothing, Day, Project, Key, Model, Provider, Client }
+
+/// In both tables. Empty: it belongs to none. A request that we refused before we knew its provider has no model.
+priv fn column(by: By) -> sql.Query {
+    match by {
+        .Nothing | .Day => sql.frag("''"),
+        .Project => sql.frag("coalesce(project, '')"),
+        .Key => sql.frag("key"),
+        .Model => sql.frag("CASE WHEN provider = '' THEN '' ELSE provider || '/' || model END"),
+        .Provider => sql.frag("provider"),
+        .Client => sql.frag("client"),
+    }
+}
+
+/// Sums of the table `day` for one pair of groups. Money in picodollars.
+@derive(sql.Row, Eq, Show)
+pub struct SumRow {
+    /// 0 unless it was asked for by day.
+    pub day: i64
+    pub one: str
+    pub two: str
+    pub billing: i64
+    pub requests: i64
+    pub failed: i64
+    pub unpriced: i64
+    pub cost: i64
+    pub saved: i64
+    pub input: i64
+    pub cache_read: i64
+    pub cache_write: i64
+    pub output: i64
+    /// For [[Speeds.read]].
+    pub first_token: str
+    pub pace: str
+}
+
+/// The days `first..=last`, broken down by `one` and inside it by `two`.
+pub fn day_sums(first: i64, last: i64, one: By, two: By, p: Portion, sight: Sight) -> Vec<SumRow> needs { sql.Db } fails { sql.Error } {
+    let day = sql.frag(if one is .Day { "day" } else { "0" })
+    sql"""
+    SELECT $day AS day, ${column(one)} AS one, ${column(two)} AS two, billing, sum(requests) AS requests, sum(failed) AS failed,
+        sum(unpriced) AS unpriced, sum(cost) AS cost, sum(saved) AS saved, sum(input) AS input, sum(cache_read) AS cache_read,
+        sum(cache_write) AS cache_write, sum(output) AS output, coalesce(group_concat(nullif(first_token, ''), ';'), '') AS first_token,
+        coalesce(group_concat(nullif(pace, ''), ';'), '') AS pace
+    FROM day WHERE day >= $first AND day <= $last AND ${within(p, sight)} GROUP BY 1, 2, 3, 4
+    """.query_as<SumRow>()?
+}
+
+/// The same from the requests themselves, for a part of a day. They do not say what the cache saved, and [[answers]] says
+/// how fast they were. One kind of billing can have several rows.
+pub fn request_sums(from_ms: i64, to_ms: i64, p: Portion, sight: Sight) -> Vec<SumRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<SumRow> = []
+    let pieces = Pieces.cut(from_ms, to_ms, MANY)?
+    while pieces.next() is .Some((a, b)) {
+        let rows = sql"""
+            SELECT 0 AS day, '' AS one, '' AS two, billing, count(*) AS requests, coalesce(sum(state = 2), 0) AS failed,
+                coalesce(sum(cost IS NULL), 0) AS unpriced, coalesce(sum(cost), 0) AS cost, 0 AS saved,
+                coalesce(sum(coalesce(input, 0) + coalesce(image_input, 0) + coalesce(audio_input, 0)), 0) AS input, coalesce(sum(cache_read), 0) AS cache_read,
+                coalesce(sum(coalesce(cache_write_short, 0) + coalesce(cache_write_long, 0)), 0) AS cache_write,
+                coalesce(sum(coalesce(output, 0) + coalesce(image_output, 0) + coalesce(audio_output, 0)), 0) AS output, '' AS first_token, '' AS pace
+            FROM request INDEXED BY request_started
+            WHERE started_ms >= $a AND started_ms < $b AND ${sql.frag(COUNTED)} AND ${within(p, sight)} GROUP BY billing
+            """.query_as<SumRow>() catch { e => { pieces.halve(e)?; continue } }
+        out.append_move(move rows)
+    }
+    out
+}
+
+@derive(sql.Row, Copy, Eq, Show)
+pub struct HourRow {
+    pub hour: i64
+    pub cost: i64
+    pub requests: i64
+    pub failed: i64
+}
+
+/// By hour since `from_ms`, from the requests themselves. The index has to be named, or the engine reads the whole journal
+/// as soon as the hours have many of them.
+pub fn hours(from_ms: i64, to_ms: i64, p: Portion, sight: Sight) -> Vec<HourRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<HourRow> = []
+    let pieces = Pieces.cut(from_ms, to_ms, MANY)?
+    while pieces.next() is .Some((a, b)) {
+        let rows = sql"""
+            SELECT (started_ms - $from_ms) / 3600000 AS hour, sum(coalesce(cost, 0)) AS cost, count(*) AS requests,
+                sum(CASE WHEN state = 2 THEN 1 ELSE 0 END) AS failed
+            FROM request INDEXED BY request_started
+            WHERE started_ms >= $a AND started_ms < $b AND ${sql.frag(COUNTED)} AND ${within(p, sight)} GROUP BY 1
+            """.query_as<HourRow>() catch { e => { pieces.halve(e)?; continue } }
+        for r in rows {
+            // A piece can end in the middle of an hour.
+            if out.find_index({ x => x.hour == r.hour }) is .Some(i) {
+                out[i] = HourRow { hour: r.hour, cost: out[i].cost.saturating_add(r.cost), requests: out[i].requests + r.requests, failed: out[i].failed + r.failed }
+            } else { out.push(r) }
+        }
+    }
+    out
+}
+
+/// The times of one answer that came as a stream.
+@derive(sql.Row, Copy, Eq, Show)
+pub struct Answer {
+    pub first_token_us: i64
+    pub done_us: i64
+    pub output: i64
+}
+
+/// So many answers say how fast a time was. A list of a million takes 700 MB.
+priv const ENOUGH: i64 = 50_000
+
+/// `requests`: how many there were in that time. Of a crowd only every n-th answer is here.
+pub fn answers(from_ms: i64, to_ms: i64, requests: i64, p: Portion, sight: Sight) -> Vec<Answer> needs { sql.Db } fails { sql.Error } {
+    sql"""
+    SELECT first_token_us, coalesce(done_us, 0) AS done_us, coalesce(output, 0) AS output
+    FROM request INDEXED BY request_started
+    WHERE started_ms >= $from_ms AND started_ms < $to_ms AND seq % ${1 + requests / ENOUGH} = 0 AND first_token_us IS NOT NULL
+        AND ${sql.frag(COUNTED)} AND ${within(p, sight)}
+    """.query_as<Answer>()?
+}

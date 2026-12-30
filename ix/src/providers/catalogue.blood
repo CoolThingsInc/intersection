@@ -1,0 +1,146 @@
+namespace ix.providers
+
+priv const SPEED_DAYS: i64 = 7
+
+/// One model of one provider.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct ModelShown {
+    /// `openai/gpt-6.3-astra`
+    pub id: str
+    pub provider: str
+    /// As this provider calls it.
+    pub name: str
+    /// The name that is enough on the common address. All offers of one model share it.
+    pub base: str
+    /// Who made it, `anthropic`. `null`: nobody says.
+    pub maker: Option<str>
+    /// Any of `messages`, `responses`, `chat`, `embeddings`, `images`, `speech`, `transcriptions`, `rerank` or `gemini`. In all of them it can be asked for here.
+    pub formats: Vec<str>
+    /// The one of them that it was made for, so that nothing is lost. `null`: no format of ours carries this model.
+    pub native: Option<str>
+    /// One of `owner`, `list`, `maker` or `common`. Who says so: an owner here, the catalogue about this provider, the
+    /// catalogue about whoever made the model, or nobody.
+    pub native_from: Option<str>
+    /// How much it can read at once. `null`: nobody says, and so with the rest.
+    pub context_tokens: Option<i64>
+    /// Its longest answer.
+    pub output_tokens: Option<i64>
+    /// Any of `text`, `image`, `pdf`, `audio` or `video`.
+    pub reads: Option<Vec<str>>
+    /// Any of `text`, `image`, `audio`, `video` or `embedding`.
+    pub makes: Option<Vec<str>>
+    /// Any of `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. How hard it can be told to think.
+    pub effort: Option<Vec<str>>
+    /// When the provider last listed it. `null`: it lists nothing, but the model has answered.
+    pub seen_at: Option<str>
+    /// How long it took until an answer began: the middle one of seven days. `null`: nobody has asked for a stream.
+    pub first_token_ms: Option<i64>
+    /// For a million tokens. `null`: nobody knows it, or only the provider's answer will tell.
+    pub price: Option<PriceShown>
+    /// One of `list`, `own`, `same_as`, `answer` or `free`. `null`: it has no price.
+    pub price_from: Option<str>
+    /// The model whose price it borrows.
+    pub same_as: Option<str>
+}
+
+@derive(Copy, Eq, Show, std.Json, ix.openapi.Described)
+pub struct PriceShown {
+    pub input_nusd: i64
+    pub output_nusd: i64
+    /// `null`: as much as `input_nusd`.
+    pub cache_read_nusd: Option<i64>
+    /// `null`: as much as `input_nusd`.
+    pub cache_write_nusd: Option<i64>
+    /// For a minute of sound that is written down.
+    pub minute_nusd: Option<i64>
+    /// For a million letters that are read aloud.
+    pub characters_nusd: Option<i64>
+}
+
+/// Every model that can be asked for, in the order in which providers answer: `GET /models`. `only`: those of one provider,
+/// and then also what its accounts may not be asked for, because whoever changes their lists chooses from it. `person`:
+/// somebody who sees only their own, and so nothing but what is open to them.
+pub fn catalogue(book: ix.price.Book, only: Option<str>, person: Option<str>, now_ms: i64) -> Vec<ModelShown> needs { sql.Db } fails { sql.Error } {
+    let d = ix.store.load_directory(now_ms)?
+    let seen = ix.store.seen_models(first_day(now_ms))?
+    let bounds = if person is .Some(id) { d.bounds_of_person(id) } else { ix.desk.Bounds.none() }
+    let open: Vec<(u64, u64)> = []
+    let closed: Vec<(u64, u64)> = []
+    for i in 0..seen.len() {
+        // Without a place: it is off, or gone since the directory was read.
+        let place = d.provider_at(seen[i].provider)
+        if place is .Some(at) && bounds.offers(d.providers[at], seen[i].model) { open.push((at, i)) }
+        else if person is .None && only == .Some(seen[i].provider.clone()) { closed.push((place ?? std.u64.MAX, i)) }
+    }
+    // `seen` is sorted by name, and stays so within each provider.
+    open.sort()
+    let bases = bases_of([seen[x.1].model.clone() for x in open])
+    let borrowed = ix.store.borrowed_prices()?
+    let begun = ix.store.first_tokens(now_ms / DAY_MS - SPEED_DAYS)?
+    if only is .Some(provider) {
+        open.retain({ x => seen[x.1].provider == provider })
+        for x in closed { open.push(x) }
+        open.sort()
+    }
+    let out: Vec<ModelShown> = []
+    for x in open {
+        let m = seen[x.1].clone()
+        let id = "${m.provider}/${m.model}"
+        out.push(shown(d, m, bases, borrowed.get_cloned(id), begun.get_cloned(id), book, now_ms))
+    }
+    out
+}
+
+/// The name for people that all offers of one model share, by [[ix.wire.common_name]], and whether a provider writes it so or
+/// it is cut out of a longer one. `models`: in the order in which providers answer.
+priv fn bases_of(models: Vec<str>) -> Map<str, (str, bool)> {
+    let out: Map<str, (str, bool)> = Map.new()
+    for m in models {
+        let is_whole = !m.contains("/")
+        let common = ix.wire.common_name(m)
+        if out.get_view(common) is .Some(was) && (was.1 || !is_whole) { continue }
+        out.insert(common, (ix.wire.bare_name(m), is_whole))
+    }
+    out
+}
+
+priv fn shown(d: ix.desk.Directory, m: ix.store.SeenModel, bases: Map<str, (str, bool)>, same_as: Option<str>, first_token_ms: Option<i64>, book: ix.price.Book, now_ms: i64) -> ModelShown {
+    let id = "${m.provider}/${m.model}"
+    let base = if bases.get_view(ix.wire.common_name(m.model)) is .Some(found) { found.0.clone() } else { ix.wire.bare_name(m.model) }
+    let place = d.provider_at(m.provider)
+    // One that is off cannot be asked, but whose model it is stays true.
+    let a = if place is .Some(at) { d.providers[at].about(m.model, book) } else {
+        ix.desk.about_model(ix.core.Provider { id: m.provider.clone(), billing: .Billed, prices: "", formats: [] }, m.model, "", book)
+    }
+    let (native, native_from): (Option<str>, Option<str>) = if a.native is .Some(n) { (.Some(n.format.clone()), .Some(n.from.word())) } else { (.None, .None) }
+    let out = ModelShown {
+        id: id.clone(), provider: m.provider.clone(), name: m.model.clone(), base, maker: a.maker, formats: a.formats, native, native_from,
+        context_tokens: a.card.context_tokens, output_tokens: a.card.output_tokens, reads: a.card.reads.clone(), makes: a.card.makes.clone(), effort: a.card.effort.clone(),
+        price: .None, price_from: .None, same_as: same_as.clone(), first_token_ms,
+        seen_at: if m.seen_ms is .Some(ms) { .Some(instant(ms)) } else { .None },
+    }
+    let .Some(at) = place else { return out }
+    let p = d.providers[at].provider.clone()
+    if book.shown(p, m.model, d.prices.get_cloned(id), now_ms) is .Some(price) {
+        // Borrowed from a model whose price the owner has set, it is still borrowed.
+        out.price_from = .Some(if price.from is .Own && same_as is .Some(_) { "same_as" } else { from_word(price.from) })
+        if !(price.from is .Answer) {
+            out.price = .Some(PriceShown {
+                input_nusd: for_million(price.input) ?? 0, output_nusd: for_million(price.output) ?? 0,
+                cache_read_nusd: for_million(price.cache_read), cache_write_nusd: for_million(price.cache_write),
+                minute_nusd: if price.minute is .Some(pico) { .Some(pico / 1000) } else { .None }, characters_nusd: for_million(price.character),
+            })
+        }
+    }
+    out
+}
+
+/// `2026-12-24T06:00:00Z`
+fn instant(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: (ms / 1000).saturating_mul(1_000_000_000) }) }
+
+/// Picodollars for a token are millionths of a dollar for a million of them.
+priv fn for_million(pico: Option<i64>) -> Option<i64> { .Some(pico?.saturating_mul(1000)) }
+
+priv fn from_word(f: ix.price.From) -> str {
+    match f { .List => "list", .Own => "own", .SameAs => "same_as", .Answer => "answer", .Free => "free" }
+}

@@ -1,0 +1,72 @@
+/// Opening the file and making it keep what it took. Each rule here answers a failure that was
+/// reproduced.
+namespace ix.store
+
+/// How long a statement waits for another writer to let go of the file.
+priv const BUSY_MS: u64 = 5_000
+
+/// How long to go on trying when the file does not open or takes no records. While somebody else writes, nothing is
+/// broken and it will pass, so that may take longer; but whoever has not signed for `SILENT_MS` counts as dead.
+pub fn patience_s(e: sql.Error) -> u64 { if e is .Busy { 30 } else { 10 } }
+
+/// How every part of the program opens the database. Without `trusted` the library reads the whole file, each table and
+/// each index, whenever another connection has written since, and often holds the write lock meanwhile: with 10,000
+/// keys and 300,000 requests 0.3 to 0.9 seconds each time. That protects against a file from a stranger, and this
+/// one is ours. Damage is still found: a broken page when it is read, everything by the check of the hourly copy.
+pub fn options() -> sql.sqlite.OpenOptions { sql.sqlite.OpenOptions { busy_ms: BUSY_MS, trusted: true } }
+
+/// The longest that work which cannot be divided may hold the file beside a running gateway: a third of what its scribe
+/// bears. How much fits into it depends on the computer, so whoever does such work looks at the clock and steps back.
+pub const MOST_HELD_MS: u64 = 10_000
+
+/// Opens the file again and again while another process opens or recovers it: `BUSY_MS` does not cover
+/// that moment. Every task that needs the database opens its own connection like this:
+///
+///     let opening = ix.store.Opening.new()
+///     loop {
+///         try {
+///             provide { sql.sqlite.Open(path, ix.store.options()) } {
+///                 opening.succeeded()
+///                 work()?
+///             }
+///             break
+///         } catch { e => opening.wait(e)? }
+///     }
+@derive(Copy)
+pub struct Opening { priv began_ns: u64, priv opened: bool = false }
+
+pub fn Opening.new() -> Opening needs { std.sys.Clock } { Opening { began_ns: std.sys.Clock.now() } }
+
+/// From here on a failure comes from the work and not from the opening.
+pub fn Opening.succeeded(mut o: Opening) { o.opened = true }
+
+/// Waits a little before the next attempt, or passes `e` on when there is no use in one.
+pub fn Opening.wait(o: Opening, e: sql.Error) needs { std.sys.Clock } fails { sql.Error } {
+    let hopeless = e is .MigrationMismatch { .. }
+    if o.opened || hopeless || std.sys.Clock.now() - o.began_ns >= patience_s(e) * 1_000_000_000 { fail e }
+    std.sys.Clock.sleep(std.time.millis(20))
+}
+
+/// Between two pieces of long work. Whoever waits for the file looks only now and then whether it is free, we every
+/// 10 ms and `sqlite3` every 100. Without a pause they never hit the moment between two pieces, and a scribe that
+/// cannot write for long ends the gateway.
+pub fn let_others_write() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(25)) }
+
+/// What `PRAGMA synchronous` answers for `FULL`.
+priv const FULL: i64 = 2
+
+/// Makes every commit wait for the disk. Runs before each writing transaction and not only once: the
+/// library opens files without this, and after a failed operation it opens them again without a word.
+pub fn durable() needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    if sql.sqlite.Sqlite.pragma_i64("synchronous")? == FULL { return }
+    // First, so that `synchronous` tells about both.
+    sql.sqlite.Sqlite.pragma_exec("fullfsync = ON")?
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+}
+
+/// Brings the schema up to date. Only the scribe does this, before `Opening.succeeded`: of two processes
+/// that start on an empty file, one finds the tables half made and has to come back.
+pub fn migrate() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    durable()?
+    let _ = sql.migrate(migrations())?
+}

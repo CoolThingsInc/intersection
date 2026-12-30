@@ -1,0 +1,141 @@
+namespace ix.wire
+
+priv fn some_names() -> Vec<(str, str)> {
+    [("openrouter", "fast"), ("openai", "gpt-6.3"), ("openrouter", "anthropic/claude-opus-5.6"), ("", "fast")]
+}
+
+/// Nothing is known of them but the names.
+priv fn lines(names: Vec<(str, str)>) -> Vec<ix.desk.OnList> {
+    [
+        ix.desk.OnList {
+            open: ix.desk.Open {
+                provider: n.0.clone(), model: n.1.clone(), target: ix.desk.AliasTarget { provider: "", model: "" }, formats: ["messages"],
+                native: ix.desk.Native { format: "messages", from: .Common }, maker: .None, card: ix.price.Card {},
+            },
+            price: .None,
+        }
+        for n in names
+    ]
+}
+
+/// The answer to `GET target`, or `none`.
+priv fn listed(names: Vec<(str, str)>, target: str) -> str {
+    let r = (try route("GET", target)).ok() ?? return "no such path"
+    std.text.from_utf8_lossy(render_models(lines(names), dialect_of(asked_by("GET", target, "")), r) ?? return "none")
+}
+
+/// Fields of an entry, as text: `openai/gpt-6.3 model`.
+priv fn fields(entry: std.json.Value, keys: Vec<str>) -> str {
+    let out = ""
+    for key in keys {
+        if out != "" { out.push(" ") }
+        out.push(match entry.get(key) ?? return "$out no $key" { .Str(s) => s.clone(), .Null => "null", .Bool { value } => "$value", .Number { value } => value.text.clone(), _ => "a list or an object" })
+    }
+    out
+}
+
+test "the common address lists every model in the form that the client reads" {
+    let page = std.json.Value.parse_bytes(listed(some_names(), "/v1/models?limit=1000"))?
+    assert fields(page, ["object", "has_more", "first_id", "last_id"]) == "list false openrouter/fast fast"
+    let std.json.Value.List { items } = page.get("data")? else { assert false; return }
+    let ids: Vec<str> = []
+    for i in 0..items.len() {
+        // What the clients of OpenAI read, then those of Anthropic. Claude Code wants the id twice.
+        assert fields(items[i], ["object", "created"]) == "model 0"
+        assert fields(items[i], ["type", "created_at"]) == "model 1970-01-01T00:00:00Z"
+        let id = fields(items[i], ["id"])
+        assert fields(items[i], ["display_name"]) == id
+        ids.push(move id)
+    }
+    assert ids == ["openrouter/fast", "openai/gpt-6.3", "openrouter/anthropic/claude-opus-5.6", "fast"]
+    assert fields(items[3], ["owned_by"]) == "alias" && fields(items[1], ["owned_by"]) == "openai"
+    assert listed([], "/v1/models") == r#"{"object":"list","data":[],"has_more":false,"first_id":null,"last_id":null}"#
+    // Codex keeps its own catalogue when this one is empty.
+    let codex = render_models(lines(some_names()), dialect_of(asked("/v1/models", "user-agent: codex_cli_rs/0.165.0\r\n")), route("GET", "/v1/models?client_version=0.165.0")?)
+    assert codex == .Some(b"{\"models\":[]}".to_vec())
+    // Google.
+    assert listed([("gemini", "gemini-3.8-pro")], "/v1beta/models") == r#"{"models":[{"name":"models/gemini/gemini-3.8-pro","displayName":"gemini/gemini-3.8-pro"}]}"#
+}
+
+/// The id of the one entry that a path asks for.
+priv fn id(target: str) -> str {
+    let entry = (try std.json.Value.parse_bytes(listed(some_names(), target))).ok() ?? return "none"
+    fields(entry, ["id"])
+}
+
+test "one model is found by its whole name and by its bare one" {
+    assert id("/v1/models/openai/gpt-6.3") == "openai/gpt-6.3" && id("/v1/models/gpt-6.3") == "openai/gpt-6.3"
+    assert id("/v1/models/anthropic%2Fclaude-opus-5.6") == "openrouter/anthropic/claude-opus-5.6"
+    // An alias wins over a model of the same name, wherever it stands in the list.
+    assert id("/v1/models/fast") == "fast"
+    assert id("/v1/models/gpt-7") == "none" && id("/v1/models/openai") == "none"
+}
+
+test "any name makes valid JSON" {
+    for name in ["\"", "\\", "a\nb", "\u{0}", "é😀", "</script>", ""] {
+        let whole = std.json.Value.parse_bytes(listed([(name.clone(), name.clone()), ("", name.clone())], "/v1/models"))?
+        let std.json.Value.List { items } = whole.get("data")? else { assert false; return }
+        assert items.len() == 2 && fields(items[1], ["id"]) == name
+        let _ = std.json.Value.parse_bytes(listed([(name.clone(), name.clone())], "/v1beta/models"))?
+    }
+}
+
+/// One line of the list: the format, all formats, what is known, and the price of a token in, out and from the cache.
+priv fn line(native: str, formats: str, card: ix.price.Card, price: Option<ix.price.Shown>) -> ix.desk.OnList {
+    let all = lines([("acme", native.clone())])
+    let m: ix.desk.OnList = all.pop() ?? return line(native, formats, card, price)
+    m.open.native.format = native.clone()
+    m.open.formats = formats.split(" ")
+    m.open.card = card.clone()
+    m.price = price
+    m
+}
+
+/// What an entry says behind the fields that all of them have.
+priv fn facts(move m: ix.desk.OnList) -> str {
+    let r = (try route("GET", "/v1/models/${m.open.model}")).ok() ?? return "no such path"
+    let whole = std.text.from_utf8_lossy(render_models([move m], dialect_of(asked_by("GET", "/v1/models", "")), r) ?? return "none")
+    let mark = r#""owned_by":"acme","#
+    whole[(std.text.find(whole, mark) ?? return "no owner") + mark.len()..whole.len() - 1].clone()
+}
+
+test "a program learns how to ask for a model, what it can and what it costs" {
+    let none = ix.price.Card {}
+    // Only what a program can use without losing anything. For omp the word `openai` would win over the others.
+    for (native, formats, ways) in [
+        ("messages", "messages responses chat", r#""anthropic""#), ("responses", "messages responses chat", r#""openai-response""#), ("chat", "messages chat", r#""openai""#),
+        ("gemini", "gemini chat", r#""gemini","openai""#), ("gemini", "gemini messages", r#""gemini""#), ("images", "images", r#""image-generation""#), ("embeddings", "embeddings", r#""embeddings""#),
+    ] { std.test.assert_eq("$native of $formats", facts(line(native, formats, none, .None)), "\"supported_endpoint_types\":[$ways]") }
+    let full = ix.price.Card {
+        context_tokens: .Some(1_000_000), output_tokens: .Some(128_000), reads: .Some(["text", "image", "pdf"]), makes: .Some(["text"]), reasons: .Some(true), effort: .Some(["low", "max"]),
+    }
+    // $2.50 and $15 for a million, and a tenth of a cent for the cache.
+    let price = ix.price.Shown { input: .Some(2_500_000), output: .Some(15_000_000), cache_read: .Some(1_000), from: .List }
+    std.test.assert_eq("all of it", facts(line("messages", "messages", full, .Some(price))), r#""supported_endpoint_types":["anthropic"],"context_length":1000000,"max_output_tokens":128000,"architecture":{"input_modalities":["text","image","file"],"output_modalities":["text"]},"supported_reasoning_levels":["low","max"],"reasoning":{"supported_efforts":["low","max"]},"pricing":{"prompt":"0.0000025","completion":"0.000015","input_cache_read":"0.000000001"}"#)
+    let still = ix.price.Card { makes: .Some(["embedding"]), reasons: .Some(false) }
+    let free = ix.price.Shown { input: .Some(0), output: .Some(0), from: .Free }
+    std.test.assert_eq("a small one", facts(line("embeddings", "embeddings", still, .Some(free))), r#""supported_endpoint_types":["embeddings"],"architecture":{"output_modalities":["embeddings"]},"reasoning":false,"pricing":{"prompt":"0","completion":"0"}"#)
+    // It thinks, but nobody can tell it how hard. And its price comes with the answer.
+    let unsure = ix.price.Card { reasons: .Some(true) }
+    std.test.assert_eq("a riddle", facts(line("chat", "chat", unsure, .Some(ix.price.Shown { from: .Answer }))), r#""supported_endpoint_types":["openai"]"#)
+    std.test.assert_eq("dear", dollars(1_234_567_000_000_001), "1234.567000000001")
+}
+
+test "Anthropic's clients see only what was made for them, and find the rest by its name" {
+    let all: Vec<ix.desk.OnList> = [line("messages", "messages chat", ix.price.Card {}, .None), line("responses", "responses messages", ix.price.Card {}, .None), line("chat", "chat", ix.price.Card {}, .None)]
+    for (what, headers, want) in [
+        ("an SDK of Anthropic", "anthropic-version: 2023-06-01\r\n", "acme/messages"), ("Claude Code", "user-agent: claude-cli/2.1.357\r\nanthropic-version: 2023-06-01\r\n", "acme/messages"),
+        ("everybody else", "", "acme/messages acme/responses acme/chat"),
+    ] {
+        let .Some(text) = render_models(all, dialect_of(asked("/v1/models", headers)), route("GET", "/v1/models")?) else { assert false; return }
+        let page = std.json.Value.parse_bytes(text)?
+        let std.json.Value.List { items } = page.get("data")? else { assert false; return }
+        let last = want.split(" ")
+        std.test.assert_eq(what, std.text.join([fields(items[i], ["id"]) for i in 0..items.len()], " "), want)
+        std.test.assert_eq(what, fields(page, ["first_id", "last_id"]), "acme/messages ${last[last.len() - 1]}")
+    }
+    let claude = dialect_of(asked("/v1/models", "anthropic-version: 2023-06-01\r\n"))
+    assert render_models(all, claude, route("GET", "/v1/models/acme/responses")?) is .Some(_)
+    let nothing = render_models(all[1..].to_vec(), claude, route("GET", "/v1/models")?) ?? []
+    assert std.text.from_utf8_lossy(nothing) == r#"{"object":"list","data":[],"has_more":false,"first_id":null,"last_id":null}"#
+}

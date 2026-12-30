@@ -1,0 +1,46 @@
+image:
+  repository: ghcr.io/coolthingsinc/intersection
+  # The chart's own version by default.
+  tag: ''
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+ingress:
+  # The address people use. Empty means no Ingress.
+  host: ''
+  className: ''
+  # Answers come piece by piece, may stay silent for many minutes, and requests may be large. For ingress-nginx:
+  #   nginx.ingress.kubernetes.io/proxy-buffering: 'off'
+  #   nginx.ingress.kubernetes.io/proxy-read-timeout: '3600'
+  #   nginx.ingress.kubernetes.io/proxy-send-timeout: '3600'
+  #   nginx.ingress.kubernetes.io/proxy-body-size: 64m
+  annotations: {}
+  # Name of a Secret with the certificate.
+  tlsSecret: ''
+
+storage:
+  size: 10Gi
+  # The cluster's default when empty.
+  className: ''
+  # Use this claim instead of making one.
+  existingClaim: ''
+
+# Where the Ingress controller's pods live: only they may say who the client is. The private networks fit every
+# cluster; the range of your pods alone is stricter, for example 10.42.0.0/16.
+trustedProxies: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+
+# Settings, for example IX_NAME: Acme. The full list: `ix config`.
+env: {}
+# Name of a Secret whose keys are settings: IX_PROVIDER_OPENAI and the like.
+envFromSecret: ''
+
+service:
+  type: ClusterIP
+  port: 80
+
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {memory: 2Gi}
+
+nodeSelector: {}
+tolerations: []

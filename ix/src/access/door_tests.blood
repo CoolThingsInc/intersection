@@ -1,0 +1,114 @@
+namespace ix.access
+
+/// Answers with what we make of a request.
+priv layer Doorman(home: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/api/session", 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let d = door(req, home)
+        http.Response.text(200, "${d.origin} ${d.secure} ${is_from_us(req, home)}")
+    }
+}
+
+priv fn at(host: str, proto: str) -> http.TestReq {
+    let r = http.TestReq.post("/api/session").host("127.0.0.1:18231")
+    if host != "" { r = r.header("x-forwarded-host", host) }
+    if proto != "" { r = r.header("x-forwarded-proto", proto) }
+    r
+}
+
+priv fn seen(move r: http.TestReq, home: str) -> str fails { std.Malformed } { provide { Doorman(home) } { http.call_req(r).body_text()? } }
+
+test "the address in the browser's bar is told by the gate and never by Host" {
+    let home = "https://gw.example.com"
+    // How it was reached, and what we make of it.
+    for (host, proto, origin, secure) in [
+        ("gw.example.com", "https", "https://gw.example.com", true),
+        ("GW.example.com:443", "https", "https://gw.example.com", true),
+        // The proxy says nothing about TLS. The installation knows better.
+        ("gw.example.com", "http", "https://gw.example.com", true),
+        ("gw.example.com", "", "https://gw.example.com", true),
+        ("", "", "https://gw.example.com", true),
+        // Not our own address and not encrypted, but the installation itself is: no cookie without protection.
+        ("10.0.0.5:8080", "http", "http://10.0.0.5:8080", true),
+        ("localhost:8080", "", "http://localhost:8080", true),
+        ("other.example.com:8443", "https", "https://other.example.com:8443", true),
+    ] { assert seen(at(host, proto), home)? == "$origin $secure false" }
+    assert seen(at("gw.local", "http"), "http://gw.local")? == "http://gw.local false false"
+    assert seen(at("gw.local:80", ""), "http://gw.local/")? == "http://gw.local false false"
+    assert seen(at("gw.local", "https"), "http://gw.local")? == "http://gw.local true false"
+    assert seen(at("10.0.0.5:8080", "http"), "http://gw.local")? == "http://10.0.0.5:8080 false false"
+}
+
+test "a change is ours only from our own page and as JSON" {
+    let home = "https://gw.example.com"
+    for (origin, kind, body, ours) in [
+        ("https://gw.example.com", "application/json", "{}", true),
+        ("https://gw.example.com", "Application/JSON; charset=utf-8", "{}", true),
+        // DELETE carries nothing, so there is nothing to have a type.
+        ("https://gw.example.com", "", "", true),
+        ("https://evil.example.com", "application/json", "{}", false),
+        ("https://gw.example.com.evil.example", "application/json", "{}", false),
+        ("http://gw.example.com", "application/json", "{}", false),
+        ("https://gw.example.com:8443", "application/json", "{}", false),
+        ("null", "application/json", "{}", false),
+        ("", "application/json", "{}", false),
+        // What a form of another site can send without asking.
+        ("https://gw.example.com", "text/plain", "{}", false),
+        ("https://gw.example.com", "application/x-www-form-urlencoded", "a=1", false),
+        ("https://gw.example.com", "", "{}", false),
+    ] {
+        let r = at("gw.example.com", "https").body_text(body)
+        if origin != "" { r = r.header("origin", origin) }
+        if kind != "" { r = r.header("content-type", kind) }
+        assert seen(r, home)? == "https://gw.example.com true $ours"
+    }
+}
+
+test "an issuer is a plain address with TLS" {
+    for (given, kept) in [
+        ("https://acme.okta.com", "https://acme.okta.com"),
+        ("  https://auth.example.com/application/o/ix/ ", "https://auth.example.com/application/o/ix/"),
+        ("https://sso.example.com/realms/acme/.well-known/openid-configuration", "https://sso.example.com/realms/acme"),
+        ("https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0", "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0"),
+        ("http://localhost:18230", "http://localhost:18230"),
+        ("http://127.0.0.1:18230/realms/x", "http://127.0.0.1:18230/realms/x"),
+        ("http://[::1]:18230", "http://[::1]:18230"),
+    ] { assert issuer(given)? == kept }
+    for given in [
+        "", "acme.okta.com", "http://acme.okta.com", "http://localhost.evil.example", "http://127.0.0.1.evil.example", "ftp://x.example.com", "https://",
+        "https:///path", "https://user@host.example.com", "https://a.example.com?x=1", "https://a.example.com#x", "https://a b.example.com",
+        "https://пример.рф", "https://login.microsoftonline.com/common/v2.0", "https://login.microsoftonline.com/{tenantid}/v2.0",
+        "https://login.microsoftonline.com/organizations/v2.0", "https://a.example.com\\evil",
+    ] {
+        assert (try issuer(given)) is .Err(.Invalid { why }) && why.contains("cannot be an issuer")
+    }
+    assert issuer_key("https://acme.eu.auth0.com/") == "https://acme.eu.auth0.com" && issuer_key("https://acme.okta.com") == "https://acme.okta.com"
+}
+
+/// Answers with the name of the program that asks.
+priv layer Nameplate: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/api/session", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.text(200, program_of(req)) }
+}
+
+test "the name of a program is cut between two letters" {
+    let long = "x".repeat(199)
+    provide { Nameplate } {
+        for (given, kept) in [("${long}é", long.clone()), ("${long}yé", "${long}y"), ("Browser é", "Browser é")] {
+            assert http.call_req(at("", "").header("user-agent", given)).body_text()? == kept
+        }
+    }
+}
+
+test "people find their own computers in the list of sessions" {
+    for (program, browser, system) in [
+        ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36", "Chrome", "macOS"),
+        ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.1 Safari/605.1.15", "Safari", "macOS"),
+        ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0", "Edge", "Windows"),
+        ("Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0", "Firefox", "Linux"),
+        ("Mozilla/5.0 (iPhone; CPU iPhone OS 19_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/143.0.0.0 Mobile/15E148 Safari/604.1", "Chrome", "iPhone"),
+        ("Mozilla/5.0 (Linux; Android 15; SM-S921B) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/28.0 Chrome/130.0.0.0 Mobile Safari/537.36", "Samsung Internet", "Android"),
+        ("curl/8.7.1", "", ""),
+        ("", "", ""),
+    ] { assert browser_of(program) == (browser.clone(), system.clone()) }
+}

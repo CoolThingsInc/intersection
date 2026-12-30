@@ -1,0 +1,191 @@
+namespace ix.sim
+
+/// One thing the gateway told the desk, and when.
+@derive(Eq, Show)
+enum Told {
+    Started { s: ix.core.Started }
+    Finished { f: ix.core.Finished }
+    Refused { s: ix.core.Started, f: ix.core.Finished }
+    /// An account did not work.
+    Rested { account: str, model: str, trouble: ix.desk.Trouble }
+    /// Somebody has to wait for the disk, or has waited too long.
+    Waited { refused: bool }
+}
+
+@derive(Eq, Show)
+struct Note { at_ns: u64, told: Told }
+
+/// A recorded exchange as the scribe would find it on disk.
+struct Taped {
+    id: str
+    head: std.bytes.Bytes = std.bytes.Bytes.new()
+    question: std.bytes.Bytes = std.bytes.Bytes.new()
+    answer_head: std.bytes.Bytes = std.bytes.Bytes.new()
+    answer: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// One entry per `Close`: whether the exchange was whole.
+    closed: Vec<bool> = []
+}
+
+/// The other side of the desk: what the stage and the checks see of it.
+shareable service Backroom {
+    fn notes() -> Vec<Note>
+    fn taped(id: str) -> Option<Taped>
+    /// Requests that started and have not finished.
+    fn running() -> u64
+    /// The number of a request by the address it came from.
+    fn number_of(address: str) -> Option<str>
+    fn revoke(key: u64)
+}
+
+struct DeskBook {
+    scenes: Vec<Scene>
+    keys: Map<ix.core.Digest, u64>
+    standing: Vec<Standing>
+    /// From when to when the disk is slower than the journal.
+    lags: Vec<(u64, u64)>
+    revoked: Vec<u64> = []
+    notes: Vec<Note> = []
+    tapes: Vec<Taped> = []
+    started: u64 = 0
+    finished: u64 = 0
+}
+
+fn open_book(move standing: Vec<Standing>, move scenes: Vec<Scene>, move lags: Vec<(u64, u64)>) -> std.sync.Mutex<DeskBook> {
+    let keys: Map<ix.core.Digest, u64> = Map.new()
+    for i in 0..standing.len() { keys.insert(ix.core.Digest.of(secret_of(i)), i) }
+    std.sync.Mutex.new(DeskBook { keys: move keys, standing: move standing, scenes: move scenes, lags: move lags })
+}
+
+fn close_book(move book: std.sync.Mutex<DeskBook>) { let _ = std.sync.Mutex.into_inner(move book) }
+
+fn DeskBook.note_tape(mut b: DeskBook, op: ix.scribe.TapeOp) {
+    let id = match op { .Open { id, .. } | .Head { id, .. } | .Chunk { id, .. } | .Close { id, .. } => id.clone() }
+    let at = b.tapes.len()
+    for i in 0..b.tapes.len() { if b.tapes[i].id == id { at = i } }
+    if at == b.tapes.len() { b.tapes.push(Taped { id }) }
+    match op {
+        .Open { head, body, .. } => {
+            b.tapes[at].head.push_bytes(head)
+            b.tapes[at].question.push_bytes(body)
+        }
+        .Head { head, .. } => b.tapes[at].answer_head.push_bytes(head)
+        .Chunk { bytes, .. } => b.tapes[at].answer.push_bytes(bytes)
+        .Close { whole, .. } => b.tapes[at].closed.push(whole)
+    }
+}
+
+fn key_id(key: u64) -> str { "key_$key" }
+
+fn key_at(id: str) -> u64 { std.num.parse_u64(id.strip_prefix("key_") ?? "") ?? 0 }
+
+fn name_of(key: u64) -> str { "Key $key" }
+
+/// Every key is that of a project, except for the last ones, which one person has made. `keys`: how many there are.
+fn owner_of(key: u64, keys: u64) -> ix.core.OwnerRef {
+    if key + OWN_KEYS < keys { ix.core.OwnerRef { kind: .Project, id: "sim" } } else { ix.core.OwnerRef { kind: .Person, id: "per_sim" } }
+}
+
+/// When the disk will have caught up with the journal. `.None`: it does not lag behind at `at`.
+fn catches_up(lags: Vec<(u64, u64)>, at: u64) -> Option<u64> {
+    for (from, to) in lags { if from <= at && at < to { return .Some(to) } }
+    .None
+}
+
+/// Answers by the script and writes down everything it hears.
+layer DeskWatch(move standing: Vec<Standing>, move scenes: Vec<Scene>, move lags: Vec<(u64, u64)>): ix.desk.Desk, Backroom needs { std.sys.Clock } {
+    let book: std.sync.Mutex<DeskBook> = open_book(move standing, move scenes, move lags)
+    defer close_book(move book)
+
+    fn identify(candidates: Vec<ix.desk.Candidate>, _now_ms: i64) -> Result<ix.desk.Caller, ix.refusal.Refusal> {
+        std.sync.Mutex.with(book, { b =>
+            let ours = candidates.filter { c => c.ours }
+            if ours.is_empty() { return .Err(.KeyRequired) }
+            let key = b.keys.get_cloned(ours[0].digest) ?? return .Err(.KeyNotFound { tail: ours[0].tail.clone() })
+            if b.standing[key] is .Unknown { return .Err(.KeyNotFound { tail: ours[0].tail.clone() }) }
+            if b.revoked.contains(key) { return .Err(.KeyInactive { key: name_of(key) }) }
+            .Ok(ix.desk.Caller { key: key_id(key), device: "dev_$key", owner: owner_of(key, b.standing.len()), recording: b.standing[key] is .Recorded })
+        })
+    }
+
+    fn admit(caller: ix.desk.Caller, ask: ix.desk.Ask, _now_ms: i64) -> Result<ix.desk.Admission, ix.refusal.Refusal> {
+        std.sync.Mutex.with(book, { b =>
+            if b.standing[key_at(caller.key)] is .Spent && !ask.costs_nothing {
+                return .Err(.LimitReached {
+                    scope: .Key, id: caller.key.clone(), name: name_of(key_at(caller.key)), unit: .Money, amount: 200, used: 200,
+                    period: .Month, resets_ms: 0,
+                })
+            }
+            // The client's session names the scene: real sessions keep a conversation on one account.
+            let scene = (try std.num.parse_u64(ask.session.strip_prefix("scene-") ?? "")).ok() ?? 0
+            .Ok(ix.desk.Admission { project: .Some("sim"), project_from: .Key, targets: targets_of(b.scenes[scene], scene) })
+        })
+    }
+
+    fn account_failed(account: str, model: str, _family: ix.core.Family, trouble: ix.desk.Trouble, _now_ms: i64) {
+        let at_ns = std.sys.Clock.now()
+        std.sync.Mutex.with(book, { mut b => b.notes.push(Note { at_ns, told: .Rested { account: account.clone(), model: model.clone(), trouble } }) })
+    }
+
+    /// The tokens as the answer gave them, and a price that tells which account it was reckoned for.
+    fn bill(to: ix.core.Target, reading: ix.usage.Reading, _facts: ix.price.Facts) -> ix.core.Bill {
+        let tokens = if reading.parts.len() == 1 { reading.parts[0].tokens } else { ix.core.Tokens {} }
+        ix.core.Bill { usage: reading.state, tokens, cost: .Some(price_of(to.account)), charge_cost: 0, charge_tokens: 0, price_match: .Exact }
+    }
+
+    fn has_provider(id: str) -> bool { id == "alpha" || id == "beta" }
+
+    fn may_continue(caller: ix.desk.Caller, _project: Option<str>) -> bool {
+        std.sync.Mutex.with(book, { b => !b.revoked.contains(key_at(caller.key)) })
+    }
+
+    fn sieve(key: str, _provider: str) -> Option<ix.wire.Sieve> {
+        std.sync.Mutex.with(book, { b => if b.standing[key_at(key)] is .Listed { .Some(ix.wire.Sieve { rules: [["*/claude-*", "*/gpt-*"]] }) } else { .None } })
+    }
+
+    fn is_behind() -> bool {
+        let now = std.sys.Clock.now()
+        std.sync.Mutex.with(book, { b => catches_up(b.lags, now) is .Some(_) })
+    }
+
+    fn had_to_wait(refused: bool, _now_ms: i64) {
+        let at_ns = std.sys.Clock.now()
+        std.sync.Mutex.with(book, { mut b => b.notes.push(Note { at_ns, told: .Waited { refused } }) })
+    }
+
+    fn start(move s: ix.core.Started) {
+        let at_ns = std.sys.Clock.now()
+        std.sync.Mutex.with(book, { mut b => b.started += 1; b.notes.push(Note { at_ns, told: .Started { s: s.clone() } }) })
+    }
+
+    fn finish(_s: ix.core.Started, move f: ix.core.Finished) {
+        let at_ns = std.sys.Clock.now()
+        std.sync.Mutex.with(book, { mut b => b.finished += 1; b.notes.push(Note { at_ns, told: .Finished { f: f.clone() } }) })
+    }
+
+    fn answer(move s: ix.core.Started, move f: ix.core.Finished) {
+        let at_ns = std.sys.Clock.now()
+        std.sync.Mutex.with(book, { mut b => b.notes.push(Note { at_ns, told: .Refused { s: s.clone(), f: f.clone() } }) })
+    }
+
+    fn tape(move t: ix.scribe.TapeOp) { std.sync.Mutex.with(book, { mut b => b.note_tape(t) }) }
+
+    fn taped(id: str) -> Option<Taped> {
+        std.sync.Mutex.with(book, { b =>
+            for x in b.tapes { if x.id == id { return .Some(x.clone()) } }
+            .None
+        })
+    }
+
+    fn notes() -> Vec<Note> { std.sync.Mutex.with(book, { b => b.notes.clone() }) }
+
+    fn running() -> u64 { std.sync.Mutex.with(book, { b => b.started.saturating_sub(b.finished) }) }
+
+    fn number_of(address: str) -> Option<str> {
+        std.sync.Mutex.with(book, { b =>
+            for n in b.notes { if n.told is .Started { s } && s.ip == address { return .Some(s.id.clone()) } }
+            .None
+        })
+    }
+
+    fn revoke(key: u64) { std.sync.Mutex.with(book, { mut b => b.revoked.push(key) }) }
+}

@@ -1,0 +1,108 @@
+/// Where a call stands at each provider. Clients write one address for everybody, and this is all that differs.
+namespace ix.wire
+
+/// Google has OpenAI's calls in a place of their own. Everybody else has them where OpenAI has.
+priv const OPENAI_AT_GOOGLE: str = "/v1beta/openai"
+
+/// What names a format in our own paths, behind the version. Whatever follows it stays the same everywhere:
+/// `/messages/count_tokens`, `/images/edits`. A provider that keeps a format apart gives a path for this part. The
+/// list of models belongs to no format, but it can stand apart as well.
+priv const FORMATS: [(str, str); 10] = [
+    ("messages", "/messages"), ("responses", "/responses"), ("chat", "/chat/completions"),
+    ("embeddings", "/embeddings"), ("images", "/images"), ("gemini", ""), ("models", "/models"),
+    ("speech", "/audio/speech"), ("transcriptions", "/audio/transcriptions"), ("rerank", "/rerank"),
+]
+
+/// Path and query of one attempt: below the provider's address or where the provider keeps this format, in its
+/// own place for this call, and with its own name of the model where that stands in the path.
+pub fn upstream_target(target: ix.core.Target, route: Route) -> str {
+    let whole: [u8] = route.target
+    let path = whole[..path_end(whole)]
+    let (version, at) = divided(path)
+    let call = path[at..]
+    let gemini = route.format == "gemini"
+    if target.kind is .Gemini {
+        // Google has its own calls at both versions, and the client has chosen one.
+        if !gemini && version == "/v1" { version = OPENAI_AT_GOOGLE }
+    } else if gemini {
+        // Whoever copied them did so when `v1beta` was the only one.
+        version = "/v1beta"
+    }
+    let out = std.bytes.Bytes.with_capacity(target.path.len() + target.prefix.len() + whole.len() + OPENAI_AT_GOOGLE.len())
+    let apart = if target.path.is_empty() { Option<str>.None } else { named_by(what_of(route.format)) }
+    if apart is .Some(name) && std.bytes.starts_with(call, name) {
+        out.push_str(target.path)
+        call = call[name.len()..]
+    } else {
+        push_place(mut out, target.prefix, version, version == "/v1" && !gemini)
+    }
+    if target.model is .Some(name) && route.model is .Some(_) {
+        out.push_str("/models/")
+        push_name(mut out, name)
+        for a in ACTIONS {
+            if route.family is .Gemini | .GeminiOther && std.bytes.ends_with(call, a.0) { out.push_str(":${a.0}") }
+        }
+    } else {
+        out.push_bytes(call)
+    }
+    out.push_bytes(whole[path.len()..])
+    out.into_str_lossy()
+}
+
+/// The word in `Provider.paths` for a call of this format: only lists of models come without one.
+pub fn what_of(format: str) -> str { if format.is_empty() { "models" } else { format.clone() } }
+
+priv fn named_by(format: str) -> Option<str> {
+    for f in FORMATS { if f.0 == format { return .Some(f.1.clone()) } }
+    .None
+}
+
+/// Whether a provider can keep `format` at `path`. The path goes into requests as it stands here.
+pub fn is_place(format: str, path: str) -> bool {
+    let raw: [u8] = path
+    if named_by(format) is .None || raw.len() < 2 || raw.len() > 200 || raw[0] != '/' || raw[raw.len() - 1] == '/' { return false }
+    for c in raw { if !(is_path_byte(c) || c == '/') { return false } }
+    is_plain(raw)
+}
+
+/// The provider's address, then the version. Manuals print the address with its version,
+/// `https://api.mistral.ai/v1`, and so people paste it. Then that version takes the place of ours, which also
+/// serves those who are not at v1: `/api/paas/v4`. Not where our version says something (`gives_way`): of Google's
+/// two versions the client has chosen one.
+priv fn push_place(mut out: std.bytes.Bytes, prefix: [u8], version: str, gives_way: bool) {
+    let above = std.bytes.rfind_byte(prefix, '/') ?? prefix.len()
+    if above < prefix.len() && is_version(prefix[above + 1..]) {
+        if gives_way {
+            out.push_bytes(prefix)
+        } else {
+            out.push_bytes(prefix[..above])
+            out.push_str(version)
+        }
+    } else {
+        out.push_bytes(prefix)
+        out.push_str(version)
+    }
+}
+
+/// The version that a path of ours begins with, and where the call itself stands behind it.
+priv fn divided(path: [u8]) -> (str, u64) {
+    for v in [(OPENAI_AT_GOOGLE, "/v1"), ("/v1beta", "/v1beta"), ("/v1", "/v1")] {
+        let end = v.0.len()
+        if path.len() > end && path[end] == '/' && std.bytes.starts_with(path, v.0) { return (v.1.clone(), end) }
+    }
+    ("", 0)
+}
+
+/// The owner may name a model with any signs. In a path only some may stand as they are.
+priv fn push_name(mut out: std.bytes.Bytes, name: [u8]) {
+    let digits: [u8] = b"0123456789ABCDEF"
+    for c in name {
+        if is_path_byte(c) || c == '/' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits[(c >> 4).to_u64()])
+            out.push_byte(digits[(c & 15).to_u64()])
+        }
+    }
+}

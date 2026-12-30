@@ -1,0 +1,27 @@
+name: Something does not work
+description: A request fails, a number is wrong, a screen breaks
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: again
+    attributes:
+      label: How can we make it happen again?
+      description: Best with `ix dev`, which needs no real provider.
+    validations: { required: true }
+  - type: textarea
+    id: show
+    attributes:
+      label: What does Intersection say about it?
+      description: "`ix show NUMBER` for a request (the number is in the error and in `x-ix-request-id`), `ix doctor` for an installation. Remove names and addresses that nobody should see."
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version, and how it is installed
+      description: "`ix version`; Docker, Kubernetes, Linux package, from source"
+    validations: { required: true }

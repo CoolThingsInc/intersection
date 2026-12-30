@@ -1,0 +1,222 @@
+namespace ix.fake
+
+/// Decides what a request gets.
+pub service Answers { fn answer(req: http.Request) -> Vec<Step> }
+
+pub layer Answers.Fake: Answers { fn answer(req: http.Request) -> Vec<Step> { ix.fake.answer(req) } }
+
+/// Plays steps to whoever connects. One thread, any number of connections.
+///
+/// `pkg/http` cannot do this job: it says every head properly and at once, and a provider that is late,
+/// silent or gone in the middle of a word is exactly what this one is for.
+pub struct Server {
+    priv listener: std.os.Fd
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    /// A connection keeps its place for life: its poll token is the place plus one.
+    priv talks: Vec<Talk>
+    pub port: u16
+}
+
+priv struct Talk {
+    /// `.None`: the place is free.
+    fd: Option<std.os.Fd>
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How far the parser has looked for the end of a head.
+    scan: u64 = 0
+    steps: Vec<Step> = []
+    at: u64 = 0
+    /// Bytes of the step under way that are gone.
+    sent: u64 = 0
+    /// The end of a silence.
+    due_ns: u64 = 0
+    /// The socket is full.
+    blocked: bool = false
+    /// Close after these steps.
+    last: bool = false
+}
+
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+/// Above every limit of the gateway: what is too much is for the gateway to say.
+priv const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 128, max_body: 256 << 20 }
+
+/// Listens on 127.0.0.1. Port 0 takes any free one.
+pub fn Server.open(port: u16) -> Server needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let bound = std.sys.Net.local_port(listener)?
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+    Server { listener: move listener, poll: move poll, events: [], talks: [], port: bound }
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let Server { listener, poll, talks, .. } = move s
+    for t in move talks {
+        let Talk { fd, .. } = move t
+        if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Serves until `stop` is set, and sees that within a tenth of a second.
+pub fn Server.run(mut s: Server, stop: std.sync.Atomic<bool>)
+    needs { Answers, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    while !stop.load(.Acquire) { s.turn(100)? }
+}
+
+/// Waits for something to happen, at most `longest_ms`, then goes on with every answer that can.
+pub fn Server.turn(mut s: Server, longest_ms: u64)
+    needs { Answers, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let now = std.sys.Clock.now()
+    let wait = longest_ms * 1_000_000
+    for t in s.talks {
+        if t.is_busy() && !t.blocked { wait = std.num.min(wait, t.due_ns.saturating_sub(now)) }
+    }
+    let events = std.mem.take(mut s.events)
+    let _ = std.sys.Poll.wait(mut s.poll, mut events, .Some(wait))?
+    let knocks = false
+    for e in events {
+        if e.token == LISTENER { knocks = true } else { s.stir(e) }
+    }
+    s.events = move events
+    now = std.sys.Clock.now()
+    for place in 0..s.talks.len() { s.go_on(place, now) }
+    if knocks { s.admit() }
+}
+
+priv fn Server.admit(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    while (try std.sys.Net.accept_nonblocking(s.listener)) is .Ok(fd) {
+        let place = s.talks.find_index({ t => t.fd is .None }) ?? s.talks.len()
+        if (try std.sys.Poll.register_fd(mut s.poll, fd.borrow(), token_of(place), std.sys.Interest.of(.Readable))) is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        if place == s.talks.len() { s.talks.push(Talk { fd: .None }) }
+        s.talks[place].hold(.Some(move fd))
+    }
+}
+
+priv fn token_of(place: u64) -> std.sys.Token { std.sys.Token { raw: place + 1 } }
+
+/// Takes in what the socket says. A caller that has gone away takes its answer with it.
+priv fn Server.stir(mut s: Server, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+    let place = e.token.raw - 1
+    // An earlier event of the same turn may have closed it.
+    if place >= s.talks.len() || s.talks[place].fd is .None { return }
+    if e.writable && s.talks[place].blocked {
+        s.talks[place].blocked = false
+        s.watch(place, std.sys.Interest.of(.Readable))
+    }
+    if e.readable && !s.talks[place].listen() { s.drop(place) }
+}
+
+/// Answers for as long as there is a request to answer and nothing to wait for.
+priv fn Server.go_on(mut s: Server, place: u64, now: u64) needs { Answers, std.sys.Net, std.sys.Poll } {
+    if s.talks[place].fd is .None || s.talks[place].blocked { return }
+    match s.talks[place].speak(now) {
+        .Idle => (),
+        .Full => s.watch(place, std.sys.Interest.of(.Readable).with(.Writable)),
+        .Over => s.drop(place),
+    }
+}
+
+priv fn Server.watch(mut s: Server, place: u64, interest: std.sys.Interest) needs { std.sys.Poll } {
+    if s.talks[place].fd is .Some(fd) { std.sys.Poll.modify_fd(mut s.poll, fd.borrow(), token_of(place), interest) ?? () }
+}
+
+priv fn Server.drop(mut s: Server, place: u64) needs { std.sys.Net, std.sys.Poll } {
+    if s.talks[place].fd is .Some(fd) { std.sys.Poll.deregister_fd(mut s.poll, fd.borrow()) ?? () }
+    s.talks[place].hold(.None)
+}
+
+/// Where a connection stands after it has said all it can for now.
+@derive(Copy)
+priv enum Said { Idle, Full, Over }
+
+/// A new caller in this place, or nobody. Closes the old one.
+priv fn Talk.hold(mut t: Talk, move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut t.fd, move fd)
+    if move old is .Some(gone) { std.sys.Net.close_quiet(move gone) }
+    t.rx.clear()
+    t.steps = []
+    t.at = 0
+    t.sent = 0
+    t.scan = 0
+    t.due_ns = 0
+    t.blocked = false
+    t.last = false
+}
+
+priv fn Talk.is_busy(t: Talk) -> bool { t.at < t.steps.len() }
+
+/// Reads what has arrived. `false`: the other side has closed.
+priv fn Talk.listen(mut t: Talk) -> bool needs { std.sys.Net } {
+    let .Some(fd) = t.fd else { return false }
+    match (try std.sys.Net.recv_upto(fd, mut t.rx, 1 << 20)) {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is .WouldBlock || e.is_interrupted(),
+    }
+}
+
+priv fn Talk.speak(mut t: Talk, now: u64) -> Said needs { Answers, std.sys.Net } {
+    while now >= t.due_ns {
+        if t.is_busy() {
+            if !t.play(now) { return if t.blocked { .Full } else { .Over } }
+        } else if t.last {
+            return .Over
+        } else if !t.next() {
+            return .Idle
+        }
+    }
+    .Idle
+}
+
+/// Takes the next request out of what has arrived and decides on its answer. `false`: it is not all here yet.
+priv fn Talk.next(mut t: Talk) -> bool needs { Answers } {
+    match http.next_request_with_limits(t.rx, mut t.scan, LIMITS) {
+        .More => return false,
+        .Refused { status, .. } => {
+            t.steps = [.Send { bytes: head(status, [("content-length", "0"), ("connection", "close")]) }]
+            t.last = true
+        },
+        .Whole { req: wire } => {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(t.rx.view_of()[wire.wire_len()..])
+            let req = http.Request.from_wire(wire, std.mem.replace(mut t.rx, move rest))
+            t.scan = 0
+            t.last = !wire.head.keep_alive
+            t.steps = Answers.answer(req)
+        },
+    }
+    t.at = 0
+    true
+}
+
+/// One step, or as much of it as the socket takes. `false`: the socket is full, or it is time to hang up.
+priv fn Talk.play(mut t: Talk, now: u64) -> bool needs { std.sys.Net } {
+    match t.steps[t.at] {
+        .HangUp => return false,
+        .Wait { ms } => t.due_ns = now + ms * 1_000_000,
+        .Send { bytes } => {
+            let .Some(fd) = t.fd else { return false }
+            while t.sent < bytes.len() {
+                match (try std.sys.Net.send_vectored2(fd, bytes.view_of()[t.sent..], b"")) {
+                    .Ok(n) => t.sent += n,
+                    .Err(e) => {
+                        if e.is_interrupted() { continue }
+                        t.blocked = e.kind is .WouldBlock
+                        return false
+                    },
+                }
+            }
+        },
+    }
+    t.at += 1
+    t.sent = 0
+    true
+}

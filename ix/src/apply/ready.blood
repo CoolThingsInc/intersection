@@ -1,0 +1,80 @@
+/// What can be found out about a file before the database is asked. While a file is applied nobody else can write, so
+/// secrets, which may lie on another computer, are read first. How long the rest may last [[Turn]] settles.
+namespace ix.apply
+
+/// Entries of a kind that there can be thousands of, in a file. Whatever it does is held in memory.
+const MOST_AT_ONCE: u64 = 20_000
+/// Places in the lists of members, all projects together.
+priv const MOST_MEMBERS: u64 = 50_000
+/// Providers, ways to sign in and channels, which people look at one by one.
+priv const MOST_KEPT: u64 = 200
+
+struct Ready {
+    /// With the presets written out.
+    file: File
+    /// By the place that the file names.
+    secrets: Map<str, ix.store.Credential>
+}
+
+/// `story` hears where in the file something is wrong.
+fn made_ready(f: File, assets: str, mut story: Story) -> Ready needs { std.sys.Env, std.sys.Fs } fails { BadFile } {
+    let r = Ready { file: f.clone(), secrets: Map.new() }
+    if f.providers is .Some(s) {
+        story.place = "providers"
+        few(s.items.len(), MOST_KEPT, "providers")?
+        r.file.providers = .Some(Section { only: s.only, items: written_out(s.items, assets, mut story)? })
+        for p in s.items {
+            story.place = "providers, ${p.id}"
+            let list = p.accounts.clone() ?? []
+            few(list.len(), MOST_KEPT, "accounts")?
+            for a in list { if a.secret is .Some(text) { r.keep(text)? } }
+        }
+    }
+    if f.aliases is .Some(s) {
+        story.place = "aliases"
+        few(s.items.len(), MOST_AT_ONCE, "aliases")?
+    }
+    if f.people is .Some(s) {
+        story.place = "people"
+        few(s.items.len(), MOST_AT_ONCE, "people")?
+    }
+    if f.projects is .Some(s) {
+        story.place = "projects"
+        few(s.items.len(), MOST_AT_ONCE, "projects")?
+        let members: u64 = 0
+        for p in s.items { if p.members is .Some(list) { members += list.len() } }
+        few(members, MOST_MEMBERS, "members of projects")?
+    }
+    if f.sign_in is .Some(s) {
+        story.place = "sign_in"
+        few(s.items.len(), MOST_KEPT, "sign-in providers")?
+        for x in s.items {
+            story.place = "sign_in, ${x.id}"
+            // Whether this one may be named here only the database knows.
+            if x.client_secret is .Some(text) && text != ix.access.oidc.OWN_SECRET { r.keep(text)? }
+        }
+    }
+    if f.channels is .Some(s) {
+        story.place = "channels"
+        few(s.items.len(), MOST_KEPT, "channels")?
+        for c in s.items {
+            story.place = "channels, ${c.name}"
+            if c.address is .Some(text) { r.secrets.insert(text.clone(), webhook(text)?) }
+        }
+    }
+    story.place = ""
+    r
+}
+
+priv fn few(count: u64, most: u64, what: str) fails { BadFile } {
+    if count > most { fail bad("The file lists ${ix.words.grouped(count.to_i64())} $what. One run takes at most ${ix.words.grouped(most.to_i64())}: split the file, and leave out \"only\", which would remove what the other parts name.") }
+}
+
+priv fn Ready.keep(mut r: Ready, written: str) needs { std.sys.Env, std.sys.Fs } fails { BadFile } {
+    if !r.secrets.contains(written) { r.secrets.insert(written.clone(), credential(written)?) }
+}
+
+/// The secret that [[made_ready]] has read.
+fn Ready.secret_at(r: Ready, written: str) -> ix.store.Credential needs { std.sys.Env, std.sys.Fs } fails { BadFile } {
+    if r.secrets.get_cloned(written) is .Some(c) { c } else { credential(written)? }
+}

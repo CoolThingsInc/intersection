@@ -1,0 +1,308 @@
+/// The round trip of a browser: off to the provider with a question that only this browser can finish, and back.
+namespace ix.access.oidc
+
+/// What the browser carries on its way, sealed: nobody can read it, change it or make one up. It binds the answer to
+/// the browser that asked, so an answer caught or planted elsewhere is worth nothing.
+@derive(std.Json)
+priv struct Trip {
+    provider: str
+    state: str
+    nonce: str
+    /// PKCE: whoever catches the code cannot redeem it without this.
+    verifier: str
+    /// The page of the console to open at the end: `#keys/key_01`.
+    to: str
+    /// Who is trying the provider out, and who is connecting it to their account. Both empty: somebody is signing in.
+    tester: str = ""
+    linker: str = ""
+    began_ms: i64
+}
+
+/// Enough to find a phone with the second factor.
+priv const TRIP_MS: i64 = 600_000
+priv const PURPOSE: str = "sign-in"
+priv const GUARDED: str = "__Host-ix_auth"
+priv const PLAIN: str = "ix_auth"
+
+/// Where the provider sends people back to. An owner registers exactly this there.
+pub fn callback_url(home: str, id: str) -> str { "$home/auth/$id/callback" }
+
+/// Where a trip leads. `tester` and `linker`: who has begun it in the console, with a call that no other site can make,
+/// to try the provider out or to connect it to their account. Neither: somebody is signing in.
+pub struct Aim {
+    pub to: str = ""
+    pub tester: str = ""
+    pub linker: str = ""
+}
+
+/// The provider's address to send a browser to, and the cookie for its way back. `home`: the installation's address.
+pub fn begin(p: Provider, home: str, secure: bool, now_ms: i64, aim: Aim) -> (str, str)
+    needs { sql.Db, sql.sqlite.Sqlite, ix.egress.Egress, ix.vault.Vault, std.sys.Random }
+    fails { sql.Error, Barred, std.os.Errno }
+{
+    let e = whereabouts(p, now_ms)?
+    let t = Trip {
+        provider: p.id.clone(), state: chance()?, nonce: chance()?, verifier: chance()?, to: aim.to.clone(), tester: aim.tester.clone(),
+        linker: aim.linker.clone(), began_ms: now_ms,
+    }
+    let sealed = ix.vault.Vault.seal(PURPOSE, std.json.encode(t)) catch { ix.vault.Sealed { why } => fail Barred { stop: .Failed, why } }
+    let life: Option<u64> = .Some((TRIP_MS / 1000).to_u64())
+    let cookie = http.Cookie.format(if secure { GUARDED } else { PLAIN }, std.enc.base64_str(sealed, .UrlNoPad), http.CookieOptions { secure, max_age: life }) ?? ""
+    let question = form([
+        ("response_type", "code"), ("client_id", p.client_id.clone()), ("redirect_uri", callback_url(home, p.id)), ("scope", p.asks_for(e)),
+        ("state", t.state.clone()), ("nonce", t.nonce.clone()),
+        ("code_challenge", std.enc.base64_str(std.crypto.sha256(t.verifier), .UrlNoPad)), ("code_challenge_method", "S256"),
+    ])
+    ("${e.authorize}${if e.authorize.contains("?") { "&" } else { "?" }}$question", cookie)
+}
+
+priv fn chance() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad) }
+
+/// Everything about a provider that can go wrong, as a reason to stay outside.
+priv fn whereabouts(p: Provider, now_ms: i64) -> Endpoints
+    needs { sql.Db, sql.sqlite.Sqlite, ix.egress.Egress } fails { sql.Error, Barred }
+{
+    p.look_up(now_ms) catch {
+        Unfit { why } => fail Barred { stop: .Failed, why },
+        Silent { why } => fail Barred { stop: .NoAnswer, why },
+        _ => ?,
+    }
+}
+
+/// The trip that this browser is on. `.None`: none, too old, or the cookie is not from us.
+priv fn trip_of(req: http.Request, config: ix.core.Config, now_ms: i64) -> Option<Trip> needs { sql.Db, ix.vault.Vault } fails { sql.Error } {
+    let cookie = ix.access.own_cookie(req, config, GUARDED, PLAIN)? ?? return .None
+    if cookie.len() > 8_000 { return .None }
+    let sealed = (try std.enc.base64_decode_vec_with(cookie, .UrlNoPad, .Lenient)).ok() ?? return .None
+    let text = (try ix.vault.Vault.open(PURPOSE, sealed)).ok() ?? return .None
+    let t = (try std.json.decode<Trip>(text)).ok() ?? return .None
+    if t.began_ms > now_ms.saturating_add(60_000) || now_ms.saturating_sub(t.began_ms) > TRIP_MS { return .None }
+    .Some(t)
+}
+
+/// A page of the console, or nothing: a link to our sign-in must not lead people anywhere else.
+pub fn page_after(given: str) -> str {
+    let plain = given.starts_with("#") && given.len() <= 1_000 && !has_control(given)
+    if plain { given.clone() } else { "" }
+}
+
+/// Sends the browser on, and makes it forget its trip.
+priv fn onward(to: str) -> http.Response {
+    http.Response.status(302).with_header("location", to).with_header("cache-control", "no-store").with_header("referrer-policy", "no-referrer")
+        .with_added_header("set-cookie", "$GUARDED=; Path=/; Max-Age=0; SameSite=Lax; Secure; HttpOnly")
+        .with_added_header("set-cookie", "$PLAIN=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly")
+}
+
+fn outside(stop: Stop) -> http.Response { onward("/#sign-in?error=${stop.code()}") }
+
+/// Where people read why it did not work: at the door, or on their own page if they have set out from there.
+priv fn turned_back(t: Trip, stop: Stop) -> http.Response {
+    if t.linker == "" { outside(stop) } else { onward("/#me?error=${stop.code()}") }
+}
+
+/// `GET /auth/ID`: a browser wants to sign in.
+pub fn go(id: str, req: http.Request, config: ix.core.Config, now_ms: i64) -> http.Response
+    needs { sql.Db, sql.sqlite.Sqlite, ix.egress.Egress, ix.vault.Vault, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let home = ix.access.home(config)?
+    let asked = http.Form.parse(std.text.from_utf8_lossy(req.query()))
+    let to = page_after(field(asked, "to"))
+    let .Some(p) = provider(id)? else { return outside(.Failed) }
+    if !p.enabled { return outside(.Failed) }
+    let d = ix.access.door(req, home)
+    // The provider sends people back to the installation's own address, and a cookie set on another one stays behind.
+    // Once is enough: a proxy that hides the address would send them round for ever.
+    if d.origin != ix.access.origin_of(home) && field(asked, "again") == "" {
+        return onward("$home/auth/${p.id}?again=1&to=${encoded(to)}")
+    }
+    let (url, cookie) = begin(p, home, d.secure, now_ms, to: to) catch {
+        Barred { stop, why } => {
+            note(p, req, "", why, now_ms)?
+            return outside(stop)
+        },
+        _ => ?,
+    }
+    http.Response.status(302).with_header("location", url).with_header("cache-control", "no-store").with_header("referrer-policy", "no-referrer")
+        .with_added_header("set-cookie", cookie)
+}
+
+/// `GET /auth/ID/callback`: the provider has sent a browser back. The answer is always a page of the console, because
+/// a person is looking at it.
+pub fn come_back(id: str, req: http.Request, config: ix.core.Config, now_ms: i64) -> http.Response
+    needs {
+        sql.Db, sql.sqlite.Sqlite, ix.desk.Reload, ix.egress.Egress, ix.vault.Vault, std.sys.Random, std.sys.Env, std.sys.Fs,
+    } fails { sql.Error, std.os.Errno }
+{
+    let home = ix.access.home(config)?
+    let asked = http.Form.parse(std.text.from_utf8_lossy(req.query()))
+    let .Some(t) = trip_of(req, config, now_ms)? else { return outside(.Expired) }
+    if t.provider != id || !std.crypto.ct_eq(std.bytes.of_str(t.state), std.bytes.of_str(field(asked, "state"))) { return outside(.Expired) }
+    let .Some(p) = provider(id)? else { return outside(.Failed) }
+    let seat = ix.access.seat_of(req, config, now_ms)?
+    if t.tester != "" {
+        let .Some(s) = seat else { return outside(.Expired) }
+        if s.person != t.tester { return outside(.Expired) }
+        remember(p, rehearse(p, t, asked, home, now_ms)?, s.name, now_ms)?
+        return onward("/#settings/sign-in/${p.id}")
+    }
+    // Whoever has asked for it in the console has to be the one who comes back. A session alone connects nothing: any
+    // page can send a browser to `/auth/ID`, and the provider would get into the account of whoever sits there.
+    if t.linker != "" && !(seat is .Some(s) && s.person == t.linker) { return outside(.Expired) }
+    if !p.enabled { return turned_back(t, .Failed) }
+    let came = collect(p, t, asked, home, now_ms) catch {
+        Barred { stop, why } => {
+            note(p, req, t.linker, why, now_ms)?
+            return turned_back(t, stop)
+        },
+        _ => ?,
+    }
+    let by = author(p, req, now_ms)
+    let program = ix.access.program_of(req)
+    ix.store.durable()?
+    let done = sql.tx_write(|mut tx: sql.Tx| -> Result<str, Stop> {
+        let entry = if t.linker == "" { admit(mut tx, by, p, came, config.owner_email)? } else { attach(mut tx, by, p, came, t.linker)? }
+        match entry {
+            .Out { why, person } => {
+                ix.access.note_failure(mut tx, by, person, came.email, why.why)?
+                .Err(why.stop)
+            },
+            .In { person } => .Ok(if t.linker == "" { ix.access.sign_in(mut tx, by, person, p.id, program, seat)? } else { "" }),
+        }
+    }) catch {
+        ix.store.Refused.NameTaken { .. } => return turned_back(t, .AccountExists),
+        ix.store.Refused.Invalid { .. } | ix.store.Refused.NotAllowed { .. } | ix.store.Refused.NotFound { .. } | ix.store.Refused.InUse { .. } => return turned_back(t, .Failed),
+        _ => ?,
+    }
+    // Roles, projects and the sessions of somebody no longer welcome.
+    ix.desk.Reload.now()?
+    match done {
+        .Err(stop) => turned_back(t, stop),
+        // Connecting is not signing in: the session stays the one that was there.
+        .Ok(secret) => if t.linker != "" { onward("/#me") } else {
+            onward("/${t.to}").with_added_header("set-cookie", ix.access.session_cookie(secret, ix.access.door(req, home).secure))
+        },
+    }
+}
+
+priv fn author(p: Provider, req: http.Request, now_ms: i64) -> ix.store.Author {
+    ix.store.Author { actor: "sign_in:${p.id}", ip: ix.access.address_of(req), now_ms }
+}
+
+/// `person`: whom it is about, or empty.
+priv fn note(p: Provider, req: http.Request, person: str, why: str, now_ms: i64) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| ix.access.note_failure(mut tx, author(p, req, now_ms), person, "", why)?)?
+}
+
+priv fn field(fields: Vec<(str, str)>, name: str) -> str {
+    for f in fields { if f.0 == name { return f.1.clone() } }
+    ""
+}
+
+/// Reasons that a provider can give in the address: RFC 6749, 4.1.2.1, and OpenID Connect Core, 3.1.2.6.
+priv const REASONS: [str; 16] = [
+    "invalid_request", "unauthorized_client", "access_denied", "unsupported_response_type", "invalid_scope", "server_error", "temporarily_unavailable",
+    "interaction_required", "login_required", "account_selection_required", "consent_required", "invalid_request_uri", "invalid_request_object",
+    "request_not_supported", "request_uri_not_supported", "registration_not_supported",
+]
+
+/// Nothing of the address is repeated here: anybody can write there, and the log keeps for ever what we say about it.
+priv fn refusal(p: Provider, error: str, now_ms: i64) -> str
+    needs { sql.Db, sql.sqlite.Sqlite, ix.egress.Egress } fails { sql.Error, Barred }
+{
+    let reason = "a reason that is not in the standard"
+    for r in REASONS { if r == error { reason = r.clone() } }
+    let why = "${p.name} did not let them in: $reason."
+    if error != "invalid_scope" || p.asks_for_groups(whereabouts(p, now_ms)?) != Option.Some(true) { return why }
+    // Keycloak names the scopes of all its applications together, and refuses one that this application was not given.
+    // Perhaps we have asked for it of our own accord: then the bare reason tells an owner nothing.
+    "$why It offers the scope \"${p.groups_claim}\", but perhaps not to this application. Allow it there, or enter \"$USUAL_SCOPES\" as Scopes under More."
+}
+
+/// From what the browser brought back to the person behind it.
+priv fn collect(p: Provider, t: Trip, asked: Vec<(str, str)>, home: str, now_ms: i64) -> Came
+    needs { sql.Db, sql.sqlite.Sqlite, ix.egress.Egress, ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { sql.Error, Barred }
+{
+    // RFC 9207: an answer that another provider gave must not be redeemed here.
+    let issuer = field(asked, "iss")
+    if issuer != "" && ix.access.issuer_key(issuer) != ix.access.issuer_key(p.issuer) {
+        fail Barred { stop: .Failed, why: "Another provider answered instead of ${p.issuer}." }
+    }
+    let error = field(asked, "error")
+    if error != "" { fail Barred { stop: if error == "access_denied" { .NotAllowed } else { .Failed }, why: refusal(p, error, now_ms)? } }
+    let code = field(asked, "code")
+    if code == "" || code.len() > 8_000 { fail Barred { stop: .Failed, why: "${p.name} sent no code." } }
+    let e = whereabouts(p, now_ms)?
+    try {
+        let a = p.redeem(e, code, t.verifier, callback_url(home, p.id))?
+        check(a.token, Expected { issuer: e.issuer.clone(), client_id: p.client_id.clone(), nonce: t.nonce.clone(), now_ms })?
+        read(a.token, a.info, p.groups_claim)?
+    } catch {
+        Unfit { why } => fail Barred { stop: .Failed, why },
+        Silent { why } => fail Barred { stop: .NoAnswer, why },
+    }
+}
+
+// Trying a provider out
+
+/// What the provider said about somebody.
+@derive(std.Json, ix.openapi.Described)
+priv struct Seen { name: str, email: str, groups: Vec<str> }
+
+/// What the last trial of a provider brought.
+@derive(std.Json, ix.openapi.Described)
+pub struct Trial {
+    priv at: str
+    /// Name of who has tried it.
+    priv by: str
+    priv ok: bool
+    /// What went wrong, or what is missing. `null`: nothing.
+    priv message: Option<str>
+    /// `null`: it did not come that far.
+    priv came: Option<Seen>
+    /// One of `owner`, `admin`, `member` or `viewer`. What somebody like that gets. `null`: they would stay outside.
+    priv role: Option<str>
+    /// The group that gives the role. `null`: it is the default one.
+    priv role_group: Option<str>
+    /// Projects that would open to them.
+    priv projects: Vec<str>
+}
+
+/// Goes the whole way and stops at the door: what would somebody with this account get who comes for the first time?
+priv fn rehearse(p: Provider, t: Trip, asked: Vec<(str, str)>, home: str, now_ms: i64) -> Trial
+    needs { sql.Db, sql.sqlite.Sqlite, ix.egress.Egress, ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { sql.Error }
+{
+    let trial = Trial { at: ix.access.moment(now_ms), by: "", ok: false, message: .None, came: .None, role: .None, role_group: .None, projects: [] }
+    let rules = sql.tx { mut tx => ix.access.all_rules(mut tx)? }?
+    try {
+        let c = collect(p, t, asked, home, now_ms)?
+        trial.came = .Some(Seen { name: c.name.clone(), email: c.email.clone(), groups: c.groups.clone() })
+        check_address(p, c)?
+        check_groups(p, c, rules)?
+        check_domain(p, c)?
+        trial.message = missing_scope(p, c, now_ms)?
+        let v = verdict(p, rules, c.groups)
+        trial.role = .Some(role_for(p, c, v)?.word())
+        if v.role is .Some(_) { trial.role_group = .Some(v.group.clone()) }
+        trial.projects = v.projects.clone()
+        trial.ok = true
+    // A scope that is missing explains why there was no group to let anybody in.
+    } catch { Barred { why, .. } => if trial.message is .None { trial.message = .Some(why) }, _ => ? }
+    trial
+}
+
+/// No group came, and the provider has a scope for them that an owner has left out. Somebody may still get in by the
+/// default role, but no rule would ever count.
+priv fn missing_scope(p: Provider, c: Came, now_ms: i64) -> Option<str>
+    needs { sql.Db, sql.sqlite.Sqlite, ix.egress.Egress } fails { sql.Error, Barred }
+{
+    if !c.groups.is_empty() || c.groups_left_out || p.asks_for_groups(whereabouts(p, now_ms)?) != Option.Some(false) { return .None }
+    .Some("${p.name} sent no groups. It gives them for the scope \"${p.groups_claim}\": add it under More.")
+}
+
+priv fn remember(p: Provider, move trial: Trial, by: str, now_ms: i64) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    trial.by = by.clone()
+    let row = std.json.encode(trial)
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql"UPDATE sign_in SET last_test = $row WHERE id = ${p.id}")? })?
+}

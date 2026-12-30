@@ -1,0 +1,65 @@
+namespace ix.price
+
+/// So many tokens of one kind, or searches, at one price.
+@derive(Eq, Show)
+pub struct Item {
+    /// `input`, `cache read` and the like.
+    pub what: str
+    pub count: i64
+    /// Picodollars for one. `.None`: the list names no price for this kind.
+    pub price: Option<i64>
+    pub cost: Option<i64>
+}
+
+/// The one kind that is counted in milliseconds and has its price for a minute.
+pub const SOUND: str = "sound"
+
+/// How an amount came about, line by line.
+@derive(Eq, Show)
+pub struct Receipt {
+    pub items: Vec<Item>
+    /// `.None` when a kind of token without a price was used.
+    pub sum: Option<i64>
+    pub how: ix.core.PriceMatch
+    /// The list has no such tier, so these are the prices of the standard one.
+    pub wrong_tier: bool
+}
+
+/// What [[Book.bill]] was asked, as the journal remembers it.
+pub struct Billed {
+    /// Whose list: `prices` of the provider.
+    pub prices: str
+    /// The model that answered, and the one that was asked for. The first may be empty.
+    pub answered: str = ""
+    pub asked: str
+    pub custom: Option<Custom> = .None
+    pub tier: str = ""
+    pub zone: str = ""
+    pub at_ms: i64
+}
+
+/// The lines behind an amount in the journal, by the prices of this book. The book may be newer than the
+/// amount, so whoever shows both compares them. `.None`: nobody has named a price for this model.
+pub fn Book.receipt(b: Book, w: Billed, t: ix.core.Tokens) -> Option<Receipt> {
+    let terms = Terms { tier: (if w.tier.is_empty() { "standard" } else { w.tier }).clone(), zone: w.zone.clone(), at_ms: w.at_ms }
+    let found = b.main_price(w.prices, w.answered, w.asked, w.custom, terms, prompt_of(t))?
+    let p = found.price
+    let items: Vec<Item> = []
+    for (what, count, price) in [
+        ("input", t.input, p.input),
+        ("cache read", t.cache_read, p.cache_read),
+        ("cache write", t.cache_write_short, p.write_short),
+        ("long cache write", t.cache_write_long, p.write_long),
+        ("output", t.output, p.output),
+        ("image input", t.image_input, p.image_input),
+        ("image output", t.image_output, p.image_output),
+        ("web search", t.searches, p.search),
+        ("sound input", t.audio_input, p.audio_input),
+        ("sound output", t.audio_output, p.audio_output),
+        ("letters read aloud", t.characters, p.character),
+    ] {
+        if count > 0 { items.push(Item { what: what.clone(), count, price, cost: times(0, count, price) }) }
+    }
+    if t.audio_ms > 0 { items.push(Item { what: SOUND.clone(), count: t.audio_ms, price: p.minute, cost: p.lasting(t.audio_ms) }) }
+    .Some(Receipt { items, sum: p.cost(t), how: found.how, wrong_tier: found.wrong_tier })
+}

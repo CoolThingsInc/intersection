@@ -1,0 +1,68 @@
+namespace ix.programs
+
+/// What somebody has chosen: a part of a [[Setup]] as JSON. What is not there nobody has chosen, and the rules decide it at
+/// the moment it is needed. It lies in the database as it is, so what a newer version has put there stays.
+pub struct Chosen { priv doc: std.json.Value }
+
+pub fn Chosen.nothing() -> Chosen { Chosen { doc: std.json.object().finish() } }
+
+/// From the column `setup`. Something that is no object there means nothing.
+pub fn Chosen.read(stored: Option<str>) -> Chosen {
+    let text = stored ?? return Chosen.nothing()
+    let doc = std.json.Value.parse(text) ?? return Chosen.nothing()
+    if doc.is_object() { Chosen { doc } } else { Chosen.nothing() }
+}
+
+/// That of a computer. Before there was a choice, the script set up everything it found, in the place of `anthropic` and
+/// `openai`. `tools`: the programs that worked then, as a JSON list.
+pub fn Chosen.of_device(stored: Option<str>, tools: Vec<str>) -> Chosen {
+    if stored is .Some(_) || tools.is_empty() { return Chosen.read(stored) }
+    let each: Vec<str> = []
+    for p in programs_of([]) {
+        let way = if p.has_way("instead") { ",\"how\":\"instead\"" } else { "" }
+        each.push("\"${p.id}\":{\"on\":${tools.contains(p.id)}$way}")
+    }
+    Chosen.read(.Some("{\"programs\":{${std.text.join(each, ",")}}}"))
+}
+
+/// For the column `setup`.
+pub fn Chosen.text(c: Chosen) -> str { c.doc.encode() }
+
+/// `given`, a [[SetupPatch]], laid over it.
+fn Chosen.with(c: Chosen, given: std.json.Value) -> Chosen { Chosen { doc: laid_over(.Some(c.doc), given) } }
+
+/// What is missing in `given` stays, and `null` goes. As deep as a [[SetupPatch]] goes, because only that gets here.
+priv fn laid_over(was: Option<view std.json.Value>, given: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = given else { return given.clone() }
+    let out = std.json.object()
+    if was is .Some(.Object { keys: known, values: kept }) {
+        for i in 0..known.len() { if given.get_view(known[i]) is .None { out.push(known[i], kept[i].clone()) } }
+    }
+    for i in 0..keys.len() {
+        if values[i].is_null() { continue }
+        let before: Option<view std.json.Value> = if was is .Some(w) { w.get_view(keys[i]) } else { .None }
+        out.push(keys[i], laid_over(before, values[i]))
+    }
+    out.finish()
+}
+
+fn Chosen.name(c: Chosen) -> Option<str> { c.doc.get_view("name")?.as_str() }
+
+priv fn Chosen.of(c: Chosen, program: str, setting: str) -> Option<view std.json.Value> {
+    c.doc.get_view("programs")?.get_view(program)?.get_view(setting)
+}
+
+fn Chosen.on(c: Chosen, program: str) -> Option<bool> { c.of(program, "on")?.as_bool() }
+
+/// `how`, or a setting that names a model.
+fn Chosen.word(c: Chosen, program: str, setting: str) -> Option<str> { c.of(program, setting)?.as_str() }
+
+/// The programs that it says something of.
+priv fn Chosen.programs(c: Chosen) -> Vec<str> { if c.doc.get_view("programs") is .Some(.Object { keys, .. }) { [k.clone() for k in keys.view_of()] } else { [] } }
+
+/// How a computer is set up by what it has told. Nobody asks what its key has today.
+pub fn Chosen.as_told(c: Chosen) -> Setup {
+    setup_of(c.name() ?? FALLBACK, programs_of(c.programs()), |p| Settled {
+        on: c.on(p.id) ?? false, how: c.word(p.id, "how") ?? p.usual_way(), models: [(s.0.clone(), c.word(p.id, s.0)) for s in p.settings()],
+    })
+}

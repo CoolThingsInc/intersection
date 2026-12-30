@@ -1,0 +1,212 @@
+namespace ix.providers
+
+/// A list is asked for again when it is this old.
+priv const FRESH_MS: i64 = 6 * 3_600_000
+/// After a provider did not answer. The old list stays meanwhile.
+priv const AGAIN_MS: i64 = 10 * 60_000
+/// Who has no list is known by what has answered in this time.
+priv const IN_USE_DAYS: i64 = 30
+const DAY_MS: i64 = 86_400_000
+
+/// What the loop remembers from one look to the next.
+pub struct Keeper {
+    /// Until when to leave a provider alone. Another key or address ends that at once.
+    priv until: Map<str, (i64, ix.core.Digest)>
+    /// When all accounts of a provider last gave their lists.
+    priv complete: Map<str, i64>
+}
+
+pub fn Keeper.new() -> Keeper { Keeper { until: Map.new(), complete: Map.new() } }
+
+/// Asks every provider whose list is due. A provider that does not answer keeps the list it has. `book`: who made a model.
+pub fn renew_lists(mut k: Keeper, book: ix.price.Book, now_ms: i64)
+    needs { sql.Db, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs } fails { sql.Error }
+{
+    let rows = ix.store.call_rows(.None)?
+    let from: u64 = 0
+    while from < rows.len() {
+        let to = from + 1
+        while to < rows.len() && rows[to].provider == rows[from].provider { to += 1 }
+        let accounts = rows.view_of()[from..to]
+        from = to
+        let provider = accounts[0].provider.clone()
+        let mark = mark_of(accounts)
+        // After a start nothing is remembered, and the age of the list decides.
+        let rests = if k.until.get_cloned(provider) is .Some(x) { x.0 > now_ms && x.1 == mark } else { accounts[0].seen_ms > now_ms.saturating_sub(FRESH_MS) }
+        if rests { continue }
+        let found = ask_all(accounts)
+        if found.has_none { found.list.names = ix.store.models_in_use(provider, first_day(now_ms))? }
+        if !found.list.names.is_empty() {
+            // Some vendors send half of a list on a bad day. So a model goes when two complete lists in a row lack it,
+            // however long ago the first one was: this one, and the one that did not see it either.
+            let gone_ms = if found.whole { k.complete.get_cloned(provider) ?? 0 } else { 0 }
+            let makers = found.list.makers(book)
+            let is_shop = has_several_makers(found.list.names, makers, book)
+            sql.tx_write { mut tx =>
+                ix.store.put_models(mut tx, provider, accounts[0].address, found.list.names, makers, gone_ms, now_ms)?
+                ix.store.put_open_prices(mut tx, ix.store.Author { actor: "server", now_ms }, provider, is_shop)?
+            }?
+            if found.whole { k.complete.insert(provider.clone(), now_ms) }
+        }
+        let untested = accounts[0].untested
+        // What is found changes the mark, so the next look asks for the list again: it may have a place of its own.
+        if untested && found.heard { learn(accounts, now_ms)? }
+        let done = !untested && (found.has_none || !found.list.names.is_empty())
+        k.until.insert(provider, (now_ms.saturating_add(if done { FRESH_MS } else { AGAIN_MS }), mark))
+    }
+}
+
+/// Days are counted by the clocks of the installation, but a few hours do not matter among thirty days.
+fn first_day(now_ms: i64) -> i64 { now_ms / DAY_MS - IN_USE_DAYS }
+
+priv struct Found {
+    list: Listing = Listing {}
+    /// Every account has answered.
+    whole: bool = true
+    /// Somebody is there, whatever he says.
+    heard: bool = false
+    /// This provider has no list.
+    has_none: bool = false
+}
+
+/// Two keys of one provider can be allowed different models, so every account is asked.
+priv fn ask_all(accounts: [ix.store.CallRow]) -> Found needs { ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs } {
+    let f = Found {}
+    for row in accounts {
+        let a = access_of(row) catch { ix.vault.Sealed { .. } => { f.whole = false; continue } }
+        match (try models_of(a)) {
+            .Ok(own) => { f.heard = true; for n in own.names { f.list.add(n, own.owners.get_cloned(n) ?? "") } },
+            .Err(.Answer { reply }) => { f.whole = false; f.heard = true; f.has_none = f.has_none || is_missing(reply) },
+            .Err(.Silence { .. }) => f.whole = false,
+        }
+    }
+    if !f.list.names.is_empty() { f.has_none = false }
+    f.list.settle()
+    f
+}
+
+/// Who made each model, where the provider says so and can be believed.
+fn Listing.makers(l: Listing, book: ix.price.Book) -> Map<str, str> {
+    let known = book.owners([(n.clone(), l.owners.get_cloned(n) ?? "") for n in l.names])
+    let out: Map<str, str> = Map.new()
+    for n in l.names { if known.get_cloned(l.owners.get_cloned(n) ?? "") is .Some(maker) { out.insert(n.clone(), maker) } }
+    out
+}
+
+/// Only a gateway to others has models of more than one maker.
+priv fn has_several_makers(names: Vec<str>, makers: Map<str, str>, book: ix.price.Book) -> bool {
+    let first = ""
+    for n in names {
+        let maker = book.look("", n, makers.get_cloned(n) ?? "").maker ?? continue
+        if first.is_empty() { first = maker } else if first != maker { return true }
+    }
+    false
+}
+
+/// Changes with everything that decides how the provider answers.
+priv fn mark_of(accounts: [ix.store.CallRow]) -> ix.core.Digest {
+    let raw = std.bytes.Bytes.new()
+    for a in accounts {
+        raw.push_str("${a.kind}\n${a.address}\n${a.paths}\n${a.untested}\n${a.account}\n${a.source}\n${a.headers}\n${a.proxy}\n")
+        if a.secret is .Some(sealed) { raw.push_bytes(sealed) }
+    }
+    ix.core.Digest.of(raw.view_of())
+}
+
+/// A saved account, ready to be called.
+pub fn access_of(r: ix.store.CallRow) -> Access needs { ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { ix.vault.Sealed } {
+    Access {
+        kind: ix.core.Kind.from_word(r.kind) ?? .Compatible, address: r.address.clone(), paths: ix.store.paths_of(r.paths),
+        secret: ix.vault.open_secret("account:${r.account}", r.secret, r.source)?, headers: ix.store.headers_in(r.headers),
+        proxy: ix.egress.own_proxy(r.provider, r.proxy, r.proxy_secret)?,
+    }
+}
+
+/// `Test` for what somebody has just typed. `t.secret` may be `env:NAME` or `file:/PATH`.
+pub fn try_typed(t: Trial, book: ix.price.Book, now_ms: i64) -> Outcome
+    needs { ix.egress.Egress, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    if !ix.vault.is_place(t.secret) { return try_account(t, book, now_ms) }
+    let secret = ix.vault.read_source(t.secret) catch { ix.vault.Sealed { why } => return failed(t, why) }
+    try_account(Trial { secret, ..t.clone() }, book, now_ms)
+}
+
+/// `Test` for an account that is saved, or for the provider's first one. `known`: from [[presets]]. `.None`: there is no such
+/// account.
+pub fn try_saved(provider: str, account: Option<str>, answer: bool, known: Vec<Preset>, book: ix.price.Book, now_ms: i64) -> Option<Outcome>
+    needs { sql.Db, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    let rows = ix.store.call_rows(.Some(provider.clone()))?
+    let .Some(i) = rows.find_index({ r => !r.account.is_empty() && (account is .None || account == .Some(r.account.clone())) }) else { return .None }
+    let t = trial_of(rows[i], answer, known, ix.store.load_directory(now_ms)?.prices)
+    t.models = ix.store.patterns_in(rows[i].models)
+    t.proxy = ix.egress.own_proxy(provider, rows[i].proxy, rows[i].proxy_secret) catch { ix.vault.Sealed { why } => return .Some(failed(t, why)) }
+    t.secret = ix.vault.open_secret("account:${rows[i].account}", rows[i].secret, rows[i].source) catch {
+        ix.vault.Sealed { why } => return .Some(failed(t, why)),
+    }
+    .Some(try_account(t, book, now_ms))
+}
+
+/// `Test` for a key that somebody wants to give to a saved provider, together with the models that it should serve. `secret`
+/// may be `env:NAME` or `file:/PATH`. `.None`: there is no such provider.
+pub fn try_new_key(provider: str, secret: str, models: Option<Vec<str>>, answer: bool, known: Vec<Preset>, book: ix.price.Book, now_ms: i64) -> Option<Outcome>
+    needs { sql.Db, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { sql.Error }
+{
+    let rows = ix.store.call_rows(.Some(provider.clone()))?
+    if rows.is_empty() { return .None }
+    let t = trial_of(rows[0], answer, known, ix.store.load_directory(now_ms)?.prices)
+    t.proxy = ix.egress.own_proxy(provider, rows[0].proxy, rows[0].proxy_secret) catch { ix.vault.Sealed { why } => return .Some(failed(t, why)) }
+    t.secret = secret.clone()
+    t.models = models.clone()
+    .Some(try_typed(t, book, now_ms))
+}
+
+/// `open`, pairs of a provider and its model, in the order in which to try a program with them when a computer is
+/// connected: whom `Test` would ask, provider by provider. What stands in a price list goes first, whoever has it, because
+/// a limit in money refuses what has no price. What may not write at all goes last, and what surely does not is left out.
+pub fn in_order_to_try(d: ix.desk.Directory, open: Vec<(str, str)>, assets: str, book: ix.price.Book, now_ms: i64) -> Vec<(str, str)>
+    needs { sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    let known = presets(assets) ?? []
+    let usual = usual_prices(book, now_ms)
+    let (listed, others, doubtful): (Vec<(str, str)>, Vec<(str, str)>, Vec<(str, str)>) = ([], [], [])
+    let last = ""
+    for r in ix.store.call_rows(.None)? {
+        // There is a row for every account.
+        if r.provider == last { continue }
+        last = r.provider.clone()
+        let names = [x.1.clone() for x in open if x.0 == r.provider]
+        if names.is_empty() { continue }
+        let t = trial_of(r, true, known, d.prices)
+        for n in best_first(t, names, usual, book, now_ms) {
+            let one = (r.provider.clone(), n.clone())
+            if trade(book, t.provider.prices, n) is .Doubtful {
+                doubtful.push(one)
+                continue
+            }
+            let price = book.shown(t.provider, n, t.own_prices.get_cloned(n), now_ms)
+            if price is .Some(p) && p.from is .List { listed.push(one) } else { others.push(one) }
+        }
+    }
+    listed.append_move(move others)
+    listed.append_move(move doubtful)
+    listed
+}
+
+/// Everything but the account. `own`: the owner's prices, by `provider/model`.
+priv fn trial_of(r: ix.store.CallRow, answer: bool, known: Vec<Preset>, own: Map<str, ix.price.Custom>) -> Trial {
+    let t = Trial {
+        provider: ix.core.Provider {
+            id: r.provider.clone(), name: r.name.clone(), kind: ix.core.Kind.from_word(r.kind) ?? .Compatible,
+            billing: ix.core.Billing.from_number(r.billing) ?? .Billed, prices: r.prices.clone(),
+            // What is only assumed is left out, so that the trial finds it out.
+            formats: if r.untested { [] } else { std.json.decode<Vec<str>>(r.formats) ?? [] }, paths: ix.store.paths_of(r.paths), zone: ix.core.zone_of(ix.core.Kind.from_word(r.kind) ?? .Compatible, r.address, r.zone),
+            headers: ix.store.headers_in(r.headers),
+        },
+        address: r.address.clone(), answer, ask: models_to_ask(known, r.provider, r.kind, r.address),
+    }
+    for (model, price) in own.clone().into_entries() {
+        if model.starts_with("${r.provider}/") { t.own_prices.insert(model[r.provider.len() + 1..].clone(), price.clone()) }
+    }
+    t
+}

@@ -1,0 +1,75 @@
+/// Secrets we must be able to read again: provider credentials, client secrets, webhook addresses.
+/// Sealed with AES-256-GCM under a key that lives outside the database, so a copy of the database alone
+/// gives nothing away. Keys of people and programs are not here: of those we keep only SHA-256.
+namespace ix.vault
+
+@derive(Eq, Show)
+pub struct Sealed { pub why: str }
+
+pub shareable service Vault {
+    /// `purpose` binds the result to its row, so that one secret cannot be passed off as another.
+    /// Fails when the system gives no random bytes.
+    fn seal(purpose: str, secret: str) -> Vec<u8> fails { Sealed }
+    fn open(purpose: str, sealed: [u8]) -> str fails { Sealed }
+}
+
+/// For tests: hides nothing.
+pub layer Vault.Plain: Vault {
+    fn seal(_purpose: str, secret: str) -> Vec<u8> { std.bytes.of_str(secret) }
+    fn open(_purpose: str, sealed: [u8]) -> str fails { Sealed } {
+        std.bytes.to_str(sealed) catch { _ => fail Sealed { why: "not text" } }
+    }
+}
+
+/// The vault of a running installation.
+pub layer Vault.Live(key: Key): Vault needs { std.sys.Random } {
+    fn seal(purpose: str, secret: str) -> Vec<u8> fails { Sealed } { key.seal(purpose, secret)? }
+    fn open(purpose: str, sealed: [u8]) -> str fails { Sealed } { key.open(purpose, sealed)? }
+}
+
+/// The key of this installation.
+@derive(Copy)
+pub struct Key {
+    priv raw: [u8; 32]
+    /// Tells keys apart without telling anything about them. Every sealed secret carries the mark of its key: a lost
+    /// key file and a damaged secret need different repairs.
+    priv mark: [u8; 4]
+}
+
+fn Key.of(raw: [u8; 32]) -> Key {
+    let text = std.bytes.of_str("intersection key mark")
+    text.push_bytes(raw)
+    let digest = std.crypto.sha256(text)
+    Key { raw, mark: [digest[0], digest[1], digest[2], digest[3]] }
+}
+
+// A sealed secret: the version, the mark of its key, the nonce, then the ciphertext with its tag.
+priv const VERSION: u8 = 1
+priv const MARK: u64 = 4
+priv const NONCE: u64 = 12
+priv const HEAD: u64 = 1 + MARK + NONCE
+priv const TAG: u64 = 16
+
+priv fn Key.seal(k: Key, purpose: str, secret: str) -> Vec<u8> needs { std.sys.Random } fails { Sealed } {
+    // A nonce that comes twice breaks the encryption. At random 96 bits are safe for billions of secrets.
+    let nonce = std.sys.Random.bytes(NONCE) catch { _ => fail Sealed { why: "The system gave no random bytes." } }
+    let out = std.bytes.Bytes.with_capacity(HEAD + secret.len() + TAG)
+    out.push_byte(VERSION)
+    out.push_bytes(k.mark)
+    out.push_bytes(nonce)
+    std.crypto.aes_gcm_seal(k.raw, nonce, purpose, secret, mut out) catch { _ => fail Sealed { why: "The secret is too long to be encrypted." } }
+    out.into_vec()
+}
+
+priv fn Key.open(k: Key, purpose: str, sealed: [u8]) -> str fails { Sealed } {
+    if sealed.len() < HEAD + TAG { fail damaged() }
+    if sealed[0] != VERSION { fail Sealed { why: "This secret was encrypted by a newer version of the gateway." } }
+    if !std.bytes.eq(sealed[1..1 + MARK], k.mark) {
+        fail Sealed { why: "This secret was encrypted with another key than ours. Put the old key file back, or enter the secret again." }
+    }
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(k.raw, sealed[1 + MARK..HEAD], purpose, sealed[HEAD..], mut out) catch { _ => fail damaged() }
+    out.to_str() catch { _ => fail damaged() }
+}
+
+priv fn damaged() -> Sealed { Sealed { why: "This secret is damaged. Enter it again." } }

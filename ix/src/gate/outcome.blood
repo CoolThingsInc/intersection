@@ -1,0 +1,62 @@
+namespace ix.gate
+
+/// What is known when the connection to the client closes.
+@derive(Copy, Eq, Show)
+pub struct Ending {
+    /// Why the server let go of the connection.
+    pub close: http.StreamCloseReason
+    /// Somebody stopped the request, or its key lost its rights.
+    pub cut: bool = false
+    /// We answered instead of the provider.
+    pub refused: Option<ix.core.Reason> = .None
+    /// The provider broke off in the middle of its answer.
+    pub broken: bool = false
+    /// The provider's answer passed to its last byte.
+    pub whole: bool = false
+    /// 0: no answer began.
+    pub status: u16 = 0
+    /// The answer was not compressed, so the observer could look inside.
+    pub readable: bool = true
+    /// `ix.usage.Reading`: the answer reached its own end, or told of an error inside. Means nothing if
+    /// it was not readable.
+    pub complete: bool = false
+    pub failed: bool = false
+}
+
+/// How a request ended, and why. What we did ourselves comes first, then what the
+/// provider said, and only then who hung up: a client may close as soon as it has read the last event.
+pub fn Ending.outcome(e: Ending) -> (ix.core.State, Option<ix.core.Reason>) {
+    if e.cut { return (.Cancelled, .Some(.Stopped)) }
+    if e.refused is .Some(reason) { return (.Failed, .Some(reason)) }
+    if e.status >= 400 { return (.Failed, .Some(provider_reason(e.status))) }
+    if e.failed { return (.Failed, .Some(.StreamBroken)) }
+    // The last event may still wait in our queue for a client that has stopped reading.
+    if e.close is .WriteTimeout && !e.broken { return (.Cancelled, .Some(.ClientLeft)) }
+    // Of what cannot be read only the framing tells whether it is whole.
+    if if e.readable { e.complete } else { e.whole } { return (.Ok, .None) }
+    if e.broken || e.whole { return (.Failed, .Some(.StreamBroken)) }
+    match e.close {
+        .Shutdown => (.Interrupted, .Some(.Interrupted)),
+        // A client that stopped reading is gone too, it only did not say so.
+        .PeerClosed | .WriteTimeout | .IoError => (.Cancelled, .Some(.ClientLeft)),
+        // The answer never reached its last byte, yet nobody left: the provider's side is to blame.
+        .Closed | .Overflow => (.Failed, .Some(.StreamBroken)),
+    }
+}
+
+/// Whose fault an error status of a provider is.
+pub fn provider_reason(status: u16) -> ix.core.Reason {
+    match status {
+        // Our credential, not the person's.
+        401 | 403 => .ProviderAuth,
+        429 => .ProviderLimit,
+        _ => if status >= 500 { .ProviderFailed } else { .ProviderRejected },
+    }
+}
+
+/// Whether what is missing from the bill has to be estimated: somebody on our side ended the answer
+/// while the provider was still working for it.
+pub fn Ending.cut_short(e: Ending) -> bool {
+    let (state, _) = e.outcome()
+    state is .Cancelled | .Interrupted
+}

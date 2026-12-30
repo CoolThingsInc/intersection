@@ -1,0 +1,54 @@
+namespace ix.store
+
+/// The value at `share` percent, found by trying each.
+priv fn plain_share(values: Vec<i64>, share: u64) -> i64 {
+    let best = std.i64.MAX
+    for v in values {
+        let below: u64 = 0
+        for x in values { if x <= v { below += 1 } }
+        if below * 100 >= share * values.len() && v < best { best = v }
+    }
+    best
+}
+
+/// Within one step, and half a unit for rounding.
+priv fn close(got: i64, want: i64) -> bool { (got - want).abs().to_f64() <= want.to_f64() * 0.1 + 0.5 }
+
+test "a median from the scale lies on the right step, also when read back in pieces" {
+    provide { std.sys.Host } {
+        verify.property(.{ name: "scale", seed: 11, trials: 300 }) { mut t =>
+            let n = t.uint_span(1, 120)
+            let top = [3u64, 90, 4_000, 900_000][t.uint_span(0, 3)]
+            let values: Vec<i64> = [t.uint_span(1, top).to_i64() for _ in 0..n]
+            let (one, two) = (Steps.new(), Steps.new())
+            for i in 0..values.len() { if i % 3 == 0 { one.add(values[i]) } else { two.add(values[i]) } }
+            let whole = Steps.new()
+            whole.read("${one.text()};${two.text()}")
+            let (middle, long) = whole.spread(.Long) ?? (0, 0)
+            let (_, low) = whole.spread(.Low) ?? (0, 0)
+            close(middle, plain_share(values, 50)) && close(long, plain_share(values, 95)) && close(low, -plain_share([-v for v in values], 95))
+        }
+    }
+}
+
+test "nothing in the file can break the scale" {
+    let s = Steps.new()
+    assert s.text() == "" && s.spread(.Long) is .None
+    s.read("57 3 0 1")
+    for text in ["", ";;", " ", "57", "x 3", "57 -3", "9999999999 1", "18446744073709551615 0 1", "201 1", "57 99999999999999999999", "57 5000000000", "5.5 1"] { s.read(text) }
+    assert s.text() == "57 3 0 1"
+    // Whatever stands before the damage counts.
+    s.read("56 1 x 7;60 2")
+    assert s.text() == "56 1 3 0 1 2"
+    // A thousand answers from 1 to 2 seconds: the middle one is off by less than one percent, the far end by less than two.
+    let many = Steps.new()
+    for i in 0i64..1000 { many.add(1000 + i) }
+    let (middle, long) = many.spread(.Long) ?? (0, 0)
+    assert (middle - 1499).abs() < 15 && (long - 1949).abs() < 39
+    let t = Steps.new()
+    t.add(std.i64.MAX)
+    t.add(-5)
+    assert t.text().starts_with("0 1 0 ") && t.text().ends_with(" 0 1")
+    for _ in 0..3 { t.read("200 4294967295") }
+    assert t.spread(.Long) is .Some(_)
+}

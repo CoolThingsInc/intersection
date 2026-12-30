@@ -1,0 +1,183 @@
+/// How to talk to a model so that nothing is lost, and what else is known about it.
+namespace ix.desk
+
+/// Which rule has decided, the strongest first.
+@derive(Copy, Eq, Show)
+pub enum NativeFrom {
+    /// The owner of this installation.
+    Owner
+    /// The catalogue, about this model at this provider.
+    List
+    /// The catalogue, about this model at whoever made it.
+    Maker
+    /// Nobody knows the model. This is what nearly everybody understands.
+    Common
+}
+
+pub fn NativeFrom.word(f: NativeFrom) -> str { match f { .Owner => "owner", .List => "list", .Maker => "maker", .Common => "common" } }
+
+@derive(Eq, Show)
+pub struct Native {
+    /// One of `ix.core.Provider.formats`: a format that the provider speaks.
+    pub format: str
+    pub from: NativeFrom
+}
+
+/// All that is known of one model of a provider.
+pub struct About {
+    /// The format that it was made for. `.None`: no format of ours carries it, or none that this provider speaks.
+    pub native: Option<Native> = .None
+    /// Every format in which this provider can be asked for it.
+    pub formats: Vec<str> = []
+    /// Who made it, in the words of the catalogue: `anthropic`, `openai`. `.None`: nobody says.
+    pub maker: Option<str> = .None
+    pub card: ix.price.Card
+}
+
+/// `said`: whom the provider names as its maker, where that can be believed: [[ix.price.Book.owners]].
+pub fn about_model(p: ix.core.Provider, model: str, said: str, book: ix.price.Book) -> About {
+    let l = book.look(p.prices, model, said)
+    let formats = ways(p, l)
+    if p.kind is .Vertex { formats.retain { f => ix.wire.vertex_speaks(f, model) } }
+    let native = native_of(p, model, l, formats)
+    // The owner knows better than any catalogue.
+    if native is .Some(n) && !formats.contains(n.format) { formats.push(n.format.clone()) }
+    About { native, formats, maker: l.maker.clone(), card: l.card.clone() }
+}
+
+/// The rules in their order. The maker of a model stands before its provider, because the catalogue recommends Chat for
+/// every model at OpenRouter and at Vercel, also for Claude and GPT, which lose their thoughts there.
+priv fn native_of(p: ix.core.Provider, model: str, l: ix.price.Look, ways: Vec<str>) -> Option<Native> {
+    for r in p.native {
+        if p.formats.contains(r.format) && ix.wire.serves([r.models.clone()], model) { return .Some(Native { format: r.format.clone(), from: .Owner }) }
+    }
+    if ways.is_empty() { return .None }
+    let at_maker = l.at_maker.clone() ?? []
+    let best = at_maker.get_cloned(0) ?? l.usual.clone() ?? ""
+    if ways.contains(best) { return .Some(Native { format: best, from: .Maker }) }
+    for f in l.here.clone() ?? [] { if ways.contains(f) { return .Some(Native { format: f.clone(), from: .List }) } }
+    for f in at_maker { if ways.contains(f) { return .Some(Native { format: f.clone(), from: .Maker }) } }
+    .Some(Native { format: if ways.contains("chat") { "chat" } else { ways[0].clone() }, from: .Common })
+}
+
+/// The formats in which the provider can be asked for a model. Whoever is not in the catalogue passes on models of others,
+/// and one that writes he passes on in every format that he speaks for text.
+priv fn ways(p: ix.core.Provider, l: ix.price.Look) -> Vec<str> {
+    let here = l.here.clone() ?? []
+    if !here.is_empty() { return [f.clone() for f in p.formats if here.contains(f)] }
+    let at_maker = l.at_maker.clone() ?? []
+    // Its maker serves it in a way of his own: a voice, a film, a moderator.
+    if at_maker.is_empty() && l.at_maker is .Some(_) { return [] }
+    // It listens, reads aloud or sorts, and nobody can talk to it.
+    if !at_maker.is_empty() && at_maker.all({ f => ["speech", "transcriptions", "rerank"].any({ s => f == s }) }) { return [f.clone() for f in p.formats if at_maker.contains(f)] }
+    // Its provider has it in a way of his own and does not say what it makes. Or nobody knows it at all.
+    if l.card.makes is .None && l.here is .Some(_) { return [] }
+    if l.card.makes is .None && l.usual is .None { return p.formats.clone() }
+    let makes = l.card.makes.clone() ?? ["text"]
+    let (writes, draws, embeds) = (makes.contains("text"), makes.contains("image"), makes.contains("embedding"))
+    [f.clone() for f in p.formats if at_maker.contains(f) || (match f { "embeddings" => embeds, "images" => draws && !writes, "speech" | "transcriptions" | "rerank" => false, _ => writes })]
+}
+
+pub fn ProviderEntry.about(p: ProviderEntry, model: str, book: ix.price.Book) -> About {
+    about_model(p.provider, model, p.makers.get_cloned(model) ?? "", book)
+}
+
+/// Something that a key may name on the common address: a model of a provider, or an alias.
+@derive(Eq, Show)
+pub struct Open {
+    /// Empty for an alias.
+    pub provider: str
+    /// The provider's own name of the model, or the alias.
+    pub model: str
+    /// Who answers first: the model itself, or the first open target of the alias.
+    pub target: AliasTarget
+    /// Every format in which it can be asked for there. Of an alias: all that its open targets speak.
+    pub formats: Vec<str>
+    /// Of an alias: that of its first open target, like `maker` and `card`.
+    pub native: Native
+    /// In the words of the catalogue: `anthropic`. `.None`: nobody says.
+    pub maker: Option<str>
+    pub card: ix.price.Card
+}
+
+/// Everything that is open on the common address by these rules and that a format of ours carries: aliases, then the models of
+/// each provider in the owner's order. The list for programs and the settings of a computer both come from here.
+pub fn Directory.open_to(d: Directory, b: Bounds, book: ix.price.Book) -> Vec<Open> {
+    let out: Vec<Open> = []
+    let names = d.aliases.keys()
+    names.sort()
+    for name in names {
+        let found: Option<Open> = .None
+        for t in d.open_targets(b, name) {
+            let at = d.provider_at(t.provider) ?? continue
+            let one = d.providers[at].opened(t.model, book) ?? continue
+            if found is .Some(first) {
+                for f in one.formats { if !first.formats.contains(f) { first.formats.push(f.clone()) } }
+                found = .Some(first)
+            } else {
+                found = .Some(Open { provider: "", model: name.clone(), target: t.clone(), ..one })
+            }
+        }
+        if found is .Some(o) { out.push(o) }
+    }
+    for p in d.providers {
+        for model in p.models { if b.offers(p, model) && p.opened(model, book) is .Some(o) { out.push(o) } }
+    }
+    out
+}
+
+/// The targets of an alias that are open and that an open account serves. A list of models that names the alias opens all of
+/// them, for itself.
+fn Directory.open_targets(d: Directory, b: Bounds, name: str) -> Vec<AliasTarget> {
+    let all = d.aliases.get_cloned(name) ?? []
+    all.filter({ t => d.provider_at(t.provider) is .Some(at) && b.offers(d.providers[at], t.model, name) })
+}
+
+priv fn ProviderEntry.opened(p: ProviderEntry, model: str, book: ix.price.Book) -> Option<Open> {
+    let a = p.about(model, book)
+    let native = a.native.clone()?
+    let id = p.provider.id
+    .Some(Open {
+        provider: id.clone(), model: model.clone(), target: AliasTarget { provider: id.clone(), model: model.clone() }, formats: a.formats, native,
+        maker: a.maker, card: a.card,
+    })
+}
+
+/// A line of the list that programs ask for.
+pub struct OnList {
+    pub open: Open
+    /// `.None`: nobody has named one.
+    pub price: Option<ix.price.Shown>
+}
+
+/// Everything that a key may name on the common address, with its price. `d`: from [[Rules.sight_of]].
+fn Directory.list_for(d: Directory, key: str, book: ix.price.Book, now_ms: i64) -> Vec<OnList> {
+    let .Some(k) = d.keys.get_view(key) else { return [] }
+    let out: Vec<OnList> = []
+    for o in d.open_to(d.bounds(k), book) {
+        let at = d.provider_at(o.target.provider) ?? continue
+        let price = book.shown(d.providers[at].provider, o.target.model, d.custom_price(o.target.provider, o.target.model), now_ms)
+        out.push(OnList { open: o.clone(), price })
+    }
+    out
+}
+
+/// What a list for this key is made of. Making one takes a while when there are thousands of models, and meanwhile requests
+/// have to go on: so they wait for a copy only.
+fn Rules.sight_of(r: Rules, key: str) -> Directory {
+    let d: view Directory = r.directory
+    let out = Directory.empty()
+    let .Some(k) = d.keys.get_cloned(key) else { return out }
+    // The rule of its owner holds for the list as well.
+    let owner = k.owner.id.clone()
+    match k.owner.kind {
+        .Person => if d.people.get_cloned(owner) is .Some(p) { out.people.insert(owner, p) },
+        .Project => if d.projects.get_cloned(owner) is .Some(p) { out.projects.insert(owner, p) },
+    }
+    out.keys.insert(key.clone(), k)
+    out.providers = d.providers.clone()
+    out.off = d.off.clone()
+    out.aliases = d.aliases.clone()
+    out.prices = d.prices.clone()
+    out
+}

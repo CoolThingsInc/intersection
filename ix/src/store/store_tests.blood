@@ -1,0 +1,291 @@
+namespace ix.store
+
+priv fn fill() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+        INSERT INTO person(id, name, email, role, active, blocked, created_ms, deleted_ms) VALUES
+            ('alice', 'Alice', 'alice@example.com', 'owner', 1, 0, 1, NULL), ('bob', 'Bob', 'bob@example.com', 'member', 0, 1, 1, NULL),
+            ('carol', 'Carol', 'carol@example.com', 'member', 1, 0, 1, 5);
+        INSERT INTO project(id, name, blocked, open, created_ms, deleted_ms) VALUES
+            ('support-bot', 'Support bot', 0, 1, 1, NULL), ('website', 'Website', 1, 0, 1, NULL), ('old', 'Old', 0, 1, 1, 5);
+        INSERT INTO repository(remote, project, created_ms) VALUES('github.com/acme/bot', 'support-bot', 1);
+        INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms, expires_ms, models, recording_until_ms, deleted_ms) VALUES
+            ('k1', 'Laptop', 1, 'alice', 1, 1, 900, '["openai/*","anthropic/claude-*"]', 77, NULL),
+            ('k2', 'Production', 2, 'support-bot', 0, 1, NULL, NULL, NULL, NULL),
+            ('k3', 'Torn', 1, 'alice', 1, 1, NULL, '["openai/*"', NULL, NULL),
+            ('k4', 'Deleted', 1, 'alice', 1, 1, NULL, NULL, NULL, 5),
+            ('k5', 'From the future', 9, 'nobody', 1, 1, NULL, NULL, NULL, NULL);
+        INSERT INTO limits(scope, subject, unit, amount, period, raised_to, raised_until_ms) VALUES
+            (0, 'k1', 1, 500, 0, NULL, NULL), (0, 'k1', 0, 70, 3, 90, 1001), (1, 'alice', 0, 10, 1, 20, 1000),
+            (2, 'support-bot', 0, 300, 2, NULL, NULL), (2, 'support-bot', 1, 300, 9, NULL, NULL), (0, 'k4', 0, 1, 1, NULL, NULL);
+        INSERT INTO price(model, same_as, rates, created_ms) VALUES('openai/new', 'openai/old', NULL, 1), ('openai/torn', NULL, '[{"in"', 1);
+        INSERT INTO project_member(project, person) VALUES('website', 'alice'), ('website', 'bob'), ('support-bot', 'bob'), ('old', 'bob');
+        INSERT INTO provider(id, name, kind, address, formats, billing, prices, zone, enabled, position, created_ms, deleted_ms) VALUES
+            ('openai', 'OpenAI', 'openai', 'https://api.openai.com', '["responses","chat"]', 0, 'openai', 'us', 1, 2, 1, NULL),
+            ('router', 'Router', 'openrouter', 'https://openrouter.ai/api/', '["chat"]', 0, 'openrouter', '', 1, 1, 1, NULL),
+            ('off', 'Off', 'openai', 'https://off.example.com', '["chat"]', 0, 'openai', '', 0, 0, 1, NULL),
+            ('gone', 'Gone', 'openai', 'https://gone.example.com', '["chat"]', 0, 'openai', '', 1, 0, 1, 5),
+            ('future', 'Future', 'telepathy', 'https://future.example.com', '["chat"]', 0, 'openai', '', 1, 0, 1, NULL);
+        UPDATE provider SET paths = '{"messages":"/anthropic/v1/messages","chat":"/a b","dreams":"/v1/dreams"}' WHERE id = 'router';
+        UPDATE provider SET paths = '{"messages"' WHERE id = 'openai';
+        INSERT INTO account(id, provider, name, secret, source, tail, weight, enabled, created_ms, deleted_ms) VALUES
+            ('a1', 'openai', 'Main', x'01', '', 'x7Qp', 3, 1, 1, NULL), ('a2', 'openai', 'Spare', NULL, 'env:KEY', '', -1, 1, 2, NULL),
+            ('a3', 'openai', 'Off', x'02', '', '', 1, 0, 1, NULL), ('a4', 'openai', 'Gone', x'03', '', '', 1, 1, 1, 5),
+            ('a5', 'off', 'Of nobody', x'04', '', '', 1, 1, 1, NULL);
+        INSERT INTO provider_model(provider, model, seen_ms) VALUES
+            ('openai', 'gpt-6', 1), ('openai', 'gpt-5-2026-01-02', 1), ('router', 'gpt-5', 1), ('router', 'openai/gpt-6', 1), ('off', 'gpt-6', 1);
+        INSERT INTO alias(name, targets, created_ms) VALUES
+            ('fast', '[{"provider":"openai","model":"gpt-6"},{"provider":"router","model":"x/y"}]', 1), ('torn', '[{"provider"', 1);
+        """)?
+    for d in [("d1", "k1", "one"), ("d2", "k1", "two"), ("d3", "k4", "three"), ("d4", "k5", "four")] {
+        let _ = sql"INSERT INTO device(id, key, kind, name, sha256, tail, created_ms) VALUES(${d.0}, ${d.1}, 0, 'x', ${ix.core.Digest.of(d.2).to_bytes()}, 'tail', 1)".exec()?
+    }
+    // Disconnected: the fingerprint is gone. Broken: it is no fingerprint.
+    let _ = sql"INSERT INTO device(id, key, kind, name, tail, created_ms, deleted_ms) VALUES('d5', 'k1', 0, 'x', 'tail', 1, 5)".exec()?
+    let _ = sql"INSERT INTO device(id, key, kind, name, sha256, tail, created_ms) VALUES('d6', 'k1', 0, 'x', x'00ff', 'tail', 1)".exec()?
+}
+
+test "the desk gets everything that is alive and nothing it cannot judge" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        fill()?
+        let d = load_directory(1_000)?
+        assert d.revision == 1
+        let laptop = ix.desk.KeyEntry {
+            id: "k1", name: "Laptop", owner: ix.core.OwnerRef { kind: .Person, id: "alice" }, enabled: true, expires_ms: .Some(900),
+            access: ix.core.Access { models: .Some(["openai/*", "anthropic/claude-*"]) }, recording_until_ms: 77,
+            limits: [
+                ix.core.Limit { unit: .Money, amount: 70, period: .Month, raised_to: .Some(90), raised_until_ms: 1_001 },
+                ix.core.Limit { unit: .Tokens, amount: 500, period: .Hour },
+            ],
+        }
+        assert d.keys.get_cloned("k1") == .Some(laptop)
+        assert d.keys.get_view("k2") is .Some(k) && !k.enabled && k.access.is_open() && k.owner.kind is .Project && k.expires_ms is .None
+        // A list that cannot be read was meant to restrict, so it allows nothing.
+        assert d.keys.get_view("k3") is .Some(k) && k.access.models == .Some([])
+        assert d.keys.len() == 3
+        assert d.devices.len() == 2
+        assert d.devices.get_cloned(ix.core.Digest.of("two")) == .Some(ix.desk.DeviceEntry { id: "d2", key: "k1" })
+        assert d.people.get_view("alice") is .Some(p) && !p.suspended && !p.blocked && p.name == "Alice"
+        // Its raise is over.
+        assert d.people.get_view("alice") is .Some(p) && p.limits == [ix.core.Limit { unit: .Money, amount: 10, period: .Day, raised_until_ms: 1_000 }]
+        assert d.people.get_view("bob") is .Some(p) && p.suspended && p.blocked
+        // Removed by the sign-in provider. Her keys say so by name.
+        assert d.people.get_view("carol") is .Some(p) && p.suspended && p.name == "Carol"
+        assert d.projects.len() == 2 && d.projects.get_view("website") is .Some(p) && p.blocked
+        // One of its two limits has a period that this version does not know.
+        assert d.projects.get_view("support-bot") is .Some(p) && p.limits.len() == 1 && p.members is .None
+        assert d.projects.get_view("website") is .Some(p) && p.members == .Some(["alice", "bob"])
+        assert d.repositories.get_cloned("github.com/acme/bot") == .Some("support-bot")
+        assert d.prices.get_view("openai/new") is .Some(.SameAs { prices: "openai", model: "old" })
+        // An own price that cannot be read is no price.
+        assert !d.prices.contains("openai/torn")
+    } }
+}
+
+test "where requests can go, in the owner's order" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        fill()?
+        let d = load_directory(1_000)?
+        // What is off, deleted or of an unknown kind is not there.
+        assert [p.provider.id.clone() for p in d.providers] == ["router", "openai"] && d.off == ["off"]
+        let openai = d.providers[1].provider.clone()
+        assert openai == ix.core.Provider {
+            id: "openai", name: "OpenAI", kind: .OpenAi, billing: .Billed, prices: "openai", formats: ["responses", "chat"], zone: .Some("us"),
+        }
+        assert d.providers[0].provider.prefix == "/api" && d.providers[0].provider.zone is .None && d.providers[0].accounts.is_empty()
+        // Two of its three paths cannot be called.
+        assert d.providers[0].provider.paths == [("messages", "/anthropic/v1/messages")]
+        assert [(a.id.clone(), a.weight) for a in d.providers[1].accounts] == [("a1", 3u64), ("a2", 0u64)]
+        // Every spelling of a model stands under one name.
+        assert d.listed.get_cloned("gpt-5") == .Some([ix.desk.Listed { at: 0, model: "gpt-5" }, ix.desk.Listed { at: 1, model: "gpt-5-2026-01-02" }])
+        assert d.listed.get_cloned("gpt-6") == .Some([ix.desk.Listed { at: 0, model: "openai/gpt-6" }, ix.desk.Listed { at: 1, model: "gpt-6" }])
+        assert d.aliases.get_cloned("fast") == .Some([
+            ix.desk.AliasTarget { provider: "openai", model: "gpt-6" }, ix.desk.AliasTarget { provider: "router", model: "x/y" },
+        ])
+        assert d.aliases.get_cloned("torn") == .Some([])
+
+        let before = d.providers[1].accounts[0].credential
+        let _ = sql"UPDATE account SET secret = x'05' WHERE id = 'a1'".exec()?
+        assert load_directory(1_000)?.providers[1].accounts[0].credential != before
+    } }
+}
+
+test "a list restricts an account, also when nobody can read it any more" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        fill()?
+        for (id, list) in [("a1", r#"["gpt-6","*mini"]"#), ("a2", r#"["gpt"#)] { let _ = sql"UPDATE account SET models = $list WHERE id = $id".exec()? }
+        let d = load_directory(1_000)?
+        let (main, spare) = (d.providers[1].accounts[0].clone(), d.providers[1].accounts[1].clone())
+        assert main.models == .Some(["gpt-6", "*mini"]) && main.may("gpt-6") && main.may("gpt-5-mini") && !main.may("gpt-5")
+        assert spare.models == .Some([]) && !spare.may("gpt-6")
+        assert d.providers[1].offers("gpt-6") && !d.providers[1].offers("gpt-5-2026-01-02")
+        // Nobody can be asked at a provider that has no account.
+        assert !d.providers[0].offers("gpt-5")
+    } }
+}
+
+/// What holds for somebody, and whether the settings say so.
+priv fn held(id: str) -> (ix.core.Access, bool) needs { sql.Db } fails { sql.Error } {
+    let p = load_directory(1_000)?.people.get_cloned(id) ?? return (ix.settings.closed(), false)
+    (p.access, p.from_settings)
+}
+
+test "the settings give members a rule, their own takes its place, and an admin has none" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        fill()?
+        let _ = sql"INSERT INTO person(id, name, email, role, created_ms) VALUES('vic', 'Vic', 'vic@example.com', 'viewer', 1)".exec()?
+        let (free, usual) = (ix.core.Access {}, ix.core.Access { providers: .Some([ix.core.OpenProvider { id: "openai" }]) })
+        assert held("bob")? == (free.clone(), false)
+        let (only_openai, mini, all) = (r#"{"providers":[{"id":"openai","accounts":null}],"models":null}"#, r#"{"providers":null,"models":["*mini*"]}"#, r#"{"providers":null,"models":null}"#)
+        let _ = sql"INSERT INTO setting(name, value) VALUES('member_access', $only_openai)".exec()?
+        assert held("bob")? == (usual.clone(), true) && held("vic")? == (usual.clone(), true)
+        // Alice is an owner.
+        assert held("alice")? == (free.clone(), false)
+        // One of his own, also a wider one.
+        let _ = sql"UPDATE person SET access = $mini WHERE id = 'bob'".exec()?
+        assert held("bob")? == (ix.core.Access { models: .Some(["*mini*"]) }, false)
+        let _ = sql"UPDATE person SET access = $all WHERE id = 'bob'".exec()?
+        assert held("bob")? == (free.clone(), false)
+        // Whoever becomes an admin loses the one from the settings, and gets it back as a member.
+        let _ = sql"UPDATE person SET access = NULL, role = 'admin' WHERE id = 'bob'".exec()?
+        assert held("bob")? == (free.clone(), false)
+        let _ = sql"UPDATE person SET role = 'member' WHERE id = 'bob'".exec()?
+        assert held("bob")? == (usual, true)
+    } }
+}
+
+test "a rule that nobody can read opens nothing" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        fill()?
+        // Torn, of another kind, and with a restriction that only a newer version knows.
+        for broken in ["{\"providers\":[", "7", "{\"providers\":null,\"models\":null,\"hours\":[9,17]}"] {
+            let _ = sql"UPDATE person SET access = $broken WHERE id = 'alice'".exec()?
+            let _ = sql"UPDATE project SET access = $broken WHERE id = 'support-bot'".exec()?
+            let _ = sql"UPDATE key SET providers = $broken WHERE id = 'k2'".exec()?
+            let _ = sql"INSERT INTO setting(name, value) VALUES('member_access', $broken) ON CONFLICT(name) DO UPDATE SET value = excluded.value".exec()?
+            let d = load_directory(1_000)?
+            assert d.people.get_view("alice") is .Some(p) && p.access == ix.settings.closed()
+            assert d.people.get_view("bob") is .Some(p) && p.access == ix.settings.closed() && p.from_settings
+            assert d.projects.get_view("support-bot") is .Some(p) && p.access == ix.settings.closed()
+            assert d.keys.get_view("k2") is .Some(k) && k.access.providers == .Some([])
+        }
+    } }
+}
+
+test "a changed period counts again from what is stored" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        // Yesterday 5, today 2, last month 100.
+        for x in [(NOON - 86_400_000, 5i64), (NOON, 2), (NOON - 30 * 86_400_000, 100)] {
+            let _ = sql"INSERT INTO spend(scope, subject, hour, cost, tokens) VALUES(0, 'k', ${plus_5().hour_start(x.0)}, ${x.1}, ${x.1 * 10})".exec()?
+        }
+        let day = ix.desk.Gauge { scope: .Key, subject: "k", limit: ix.core.Limit { unit: .Money, amount: 9, period: .Day }, window: ix.desk.Window { start_ms: 0, end_ms: 0 } }
+        let month = ix.desk.Gauge { limit: ix.core.Limit { unit: .Tokens, amount: 9, period: .Month }, ..day.clone() }
+        let gauges: Vec<ix.desk.Gauge> = [day, month]
+        read_gauges(mut gauges, NOON, plus_5(), "one")?
+        assert gauges[0].stored == 2 && gauges[1].stored == 70
+        assert gauges[1].window == plus_5().window(.Month, NOON)
+    } }
+}
+
+test "a stop waits for the process that runs the request" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let _ = write([start("r1")], "one", plus_5())?
+        let _ = write([start("r2")], "two", plus_5())?
+        for r in ["r1", "r2", "never"] { let _ = sql"INSERT INTO stop(request, actor, at_ms) VALUES($r, 'alice', $NOON)".exec()? }
+        assert stops("one")? == [Stop { request: "r1", actor: "alice" }]
+        forget_stop("r1")?
+        assert stops("one")?.is_empty() && stops("two")?.len() == 1
+    } }
+}
+
+test "requests of a dead process are given up, those of a living one are not" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        for x in [("lives", NOON), ("died", NOON - SILENT_MS)] { sign(x.0, x.1)? }
+        for x in [("r1", "lives"), ("r2", "died"), ("r3", "died"), ("r4", "nobody knows")] { let _ = write([start(x.0)], x.1, plus_5())? }
+        let _ = write([finish("r3", bill(1, 1))], "died", plus_5())?
+        assert bury(NOON)? == 2
+        assert line(sql"SELECT id, state, reason, ended_ms FROM request ORDER BY id")?
+            == "r1 0 NULL NULL\nr2 4 interrupted ${NOON - SILENT_MS}\nr3 1 NULL ${NOON + 9_000}\nr4 4 interrupted NULL"
+        assert bury(NOON)? == 0
+        assert !is_alone("died", NOON)? && is_alone("lives", NOON)?
+        sign_off("lives")?
+        assert is_alone("died", NOON)?
+    } }
+}
+
+test "what has outlived its time goes piece by piece" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let day: i64 = 86_400_000
+        let edge = NOON - 30 * day
+        sql.tx_write { mut tx =>
+            for i in 0..700i64 {
+                let at = if i < 650 { edge - 1 } else { edge }
+                let _ = tx.exec(sql"INSERT INTO request(id, started_ms, instance, key, device, project_from, provider, family, billing, method, path, model, stream, client, ip, session, request_bytes, recorded, state) VALUES(${"r$i"}, $at, 'one', '', '', 0, '', '', 0, '', '', '', 0, '', '', '', 0, 0, 1)")?
+            }
+        }?
+        sql.exec_script("""
+            INSERT INTO connect(id, key, sha256, created_ms, expires_ms) VALUES('c1', 'k', x'01', 1, ${NOON - 1}), ('c2', 'k', x'02', 1, $NOON);
+            INSERT INTO stop(request, actor, at_ms) VALUES('s1', 'alice', ${NOON - day - 1}), ('s2', 'alice', ${NOON - day});
+            INSERT INTO instance(id, version, started_ms, seen_ms) VALUES('i1', '1', 1, ${NOON - day - 1}), ('i2', '1', 1, ${NOON - day});
+            INSERT INTO spend(scope, subject, hour, cost, tokens) VALUES(0, 'k', ${NOON - 400 * day}, 1, 1);
+            """)?
+        // Three hours of sums are too old, with two of them in each.
+        for hour in 1..=3i64 {
+            for subject in ["k", "l"] { let _ = sql"INSERT INTO spend(scope, subject, hour, cost, tokens) VALUES(0, $subject, ${NOON - 400 * day - hour}, 1, 1)".exec()? }
+        }
+        assert sweep(30, NOON)?
+        assert line(sql"SELECT (SELECT count(*) FROM request), (SELECT count(*) FROM spend)")? == "200 5"
+        assert sweep(30, NOON)?
+        assert line(sql"SELECT count(*), min(started_ms) FROM request")? == "50 $edge"
+        // Only sums are left to go.
+        assert sweep(30, NOON)?
+        assert !sweep(30, NOON)?
+        assert line(sql"SELECT id FROM connect UNION ALL SELECT request FROM stop UNION ALL SELECT id FROM instance")? == "c2\ns2\ni2"
+        assert line(sql"SELECT count(*), min(hour) FROM spend")? == "1 ${NOON - 400 * day}"
+    } }
+}
+
+test "the work of a model counts under one name, for its provider, and not for ever" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        for (day, provider, model, key, tokens) in [
+            (100i64, "openai", "gpt-5.5", "k1", 10i64), (101, "openai", "gpt-5.5", "k2", 20), (101, "openai", "GPT-5.5-2026-04-23", "k1", 5), (101, "router", "openai/gpt-5.5", "k1", 7),
+            (99, "openai", "gpt-5.5", "k1", 1000), (101, "openai", "", "k1", 2000), (101, "openai", "gpt-6", "k1", 0),
+        ] {
+            let _ = sql"""
+                INSERT INTO day(day, key, project, provider, model, client, billing, requests, failed, unpriced, cost, saved, tokens, input, cache_read, cache_write, output)
+                VALUES($day, $key, '', $provider, $model, 'x', 0, 1, 0, 0, 0, 0, $tokens, 0, 0, 0, 0)
+                """.exec()?
+        }
+        let work = ["${w.0} ${w.1}" for w in work_of_models(100)?.entries()]
+        work.sort()
+        assert work == ["openai/gpt-5-5 35", "openai/gpt-6 0", "router/gpt-5-5 7"]
+    } }
+}
+
+test "an older version works on a database that a newer one has upgraded" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: migrations()) } {
+        let newer = migrations()
+        newer.push(sql.Migration { version: 1_000, name: "from the future", up: "ALTER TABLE request ADD COLUMN mood TEXT NOT NULL DEFAULT 'fine'; ALTER TABLE day ADD COLUMN mood TEXT; ALTER TABLE spend ADD COLUMN mood TEXT; ALTER TABLE key ADD COLUMN mood TEXT;" })
+        assert sql.migrate(newer)? == 1
+        migrate()?
+        fill()?
+        assert load_directory(1_000)?.keys.len() == 3
+        assert write([start("r1"), finish("r1", bill(1, 2))], "one", plus_5())?.len() == 7
+        assert line(sql"SELECT state, cost, mood FROM request")? == "1 1 fine"
+    } }
+}
+
+test "durability is switched on, and on again after the library has dropped it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        provide { sql.sqlite.Open(std.path.join(dir.path(), "a.db"), options()) } {
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
+            durable()?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2 && sql.sqlite.Sqlite.pragma_i64("fullfsync")? == 1
+            assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+            sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+            durable()?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+        }
+    }
+}

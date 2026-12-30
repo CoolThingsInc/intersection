@@ -1,0 +1,175 @@
+namespace ix.cli
+
+/// What to follow, as it was typed.
+pub struct Following {
+    pub failed: bool = false
+    pub key: Option<str> = .None
+    pub project: Option<str> = .None
+    pub model: Option<str> = .None
+    /// So many past requests first.
+    pub lines: u64 = 10
+    pub json: bool = false
+}
+
+/// Between two looks. Nobody reads faster, and two small questions a second are nothing to a database.
+priv const LOOK_NS: u64 = 500_000_000
+/// The file is opened anew after this many looks: `ix restore` puts another one in its place.
+priv const LOOKS: u64 = 60
+
+/// Follows requests until Ctrl-C or until whoever reads us has gone. Status 0 for both. 1: the database cannot be
+/// read, or there is no such key or project. 2: the settings are wrong.
+pub fn tail(f: Following) -> u8 needs { std.sys.Host } {
+    std.sys.Process.ignore_sigpipe()
+    let .Some(config) = settings("tail") else { return 2 }
+    let path = database(config)
+    if !is_there("tail", path) { return 1 }
+    try {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let t = Teller { paper: ix.look.paper(), json: f.json, here: Option.None, names: Option.None }
+        t.live = std.sys.Stdio.is_tty(1) && !f.json && std.sys.Env.var("TERM") != .Some("dumb")
+        let (wanted, begun) = provide { ix.store.Look(path) } {
+            check_to_read("tail", config)?
+            let w = wanted_of(f)? ?? return 1
+            t.begin(config)?
+            // Both as they are at one moment: what ends between them would be told by neither.
+            let (start, past) = sql.tx({ mut _tx => (ix.look.Follower.start()?, ix.look.past(w, f.lines)?) })?
+            for r in past { if !t.tell(r)? { return 0 } }
+            if !ix.store.instances()?.any({ i => now_ms() - i.seen_ms < ix.store.SILENT_MS }) {
+                std.sys.Stdio.eprintln("ix tail: no gateway works on this database now, so nothing new comes until one starts")
+            }
+            (w, start)
+        }
+        let follower: Option<ix.look.Follower> = .Some(begun)
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        watch_for_the_end(mut poll, signals)?
+        loop {
+            let over = provide { ix.store.Look(path) } { follow(mut t, mut follower, wanted, mut poll)? }
+            if over { return 0 }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => refuse("tail", kind.message()),
+        Unsuited { why } => refuse("tail", why),
+        e => unreadable("tail", path, e),
+    }
+}
+
+/// Looks for a while. True: that was all.
+priv fn follow(mut t: Teller, mut kept: Option<ix.look.Follower>, wanted: ix.look.Wanted, mut poll: std.sys.Poller) -> bool
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Poll } fails { sql.Error }
+{
+    let follower = std.mem.replace<Option<ix.look.Follower>>(mut kept, .None) ?? ix.look.Follower.start()?
+    for _ in 0..LOOKS {
+        for r in follower.look()? { if wanted.holds(r) && !t.tell(r)? { return true } }
+        t.status(follower, wanted)
+        let news: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut news, .Some(LOOK_NS)) ?? 0
+        if news.any({ e => e.token == ASKED || e.hangup || e.error }) {
+            t.wipe()
+            return true
+        }
+    }
+    kept = .Some(follower)
+    false
+}
+
+priv const ASKED: std.sys.Token = std.sys.Token { raw: 0 }
+priv const OUTPUT: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Two things end this: a signal, and the program behind a pipe that closes its end. Without the second,
+/// `ix tail | head` would stay for as long as no request comes, because only writing would tell.
+priv fn watch_for_the_end(mut poll: std.sys.Poller, signals: std.sys.SignalWatcher)
+    needs { std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError }
+{
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut poll, fd, ASKED, std.sys.Interest.of(.Readable))? }
+    let out = std.os.from_raw(1)
+    let there = (try std.sys.Fs.stat_fd(out)).ok()
+    // It was never ours to close.
+    let _ = std.os.into_raw(move out)
+    // A file has nobody at the other end, and a terminal is read by us too.
+    if there is .Some(s) && s.kind is .File || std.sys.Stdio.is_tty(1) { return }
+    std.sys.Poll.register(mut poll, 1, OUTPUT, std.sys.Interest.of(.Readable)) ?? ()
+}
+
+/// Prints requests, and keeps the last line of a terminal for what is running.
+struct Teller {
+    paper: ix.look.Paper
+    json: bool
+    /// There is a line below the others that is written anew all the time.
+    live: bool = false
+    here: Option<ix.look.Here>
+    names: Option<ix.store.Names>
+    /// What stands in that line now.
+    shown: str = ""
+}
+
+fn Teller.begin(mut t: Teller, config: ix.core.Config) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    t.here = .Some(here_of(config)?)
+    t.names = .Some(ix.store.names()?)
+    if t.live { print(ix.look.heading(t.paper)) }
+}
+
+/// False: nobody reads us any more.
+fn Teller.tell(mut t: Teller, r: ix.store.RequestRow) -> bool needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    // A key that was made after we began.
+    if t.names is .None || t.names is .Some(n) && r.key != "" && !n.keys.contains(r.key) { t.names = .Some(ix.store.names()?) }
+    let line = ""
+    if t.names is .Some(names) && t.here is .Some(here) {
+        line = if t.json { std.json.encode(ix.manage.line(r, names)) } else { ix.look.told_in_line(r, names.key_name(r.key), here.calendar, t.paper) }
+    }
+    t.wipe()
+    let more = if t.json { "" } else { ix.look.told_more(r, t.paper) }
+    std.sys.Stdio.write_out_or_broken_pipe(if more == "" { "$line\n" } else { "$line\n$more\n" }) ?? false
+}
+
+fn Teller.status(mut t: Teller, f: ix.look.Follower, w: ix.look.Wanted) needs { std.sys.Clock, std.sys.Stdio } {
+    let .Some(names) = t.names else { return }
+    if !t.live { return }
+    let line = ix.look.running_line(f, w, names, now_ms(), t.paper)
+    if line == t.shown { return }
+    let _ = try std.sys.Stdio.write_out("\r$line\x1b[K")
+    t.shown = line
+}
+
+/// Takes the last line away, so that the next request stands in its place.
+fn Teller.wipe(mut t: Teller) needs { std.sys.Stdio } {
+    if t.shown == "" { return }
+    let _ = try std.sys.Stdio.write_out("\r\x1b[K")
+    t.shown = ""
+}
+
+/// The filters, with names turned into what the journal holds. `.None`: there is no such key or project, and it
+/// has been said.
+priv fn wanted_of(f: Following) -> Option<ix.look.Wanted> needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let names = ix.store.names()?
+    let w = ix.look.Wanted { model: (f.model ?? "").clone(), failed: f.failed }
+    if f.key is .Some(name) {
+        let ids: Vec<str> = []
+        let near: Vec<str> = []
+        for k in names.keys.values_view() {
+            if k.id == name || std.text.eq_fold(k.name, name) { ids.push(k.id.clone()) }
+            else if std.text.lower(k.name).contains(std.text.lower(name)) { near.push(k.name.clone()) }
+        }
+        if ids.is_empty() { return nobody("key", name, near) }
+        w.keys = .Some(ids)
+    }
+    if f.project is .Some(name) {
+        let found: Option<str> = .None
+        let near: Vec<str> = []
+        names.projects.for_each { id, title =>
+            if id == name || std.text.eq_fold(title, name) { found = .Some(id.clone()) } else { near.push(id.clone()) }
+        }
+        if found is .None { return nobody("project", name, near) }
+        w.project = found
+    }
+    .Some(w)
+}
+
+priv fn nobody(what: str, name: str, move near: Vec<str>) -> Option<ix.look.Wanted> needs { std.sys.Stdio } {
+    near.sort()
+    near.truncate(5)
+    let hint = if near.is_empty() { "" } else { " Did you mean ${std.text.join(near, ", ")}?" }
+    std.sys.Stdio.eprintln("ix tail: there is no $what \"$name\".$hint")
+    .None
+}

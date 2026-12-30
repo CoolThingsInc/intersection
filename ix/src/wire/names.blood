@@ -1,0 +1,80 @@
+/// One model has many names: people write it as they remember it, and every provider in its own way.
+namespace ix.wire
+
+/// In what a name that somebody wrote differs from the one on a provider's list, the closest first.
+@derive(Copy, Eq, Ord, Show)
+pub enum Spelling {
+    /// At most in the date at the end.
+    Same
+    /// Also in small and capital letters.
+    Case
+    /// Also in a dot where the other has a dash, between digits: `claude-opus-5.6`.
+    Version
+    /// It leaves out who made the model: `gpt-oss-120b` for `openai/gpt-oss-120b`.
+    Maker
+}
+
+/// How `asked` names `listed`. `.None`: it is another model. A part of a name never counts, because a gateway spends
+/// money: `gpt-oss-120b` is not `gpt-oss-120b:free`.
+pub fn spelling(asked: str, listed: str) -> Option<Spelling> {
+    let a = undated(asked)
+    let b = undated(listed)
+    if compared(a, b) is .Some(s) { return .Some(s) }
+    // Whoever names a maker means that one: a name with a slash is no last part.
+    let bare = last_part(b)
+    if bare.len() < b.len() && compared(a, bare) is .Some(_) { .Some(.Maker) } else { .None }
+}
+
+/// What every spelling of a model has in common: `claude-opus-5-6` for `anthropic/Claude-Opus-5.6-20261101`.
+pub fn common_name(name: str) -> str {
+    let raw = last_part(undated(name))
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() { out.push_byte(if raw[i] == '.' && is_version_mark(raw, i) { '-' } else { std.text.ascii_lower(raw[i]) }) }
+    out.into_str_lossy()
+}
+
+/// A name without what stands before it, spelled as it came: `gpt-6-2026-11-17` for `openai/gpt-6-2026-11-17`.
+pub fn unprefixed(name: str) -> str { name[if std.bytes.rfind_byte(name, '/') is .Some(at) { at + 1 } else { 0 }..].clone() }
+
+/// A name without its maker and its date, spelled as it came: `Claude-Opus-5.6` for `anthropic/Claude-Opus-5.6-20261101`.
+/// On the common address this much is enough.
+pub fn bare_name(name: str) -> str {
+    let end = ix.price.dateless(name)
+    let slash = std.bytes.rfind_byte(name[..end], '/')
+    name[if slash is .Some(at) { at + 1 } else { 0 }..end].clone()
+}
+
+/// `listed` as its provider knows it, but with the date that stands in `asked`, or without one: providers take a model
+/// either way, whichever they list, and only the client knows which day it wants.
+pub fn as_listed(asked: str, listed: str) -> str {
+    let base = undated(listed).len()
+    let date = undated(asked).len()
+    "${listed[..base]}${asked[date..]}"
+}
+
+/// The same letters, whatever their case, and the same versions.
+priv fn compared(a: [u8], b: [u8]) -> Option<Spelling> {
+    if a.len() != b.len() { return .None }
+    let out = Spelling.Same
+    for i in 0..a.len() {
+        if a[i] == b[i] { continue }
+        if same_letter(a[i], b[i]) {
+            if out is .Same { out = .Case }
+        } else if is_version_mark(a, i) && is_version_mark(b, i) {
+            out = .Version
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// A dot or a dash between two digits.
+priv fn is_version_mark(name: [u8], i: u64) -> bool {
+    (name[i] == '.' || name[i] == '-') && i > 0 && i + 1 < name.len() && std.text.is_ascii_digit(name[i - 1]) && std.text.is_ascii_digit(name[i + 1])
+}
+
+/// What stands behind the last slash.
+priv fn last_part(name: [u8]) -> [u8] { if std.bytes.rfind_byte(name, '/') is .Some(at) { name[at + 1..] } else { name } }
+
+priv fn undated(name: [u8]) -> [u8] { name[..ix.price.dateless(name)] }

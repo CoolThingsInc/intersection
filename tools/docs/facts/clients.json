@@ -1,0 +1,41 @@
+{
+  "source": "Claude Code 2.1.357 (claude -p) and Codex 0.165.0 (codex exec) run on 2026-12-24 against a local server that answered with each status. Classes of the SDKs are from their source: Anthropic TypeScript 1.25.0, OpenAI Node 7.82.1 and openai-python",
+  "claude_code": {
+    "400": "API Error: 400 {text}",
+    "401": "Failed to authenticate. API Error: 401 {text}",
+    "402": "API Error: 402 {text}",
+    "403": "API Error: 403 {text}",
+    "404": "There's an issue with the selected model (claude-opus-5-6). It may not exist or you may not have access to it. Run --model to pick a different model.",
+    "413": "Request too large (max 32MB). Accumulated images and attachments in the conversation pushed the request over the limit. Remove older images or compact the conversation.",
+    "429": "API Error: Request rejected (429) · {text}",
+    "500": "API Error: 500 {text}. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (ix.example.com).",
+    "502": "API Error: 502 {text}. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (ix.example.com).",
+    "503": "API Error: 503 {text}. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (ix.example.com).",
+    "504": "API Error: 504 {text}. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (ix.example.com).",
+    "stream": "API Error: Connection lost mid-response. The response above may be incomplete."
+  },
+  "codex": {
+    "refused": "ERROR: {text}",
+    "400": "ERROR: {\"error\":{\"message\":\"{text}\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"{code}\"}}",
+    "401": "ERROR: unexpected status 401 Unauthorized: {text}, url: https://ix.example.com/v1/responses, request id: {id}",
+    "429": "ERROR: exceeded retry limit, last status: 429 Too Many Requests, request id: {id}",
+    "500": "ERROR: We’re currently experiencing high demand, which may cause temporary errors.",
+    "502": "ERROR: unexpected status 502 Bad Gateway: {text}, url: https://ix.example.com/v1/responses, request id: {id}",
+    "503": "ERROR: unexpected status 503 Service Unavailable: {text}, url: https://ix.example.com/v1/responses, request id: {id}",
+    "504": "ERROR: unexpected status 504 Gateway Timeout: {text}, url: https://ix.example.com/v1/responses, request id: {id}",
+    "stream": "ERROR: stream disconnected before completion: stream closed before response.completed"
+  },
+  "sdk": {
+    "400": ["`BadRequestError`", "`BadRequestError`"],
+    "401": ["`AuthenticationError`", "`AuthenticationError`"],
+    "402": ["`PaymentRequiredError`", "`APIError` (TypeScript), `APIStatusError` (Python)"],
+    "403": ["`PermissionDeniedError`", "`PermissionDeniedError`"],
+    "404": ["`NotFoundError`", "`NotFoundError`"],
+    "413": ["`ContentTooLargeError`", "`APIError` (TypeScript), `APIStatusError` (Python)"],
+    "429": ["`RateLimitError`", "`RateLimitError`"],
+    "500": ["`InternalServerError`", "`InternalServerError`"],
+    "502": ["`InternalServerError`", "`InternalServerError`"],
+    "503": ["`ServiceUnavailableError`", "`InternalServerError`"],
+    "504": ["`GatewayTimeoutError`", "`InternalServerError`"]
+  }
+}

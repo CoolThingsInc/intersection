@@ -1,0 +1,147 @@
+namespace ix.tape
+
+/// One side of a recorded exchange.
+@derive(Eq, Show)
+pub struct Side {
+    /// `POST /v1/messages HTTP/1.1` or `HTTP/1.1 200`.
+    pub first: str
+    pub fields: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// A field by its name in lower case.
+pub fn Side.field(s: Side, name: str) -> Option<str> {
+    for (n, value) in s.fields { if std.text.eq_ignore_ascii_case(n, name) { return .Some(value.clone()) } }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct Piece { pub at_us: u64, pub len: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    Whole
+    /// The provider broke off, or the client went away.
+    Broken
+    /// The recorder stopped before the exchange did: a limit, a full disk, a killed gateway, or it goes on still.
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct Recording {
+    pub request: Side
+    pub answer: Side
+    /// The pieces the answer's body came in. Together they are the body.
+    pub pieces: Vec<Piece>
+    pub ending: Ending
+}
+
+@derive(Eq, Show)
+pub struct Unreadable { pub why: str }
+
+/// Reads a folder with a recording. What its files say is believed only as far as it holds together.
+pub fn read(folder: str) -> Recording needs { std.sys.Fs } fails { Unreadable } {
+    let request = side_of(folder, "request")?
+    let answer = side_of(folder, "answer")?
+    let cuts = std.sys.Fs.read("$folder/cuts") catch { e => fail Unreadable { why: "$folder/cuts: ${e.kind.message()}" } }
+    let (pieces, ending) = read_cuts(cuts, answer.body.len())
+    let told: u64 = 0
+    for p in pieces { told += p.len }
+    answer.body.truncate(told)
+    Recording { request, answer, pieces, ending }
+}
+
+priv fn side_of(folder: str, file: str) -> Side needs { std.sys.Fs } fails { Unreadable } {
+    read_side("$folder/$file") catch { e => fail Unreadable { why: "$folder/$file: ${e.kind.message()}" } }
+}
+
+fn read_side(path: str) -> Side needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let bytes = raw.view_of()
+    let end = std.bytes.find(bytes, 0, bytes.len(), b"\r\n\r\n")
+    let lines = std.text.from_utf8_lossy(bytes[..end]).split("\r\n")
+    Side { first: lines[0].clone(), fields: fields_of(lines[1..].to_vec()), body: bytes[std.num.min(end + 4, bytes.len())..].to_vec() }
+}
+
+fn fields_of(lines: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in lines {
+        let colon = line.find(":") ?? continue
+        out.push((line[..colon].clone(), std.text.trim(line[colon + 1..])))
+    }
+    out
+}
+
+/// Lines that make no sense end the reading, as does one that promises more than `body` bytes.
+priv fn read_cuts(text: [u8], body: u64) -> (Vec<Piece>, Ending) {
+    let pieces: Vec<Piece> = []
+    let left = body
+    let lines = std.text.from_utf8_lossy(text).split("\n")
+    // What follows the last line break is a line that did not get written to its end.
+    for line in lines[..lines.len() - 1] {
+        let gap = line.find(" ") ?? break
+        let at_us = std.num.parse_u64(line[..gap]) ?? break
+        let what: view str = line[gap + 1..]
+        if what == "head" { continue }
+        if what == "end whole" { return (pieces, if left == 0 { .Whole } else { .Unknown }) }
+        if what == "end broken" { return (pieces, .Broken) }
+        let len = std.num.parse_u64(what) ?? break
+        if len > left { break }
+        left -= len
+        pieces.push(Piece { at_us, len })
+    }
+    (pieces, .Unknown)
+}
+
+/// Fields that carry a secret.
+priv const SECRETS: [str; 7] = [
+    "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "api-key", "cookie", "set-cookie",
+]
+
+/// A head as it goes to disk. The data plane has taken the secrets out already; people read these files, so it
+/// is made sure of here once more.
+fn without_secrets(head: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < head.len() {
+        let end = std.bytes.find(head, at, head.len(), b"\r\n")
+        let line = head[at..end]
+        at = std.num.min(end + 2, head.len())
+        if line.len() == 0 { continue }
+        if out.is_empty() {
+            push_first_line(mut out, line)
+        } else {
+            let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+            if is_secret(line[..colon]) { continue }
+            out.push_bytes(line)
+        }
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out
+}
+
+priv fn is_secret(name: [u8]) -> bool {
+    let word = std.bytes.trim_ascii(name)
+    for s in SECRETS { if std.bytes.eq_ignore_ascii_case(word, 0, word.len(), s) { return true } }
+    false
+}
+
+/// Gemini's programs put their key into the address.
+priv fn push_first_line(mut out: std.bytes.Bytes, line: [u8]) {
+    let mark = std.bytes.find_byte(line, 0, line.len(), '?')
+    let end = std.bytes.find_byte(line, mark, line.len(), ' ')
+    out.push_bytes(line[..mark])
+    let sign = "?"
+    let at = mark + 1
+    while at < end {
+        let stop = std.bytes.find_byte(line, at, end, '&')
+        let part = line[at..stop]
+        at = stop + 1
+        if std.bytes.starts_with(part, b"key=") || std.bytes.starts_with(part, b"auth_token=") { continue }
+        out.push_str(sign)
+        out.push_bytes(part)
+        sign = "&"
+    }
+    out.push_bytes(line[end..])
+}

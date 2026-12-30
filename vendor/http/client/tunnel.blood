@@ -1,0 +1,184 @@
+/// The way through a proxy: what is said to it before the connection belongs to the server behind it. Both
+/// clients speak through this, the reactor and the one that waits. It never blocks.
+namespace http
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ViaKind { Http, Socks5 }
+
+/// A proxy. It looks up the name of the server itself, so the addresses of a request are those of the proxy.
+@derive(std.Eq)
+pub struct Via {
+    pub kind: ViaKind,
+    pub host: str,
+    pub port: u16,
+    pub user: str = "",
+    pub password: str = "",
+}
+
+/// Without the password: an error or a failed test could print it.
+impl std.Show for Via {
+    fn show(v: Self, mut s: str) { std.Show.show("${v.kind} ${v.host}:${v.port}", mut s) }
+}
+
+/// Which connections may be shared: only those through the same proxy with the same name and password.
+fn Via.mark(v: Via) -> str { "${v.kind} ${v.host}:${v.port} ${std.enc.base64_str(std.crypto.sha256("${v.user}\0${v.password}"), .Standard)} " }
+
+/// Whom to look up and to call: the proxy, or the server itself.
+priv fn dialled(u: Url, via: Option<Via>) -> Url {
+    let .Some(v) = via else { return u.clone() }
+    let out = u.clone()
+    out.host = v.host.clone()
+    out
+}
+
+@derive(std.Copy, std.Eq)
+priv enum TunnelWait { Head, Method, Login, Reply }
+
+struct Tunnel {
+    priv via: Via,
+    priv host: str,
+    priv port: u16,
+    priv wait: TunnelWait,
+    priv tx: std.bytes.Bytes,
+    priv sent: u64,
+    priv rx: std.bytes.Bytes,
+}
+
+enum TunnelDrive {
+    /// What the socket has to be ready for.
+    Waiting { interest: std.sys.Interest },
+    Through,
+    Failed { err: FetchError },
+}
+
+/// The longest head of an answer to `CONNECT`.
+priv const TUNNEL_HEAD_MAX: u64 = 16_384u64
+
+fn Tunnel.new(via: Via, host: str, port: u16) -> Tunnel {
+    let t = Tunnel { via: via.clone(), host: host.clone(), port, wait: .Head, tx: std.bytes.Bytes.new(), sent: 0u64, rx: std.bytes.Bytes.new() }
+    match via.kind {
+        .Http => {
+            let to = if host.contains(":") && !host.starts_with("[") { "[$host]:$port" } else { "$host:$port" }
+            t.tx.push_str("CONNECT $to HTTP/1.1\r\nHost: $to\r\n")
+            if via.user != "" || via.password != "" { t.tx.push_str("Proxy-Authorization: Basic ${std.enc.base64_str("${via.user}:${via.password}", .Standard)}\r\n") }
+            t.tx.push_str("\r\n")
+        },
+        .Socks5 => {
+            t.wait = .Method
+            // Without a name and, if we have one, with it.
+            if via.user == "" { t.tx.push_bytes([5u8, 1u8, 0u8]) } else { t.tx.push_bytes([5u8, 2u8, 0u8, 2u8]) }
+        },
+    }
+    t
+}
+
+priv fn Tunnel.fault(t: Tunnel, why: str) -> TunnelDrive { .Failed { err: FetchError.Proxy { why: "the proxy ${t.via.host}:${t.via.port} $why" } } }
+
+/// Goes as far as the socket allows.
+fn Tunnel.drive(mut t: Tunnel, fd: std.os.Fd) -> TunnelDrive needs { std.sys.Net } {
+    loop {
+        while t.sent < t.tx.len() {
+            let n = std.sys.Net.send_from(fd, t.tx, t.sent) catch { err => {
+                if err.kind is .WouldBlock { return .Waiting { interest: std.sys.Interest.of(.Writable) } }
+                return .Failed { err: FetchError.Network { err } }
+            } }
+            if n == 0u64 { return t.fault("closed the connection") }
+            t.sent += n
+        }
+        t.tx.clear()
+        t.sent = 0u64
+        if t.answer() is .Some(done) { return done }
+        if t.tx.len() > 0u64 { continue }
+        let n = std.sys.Net.recv_upto(fd, mut t.rx, TUNNEL_HEAD_MAX) catch { err => {
+            if err.kind is .WouldBlock { return .Waiting { interest: std.sys.Interest.of(.Readable) } }
+            return .Failed { err: FetchError.Network { err } }
+        } }
+        if n == 0u64 { return t.fault("closed the connection") }
+    }
+}
+
+/// What has come so far. `.None`: the next thing is in `tx`, or more has to come.
+priv fn Tunnel.answer(mut t: Tunnel) -> Option<TunnelDrive> {
+    let rx: Vec<u8> = t.rx.view_of().to_vec()
+    match t.wait {
+        .Head => {
+            let end = std.bytes.find(rx, 0u64, rx.len(), "\r\n\r\n")
+            if end == rx.len() { return if rx.len() >= TUNNEL_HEAD_MAX { .Some(t.fault("does not speak HTTP")) } else { .None } }
+            let line = std.text.from_utf8_lossy(rx[0u64..std.bytes.find(rx, 0u64, rx.len(), "\r\n")])
+            if !line.starts_with("HTTP/1.") || line.len() < 12u64 { return .Some(t.fault("does not speak HTTP")) }
+            let said = line[9u64..].clone()
+            if !said.starts_with("2") { return .Some(t.fault(if said.starts_with("407") { "wants another name or password: $said" } else { "does not let us through: $said" })) }
+            // The server behind it waits for us, so nothing can stand here.
+            if end != rx.len() - 4u64 { return .Some(t.fault("said more than it should")) }
+            .Some(.Through)
+        },
+        .Method => {
+            if rx.len() < 2u64 { return .None }
+            if rx[0] != 5u8 { return .Some(t.fault("does not speak SOCKS5")) }
+            t.rx.consume(2u64)
+            match rx[1] {
+                0u8 => t.ask(),
+                2u8 if t.via.user != "" => {
+                    t.wait = .Login
+                    t.tx.push_byte(1u8)
+                    for word in [t.via.user.clone(), t.via.password.clone()] {
+                        t.tx.push_byte(word.len().to_u8())
+                        t.tx.push_str(word)
+                    }
+                },
+                _ => return .Some(t.fault("wants a name and a password")),
+            }
+            .None
+        },
+        .Login => {
+            if rx.len() < 2u64 { return .None }
+            if rx[1] != 0u8 { return .Some(t.fault("wants another name or password")) }
+            t.rx.consume(2u64)
+            t.ask()
+            .None
+        },
+        .Reply => {
+            if rx.len() < 5u64 { return .None }
+            if rx[0] != 5u8 { return .Some(t.fault("does not speak SOCKS5")) }
+            if rx[1] != 0u8 { return .Some(t.fault(socks_words(rx[1]))) }
+            let whole = match rx[3] { 1u8 => 10u64, 4u8 => 22u64, _ => 7u64 + rx[4].to_u64() }
+            if rx.len() < whole { return .None }
+            if rx.len() > whole { return .Some(t.fault("said more than it should")) }
+            .Some(.Through)
+        },
+    }
+}
+
+priv fn Tunnel.ask(mut t: Tunnel) {
+    t.wait = .Reply
+    t.tx.push_bytes([5u8, 1u8, 0u8])
+    let bare = if t.host.starts_with("[") && t.host.ends_with("]") { t.host[1u64..t.host.len() - 1u64].clone() } else { t.host.clone() }
+    match http.parse_ip(bare) {
+        .Some(.V4 { addr }) => {
+            t.tx.push_byte(1u8)
+            for i in 0u32..4u32 { t.tx.push_byte((addr >> (24u32 - i * 8u32) & 0xffu32).to_u8()) }
+        },
+        .Some(.V6 { hi, lo }) => {
+            t.tx.push_byte(4u8)
+            for half in [hi, lo] { for i in 0u64..8u64 { t.tx.push_byte((half >> (56u64 - i * 8u64) & 0xffu64).to_u8()) } }
+        },
+        .None => {
+            t.tx.push_byte(3u8)
+            t.tx.push_byte(bare.len().to_u8())
+            t.tx.push_str(bare)
+        },
+    }
+    t.tx.push_byte((t.port >> 8u16).to_u8())
+    t.tx.push_byte((t.port & 0xffu16).to_u8())
+}
+
+/// RFC 1928, section 6.
+priv fn socks_words(code: u8) -> str {
+    match code {
+        2u8 => "does not let us through",
+        3u8 | 4u8 => "cannot reach the server",
+        5u8 => "was refused by the server",
+        6u8 => "had no answer from the server in time",
+        _ => "could not connect us: SOCKS error $code",
+    }
+}

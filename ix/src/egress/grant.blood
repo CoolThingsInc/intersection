@@ -1,0 +1,184 @@
+/// Credentials that are no key themselves: with them the gateway gets a key for a short time, and a new one before that ends.
+/// Such a key is only ever in memory.
+namespace ix.egress
+
+/// It is kept as one secret, so nobody can send the client secret to another
+/// address without knowing it.
+@derive(Eq)
+pub enum Grant {
+    Client { client: Client }
+    Aws { aws: Aws }
+    Google { account: ServiceAccount }
+    /// The account that Google Cloud has given this machine, or this pod.
+    GoogleMachine
+}
+
+/// OAuth 2.0 client credentials, RFC 6749, 4.4.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Client {
+    /// Who gives the keys: `https://login.example.com/oauth2/token`.
+    pub token_url: str
+    pub client_id: str
+    pub client_secret: str
+    @std.Json(omit_empty: true)
+    pub scope: str = ""
+    @std.Json(omit_empty: true)
+    pub audience: str = ""
+}
+
+@derive(Eq, Show)
+pub struct BadGrant { pub why: str }
+
+/// No key begins like this.
+pub fn is_grant(secret: str) -> bool { secret.starts_with("{") }
+
+/// `.None`: `secret` is a key.
+pub fn grant_in(secret: str) -> Option<Grant> fails { BadGrant } {
+    if !is_grant(secret) { return .None }
+    let said = (try std.json.Value.parse(secret)).ok() ?? std.json.Value.Null
+    if said.get_view("cloud") is .Some(v) && v.as_str() == .Some("google") {
+        if said.len() != 1 { fail BadGrant { why: "For the account of this machine write {\"cloud\":\"google\"} and nothing more. For another one enter the file that Google gives for a service account." } }
+        return .Some(.GoogleMachine)
+    }
+    if said.get_view("type") is .Some(v) { return .Some(.Google { account: google_file(secret, v.as_str() ?? "")? }) }
+    if said.get_view("cloud") is .Some(_) {
+        let aws = std.json.decode<Aws>(secret) catch { _ => fail BadGrant { why: "Credentials of Amazon are \"cloud\": \"aws\", and may have access_key_id, secret_access_key, session_token, role_arn, external_id and region." } }
+        if aws.flaw() is .Some(why) { fail BadGrant { why } }
+        return .Some(.Aws { aws })
+    }
+    let g = std.json.decode<Client>(secret) catch { _ => fail BadGrant { why: "These credentials need token_url, client_id and client_secret, and may have scope and audience." } }
+    for (text, what) in [(g.token_url.clone(), "token address"), (g.client_id.clone(), "client ID"), (g.client_secret.clone(), "client secret")] {
+        if text == "" { fail BadGrant { why: "The $what is missing." } }
+    }
+    check_url(g.token_url)?
+    .Some(.Client { client: g })
+}
+
+/// Whoever enters it chooses whom we call.
+priv fn check_url(url: str) fails { BadGrant } {
+    let u = http.parse_url(url) catch { _ => fail BadGrant { why: "The token address is not an address we can call." } }
+    if u.host == "" || std.bytes.of_str(url).any({ b => b <= 32 || b >= 127 }) || url.contains("#") {
+        fail BadGrant { why: "The token address is not an address we can call." }
+    }
+    if literal(u.host) is .Some(a) && is_forbidden(a) { fail BadGrant { why: "${forbidden_words(a)}." } }
+}
+
+/// The file that Google gives for a service account.
+priv fn google_file(secret: str, kind: str) -> ServiceAccount fails { BadGrant } {
+    if kind != "service_account" { fail BadGrant { why: "This file of Google is of the kind ${ix.words.clip(kind, 60)}. Take the key of a service account, in JSON." } }
+    let a = std.json.decode<ServiceAccount>(secret) catch { _ => fail BadGrant { why: "The file of the service account has no client_email or no private_key. Copy it whole." } }
+    if a.client_email == "" || !a.private_key.contains("PRIVATE KEY") { fail BadGrant { why: "The file of the service account has no client_email or no private_key. Copy it whole." } }
+    check_url(a.token_uri)?
+    a
+}
+
+/// Whether this is what the machine of the gateway has, and not what somebody has brought along. Only an owner may lend that.
+pub fn uses_machine(secret: str) -> bool {
+    match (try grant_in(secret)) {
+        .Ok(.Some(.Aws { aws })) => aws.access_key_id.is_empty(),
+        .Ok(.Some(.GoogleMachine)) => true,
+        _ => false,
+    }
+}
+
+/// Stands in the place of the end of a key when there is none: [[uses_machine]]. No end is this long.
+pub const OF_MACHINE: str = "machine"
+
+/// What tells one from another for a person: the end of it is shown.
+pub fn known_by(secret: str) -> str {
+    match (try grant_in(secret)) {
+        .Ok(.Some(.Client { client })) => client.client_secret,
+        .Ok(.Some(.Aws { aws })) => aws.access_key_id,
+        .Ok(.Some(.Google { account })) => account.private_key_id,
+        _ => secret.clone(),
+    }
+}
+
+/// A key for a short time, or why there is none.
+@derive(Eq)
+struct Token {
+    /// Empty: there is none.
+    value: str = ""
+    /// A little before its real end.
+    until_ns: u64 = 0
+    /// When to ask for the next one.
+    next_ns: u64 = 0
+    /// Whoever gives the keys does not want us. Only a person can end that.
+    refused: bool = false
+}
+
+/// So long before its end a token is not used any more, because a request has to arrive with it. Never more than a tenth of its time.
+priv const MARGIN_NS: u64 = 10_000_000_000
+/// After nobody has given one.
+priv const RETRY_NS: u64 = 10_000_000_000
+/// When the answer does not say how long it is good for.
+priv const USUAL_S: i64 = 300
+priv const LONGEST_S: i64 = 86_400
+priv const TOKEN_MS: u64 = 10_000
+
+fn Token.is_good(t: Token, now_ns: u64) -> bool { t.value != "" && now_ns < t.until_ns }
+
+fn Token.of_failure(was: Option<Token>, refused: bool, now_ns: u64) -> Token {
+    // The old one may still be good.
+    let t = was.clone() ?? Token {}
+    Token { next_ns: now_ns + RETRY_NS, refused, ..t }
+}
+
+/// What asks for a token. The secret stands in the body, or in a header for those that want it there.
+fn Client.question(g: Client, in_header: bool) -> (Vec<(str, str)>, str) {
+    let headers: Vec<(str, str)> = [("accept", "application/json"), ("content-type", "application/x-www-form-urlencoded"), ("user-agent", "Intersection/${ix.build.VERSION}")]
+    let fields: Vec<str> = ["grant_type=client_credentials"]
+    if in_header {
+        // Both halves are encoded before they are joined: RFC 6749, 2.3.1.
+        headers.push(("authorization", "Basic ${std.enc.base64_str("${encoded(g.client_id)}:${encoded(g.client_secret)}", .Standard)}"))
+    } else {
+        fields.push("client_id=${encoded(g.client_id)}")
+        fields.push("client_secret=${encoded(g.client_secret)}")
+    }
+    if g.scope != "" { fields.push("scope=${encoded(g.scope)}") }
+    if g.audience != "" { fields.push("audience=${encoded(g.audience)}") }
+    (headers, std.text.join(fields, "&"))
+}
+
+fn encoded(value: str) -> str {
+    let out: str = ""
+    std.url.encode_form(mut out, value)
+    out
+}
+
+/// The token in an answer, or why there is none and whether a person has to do something.
+fn token_in(r: Reply, now_ns: u64) -> Result<Token, (str, bool)> {
+    let said = (try std.json.Value.parse_bytes(r.body)).ok() ?? std.json.Value.Null
+    if r.status != 200 {
+        let word = word_in(said, "error")
+        let more = word_in(said, "error_description")
+        let own = if more != "" { more } else if word != "" { word } else { "status ${r.status}" }
+        return .Err(("${ix.words.clip(own, 200)}", r.status >= 400 && r.status < 500 && r.status != 408 && r.status != 429))
+    }
+    let value = word_in(said, "access_token")
+    if value == "" || value.len() > 16_384 || std.bytes.of_str(value).any({ b => b <= 32 || b >= 127 }) { return .Err(("its answer has no access_token", true)) }
+    let kind = word_in(said, "token_type")
+    if kind != "" && !kind.eq_ignore_ascii_case("bearer") { return .Err(("it gives tokens of the kind ${ix.words.clip(kind, 40)}, and only Bearer can be sent", true)) }
+    .Ok(Token.lasting(value, seconds_in(said) ?? USUAL_S, now_ns))
+}
+
+fn Token.lasting(value: str, lasts_s: i64, now_ns: u64) -> Token {
+    let lasts_ns = std.num.min(std.num.max(lasts_s, 1), LONGEST_S).to_u64() * 1_000_000_000
+    // Half of its time is left for trying again.
+    Token { value: value.clone(), until_ns: now_ns + lasts_ns - std.num.min(MARGIN_NS, lasts_ns / 10), next_ns: now_ns + lasts_ns / 2 }
+}
+
+priv fn word_in(said: std.json.Value, name: str) -> str { if said.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+/// Some write the number as text.
+priv fn seconds_in(said: std.json.Value) -> Option<i64> {
+    let .Some(v) = said.get_view("expires_in") else { return .None }
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    (try std.num.parse_i64(v.as_str() ?? return .None)).ok()
+}
+
+/// Whether the client is to be told in the header instead: which way is right is set for each application.
+fn wants_header(r: Reply) -> bool {
+    (r.status == 400 || r.status == 401) && word_in((try std.json.Value.parse_bytes(r.body)).ok() ?? std.json.Value.Null, "error") == "invalid_client"
+}

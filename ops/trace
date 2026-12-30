@@ -1,0 +1,23 @@
+#!/usr/bin/env bun
+// ops/trace FILE < crash: turns the addresses of a crash into lines of code. FILE is the .debug.gz of the
+// version that crashed, for the platform it ran on.
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fail, llvm, text } from "./lib";
+
+const file = process.argv[2] ?? "";
+if (!existsSync(file)) fail("Usage: ops/trace intersection-1.2.3-linux-amd64.debug.gz < crash");
+if (process.stdin.isTTY) console.error("Paste the crash, then press Ctrl-D.");
+const input = await Bun.stdin.text();
+const lines = join(tmpdir(), `ix-${Bun.hash(file)}.debug`);
+writeFileSync(lines, Bun.gunzipSync(readFileSync(file)));
+
+// Only frames: the first line of a crash can hold an address of data.
+const frames = [...input.matchAll(/^\s*(#\d+)\s.*?(0x[0-9a-f]+)\)?\s*$/gm)];
+if (!frames.length) fail("There are no frames like `#0 name (0x2516d2)` in the input.");
+for (const [, number, address] of frames) {
+  const found = await text([llvm("llvm-symbolizer"), `--obj=${lines}`, "--inlines", "--pretty-print", "--functions=short", address!]);
+  // blood$ix_ix.gate.run$4f… and the folder of the build say nothing to a reader.
+  console.log(`${number} ${found.replace(/blood\$(?:\w+?_)?([\w.]+?)(?:_[0-9a-f]{40,})?\$[0-9a-f]{32}/g, "$1").replaceAll(/ at \S*\/release\/source\//g, " at ")}`);
+}

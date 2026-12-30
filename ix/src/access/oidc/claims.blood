@@ -1,0 +1,234 @@
+/// What a sign-in provider tells about a person, out of the many shapes in which providers tell it. Nothing here
+/// calls anybody.
+namespace ix.access.oidc
+
+/// Why a provider's answer cannot be accepted, in words for whoever set the provider up.
+@derive(Eq, Show)
+pub struct Unfit { pub why: str }
+
+/// More than any real token, less than would hurt.
+priv const MOST_TOKEN_BYTES: u64 = 262_144
+
+/// The claims of an ID token. The signature is not checked, and that is right only for a token that came to us
+/// straight from the provider over TLS: OpenID Connect Core, 3.1.3.7, point 6.
+pub fn claims_of(id_token: str) -> std.json.Value fails { Unfit } {
+    if id_token.len() > MOST_TOKEN_BYTES { fail Unfit { why: "The ID token is too large." } }
+    let parts = id_token.split(".")
+    if parts.len() == 5 { fail Unfit { why: "The ID token is encrypted. Switch encryption of ID tokens off for this application." } }
+    if parts.len() != 3 { fail Unfit { why: "The ID token is not a JWT." } }
+    let raw = std.enc.base64_decode_vec_with(parts[1], .UrlNoPad, .Lenient) catch { _ => fail Unfit { why: "The ID token is not a JWT." } }
+    let claims = std.json.Value.parse_bytes(raw) catch { _ => fail Unfit { why: "The ID token holds no JSON." } }
+    if !claims.is_object() { fail Unfit { why: "The ID token holds no JSON object." } }
+    claims
+}
+
+/// What an ID token must say to be for us, from the right provider, and an answer to this very sign-in.
+pub struct Expected {
+    pub issuer: str
+    pub client_id: str
+    pub nonce: str
+    pub now_ms: i64
+}
+
+/// How far the clocks of two computers may be apart.
+priv const PATIENCE_S: i64 = 120
+/// Tokens of Google may name their issuer without a scheme, by its own documentation.
+pub const GOOGLE: str = "https://accounts.google.com"
+
+pub fn check(claims: std.json.Value, e: Expected) fails { Unfit } {
+    let issuer = text(claims, "iss")
+    if issuer != e.issuer && !(e.issuer == GOOGLE && issuer == "accounts.google.com") {
+        fail Unfit { why: "The ID token was issued by \"${short(issuer)}\" and not by ${e.issuer}." }
+    }
+    if !is_audience(claims, e.client_id) { fail Unfit { why: "The ID token is meant for another application. Check the client ID." } }
+    // A token can be good for several applications. Then it has to say that it was made for us.
+    if claims.get_view("azp") is .Some(azp) && !azp.is_null() && (azp.as_str() ?? "") != e.client_id {
+        fail Unfit { why: "The ID token was made for another application. Check the client ID." }
+    }
+    let now_s = e.now_ms / 1000
+    let expires = whole(claims, "exp") ?? fail Unfit { why: "The ID token does not say when it expires." }
+    if now_s >= expires.saturating_add(PATIENCE_S) { fail Unfit { why: "The ID token has expired. Is the clock of this server right?" } }
+    if whole(claims, "iat") is .Some(issued) && issued > now_s.saturating_add(PATIENCE_S) {
+        fail Unfit { why: "The ID token was issued in the future. Is the clock of this server right?" }
+    }
+    let nonce = text(claims, "nonce")
+    if nonce == "" || nonce != e.nonce { fail Unfit { why: "The ID token answers another sign-in." } }
+    let subject = text(claims, "sub")
+    if subject == "" || subject.len() > 255 { fail Unfit { why: "The ID token does not say whom it is about." } }
+}
+
+priv fn is_audience(claims: std.json.Value, client_id: str) -> bool {
+    match claims.get_view("aud") {
+        .Some(.Str { value }) => value == client_id,
+        .Some(.List { items }) => items.view_of().any({ i => (i.as_str() ?? "") == client_id }),
+        _ => false,
+    }
+}
+
+/// Whether the provider vouches for the address.
+@derive(Copy, Eq, Show)
+pub enum Vouch { Yes, No, Silent }
+
+/// A person as their provider describes them, all shapes made one.
+@derive(Eq, Show)
+pub struct Came {
+    /// The provider's own name for them, which never changes.
+    pub subject: str
+    pub name: str
+    /// In lower case. Empty: the provider sent none that is one.
+    pub email: str
+    pub vouch: Vouch
+    /// The organisation that Google keeps the account for; other providers do not send it.
+    pub hosted: str = ""
+    pub groups: Vec<str>
+    /// There are groups, but the provider has left them out: Microsoft does that above 200.
+    pub groups_left_out: bool = false
+}
+
+/// Puts the ID token and the answer of `userinfo` together. Many providers send the name, the address and the groups
+/// only in the second one. What the token says goes first.
+pub fn read(token: std.json.Value, info: Option<std.json.Value>, groups_claim: str) -> Came fails { Unfit } {
+    let nothing = std.json.Value.Object { keys: std.buf.new(), values: std.buf.new() }
+    let more: view std.json.Value = if info is .Some(i) { i } else { nothing }
+    let subject = text(token, "sub")
+    // Somebody else's data would sign the wrong person in: OpenID Connect Core, 5.3.2.
+    if info is .Some(_) && text(more, "sub") != subject { fail Unfit { why: "The provider's userinfo is about somebody else than its ID token." } }
+
+    let (email, vouch) = address(token, more)
+    let groups = groups_of(token, groups_claim)
+    for g in groups_of(more, groups_claim) { if !groups.contains(g) { groups.push(g.clone()) } }
+    Came {
+        subject, name: shown_name(token, more, email), email, vouch,
+        hosted: std.text.ascii_lower_str(first(text(token, "hd"), text(more, "hd"))),
+        groups_left_out: groups.is_empty() && (leaves_out(token, groups_claim) || leaves_out(more, groups_claim)),
+        groups,
+    }
+}
+
+/// The address and what the same source says about it: a word about one address must not vouch for another.
+priv fn address(token: std.json.Value, info: std.json.Value) -> (str, Vouch) {
+    let (a, b) = (address_in(token), address_in(info))
+    if a == "" { return (b, vouch_in(info)) }
+    let word = vouch_in(token)
+    if word != .Yes && a == b && vouch_in(info) != .Silent { word = vouch_in(info) }
+    (a, word)
+}
+
+priv fn address_in(claims: std.json.Value) -> str { ix.access.email_of(text(claims, "email")) ?? "" }
+
+/// Google writes the word as text in its own example. `xms_edov` is Microsoft's: the address belongs to a domain
+/// that the organisation has proved to be its own.
+priv fn vouch_in(claims: std.json.Value) -> Vouch {
+    if is_true(claims.get_view("email_verified")) || is_true(claims.get_view("xms_edov")) { return .Yes }
+    if claims.get_view("email_verified") is .Some(v) && !v.is_null() { .No } else { .Silent }
+}
+
+priv fn is_true(v: Option<view std.json.Value>) -> bool {
+    match v {
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => value.eq_ignore_ascii_case("true") || value == "1",
+        .Some(n) => (n.as_i64() ?? 0) == 1,
+        .None => false,
+    }
+}
+
+/// A name to show: what they are called, or what they sign in with, or the beginning of the address.
+priv fn shown_name(token: std.json.Value, info: std.json.Value, email: str) -> str {
+    let called = first(name_in(token), name_in(info))
+    if called != "" { return called }
+    let login = one_line(first(text(token, "preferred_username"), text(info, "preferred_username")))
+    if login != "" { return login }
+    let at = email.find("@") ?? return "Unnamed"
+    one_line(email[..at])
+}
+
+priv fn name_in(claims: std.json.Value) -> str {
+    first(one_line(text(claims, "name")), one_line("${text(claims, "given_name")} ${text(claims, "family_name")}"))
+}
+
+priv const NAME_CHARS: u64 = 60
+
+/// Cut to what the console shows in one line.
+pub fn one_line(given: str) -> str {
+    let out: str = ""
+    let chars: u64 = 0
+    for c in given.trim().chars() {
+        if chars == NAME_CHARS { break }
+        out.push_char(if c < 32 || c == 127 { std.text.Char(' ') } else { std.text.Char.check(c) ?? std.text.Char(' ') })
+        chars += 1
+    }
+    out.trim()
+}
+
+/// More than that is not a list of groups. The database keeps them all.
+priv const MOST_GROUPS: u64 = 2_000
+priv const MOST_GROUP_BYTES: u64 = 512
+
+/// The groups under a claim: a text, a list of texts, or an object whose members are the groups, as ZITADEL sends
+/// roles, alone or in a list.
+pub fn groups_of(claims: std.json.Value, claim: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(found) = find(claims, claim) else { return out }
+    match found {
+        .List { items } => for i in items.view_of() { take_groups(i, mut out) },
+        other => take_groups(other, mut out),
+    }
+    out
+}
+
+priv fn take_groups(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Str { value } => take_group(value, mut out),
+        .Object { keys, values } => {
+            // Only members that lead to an object: `{"admin":{"ORG":"acme.example"}}` is a role, `{"id":7}` is not.
+            for i in 0..keys.len() { if i < values.len() && values[i].is_object() { take_group(keys[i], mut out) } }
+        },
+        _ => {},
+    }
+}
+
+priv fn take_group(name: str, mut out: Vec<str>) {
+    if name == "" || name.len() > MOST_GROUP_BYTES || out.len() >= MOST_GROUPS || out.contains(name) { return }
+    out.push(name.clone())
+}
+
+/// Looks a claim up by its whole name first, because `https://example.com/groups` has dots of its own, and then
+/// goes down at every dot: `realm_access.roles`, `resource_access.my.client.roles`.
+priv fn find(claims: std.json.Value, name: str) -> Option<view std.json.Value> from { claims } {
+    if claims.get_view(name) is .Some(v) { return .Some(v) }
+    // The claims are a tree, and every part of them is reached one way at most: however many dots, it ends.
+    let at: u64 = 0
+    while (try name.find_from(".", at)).ok() is .Some(dot) {
+        if claims.get_view(name[..dot].clone()) is .Some(inner) {
+            let rest: str = name[dot + 1..].clone()
+            if find(inner, rest) is .Some(v) { return .Some(v) }
+        }
+        at = dot + 1
+    }
+    .None
+}
+
+/// Whether the provider says that the groups are somewhere else: Microsoft's «overage».
+priv fn leaves_out(claims: std.json.Value, claim: str) -> bool {
+    if claims.get_view("_claim_names") is .Some(names) && names.get_view(claim) is .Some(_) { return true }
+    claim == "groups" && is_true(claims.get_view("hasgroups"))
+}
+
+fn text(claims: std.json.Value, name: str) -> str { if claims.get_view(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+fn first(a: str, b: str) -> str { if a != "" { a.clone() } else { b.clone() } }
+
+/// A moment in seconds. Some providers write a fraction.
+priv fn whole(claims: std.json.Value, name: str) -> Option<i64> {
+    let .Some(v) = claims.get_view(name) else { return .None }
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    let .Some(f) = v.as_f64() else { return .None }
+    // Far beyond any date, and safely inside the range of an integer.
+    if f > -1.0e15 && f < 1.0e15 { .Some(f.to_i64()) } else { .None }
+}
+
+/// What a foreign text looks like inside an error of ours.
+fn short(given: str) -> str {
+    let line = one_line(given)
+    if std.text.char_count(given) > NAME_CHARS { "$line…" } else { line }
+}

@@ -1,0 +1,68 @@
+/// Who changed what. A change and its line in the audit log are one transaction, so neither exists without
+/// the other:
+///
+///     ix.store.durable()?
+///     sql.tx_write(|mut tx: sql.Tx| ix.store.change_key(mut tx, by, id, sight, c)?)?
+///     ix.desk.Reload.now()?
+namespace ix.store
+
+/// Who makes a change, from where and when.
+pub struct Author {
+    /// `ix.access.Actor.label`, or the number of a connect line or a device that acts for itself.
+    pub actor: str
+    pub ip: str = ""
+    pub now_ms: i64
+}
+
+/// One line of the audit log. `action` is a verb, `kind` and `target` say what it was done to.
+pub struct Deed {
+    pub action: str
+    pub kind: str
+    pub target: str
+    /// [[Diff.done]], or what is worth knowing about a deed that changes nothing. Never a secret.
+    pub changes: str = "{}"
+}
+
+/// For what only people want to know. A change to the rules goes through [[changed]].
+pub fn audit(mut tx: sql.Tx, by: Author, d: Deed) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO audit(at_ms, actor, ip, action, target_kind, target, changes)
+        VALUES(${by.now_ms}, ${by.actor}, ${by.ip}, ${d.action}, ${d.kind}, ${d.target}, ${d.changes})
+        """)?
+}
+
+/// The line about a change that the data plane has to know: every process will read the rules again.
+pub fn changed(mut tx: sql.Tx, by: Author, d: Deed) needs { sql.Db } fails { sql.Error } {
+    audit(mut tx, by, d)?
+    bump(mut tx)?
+}
+
+/// Collects what differs: `{"name":["Old","New"],"enabled":[true,false]}`.
+pub struct Diff { priv out: std.bytes.Bytes }
+
+pub fn Diff.new() -> Diff { Diff { out: std.bytes.Bytes.new() } }
+
+pub fn Diff.is_empty(d: Diff) -> bool { d.out.is_empty() }
+
+pub fn Diff.done(d: Diff) -> str { "{${std.text.from_utf8_lossy(d.out.view_of())}}" }
+
+/// Both values are JSON already.
+pub fn Diff.json(mut d: Diff, field: str, was: str, now: str) {
+    if was == now { return }
+    if !d.out.is_empty() { d.out.push_str(",") }
+    std.json.push_str(mut d.out, field)
+    d.out.push_str(":[$was,$now]")
+}
+
+pub fn Diff.text(mut d: Diff, field: str, was: str, now: str) { d.json(field, std.json.encode(was), std.json.encode(now)) }
+
+pub fn Diff.flag(mut d: Diff, field: str, was: bool, now: bool) { d.json(field, "$was", "$now") }
+
+pub fn Diff.number(mut d: Diff, field: str, was: Option<i64>, now: Option<i64>) { d.json(field, std.json.encode(was), std.json.encode(now)) }
+
+/// Unix milliseconds, shown as people read time.
+pub fn Diff.time(mut d: Diff, field: str, was: Option<i64>, now: Option<i64>) { d.json(field, time_json(was), time_json(now)) }
+
+priv fn time_json(ms: Option<i64>) -> str {
+    if ms is .Some(at) { "\"${std.time.format_rfc3339(std.time.Timestamp { ns: at.saturating_mul(1_000_000) })}\"" } else { "null" }
+}

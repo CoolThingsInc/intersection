@@ -1,0 +1,251 @@
+/// The part of the API that is about signing in, and the two addresses of OpenID Connect beside it.
+namespace ix.access
+
+@derive(Copy)
+priv enum Call {
+    Session, Enter, Leave, Setup, OpenInvite, Join, Me, Connect, Disconnect, Go, Back, Browsers, LeaveAll, LeaveOne
+    Invites, NewInvite, GoneInvite
+    Providers, NewProvider, Provider, GoneProvider, TryProvider, DisconnectPerson
+    Tokens, NewToken, GoneToken
+    Directory
+}
+
+/// `Open`: no session is needed. `Own`: a person, about themselves. `May`: whoever is allowed this.
+@derive(Copy)
+priv enum Gate { Open, Own, May(ix.core.Permission) }
+
+priv struct Path {
+    method: http.Method
+    path: str
+    call: Call
+    gate: Gate
+    work: ix.manage.Work = .Worker
+}
+
+priv const PATHS: [Path; 31] = [
+    Path { method: .Get, path: "/api/session", call: .Session, gate: .Open },
+    Path { method: .Post, path: "/api/session", call: .Enter, gate: .Open, work: .Slow },
+    Path { method: .Delete, path: "/api/session", call: .Leave, gate: .Open },
+    Path { method: .Post, path: "/api/setup", call: .Setup, gate: .Open, work: .Slow },
+    Path { method: .Post, path: "/api/invites/open", call: .OpenInvite, gate: .Open },
+    Path { method: .Post, path: "/api/invites/accept", call: .Join, gate: .Open, work: .Slow },
+    Path { method: .Get, path: "/auth/{id}", call: .Go, gate: .Open, work: .Slow },
+    Path { method: .Get, path: "/auth/{id}/callback", call: .Back, gate: .Open, work: .Slow },
+    Path { method: .Patch, path: "/api/me", call: .Me, gate: .Own, work: .Slow },
+    Path { method: .Post, path: "/api/me/sign-in/{id}", call: .Connect, gate: .Own, work: .Slow },
+    Path { method: .Delete, path: "/api/me/sign-in/{id}", call: .Disconnect, gate: .Own, work: .Slow },
+    Path { method: .Get, path: "/api/sessions", call: .Browsers, gate: .Own },
+    Path { method: .Delete, path: "/api/sessions", call: .LeaveAll, gate: .Own },
+    Path { method: .Delete, path: "/api/sessions/{id}", call: .LeaveOne, gate: .Own },
+    Path { method: .Get, path: "/api/invites", call: .Invites, gate: .May(.ManagePeople) },
+    Path { method: .Post, path: "/api/invites", call: .NewInvite, gate: .May(.ManagePeople) },
+    Path { method: .Delete, path: "/api/invites/{id}", call: .GoneInvite, gate: .May(.ManagePeople) },
+    Path { method: .Delete, path: "/api/people/{id}/sign-in/{provider}", call: .DisconnectPerson, gate: .May(.ManageSettings) },
+    Path { method: .Get, path: "/api/sign-in", call: .Providers, gate: .May(.ManageSettings) },
+    Path { method: .Post, path: "/api/sign-in", call: .NewProvider, gate: .May(.ManageSettings) },
+    Path { method: .Patch, path: "/api/sign-in/{id}", call: .Provider, gate: .May(.ManageSettings) },
+    Path { method: .Delete, path: "/api/sign-in/{id}", call: .GoneProvider, gate: .May(.ManageSettings) },
+    Path { method: .Post, path: "/api/sign-in/{id}/test", call: .TryProvider, gate: .May(.ManageSettings), work: .Slow },
+    Path { method: .Get, path: "/api/tokens", call: .Tokens, gate: .May(.ManageSettings) },
+    Path { method: .Post, path: "/api/tokens", call: .NewToken, gate: .May(.ManageSettings) },
+    Path { method: .Delete, path: "/api/tokens/{id}", call: .GoneToken, gate: .May(.ManageSettings) },
+    // SCIM checks its own token and answers in its own shape, also about addresses that do not exist.
+    Path { method: .Get, path: "/scim/v2/*rest", call: .Directory, gate: .Open },
+    Path { method: .Post, path: "/scim/v2/*rest", call: .Directory, gate: .Open },
+    Path { method: .Put, path: "/scim/v2/*rest", call: .Directory, gate: .Open },
+    Path { method: .Patch, path: "/scim/v2/*rest", call: .Directory, gate: .Open },
+    Path { method: .Delete, path: "/scim/v2/*rest", call: .Directory, gate: .Open },
+]
+
+/// How many route numbers this module takes.
+pub const ROUTES: u32 = PATHS.len().to_u32()
+
+/// `first`: the number of its first route.
+pub fn route(mut b: http.RouterBuilder, first: u32) fails { http.RouteConflict } {
+    for i in 0..PATHS.len() { b.add_with_plan(PATHS[i].method, PATHS[i].path, first + i.to_u32(), ix.manage.plan(PATHS[i].work))? }
+}
+
+/// Where a call can run. A password takes a tenth of a second of a processor, a provider as long as it likes.
+pub fn how(route: u32) -> ix.manage.Work { if route < ROUTES { PATHS[route.to_u64()].work } else { .Here } }
+
+/// Too many wrong passwords.
+@derive(Copy)
+priv struct Wait { ms: i64 }
+
+/// `route`: counted from `first`. Every error inside is answered here.
+pub fn handle(c: ix.core.Config, route: u32, req: http.Request, now_ms: i64, cost: Cost = FULL_COST) -> http.Response
+    needs {
+        Access, ix.desk.Reload, ix.vault.Vault, ix.egress.Egress, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random,
+    }
+{
+    if route >= ROUTES { return ix.manage.problem(404, "not_found", "There is no such method.") }
+    let reply = try { perform(c, PATHS[route.to_u64()], req, now_ms, cost)? } catch {
+        ix.store.Refused.Invalid { why } => ix.manage.problem(400, "invalid", why),
+        ix.store.Refused.NotAllowed { why } => ix.manage.problem(403, "not_allowed", why),
+        ix.store.Refused.NotFound { why } => ix.manage.problem(404, "not_found", why),
+        ix.store.Refused.NameTaken { why } => ix.manage.problem(409, "name_taken", why),
+        ix.store.Refused.InUse { why } => ix.manage.problem(409, "in_use", why),
+        Wait { ms } => ix.manage.problem(429, "wait", "Too many wrong passwords for this address. Try again in ${wait_text(ms)}.")
+            .with_header("retry-after", "${(ms + 999) / 1000}"),
+        ix.access.oidc.Barred { stop, why } => ix.manage.problem(502, stop.code(), why),
+        ix.vault.Sealed { why } => ix.manage.problem(503, "storage_unavailable", why),
+        ix.manage.NotInForce { why } => ix.manage.problem(503, "storage_unavailable", "The change is saved, but the gateway could not take it over yet: $why."),
+        std.os.Errno { code } => ix.manage.problem(503, "storage_unavailable", "The system gave no random bytes: error $code."),
+        e => ix.manage.no_database(e),
+    }
+    reply.with_header("cache-control", "no-store")
+}
+
+priv const FOR_PEOPLE: str = "This is for people who have signed in. An API token cannot do it."
+
+priv fn perform(c: ix.core.Config, p: Path, req: http.Request, now_ms: i64, cost: Cost) -> http.Response
+    needs {
+        Access, ix.desk.Reload, ix.vault.Vault, ix.egress.Egress, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random,
+    }
+    fails {
+        sql.Error, std.os.Errno, ix.store.Refused, ix.manage.NotInForce, Wait, ix.access.oidc.Barred, ix.vault.Sealed,
+    }
+{
+    if p.call is .Directory { return ix.access.scim.answer(req, home(c)?, now_ms) }
+    let id = ix.manage.segment(req, 0)
+    // Those two are not calls of a program: a person looks at the answer, so also an error has to be a page.
+    if p.call is .Go { return ix.access.oidc.go(id, req, c, now_ms) ?? ix.access.oidc.outside(.Failed) }
+    if p.call is .Back { return ix.access.oidc.come_back(id, req, c, now_ms) ?? ix.access.oidc.outside(.Failed) }
+
+    let nobody = Actor { person: "", name: "", role: .Viewer }
+    let actor = if p.gate is .Open { nobody } else { Access.who(req, now_ms)? ?? return ix.manage.problem(401, "unauthorized", "Sign in, or send an API token.") }
+    if p.gate is .May(what) && !actor.may(what) { return ix.manage.problem(403, "not_allowed", "The role ${actor.role.word()} does not allow this.") }
+    if p.method != .Get && !Access.is_ours(req)? { return ix.manage.problem(403, "not_allowed", "A change has to come from the console itself, as JSON.") }
+
+    let by = ix.store.Author { actor: actor.label(), ip: address_of(req), now_ms }
+    // A token may do what its maker may, so there has to be a person behind it. One made by a stolen token would also
+    // go on working after that has been deleted.
+    if p.call is .NewToken && actor.token != "" { return ix.manage.problem(403, "not_allowed", FOR_PEOPLE) }
+    if p.call is .Enter | .Setup | .Join { at_home(c, req)? }
+    if p.gate is .Own || p.call is .TryProvider {
+        let s = seat_of(req, c, now_ms)? ?? return ix.manage.problem(403, "not_allowed", FOR_PEOPLE)
+        return match p.call {
+            .Me => change_me(c, by, s, req, cost)?,
+            .Connect => connect_provider(c, s, id, req, now_ms)?,
+            .Disconnect => leave_provider(c, by, s, id, req, cost)?,
+            .Browsers => http.Response.json(200, sessions_of(s.person, s.session, now_ms)?),
+            .TryProvider => try_provider(c, s, id, req, now_ms)?,
+            .LeaveAll => leave_all(by, s)?,
+            _ => leave_one(by, s, id)?,
+        }
+    }
+    match p.call {
+        .Session => http.Response.json(200, session_view(c, if seat_of(req, c, now_ms)? is .Some(s) { s.person } else { "" })?),
+        .Enter => enter(c, by, req, cost)?,
+        .Leave => leave(c, by, req)?,
+        .Setup => set_up(c, by, req, cost)?,
+        .OpenInvite => http.Response.json(200, open_invite(req, now_ms)?),
+        .Join => join(c, by, req, cost)?,
+        .Invites => http.Response.json(200, invites(now_ms)?),
+        .NewInvite => new_invite(c, by, actor, req)?,
+        .GoneInvite => {
+            ix.store.durable()?
+            sql.tx_write(|mut tx: sql.Tx| delete_invite(mut tx, by, id, actor.role is .Owner)?)?
+            http.Response.no_content()
+        },
+        .Providers => http.Response.json(200, provider_views(home(c)?)?),
+        .NewProvider => new_provider(home(c)?, by, req)?,
+        .Provider => change_provider(home(c)?, by, id, req)?,
+        .GoneProvider => {
+            ix.store.durable()?
+            sql.tx_write(|mut tx: sql.Tx| ix.store.delete_sign_in(mut tx, by, id)?)?
+            settle_everybody(now_ms)?
+            ix.manage.put_in_force()?
+            http.Response.no_content()
+        },
+        .DisconnectPerson => {
+            // Through here, or with a token of their own, somebody at an owner's open browser would get around the
+            // password that the owner's own page asks for.
+            if actor.token != "" { return ix.manage.problem(403, "not_allowed", FOR_PEOPLE) }
+            if id == actor.person { fail ix.store.Refused.NotAllowed { why: "This is your own account. Disconnect the provider on your own page." } }
+            ix.store.durable()?
+            sql.tx_write(|mut tx: sql.Tx| disconnect(mut tx, by, id, ix.manage.segment(req, 1), "")?)?
+            http.Response.no_content()
+        },
+        .Tokens => http.Response.json(200, tokens()?),
+        .NewToken => new_token(by, req)?,
+        .GoneToken => {
+            ix.store.durable()?
+            sql.tx_write(|mut tx: sql.Tx| delete_token(mut tx, by, id)?)?
+            http.Response.no_content()
+        },
+        _ => ix.manage.problem(404, "not_found", "There is no such method."),
+    }
+}
+
+// Invitations
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct InviteInput {
+    email: str
+    /// One of `owner`, `admin`, `member` or `viewer`.
+    role: str
+}
+
+/// The only answer with the link.
+@derive(std.Json, ix.openapi.Described)
+priv struct InviteLink { invite: Invite, url: str }
+
+priv fn new_invite(c: ix.core.Config, by: ix.store.Author, actor: Actor, req: http.Request) -> http.Response
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, std.os.Errno, ix.store.Refused }
+{
+    let given = ix.manage.read<InviteInput>(req.body_bytes())?
+    let (email, role) = (email_of(given.email)?, ix.manage.role_of(given.role)?)
+    if role is .Owner && !(actor.role is .Owner) { fail ix.store.Refused.NotAllowed { why: "Only an owner can make another owner." } }
+    let code = ix.store.new_code()?
+    ix.store.durable()?
+    let id = sql.tx_write(|mut tx: sql.Tx| create_invite(mut tx, by, email, role, code)?)?
+    for i in invites(by.now_ms)? { if i.id == id { return http.Response.json(201, InviteLink { invite: i.clone(), url: link(home(c)?, "join/$code") }) } }
+    fail ix.store.Refused.NotAllowed { why: "Your own rights changed a moment ago. Look at them again." }
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct CodeInput {
+    /// The last part of the link.
+    code: str
+}
+
+priv fn open_invite(req: http.Request, now_ms: i64) -> Invite needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let code = ix.manage.read<CodeInput>(req.body_bytes())?.code
+    sql.tx { mut tx => invite_of(mut tx, code, now_ms)?.shown() }?
+}
+
+// Tokens
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct TokenInput {
+    name: str
+    /// One of `owner`, `admin`, `member` or `viewer`. What the token may do. Missing: only what `scim` allows.
+    role: Option<str> = .None
+    /// It may bring people and groups from a directory.
+    scim: bool = false
+    /// Missing: never.
+    expires_at: Option<str> = .None
+}
+
+/// The only answer with the secret.
+@derive(std.Json, ix.openapi.Described)
+priv struct TokenSecret { token: Token, secret: str }
+
+priv fn new_token(by: ix.store.Author, req: http.Request) -> http.Response
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, std.os.Errno, ix.store.Refused }
+{
+    let given = ix.manage.read<TokenInput>(req.body_bytes())?
+    let role: Option<ix.core.Role> = if given.scim { .None } else {
+        .Some(ix.manage.role_of(given.role ?? fail ix.store.Refused.Invalid { why: "The token needs a role, or \"scim\": true." })?)
+    }
+    let t = NewToken { name: ix.manage.name(given.name)?, role, expires_ms: ix.manage.expiry(given.expires_at)? }
+    if t.expires_ms is .Some(at) && at <= by.now_ms { fail ix.store.Refused.Invalid { why: "expires_at is already over." } }
+    let secret = ix.store.new_secret(TOKEN_PREFIX)?
+    ix.store.durable()?
+    let row = sql.tx_write(|mut tx: sql.Tx| create_token(mut tx, by, t, secret)?)?
+    http.Response.json(201, TokenSecret { token: row.shown(), secret: secret.text.clone() })
+}

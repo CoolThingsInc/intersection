@@ -1,0 +1,91 @@
+namespace ix.start
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn serving(pid: i32) -> Crew {
+    let c = Crew {}
+    c.started(pid, 0)
+    let _ = c.ready()
+    c
+}
+
+test "a crash after a good hour starts the next one at once" {
+    let c = serving(10)
+    assert c.ended(10, .Some(101), 3_600 * SECOND) == .Start { at_ns: 3_600 * SECOND }
+}
+
+test "a gateway that gets ready and crashes, again and again, is started less and less often" {
+    let c = serving(1)
+    let now: u64 = 0
+    let pauses: Vec<u64> = []
+    for pid: i32 in 1..10 {
+        let .Start { at_ns } = c.ended(pid, .None, now) else { assert false; return }
+        pauses.push((at_ns - now) / 1_000_000)
+        now = at_ns
+        c.started(pid + 1, now)
+        let _ = c.ready()
+    }
+    assert pauses == [0, 100, 200, 400, 800, 1_600, 3_200, 5_000, 5_000]
+    assert c.ended(10, .None, now + 60 * SECOND) == .Start { at_ns: now + 60 * SECOND }
+}
+
+test "wrong settings end the program" {
+    let c = Crew {}
+    c.started(10, 0)
+    assert c.ended(10, .Some(2), 5) == .Leave { status: 2 }
+}
+
+test "a gateway that never got ready is given up, one that once was is not" {
+    let c = Crew {}
+    let last: Deed = .Nothing
+    for pid: i32 in 1..9 {
+        c.started(pid, 0)
+        last = c.ended(pid, .Some(1), 0)
+    }
+    assert last == .Leave { status: 1 }
+
+    let once = serving(1)
+    for pid: i32 in 2..40 {
+        assert once.ended(pid - 1, .Some(1), 0) is .Start { .. }
+        once.started(pid, 0)
+    }
+}
+
+test "an upgrade: the old one finishes only when the new one is ready" {
+    let c = Crew.of([10], [7], 0)
+    c.started(11, 0)
+    assert c.ready() == .Finish { pids: [10], replaced: true }
+    assert c.finishing == [7, 10]
+    assert c.ended(7, .Some(0), 1) == .Nothing
+    assert c.ended(10, .Some(0), 1) == .Nothing
+    assert c.serving.len() == 1 && c.finishing.is_empty()
+}
+
+test "an upgrade that fails leaves the old one alone" {
+    let c = Crew.of([10], [], 0)
+    c.started(11, 0)
+    assert c.ended(11, .Some(2), 1) == .Nothing
+    assert [g.pid for g in c.serving] == [10]
+}
+
+test "the old one dies while the new one starts: nobody else is started" {
+    let c = Crew.of([10], [], 0)
+    c.started(11, 0)
+    assert c.ended(10, .None, 1) == .Nothing
+    assert c.ready() == .Nothing
+}
+
+test "stopping waits for everybody, asks them twice when asked twice, and never starts anybody" {
+    let c = Crew.of([10], [7], 0)
+    assert c.leave() == .Finish { pids: [10, 7], replaced: false }
+    assert c.ended(10, .Some(101), 1) == .Nothing
+    assert c.leave() == .Finish { pids: [7], replaced: false }
+    assert c.ended(7, .Some(1), 2) == .Leave { status: 0 }
+    let empty = Crew {}
+    assert empty.leave() == .Leave { status: 0 }
+}
+
+test "somebody else's orphan changes nothing" {
+    let c = serving(10)
+    assert c.ended(99, .Some(1), 1) == .Nothing
+}

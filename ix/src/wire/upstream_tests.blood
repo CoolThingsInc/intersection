@@ -1,0 +1,100 @@
+namespace ix.wire
+
+/// The path at a provider of this kind and prefix for what a client sends. `model`: the name that takes the place of
+/// the client's, or empty.
+priv fn at(kind: ix.core.Kind, prefix: str, model: str, method: str, target: str) -> str {
+    let r = (try route(method, target)).ok() ?? return "404"
+    upstream_target(ix.core.Target {
+        provider: "x", account: "acc_1", kind, prefix: prefix.clone(), model: if model == "" { .None } else { .Some(model.clone()) },
+    }, r)
+}
+
+test "every kind of provider gets a call at its own place" {
+    // The addresses that the vendors document.
+    let rows: Vec<(ix.core.Kind, str, str, str)> = [
+        (.Anthropic, "", "/v1/messages?beta=true", "/v1/messages?beta=true"),
+        (.OpenAi, "", "/v1/responses", "/v1/responses"),
+        (.Azure, "/openai", "/v1/responses", "/openai/v1/responses"),
+        (.OpenRouter, "/api", "/v1/chat/completions", "/api/v1/chat/completions"),
+        (.OpenRouter, "/api", "/v1/messages", "/api/v1/messages"),
+        (.Compatible, "", "/v1/messages/count_tokens", "/v1/messages/count_tokens"),
+        (.Compatible, "", "/v1beta/models/gemini-3.8-pro:generateContent", "/v1beta/models/gemini-3.8-pro:generateContent"),
+        (.OpenCodeGo, "/inference/go", "/v1/chat/completions", "/inference/go/v1/chat/completions"),
+        (.Compatible, "/openai", "/v1/chat/completions", "/openai/v1/chat/completions"),
+        (.Compatible, "", "/v1/embeddings", "/v1/embeddings"),
+        // Google has OpenAI's calls elsewhere.
+        (.Gemini, "", "/v1/chat/completions", "/v1beta/openai/chat/completions"),
+        (.Gemini, "", "/v1/embeddings", "/v1beta/openai/embeddings"),
+        (.Gemini, "", "/v1/images/generations", "/v1beta/openai/images/generations"),
+        (.Gemini, "", "/v1beta/openai/chat/completions", "/v1beta/openai/chat/completions"),
+        (.Gemini, "", "/v1beta/models/gemini-3.8-pro:streamGenerateContent?alt=sse", "/v1beta/models/gemini-3.8-pro:streamGenerateContent?alt=sse"),
+        // And a client that was set up for Google works with the others.
+        (.OpenAi, "", "/v1beta/openai/chat/completions", "/v1/chat/completions"),
+        (.OpenRouter, "/api", "/v1beta/openai/embeddings?x=1", "/api/v1/embeddings?x=1"),
+        // An address that was pasted with its version.
+        (.Compatible, "/v1", "/v1/chat/completions", "/v1/chat/completions"),
+        (.Compatible, "/openai/v1", "/v1/chat/completions", "/openai/v1/chat/completions"),
+        (.Compatible, "/api/paas/v4", "/v1/chat/completions?x=1", "/api/paas/v4/chat/completions?x=1"),
+        (.Gemini, "/v1beta", "/v1beta/models/gemini-3.8-pro:generateContent", "/v1beta/models/gemini-3.8-pro:generateContent"),
+        (.Gemini, "/v1beta", "/v1/chat/completions", "/v1beta/openai/chat/completions"),
+        (.Compatible, "/v1", "/v1beta/models/gemini-3.8-pro:generateContent", "/v1beta/models/gemini-3.8-pro:generateContent"),
+        // Not a version, only a word that begins like one.
+        (.Compatible, "/vllm", "/v1/chat/completions", "/vllm/v1/chat/completions"),
+        (.Compatible, "/v", "/v1/chat/completions", "/v/v1/chat/completions"),
+    ]
+    for r in rows {
+        assert at(r.0, r.1, "", "POST", r.2) == r.3
+        assert at(r.0, r.1, "", "POST", "/some-id${r.2}") == r.3
+    }
+    assert at(.Gemini, "", "", "GET", "/gemini/v1/models") == "/v1beta/openai/models"
+    assert at(.Gemini, "", "", "GET", "/gemini/v1beta/models/gemini-3.8-pro") == "/v1beta/models/gemini-3.8-pro"
+    assert at(.OpenRouter, "/api", "", "GET", "/openrouter/v1/models/anthropic%2Fclaude-opus-5.6") == "/api/v1/models/anthropic%2Fclaude-opus-5.6"
+}
+
+test "a model in the path takes the provider's own name" {
+    let sent = "/v1beta/models/gemini/gemini-3.8-pro:streamGenerateContent?alt=sse"
+    assert at(.Gemini, "", "gemini-3.8-pro", "POST", sent) == "/v1beta/models/gemini-3.8-pro:streamGenerateContent?alt=sse"
+    assert at(.Gemini, "/v1beta", "gemini-3.8-pro", "POST", sent) == "/v1beta/models/gemini-3.8-pro:streamGenerateContent?alt=sse"
+    // An alias, with the colon escaped by the client.
+    assert at(.Compatible, "", "gemini-3.8-pro:free", "POST", "/v1beta/models/fast%3AcountTokens") == "/v1beta/models/gemini-3.8-pro:free:countTokens"
+    // The owner may have written anything into an alias.
+    assert at(.Gemini, "", "a b?c#d%/é", "POST", "/v1beta/models/fast:generateContent") == "/v1beta/models/a%20b%3Fc%23d%25/%C3%A9:generateContent"
+    // Where the model stands in the body, the path stays.
+    assert at(.OpenAi, "", "gpt-6.3", "POST", "/v1/responses") == "/v1/responses"
+}
+
+/// The same for a provider that keeps this format at `path`.
+priv fn apart(prefix: str, path: str, model: str, target: str) -> str {
+    let r = route("POST", target) ?? return "404"
+    upstream_target(ix.core.Target {
+        provider: "x", account: "acc_1", kind: .Compatible, prefix: prefix.clone(), path: path.clone(),
+        model: if model == "" { .None } else { .Some(model.clone()) },
+    }, r)
+}
+
+test "a format that a provider keeps apart is called there" {
+    // DeepSeek, Amazon Bedrock, OpenCode, Z.ai and Alibaba as their manuals have it.
+    assert apart("", "/anthropic/v1/messages", "", "/v1/messages?beta=true") == "/anthropic/v1/messages?beta=true"
+    assert apart("/openai", "/anthropic/v1/messages", "", "/v1/messages/count_tokens") == "/anthropic/v1/messages/count_tokens"
+    assert apart("/inference/go", "/inference/go/openai/v1/chat/completions", "", "/v1/chat/completions") == "/inference/go/openai/v1/chat/completions"
+    assert apart("/inference/go", "/inference/go/openai/v1/responses", "", "/v1/responses/compact") == "/inference/go/openai/v1/responses/compact"
+    assert apart("/api/paas/v4", "/api/anthropic/v1/messages", "", "/v1/messages") == "/api/anthropic/v1/messages"
+    assert apart("", "/v1beta/openai/images", "", "/v1/images/edits") == "/v1beta/openai/images/edits"
+    let sent = "/v1beta/models/fast:streamGenerateContent?alt=sse"
+    assert apart("", "/google/v1beta", "gemini-3.8-pro", sent) == "/google/v1beta/models/gemini-3.8-pro:streamGenerateContent?alt=sse"
+    // An address without a version, as DeepInfra has it, and one model of its list.
+    assert apart("/v1/openai", "/v1/openai/chat/completions", "", "/v1/chat/completions") == "/v1/openai/chat/completions"
+    let r = route("GET", "/v1/models/gpt-6?x=1")?
+    let listed = ix.core.Target { provider: "x", account: "acc_1", kind: .Compatible, prefix: "/v1/openai", path: "/v1/openai/models" }
+    assert upstream_target(listed, r) == "/v1/openai/models/gpt-6?x=1"
+    // A client that was set up with Google's own address.
+    assert apart("", "/openai/v1/embeddings", "", "/v1beta/openai/embeddings?x=1") == "/openai/v1/embeddings?x=1"
+}
+
+test "only what can stand in a request is taken for the path of a format" {
+    for good in ["/anthropic/v1/messages", "/a", "/api/v4/chat_2:x"] { assert is_place("messages", good) }
+    for bad in ["", "/", "anthropic/v1/messages", "/a/", "/a/../b", "/a//b", "/a%2e/b", "/a b", "/a?b", "/a#b", "/a\r\nx: y", "/é"] {
+        assert !is_place("messages", bad)
+    }
+    assert !is_place("", "/a") && !is_place("telepathy", "/a") && !is_place("chat", "/${"a".repeat(200)}")
+}

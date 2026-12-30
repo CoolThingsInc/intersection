@@ -1,0 +1,10 @@
+apiVersion: v2
+name: intersection
+description: A gateway to language models that you run yourself
+type: application
+# Both are set by ops/release.
+version: 0.0.0
+appVersion: 0.0.0
+home: https://github.com/CoolThingsInc/intersection
+annotations:
+  artifacthub.io/license: Apache-2.0

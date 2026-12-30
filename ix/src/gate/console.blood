@@ -1,0 +1,66 @@
+namespace ix.gate
+
+/// Fields about the connection itself, and those that say where a request comes from. We write the second
+/// kind anew, or anybody could claim to be anybody.
+priv const NOT_FOR_CONSOLE: [str; 15] = [
+    "host", "content-length", "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
+    "proxy-connection", "expect", "forwarded", "x-real-ip", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+]
+
+/// Nobody needs a key to come here, so a visitor has to say what it brings, and that may not be much.
+fn too_much_for_console(req: http.Request) -> Option<http.Response> {
+    if req.head.chunked { return .Some(http.Response.text(411, "The request has to say how long its body is: send Content-Length.")) }
+    if req.head.content_length > MAX_VISITOR_BODY {
+        return .Some(http.Response.text(413, "The body is too large: at most ${MAX_VISITOR_BODY >> 20} MB are taken here."))
+    }
+    .None
+}
+
+fn console_is_full() -> http.Response {
+    let full = http.Response.text(503, "Too many requests for the console at once. Try again in a moment.")
+    full.headers = "retry-after: 1\r\n"
+    full
+}
+
+/// A request for the console, the API or the documentation, on its way to the thread that serves them. It goes
+/// on as it came: keys, sessions and rights are that thread's business.
+fn to_console(setup: Setup, mut req: http.Request) -> Result<http.ClientRequest, http.Response> needs { Peers } {
+    let target = std.text.from_utf8_lossy(raw_target(req))
+    let headers = try {
+        let block = header_block(req)
+        let from = origin_of(block, Peers.address(req.socket), setup.proxies)
+        console_headers(block, from, req.header("host") ?? "")?
+    } catch {
+        _ => return .Err(http.Response.text(400, "A header has characters that cannot be passed on.")),
+    }
+    let call = http.ClientRequest.new(req.head.method, "http://${setup.console}$target")
+    call.headers = headers
+    let body = take_body(mut req)
+    if body.len() > 0 { call = call.with_bytes_body(move body) }
+    .Ok(call.with_timeout(PATIENCE))
+}
+
+/// `host`: what the client asked for. Our own HTTP client writes `host` itself.
+fn console_headers(block: [u8], from: Origin, host: str) -> http.ClientHeaders fails { http.InvalidHeader, std.Malformed } {
+    let out = http.ClientHeaders.new()
+    let named = named_by_connection(block)
+    let (outer_host, scheme) = (host.clone(), "http")
+    let at: u64 = 0
+    while at < block.len() {
+        let f = field_at(block, at)
+        let name: [u8] = block[at..f.name_to]
+        let value: [u8] = block[f.value_from..f.value_to]
+        at = f.next
+        if from.proxied && is_name(name, "x-forwarded-host") { outer_host = std.bytes.to_str(value)? }
+        if from.proxied && is_name(name, "x-forwarded-proto") { scheme = std.bytes.to_str(value)? }
+        // `x-ix-client-ip` is what the console believes.
+        let ours = NOT_FOR_CONSOLE.any({ n => is_name(name, n) }) || is_name(name, "x-ix-client-ip")
+        if ours || named.any({ n => is_name(name, n) }) { continue }
+        std.bytes.validate_utf8(value)?
+        out.append_bytes(std.bytes.to_str(name)?, value)?
+    }
+    if from.ip is .Some(ip) { out.append("x-ix-client-ip", ip.text())? }
+    if !outer_host.is_empty() { out.append("x-forwarded-host", outer_host)? }
+    out.append("x-forwarded-proto", if scheme == "https" { "https" } else { "http" })?
+    out
+}

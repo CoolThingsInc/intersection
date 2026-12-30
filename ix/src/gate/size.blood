@@ -1,0 +1,54 @@
+namespace ix.gate
+
+/// How much may be here at once. Worked out when the gateway starts and never changed.
+@derive(Copy, Eq, Show)
+pub struct Size {
+    /// Requests to models. The next one is told `busy`.
+    pub running: u64
+    /// Requests for the console, the API and the documentation. Anybody may send them, so they have places of their own
+    /// and take none from requests to models.
+    pub visits: u64
+    /// Connections of clients, at work or kept for their next request. When there are more, the one that has waited
+    /// longest makes room.
+    pub connections: u64
+    /// Bytes of bodies.
+    pub bodies: u64
+}
+
+priv const MOST_RUNNING: u64 = 8_192
+/// Never fewer because of memory: a small team has to work on the smallest machine.
+priv const LEAST_RUNNING: u64 = 256
+/// A running request takes about 15 KB, and up to 90 when its client does not read. The rest is for bodies, the journal
+/// and everything else.
+priv const MEMORY_OF_ONE: u64 = 128 << 10
+priv const MOST_VISITS: u64 = 256
+priv const MOST_BODIES: u64 = 512 << 20
+
+/// `memory`: bytes this process may use. `files`: how many files and connections it may have open. `.None`: as many as
+/// it likes.
+pub fn Size.of(memory: Option<u64>, files: Option<u64>) -> Size {
+    let bytes = memory ?? std.u64.MAX
+    let open = files ?? std.u64.MAX
+    let running = std.num.min(MOST_RUNNING, std.num.max(LEAST_RUNNING, bytes / MEMORY_OF_ONE))
+    // A request has a connection to its client and one to its provider. A visitor has three, because the console listens
+    // in this process too. With a quarter, a sixteenth and one half, some are always left for the database.
+    running = std.num.min(running, std.num.max(open / 4, 4))
+    let visits = std.num.min(MOST_VISITS, std.num.max(open / 16, 8))
+    Size {
+        running, visits,
+        // Three kept ones for every running one: a reverse proxy holds them open between requests.
+        connections: std.num.min(4 * running + visits, std.num.max(open / 2, running + visits)),
+        // A quarter of the memory: a body is copied once when its model gets another name. One of the largest has to fit.
+        bodies: std.num.max(MAX_BODY, std.num.min(bytes / 4, MOST_BODIES)),
+    }
+}
+
+/// How many running requests one holder may have, or one could take the gateway from everybody else.
+fn Size.of_holder(s: Size) -> u64 { s.running / 4 }
+
+/// How many visits may come from one address.
+fn Size.of_address(s: Size) -> u64 { std.num.max(1, s.visits / 8) }
+
+/// Kept connections to providers, all together. With a new one for every request a few hundred a second would use up the
+/// computer's ports within a minute, and each costs a handshake.
+fn Size.kept(s: Size) -> u64 { s.running / 4 }

@@ -1,0 +1,117 @@
+namespace ix.translate
+
+priv fn known() -> Vec<Named> {
+    [
+        Named { flat: "exec", name: "exec" }, Named { flat: "many__spawn", name: "spawn", space: "many" }, Named { flat: "apply_patch", name: "apply_patch", kind: .Custom },
+        Named { flat: "tool_search", name: "tool_search", kind: .Search },
+    ]
+}
+
+/// What the client of Responses hears of these events: the data of each, and whether it was all.
+priv fn told_of(events: str, cut: u64) -> (Vec<str>, bool) fails { std.json.Bad, TooLong } {
+    let wire = std.text.join([event_of(l) for l in events.split("\n") if !l.trim().is_empty()], "")
+    let raw: [u8] = wire
+    let a = Answer.new(.Responses, .Messages, true, known(), 7)
+    let out = std.bytes.Bytes.new()
+    let whole = false
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(at + cut, raw.len())
+        whole = a.feed(200, raw[at..end], end == raw.len(), mut out)?
+        at = end
+    }
+    let got = out.into_str_lossy()
+    ([l["data: ".len()..].clone() for l in got.split("\n") if l.starts_with("data: ")], whole)
+}
+
+priv const FIRST: str = r#"{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5-6","usage":{"input_tokens":4,"cache_read_input_tokens":90,"cache_creation_input_tokens":6,"output_tokens":1}}}"#
+
+priv const DAY: str = r#"
+{"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5-6","usage":{"input_tokens":4,"cache_read_input_tokens":90,"cache_creation_input_tokens":6,"output_tokens":1}}}
+{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hm"}}
+{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"Eq="}}
+{"type":"content_block_stop","index":0}
+{"type":"ping"}
+{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Да \"я\""}}
+{"type":"content_block_stop","index":1}
+{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"many__spawn","input":{}}}
+{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":""}}
+{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}
+{"type":"content_block_stop","index":2}
+{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"t2","name":"apply_patch","input":{}}}
+{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"input\":\"*** B"}}
+{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"egin\\n\"}"}}
+{"type":"content_block_stop","index":3}
+{"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"t3","name":"tool_search","input":{}}}
+{"type":"content_block_stop","index":4}
+{"type":"content_block_start","index":5,"content_block":{"type":"redacted_thinking","data":"zz"}}
+{"type":"content_block_stop","index":5}
+{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":50,"output_tokens_details":{"thinking_tokens":9}}}
+{"type":"message_stop"}
+"#
+
+/// The items of [[DAY]] as they are at the end.
+priv const ITEMS: [str; 6] = [
+    r#"{"type":"reasoning","id":"rs_1_0","summary":[{"type":"summary_text","text":"Hm"}],"encrypted_content":"ix1.signed.Eq="}"#,
+    r#"{"type":"message","id":"msg_1_1","status":"completed","role":"assistant","content":[{"type":"output_text","annotations":[],"text":"Да \"я\""}]}"#,
+    r#"{"type":"function_call","id":"fc_1_2","call_id":"t1","status":"completed","name":"spawn","namespace":"many","arguments":"{\"a\":1}"}"#,
+    r#"{"type":"custom_tool_call","id":"ctc_1_3","call_id":"t2","status":"completed","name":"apply_patch","input":"*** Begin\n"}"#,
+    r#"{"type":"tool_search_call","id":"tsc_1_4","call_id":"t3","status":"completed","execution":"client","arguments":{}}"#,
+    r#"{"type":"reasoning","id":"rs_1_5","summary":[],"encrypted_content":"ix1.hidden.zz"}"#,
+]
+
+test "thoughts, words and every kind of call, wherever the stream is cut" {
+    let (got, whole) = told_of(DAY, 1_000_000)?
+    assert whole
+    let kinds: Vec<str> = []
+    let done: Vec<str> = []
+    for i in 0..got.len() {
+        let e = std.json.Cursor.new(got[i])
+        // Whoever counts them must not miss one.
+        assert number(e, "sequence_number")? == i.to_i64()
+        let kind = word(e, "type")?
+        if kind == "response.output_item.done" { done.push(text_of(e.field("item")?)?) }
+        kinds.push(if kind.starts_with("response.") { kind["response.".len()..].clone() } else { kind })
+    }
+    let items: Vec<str> = [i.clone() for i in ITEMS]
+    assert done == items
+    let expected: Vec<str> = [
+        "created", "in_progress", "output_item.added", "reasoning_summary_part.added", "reasoning_summary_text.delta", "reasoning_summary_text.done", "reasoning_summary_part.done", "output_item.done", "keepalive",
+        "output_item.added", "content_part.added", "output_text.delta", "output_text.done", "content_part.done", "output_item.done", "output_item.added", "function_call_arguments.delta", "function_call_arguments.done",
+        "output_item.done", "output_item.added", "custom_tool_call_input.delta", "custom_tool_call_input.done", "output_item.done", "output_item.added", "output_item.done", "output_item.added", "output_item.done", "completed",
+    ]
+    assert kinds == expected
+    let end = std.json.Cursor.new(got[got.len() - 1]).field("response")?
+    assert word(end, "id")? == "resp_1" && word(end, "status")? == "completed" && text_of(end.field("output")?)? == "[${std.text.join(items, ",")}]"
+    assert text_of(end.field("usage")?)? == r#"{"input_tokens":100,"input_tokens_details":{"cached_tokens":90,"cache_write_tokens":6},"output_tokens":50,"output_tokens_details":{"reasoning_tokens":9},"total_tokens":150}"#
+    for cut in [1u64, 2, 5, 64, 1_000] {
+        let (again, still) = told_of(DAY, cut)?
+        assert again == got && still
+    }
+}
+
+test "an answer that ends early says how, and one that breaks off does not look whole" {
+    for (stop, state, reason) in [("end_turn", "completed", "null"), ("max_tokens", "incomplete", r#"{"reason":"max_output_tokens"}"#), ("refusal", "incomplete", r#"{"reason":"content_filter"}"#)] {
+        let (got, whole) = told_of("$FIRST\n{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"}}\n{\"type\":\"message_stop\"}", 99)?
+        let end = std.json.Cursor.new(got[got.len() - 1])
+        assert whole && word(end, "type")? == "response.$state" && text_of(end.field("response")?.field("incomplete_details")?)? == reason
+    }
+    let (half, whole) = told_of(FIRST, 99)?
+    assert !whole && half.len() == 2
+    for (kind, message, code) in [("overloaded_error", "Overloaded", "server_is_overloaded"), ("invalid_request_error", "prompt is too long: 9 > 8", "context_length_exceeded"), ("odd", "x", "server_error")] {
+        let (failed, over) = told_of("$FIRST\n{\"type\":\"error\",\"error\":{\"type\":\"$kind\",\"message\":\"$message\"}}", 99)?
+        let end = std.json.Cursor.new(failed[failed.len() - 1])
+        assert over && word(end, "type")? == "response.failed" && text_of(end.field("response")?.field("error")?)? == "{\"code\":\"$code\",\"message\":\"$message\"}"
+    }
+}
+
+test "a whole answer has the same items as the stream" {
+    let body = r#"{"id":"msg_1","model":"claude-opus-5-6","stop_reason":"tool_use","content":[{"type":"thinking","thinking":"Hm","signature":"Eq="},{"type":"text","text":"Да \"я\""},{"type":"tool_use","id":"t1","name":"many__spawn","input":{"a":1}},{"type":"tool_use","id":"t2","name":"apply_patch","input":{"input":"*** Begin\n"}},{"type":"tool_use","id":"t3","name":"tool_search","input":{}},{"type":"redacted_thinking","data":"zz"}],"usage":{"input_tokens":1,"output_tokens":2}}"#
+    let r = std.json.Cursor.new(message_to_response(body, known(), 7)?)
+    let items: Vec<str> = [i.clone() for i in ITEMS]
+    assert text_of(r.field("output")?)? == "[${std.text.join(items, ",")}]" && number(r, "created_at")? == 7
+    assert error_to_responses(529, r#"{"type":"error","error":{"type":"overloaded_error","message":"Later"}}"#) == r#"{"error":{"message":"Later","type":"server_error","param":null,"code":"server_is_overloaded"}}"#
+    assert error_to_responses(502, "<html>") == r#"{"error":{"message":"<html>","type":"server_error","param":null,"code":"server_error"}}"#
+}

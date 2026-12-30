@@ -1,0 +1,71 @@
+namespace ix.cli
+
+/// An error out of a log is a page, not a book.
+priv const MOST_PASTED: u64 = 1_048_576
+
+/// Tells everything about one request. `what`: our number or its beginning, a link, the provider's number or a
+/// whole pasted error; `-` reads it from stdin. Status 0: shown. 1: there is no such request, several fit or the
+/// database cannot be read. 2: the settings are wrong.
+pub fn show(what: str, json: bool) -> u8 needs { std.sys.Host } {
+    std.sys.Process.ignore_sigpipe()
+    let .Some(config) = settings("show") else { return 2 }
+    let text = if what == "-" { std.text.from_utf8_lossy((std.sys.Stdio.read_all_bytes(MOST_PASTED) ?? std.bytes.Bytes.new()).view_of()) } else { what.clone() }
+    let path = database(config)
+    if !is_there("show", path) { return 1 }
+    try {
+        provide { ix.store.Look(path) } {
+            check_to_read("show", config)?
+            match ix.look.find(text)? {
+                .One { line } => tell(line, config, json)?,
+                .Several { lines } => several(lines, config)?,
+                .Nothing => {
+                    let shown = ix.words.clip(text.trim(), 60)
+                    refuse("show", "nothing here fits \"$shown\". It takes the number from the x-ix-request-id header or from the link in an error, the provider's own number, or the whole error. Requests are kept for ${ix.settings.load()?.request_days} days, of refusals 60 a minute for each key and reason; ix tail -n 20 lists the latest.")
+                },
+            }
+        }
+    } catch {
+        Unsuited { why } => refuse("show", why),
+        e => unreadable("show", path, e),
+    }
+}
+
+priv fn tell(line: ix.store.RequestRow, config: ix.core.Config, json: bool) -> u8
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Env } fails { sql.Error }
+{
+    let here = here_of(config)?
+    let now = here.now_ms
+    let story = ix.look.Story.read(line, here)?
+    let book = prices_if_any("show", config)
+    if !json {
+        print(story.text(book, ix.look.paper()).trim_end())
+        return 0
+    }
+    // The same as the API says, so that a script can take either.
+    let (prices, site) = (book.clone() ?? ix.price.Book.none(), ix.site.Files.none())
+    let about = ix.manage.About { config, prices, site }
+    let rules = ix.store.load_directory(now)?
+    let known = provide { ix.desk.Rest.Read(rules, now) } { ix.manage.request(about, ix.manage.here(about, now)?, .All, line.id)? }
+    let .Some(request) = known else { return refuse("show", "it was deleted just now") }
+    print(std.json.encode_pretty(Printed { request, extras: story.extras(book) }))
+    0
+}
+
+@derive(std.Json)
+priv struct Printed {
+    @std.Json(flatten: true)
+    request: ix.manage.Request
+    @std.Json(flatten: true)
+    extras: ix.look.Extras
+}
+
+priv fn several(lines: Vec<ix.store.RequestRow>, config: ix.core.Config) -> u8
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Env } fails { sql.Error }
+{
+    let (here, names, paper) = (here_of(config)?, ix.store.names()?, ix.look.paper())
+    std.sys.Stdio.eprintln("ix show: ${lines.len()} requests begin like this. Which one?")
+    // Whole numbers, or the choice would be the same again.
+    let wide = ix.look.Paper { width: std.num.max(paper.width, 120), ..paper }
+    for l in lines { print(ix.look.told_in_line(l, names.key_name(l.key), here.calendar, wide)) }
+    1
+}

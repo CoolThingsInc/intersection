@@ -1,0 +1,87 @@
+/// Rules of access on their way into the database. What may stand in one is checked here, for the API and for `ix apply`
+/// alike.
+namespace ix.store
+
+priv const MOST_IN_RULE: u64 = 500
+
+fn providers_text(list: Option<Vec<ix.core.OpenProvider>>) -> Option<str> { if list is .Some(l) { .Some(std.json.encode(l)) } else { .None } }
+
+fn patterns_text(list: Option<Vec<str>>) -> Option<str> { if list is .Some(l) { .Some(std.json.encode(l)) } else { .None } }
+
+fn access_text(a: Option<ix.core.Access>) -> Option<str> { if a is .Some(rule) { .Some(std.json.encode(rule)) } else { .None } }
+
+/// `at`: what stands in front of the fields in the body, `access.` or nothing. `was`: the rule so far. What it names may come
+/// back although it is gone, or nobody could change the rest of a rule before cleaning up.
+fn check_access(tx: sql.Tx, now: ix.core.Access, was: ix.core.Access, at: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let known = [p.id.clone() for p in providers(tx)?]
+    if now.providers is .Some(list) {
+        let seen: Set<str> = Set.new()
+        for p in list {
+            if !seen.insert(p.id.clone()) { fail invalid("The field ${at}providers.id names \"${p.id}\" twice.") }
+            let before = provider_in(was, p.id)
+            if before is .None && !known.contains(p.id) { fail invalid("The field ${at}providers.id names \"${p.id}\", and there is no such provider.") }
+            if p.accounts is .Some(accounts) { check_accounts(tx, p.id, accounts, if before is .Some(b) { b.accounts ?? [] } else { [] }, at)? }
+        }
+    }
+    let .Some(patterns) = now.models else { return }
+    if patterns.len() > MOST_IN_RULE { fail invalid("There can be at most $MOST_IN_RULE patterns for models, not ${patterns.len()}.") }
+    let old = was.models ?? []
+    for p in patterns {
+        if old.contains(p) { continue }
+        check_pattern(p, known)?
+        // It would close nothing, because what is closed is always a model.
+        if p.starts_with("!") && tx.scalar_opt<str>(sql"SELECT name FROM alias WHERE name = ${p[1..]} COLLATE NOCASE")? is .Some(alias) {
+            fail invalid("\"$alias\" is an alias, and an alias cannot be closed. Name the models it leads to.")
+        }
+    }
+}
+
+priv fn provider_in(a: ix.core.Access, id: str) -> Option<ix.core.OpenProvider> { a.providers?.find({ p => p.id == id }) }
+
+priv fn check_accounts(tx: sql.Tx, provider: str, accounts: Vec<str>, old: Vec<str>, at: str) needs { sql.Db } fails { sql.Error, Refused } {
+    if accounts.is_empty() { fail invalid("The field ${at}providers.accounts is empty for $provider. Leave the provider out, or send null for all of its accounts.") }
+    let own = [a.id.clone() for a in accounts_of(tx, provider)?]
+    let seen: Set<str> = Set.new()
+    for a in accounts {
+        if !seen.insert(a.clone()) { fail invalid("The field ${at}providers.accounts names \"$a\" twice.") }
+        if !own.contains(a) && !old.contains(a) { fail invalid("The field ${at}providers.accounts names \"$a\", and $provider has no such account.") }
+    }
+}
+
+/// Without a slash it is the name of a model, of an alias or a pattern for them, and may be of something that comes
+/// tomorrow. With one a provider stands in front of it, and one that does not exist would silently close everything.
+fn check_pattern(given: str, providers: Vec<str>) fails { Refused } {
+    let text: str = if given.starts_with("!") { given[1..].clone() } else { given.clone() }
+    if !is_model(text) || text.starts_with("!") || text.starts_with("/") || text.ends_with("/") {
+        fail invalid("\"$text\" is not a model. Write a name like gpt-6.3-astra, an alias, or a pattern like openai/* or *:free.")
+    }
+    let slash = text.find("/") ?? return
+    let provider: str = text[..slash].clone()
+    if provider.contains("*") || (providers.any { p => p.eq_ignore_ascii_case(provider) }) { return }
+    fail invalid("There is no provider \"$provider\". If it is the maker of a model, write */$text.")
+}
+
+/// Changes the rule of a person or a project. `held`: the one in force so far, which for a member can be that of the settings.
+/// Returns what to store.
+fn new_access(tx: sql.Tx, now: Option<str>, held: Option<ix.core.Access>, patch: std.FieldPatch<ix.core.Access>, mut d: Diff) -> Option<str> needs { sql.Db } fails { sql.Error, Refused } {
+    let next: Option<str> = match patch {
+        .Unchanged => return now.clone(),
+        .Clear => .None,
+        .Set { value } => {
+            check_access(tx, value, held ?? ix.core.Access {}, "access.")?
+            access_text(.Some(value.clone()))
+        },
+    }
+    d.json("access", now ?? "null", next ?? "null")
+    next
+}
+
+/// The rule that holds for a person, and whether the settings give it. As the desk has it: [[load_directory]].
+pub fn access_of(p: PersonRow, s: ix.settings.Settings) -> Option<(ix.core.Access, bool)> { rule_in_force(p.access, p.role, s) }
+
+fn rule_in_force(own: Option<str>, role: str, s: ix.settings.Settings) -> Option<(ix.core.Access, bool)> {
+    if access_in(own) is .Some(rule) { return .Some((rule, false)) }
+    let role = ix.core.Role.from_word(role)
+    if role is .Some(.Owner | .Admin) { return .None }
+    .Some((s.member_access.clone()?, true))
+}

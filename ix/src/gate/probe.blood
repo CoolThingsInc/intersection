@@ -1,0 +1,55 @@
+namespace ix.gate
+
+/// Streams for `ix doctor`: a few events with pauses between them, and nothing behind them. They look like the
+/// answer of a provider, so whatever stands in front of us treats them as one. A proxy that collects an answer
+/// before it passes it on gives itself away: from it all events come at once. The number of this process is in
+/// every event, so that the doctor can also tell whether an address leads here.
+struct Probes {
+    open: Vec<Probe>
+    mark: u64
+}
+
+@derive(Copy)
+struct Probe { conn: u64, begun_ns: u64, sent: u64 }
+
+priv const EVENTS: u64 = 5
+priv const GAP_NS: u64 = 200_000_000
+/// Anybody may ask for one, so there are never many.
+priv const MOST: u64 = 16
+
+fn Probes.new(mark: u64) -> Probes { Probes { open: [], mark } }
+
+/// Seats one. Too many at a time are refused.
+fn Probes.begin(mut p: Probes, conn: http.ConnId, now_ns: u64) -> http.Outcome {
+    if p.open.len() >= MOST { return .Reply(http.Response.text(503, "busy")) }
+    p.open.push(Probe { conn: conn.raw(), begun_ns: now_ns, sent: 0 })
+    let headers = http.ClientHeaders.new()
+    headers.set("content-type", "text/event-stream; charset=utf-8") ?? ()
+    headers.set("cache-control", "no-cache") ?? ()
+    .Pull { head: http.ResponseHead { status: 200, headers }, flight: http.FlightId.new(conn.raw()) }
+}
+
+/// Writes the events whose time has come.
+fn Probes.go_on(mut p: Probes, conn: http.ConnId, now_ns: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let .Some(i) = p.open.find_index({ x => x.conn == conn.raw() }) else { return .Done }
+    let due = std.num.min(now_ns.saturating_sub(p.open[i].begun_ns) / GAP_NS + 1, EVENTS)
+    while p.open[i].sent < due {
+        p.open[i].sent += 1
+        out.push_str("event: probe\ndata: {\"gateway\":\"${std.text.fmt_hex_u64(p.mark, 16)}\",\"event\":${p.open[i].sent},\"of\":$EVENTS}\n\n")
+    }
+    if p.open[i].sent < EVENTS { return .Wait }
+    p.end(conn)
+    .Done
+}
+
+fn Probes.end(mut p: Probes, conn: http.ConnId) { p.open.retain({ x => x.conn != conn.raw() }) }
+
+/// When the server has to look here again.
+fn Probes.next_ns(p: Probes) -> Option<u64> {
+    let soonest: Option<u64> = .None
+    for x in p.open {
+        let at = x.begun_ns + x.sent * GAP_NS
+        if soonest is .None || soonest is .Some(s) && at < s { soonest = .Some(at) }
+    }
+    soonest
+}

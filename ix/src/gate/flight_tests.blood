@@ -1,0 +1,58 @@
+namespace ix.gate
+
+fn test_conn(slot: u32, gen: u32) -> http.ConnId { http.ConnId { slot, gen } }
+
+fn test_flight(conn: http.ConnId, id: str, listed: bool) -> Flight {
+    Flight {
+        conn, request: 0, started: ix.core.Started { id: id.clone(), at_ms: 0, method: "POST", path: "/a/v1/messages" },
+        caller: ix.desk.Caller { key: "k", device: "d", owner: ix.core.OwnerRef { kind: .Project, id: "p" }, recording: false },
+        dialect: .OpenAi, route: ix.wire.Route { provider: .Some("a"), family: .Messages, format: "messages", target: "/v1/messages", path: "/a/v1/messages" },
+        targets: [ix.core.Target { provider: "a", account: "acc_a", kind: .Anthropic }], method: .Post, lines: [], name: Name { asked: "m", now: "m", places: ix.wire.Body {}.places },
+        names_others: false, costs_nothing: false, sieve: if listed { .Some(ix.wire.Sieve {}) } else { .None }, input_bytes: 0, t0_ns: 0,
+    }
+}
+
+/// Lets a flight go and answers its number.
+fn drop_flight(move f: Option<Flight>) -> Option<str> {
+    let .Some(own) = move f else { return .None }
+    let Flight { started, .. } = move own
+    .Some(started.id)
+}
+
+fn take_at(mut model: Vec<(http.ConnId, str, bool)>, at: Option<u64>) -> Option<str> {
+    let gone = (try model.swap_remove(at?)).ok()?
+    .Some(gone.1)
+}
+
+/// The table against a plain list of (connection, number): boarding, landing, slots that are used again,
+/// and connections nobody knows.
+test "the table finds, seats and lets go exactly the requests it holds" {
+    verify.property(.{ name: "flights", seed: 1, trials: 300 }) { mut t =>
+        let table = Flights.new(1, Size.of(.None, .None))
+        let model: Vec<(http.ConnId, str, bool)> = []
+        let good = true
+        for step in 0..t.uint_span(1, 60) {
+            let conn = test_conn(t.uint_span(0, 7).to_u32(), t.uint_span(1, 3).to_u32())
+            let listed = t.uint_span(0, 3) == 0
+            if t.uint_span(0, 2) > 0 {
+                let id = "r$step"
+                let stale = drop_flight(table.board(test_flight(conn, id, listed)))
+                let expected = take_at(mut model, model.find_index({ m => m.0.slot == conn.slot }))
+                good = good && stale == expected
+                model.push((conn, id, listed))
+            } else {
+                let gone = drop_flight(table.land(conn))
+                let expected = take_at(mut model, model.find_index({ m => m.0 == conn }))
+                good = good && gone == expected
+            }
+            good = good && table.rows.len() == model.len() && table.listing == model.filter({ m => m.2 }).len()
+            for m in model { good = good && table.row(m.0) is .Some(row) && table.rows[row].started.id == m.1 }
+        }
+        let left: u64 = 0
+        Vec.drain_with(table.into_rows()) { move f =>
+            let _ = drop_flight(.Some(move f))
+            left += 1
+        }
+        good && left == model.len()
+    }
+}

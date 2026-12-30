@@ -1,0 +1,203 @@
+/// What a request may use: the rules of its key, of whoever owns the key and of the project it counts for. Nobody else asks
+/// a rule, so that nothing is open in one place and closed in another.
+namespace ix.desk
+
+@derive(Copy, Eq, Show)
+priv enum Side { Key, Person, Settings, Project }
+
+/// One rule with whoever has it.
+@derive(Copy)
+struct Bound {
+    priv side: Side
+    priv id: view str
+    priv name: view str
+    access: view ix.core.Access
+}
+
+/// All rules that hold together, in the order in which a refusal names them. Those that restrict nothing are left out, so
+/// mostly there are none.
+pub struct Bounds { priv list: Vec<Bound> }
+
+/// Without any rule.
+pub fn Bounds.none() -> Bounds { Bounds { list: [] } }
+
+priv fn Bounds.add(mut b: Bounds, side: Side, id: view str, name: view str, access: view ix.core.Access) {
+    if !access.is_open() { b.list.push(Bound { side, id, name, access }) }
+}
+
+priv fn Bounds.add_owner(mut b: Bounds, side: Side, o: view OwnerEntry) { b.add(side, o.id, o.name, o.access) }
+
+priv fn OwnerEntry.side(p: OwnerEntry) -> Side { if p.from_settings { .Settings } else { .Person } }
+
+pub fn Bounds.is_empty(b: Bounds) -> bool { b.list.is_empty() }
+
+/// Whom the rule of the owner restricts, in the middle of a sentence. `.None`: it does not.
+pub fn Bounds.owner(b: Bounds) -> Option<str> {
+    for x in b.list {
+        match x.side {
+            .Key => {},
+            .Person => return .Some(x.name.to_owned()),
+            .Settings => return .Some("members"),
+            .Project => return .Some("the project ${x.name}"),
+        }
+    }
+    .None
+}
+
+/// The rules of a key and of its owner, and of the project that a request with a personal key counts for.
+pub fn Directory.bounds(d: Directory, key: KeyEntry, project: Option<view OwnerEntry> = .None) -> Bounds {
+    let b = Bounds.none()
+    b.add(.Key, key.id, key.name, key.access)
+    match key.owner.kind {
+        .Person => {
+            if d.people.get_view(key.owner.id) is .Some(p) { b.add_owner(p.side(), p) }
+            if project is .Some(p) { b.add_owner(.Project, p) }
+        },
+        // It counts for no other one.
+        .Project => if d.projects.get_view(key.owner.id) is .Some(p) { b.add_owner(.Project, p) },
+    }
+    b
+}
+
+/// What every key of this person is held to.
+pub fn Directory.bounds_of_person(d: Directory, person: str) -> Bounds {
+    let b = Bounds.none()
+    if d.people.get_view(person) is .Some(p) { b.add_owner(p.side(), p) }
+    b
+}
+
+/// Whether one of the rules has a list of models. Then nothing passes whose model cannot be read.
+fn Bounds.has_models(b: Bounds) -> bool { b.list.any({ x => x.access.models is .Some(_) }) }
+
+/// An account counts only where every rule opens it.
+pub fn Bounds.opens_account(b: Bounds, provider: str, account: str) -> bool {
+    b.list.all({ x => x.access.opens_account(provider, account) })
+}
+
+/// The alias by which a model was asked opens it for the lists that name the alias, and for no other.
+priv fn Bound.opens_model(x: Bound, provider: str, model: str, alias: str) -> bool {
+    let .Some(patterns) = x.access.models else { return true }
+    if alias == "" { ix.wire.allows(patterns, provider, model) } else { ix.wire.allows_by(patterns, provider, model, alias) }
+}
+
+/// Whether some model of this provider can be open, known to us or not.
+priv fn Bound.reaches(x: Bound, provider: str) -> bool {
+    if x.access.models is .Some(patterns) { ix.wire.allows_provider(patterns, provider) } else { true }
+}
+
+/// Whether anything can be open at this provider, for whoever waits until it has named its models.
+pub fn Bounds.reaches(b: Bounds, provider: str) -> bool { b.list.all({ x => x.access.opens_provider(provider) && x.reaches(provider) }) }
+
+/// Whether this model can be asked for here: it is open, and so is an account that may be asked for it.
+pub fn Bounds.offers(b: Bounds, p: ProviderEntry, model: str, alias: str = "") -> bool {
+    b.list.all({ x => x.opens_model(p.provider.id, model, alias) })
+        && p.accounts.any({ a => a.may(model) && b.opens_account(p.provider.id, a.id) })
+}
+
+/// Whether an account is there that every rule opens, whatever it may be asked for.
+fn Bounds.has_account(b: Bounds, p: ProviderEntry) -> bool { p.accounts.any({ a => b.opens_account(p.provider.id, a.id) }) }
+
+/// The lists of models, each of which has to open a model.
+fn Bounds.lists(b: Bounds) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for x in b.list { if x.access.models is .Some(patterns) { out.push(patterns.clone()) } }
+    out
+}
+
+/// What stands in the way.
+priv enum Closed {
+    /// The provider is not named.
+    Provider
+    /// The list of models has nothing of this provider.
+    Reach
+    /// The rule closes these accounts, by name, and the rules before it have left no other. Without a model: whatever is asked for.
+    Accounts { names: Vec<str>, model: Option<str> }
+    /// With its provider in front.
+    Model { model: str }
+}
+
+/// `by`: the place of the rule.
+priv struct Obstacle { by: u64, what: Closed }
+
+/// The first rule that closes the provider as a whole. `by_path`: the path has named it, and its model is not
+/// known yet, but a list of models may leave nothing of the whole provider.
+priv fn Bounds.at_provider(b: Bounds, p: ProviderEntry, by_path: bool) -> Option<Obstacle> {
+    let id: view str = p.provider.id
+    for by in 0..b.list.len() {
+        if !b.list[by].access.opens_provider(id) { return .Some(Obstacle { by, what: .Provider }) }
+        if by_path && !b.list[by].reaches(id) { return .Some(Obstacle { by, what: .Reach }) }
+    }
+    b.at_accounts(p, Ask { provider: "", model: .None, costs_nothing: true }, .None)
+}
+
+/// The first rule that leaves nobody of those who could take the request. `.None` also when nobody could, whoever asks: that is
+/// told of in other words.
+priv fn Bounds.at_accounts(b: Bounds, p: ProviderEntry, ask: Ask, model: Option<str>) -> Option<Obstacle> {
+    let id: view str = p.provider.id
+    let name = model ?? ""
+    if p.accounts.any({ a => a.takes(ask, name) && b.opens_account(id, a.id) }) { return .None }
+    let left = p.accounts.filter({ a => a.takes(ask, name) })
+    if left.is_empty() { return .None }
+    for by in 0..b.list.len() {
+        let rule = b.list[by].access
+        let next = left.filter({ a => rule.opens_account(id, a.id) })
+        if next.is_empty() {
+            let whole: Option<str> = if model is .Some(m) { .Some("$id/$m") } else { .None }
+            return .Some(Obstacle { by, what: .Accounts { names: [a.name.clone() for a in left], model: whole } })
+        }
+        left = next
+    }
+    .None
+}
+
+/// One way, looked at whole: the provider, then every model that the request names, then an account for all of it.
+priv fn Bounds.on_way(b: Bounds, p: ProviderEntry, ask: Ask, w: Way, alias: str) -> Option<Obstacle> {
+    if b.list.is_empty() { return .None }
+    if b.at_provider(p, false) is .Some(o) { return .Some(o) }
+    let id: view str = p.provider.id
+    for by in 0..b.list.len() {
+        let x = b.list[by]
+        if ask.model is .Some(_) && !x.opens_model(id, w.model, alias) { return .Some(Obstacle { by, what: .Model { model: "$id/${w.model}" } }) }
+        for other in ask.others { if !x.opens_model(id, other, "") { return .Some(Obstacle { by, what: .Model { model: "$id/$other" } }) } }
+    }
+    b.at_accounts(p, ask, if ask.model is .Some(_) { .Some(w.model.clone()) } else { .None })
+}
+
+fn Bounds.lets(b: Bounds, p: ProviderEntry, ask: Ask, w: Way, alias: str) -> bool { b.on_way(p, ask, w, alias) is .None }
+
+/// What a refusal says about a way that is closed.
+fn Bounds.refuses(b: Bounds, d: Directory, ask: Ask, w: Way, alias: str) -> Option<ix.refusal.Refusal> {
+    let p: view ProviderEntry = d.providers[w.at]
+    .Some(b.told(d, p, b.on_way(p, ask, w, alias)?))
+}
+
+/// Whether the provider in the path is open.
+fn Bounds.refuses_provider(b: Bounds, d: Directory, p: ProviderEntry) -> Option<ix.refusal.Refusal> { .Some(b.told(d, p, b.at_provider(p, true)?)) }
+
+priv fn Bound.whose(x: Bound) -> ix.refusal.Whose {
+    match x.side {
+        .Key => .Key { id: x.id.to_owned(), name: x.name.to_owned() },
+        .Person => .Person { id: x.id.to_owned(), name: x.name.to_owned() },
+        .Settings => .Settings,
+        .Project => .Project { id: x.id.to_owned(), name: x.name.to_owned() },
+    }
+}
+
+priv fn Bounds.told(b: Bounds, d: Directory, p: ProviderEntry, o: Obstacle) -> ix.refusal.Refusal {
+    let x = b.list[o.by]
+    let whose = x.whose()
+    let provider = p.provider.id.clone()
+    let models: Vec<str> = if x.access.models is .Some(patterns) { patterns.clone() } else { [] }
+    match o.what {
+        .Provider => {
+            // One that is gone opens nothing, so nobody is sent there.
+            let named: Vec<str> = []
+            if x.access.providers is .Some(list) { for n in list { if d.provider_at(n.id) is .Some(_) { named.push(n.id.clone()) } } }
+            .ProviderBlocked { whose, provider, allowed: named }
+        },
+        .Reach => .ProviderBlocked { whose, provider, allowed: models, by_models: true },
+        .Accounts { names, model: .None } => .ProviderBlocked { whose, provider, allowed: [], closed: names.clone() },
+        .Accounts { names, model: .Some(model) } => .ModelBlocked { whose, model: model.clone(), allowed: [], closed: names.clone() },
+        .Model { model } => .ModelBlocked { whose, model: model.clone(), allowed: models },
+    }
+}

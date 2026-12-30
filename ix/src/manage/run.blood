@@ -1,0 +1,179 @@
+/// The server behind the gate that answers for the console, the API, SCIM and the documentation. One thread moves
+/// bytes and answers what lies in memory. The others answer the rest, each with a connection to the database of its
+/// own, and a slow call never stands in the way of a quick one.
+namespace ix.manage
+
+/// Who answers quick calls, and who checks passwords and waits for sign-in providers. A password takes 46 MiB while it
+/// is being checked, so the second number is a bound for memory too.
+priv const QUICK: u64 = 3
+priv const SLOW: u64 = 2
+/// How many tasks have to run [[attend]].
+pub const CLERKS: u64 = QUICK + SLOW
+
+/// Calls that wait. One more is told to come again: a stranger who guesses passwords fills the short line and nothing
+/// else.
+priv const QUICK_LINE: u64 = 64
+priv const SLOW_LINE: u64 = 16
+
+/// The largest answer: a page of a documentation or a recorded text.
+priv const MOST_ANSWER_BYTES: u64 = 80 << 20
+
+/// A call that somebody has to answer.
+pub linear struct Errand {
+    job: http.OffloadJob<http.Outcome>
+    route: u32
+    req: http.Request
+}
+
+/// A clerk who has had nothing to do for this long goes back to [[Counter.next]].
+priv const IDLE_NS: u64 = 60_000_000_000
+
+/// Where calls wait for somebody to answer them.
+pub struct Counter {
+    priv quick: std.sync.Channel<Errand>
+    priv slow: std.sync.Channel<Errand>
+}
+
+pub fn Counter.new() -> Counter { Counter { quick: std.sync.Channel.new(QUICK_LINE), slow: std.sync.Channel.new(SLOW_LINE) } }
+
+/// The next call for this clerk. It waits here without a connection to the database: one costs about 2.5 MB, and most
+/// of the time nobody calls. `.None`: the counter is closed.
+pub fn Counter.next(c: Counter, clerk: u64) -> Option<Errand> {
+    if clerk < QUICK { (try c.quick.recv()).ok() } else { (try c.slow.recv()).ok() }
+}
+
+/// Nobody comes any more: whoever answers finishes what waits and goes home.
+pub fn Counter.close(c: Counter) {
+    c.quick.close()
+    c.slow.close()
+}
+
+pub fn Counter.release(move c: Counter) {
+    let Counter { quick, slow } = move c
+    quick.close_drain(|move e: Errand| send_away(move e))
+    slow.close_drain(|move e: Errand| send_away(move e))
+}
+
+/// Nobody will answer this call.
+pub fn send_away(move e: Errand) {
+    let Errand { job, req, .. } = move e
+    req.rx.zeroize()
+    job.cancel()
+}
+
+/// The port for the gate alone: on this computer, wherever one is free. Two versions run side by side during an upgrade.
+pub fn listener() -> http.ServerConfig {
+    http.ServerConfig {
+        addr: http.LOOPBACK, port: 0,
+        config: http.Config {
+            max_body: ix.gate.MAX_VISITOR_BODY,
+            // What the gate lets through, and the fields that it adds.
+            max_head: 40_960, max_headers: 80, write_ms: 60_000,
+        },
+        // As many as the gate has running.
+        max_conns: 1_024,
+        drain_ms: 5_000,
+    }
+}
+
+/// Moves bytes until `ServerHandle.shutdown`. Runs on the calling thread.
+pub fn run(move srv: http.BoundServer, files: ix.site.Files, counter: Counter)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.RouteConflict }
+{
+    provide { http.Ticker.None, http.SseHub.None, http.PipeLane.None, std.sys.TlsRoots.Empty, http.LiteralLookup, Lane(counter), Hall(files) } { srv.run()? }
+}
+
+/// Everything that needs no clerk.
+layer Hall(files: view ix.site.Files): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { route(mut b)? }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(answer_here(files, meta.route_id, req)) }
+}
+
+/// Hands calls over the counter and brings the answers back. The reactor that claims it is the only one there is.
+priv layer Lane(counter: view Counter): http.WorkerLane {
+    let done: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>> = std.sync.Mutex.new(.None)
+    defer put_away(move done)
+
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { false }
+    fn max_response_bytes() -> u64 { MOST_ANSWER_BYTES }
+    fn claim_reactor(_reactor_id: u64, move wake: http.OffloadWake) -> bool { open_queue(done, move wake) }
+    fn release_reactor(_reactor_id: u64) { close_queue(done) }
+    fn try_submit(_reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        submit(counter, done, conn, meta.route_id, move req)
+    }
+    fn drain_into(_reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 { collect(done, mut out) }
+    fn in_flight() -> u64 { done.with { q => if q is .Some(open) { open.in_flight() } else { 0 } } }
+}
+
+priv fn open_queue(done: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>, move wake: http.OffloadWake) -> bool {
+    let options = http.OffloadOptions { max_in_flight: QUICK_LINE + SLOW_LINE + CLERKS, retry_after_secs: .Some(1) }
+    let queue: Option<http.OffloadQueue<http.Outcome>> = .Some(http.OffloadQueue.with_wake(options, move wake))
+    done.with { mut q => std.mem.swap(mut q, mut queue) }
+    if move queue is .Some(older) { older.release() }
+    true
+}
+
+priv fn close_queue(done: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>) {
+    let queue: Option<http.OffloadQueue<http.Outcome>> = .None
+    done.with { mut q => std.mem.swap(mut q, mut queue) }
+    if move queue is .Some(open) { open.release() }
+}
+
+priv fn put_away(move done: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>) {
+    if std.sync.Mutex.into_inner(move done) is .Some(open) { open.release() }
+}
+
+priv fn submit(
+    counter: Counter, done: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>, conn: http.ConnId, route: u32, move req: http.Request,
+) -> Result<(), (http.Overloaded, http.Request)> {
+    let full = http.Overloaded { in_flight: 0, max_in_flight: 0, retry_after_secs: .Some(1) }
+    let taken: Option<http.OffloadJob<http.Outcome>> = done.with { q => if q is .Some(open) { try open.try_submit(conn) } else { .None } }
+    let .Some(job) = move taken else { return .Err((full, move req)) }
+    let errand = Errand { job, route, req }
+    match if how(route) == .Slow { counter.slow.try_send(move errand) } else { counter.quick.try_send(move errand) } {
+        .Ok(()) => .Ok(()),
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let Errand { job, req, .. } = move item
+            job.cancel()
+            .Err((full, move req))
+        },
+    }
+}
+
+priv fn collect(done: std.sync.Mutex<Option<http.OffloadQueue<http.Outcome>>>, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+    done.with { q =>
+        if q is .Some(open) {
+            open.drain_wake()
+            open.drain_into(mut out)
+        } else { 0 }
+    }
+}
+
+/// Answers `first`, if there is one, and then every call until the counter is closed or nobody has called for a minute.
+/// `clerk`: 0 and up to [[CLERKS]]; it says which line this one works at. The caller has opened the database and brings
+/// everything that calls are answered with.
+pub fn attend(counter: Counter, clerk: u64, mut first: Option<Errand>, config: ix.core.Config, files: ix.site.Files, office: ix.desk.Office)
+    needs {
+        ix.access.Access, ix.desk.Reload, ix.desk.Rest, ix.vault.Vault, ix.egress.Egress, ix.telemetry.Telemetry, sql.Db, sql.sqlite.Sqlite,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+    }
+{
+    loop {
+        let errand = match std.mem.replace<Option<Errand>>(mut first, .None) {
+            .Some(at_hand) => at_hand,
+            .None => match (if clerk < QUICK { counter.quick.recv_timeout(IDLE_NS) } else { counter.slow.recv_timeout(IDLE_NS) }) {
+                .Ok(next) => next,
+                .Err(_) => return,
+            },
+        }
+        let Errand { job, route, req } = move errand
+        // A newer price list can take the place of this one at any time.
+        let prices = office.prices()
+        let reply = prices.with { book => answer(About { config, prices: book, site: files }, route, req, std.sys.Clock.wall().ns / 1_000_000) }
+        prices.release()
+        // It can hold a password.
+        req.rx.zeroize()
+        let _ = job.complete(.Reply(move reply)).is_ok()
+    }
+}

@@ -1,0 +1,892 @@
+namespace ix.sim
+
+// What must be true of every request, whatever happened to it. The rules are written
+// down here a second time and not read from the gateway: numbers here are the promises, not its settings.
+
+/// How far a consequence may lag behind its cause: a few trips over the slowest simulated network.
+const LAG: u64 = 25 * MS
+/// 15 minutes of silence from a provider, and the most it may take us to act on it.
+const SILENCE: u64 = 15 * 60_000 * MS
+const SILENCE_SLACK: u64 = 10_000 * MS
+/// A client that does not read is given up after two minutes.
+const DEAF: u64 = 2 * 60_000 * MS
+const NEVER: u64 = std.u64.MAX
+/// A new connection has ten seconds for its first head, a kept one ten minutes.
+const FIRST_HEAD: u64 = 10_000 * MS
+const NEXT_HEAD: u64 = 10 * 60_000 * MS
+/// A body has thirty seconds and gets twenty more for every MiB that arrives, but it is never more than thirty ahead.
+/// Between two pieces no more than ten may pass.
+const BODY: u64 = 30_000 * MS
+const PER_MIB: u64 = 20_000 * MS
+const PAUSE: u64 = 10_000 * MS
+/// So much less may be bought: a chunk counts when it is whole, and every piece is reckoned in whole milliseconds.
+const CHANGE: u64 = 500 * MS
+/// A visitor of the console may leave each megabyte of its answer waiting for a minute.
+const UNREAD: u64 = 60_000 * MS
+/// How exactly the gateway keeps its own times.
+const CLOCK: u64 = 2_000 * MS
+/// A request waits at most this long for a disk that is slower than the journal, and then hears this.
+const HOLD: u64 = 5_000 * MS
+const SLOW_DISK: str = "The disk cannot keep up with the journal"
+/// What a request hears when its own key, or all keys of its person, already have as much as one may.
+const ITS_KEY: str = "This key already takes up"
+const ITS_PERSON: str = "All keys of this person together already take up"
+
+/// Reads everything at once, so that nothing waits for it.
+fn is_hurried(s: Scene) -> bool { s.reads == (Pace {}) && s.room >= 1_000_000 && s.naps.ms == 0 && !(s.leaves is .Deafens { .. }) }
+
+/// How long after the last word of the provider a client may still be busy with what it has heard. It makes room piece by
+/// piece, each has a way to go, and in between it sleeps.
+fn Scene.drag(s: Scene, c: ClientTruth) -> u64 {
+    if is_hurried(s) { return 0 }
+    let naps = if s.naps.ms > 0 { std.num.min(c.rx.len() / s.naps.every + 1, MOST_NAPS) } else { 0 }
+    ((3 * c.rx.len() / std.num.min(s.room, s.reads.piece) + 10) * (s.reads.pause_ms + 10) + naps * s.naps.ms) * MS
+}
+
+/// One way a request may rightly end, and when.
+@derive(Copy)
+struct Ending {
+    from: u64
+    to: u64
+    state: ix.core.State
+    reason: Option<ix.core.Reason> = .None
+}
+
+fn reason_of(status: u16) -> ix.core.Reason {
+    if status == 401 || status == 403 { .ProviderAuth } else if status == 429 { .ProviderLimit } else if status >= 500 { .ProviderFailed } else { .ProviderRejected }
+}
+
+/// Every ending that something in the run could have caused. It began at `begun`, and `waits` until the disk has caught up.
+fn endings_of(s: Scene, standing: Standing, t: Truth, revoked_ns: Option<u64>, begun: u64, waits: Option<u64>) -> Vec<Ending> {
+    let out: Vec<Ending> = []
+    let c: view ClientTruth = t.client
+    let asked = c.asked_ns ?? return out
+    // The disk may catch up at the last moment.
+    let too_long = begun + HOLD
+    if waits is .Some(until) && until > too_long { out.push(failed(too_long, if until > too_long + LAG { too_long + LAG } else { NEVER }, .Busy)) }
+    // Only the last account may end a request. One that is passed over leaves no trace in the answer.
+    let n = came_to(s, t)
+    if n == s.last_account() {
+        if s.at(n).fate is .Unreached { barrier } {
+            let why: ix.core.Reason = if barrier is .NoCredential { .ProviderNotConfigured } else { .ProviderUnreachable }
+            out.push(failed(waits ?? asked, if c.heard_ns is .Some(h) { h + LAG } else { NEVER }, why))
+        } else if t.last() is .Some(v) { push_provider_endings(mut out, s.at(v.account), v, asked, c) }
+    }
+    if c.left_ns is .Some(at) { out.push(Ending { from: at, to: at + LAG, state: .Cancelled, reason: .Some(.ClientLeft) }) }
+    if c.full_ns is .Some(at) {
+        let last = if t.last() is .Some(v) { std.num.max(at, v.said_ns) } else { at }
+        out.push(Ending { from: at + DEAF, to: last + DEAF + SILENCE_SLACK, state: .Cancelled, reason: .Some(.ClientLeft) })
+    }
+    for at in [t.stopped_ns, revoked_ns] {
+        // There is nothing left to stop once the provider has said everything.
+        let too_late = at is .Some(x) && t.last() is .Some(v) && v.told_ns is .Some(told) && told <= x
+        if at is .Some(x) { out.push(Ending { from: x, to: if too_late { NEVER } else { x + LAG }, state: .Cancelled, reason: .Some(.Stopped) }) }
+    }
+    // Nobody may see a list we could not cut down, so a torn one becomes a refusal of ours.
+    if s.call is .Models && standing is .Listed {
+        for i in 0..out.len() { if out[i].reason == .Some(.StreamBroken) { out[i].reason = .Some(.ProviderFailed) } }
+    }
+    let first = out.fold(NEVER, { a, e => std.num.min(a, e.to) })
+    out.filter { e => e.from <= first }
+}
+
+/// The account that a request came to. The stage sees nothing of one that cannot be reached: the gateway passes
+/// over it, before the first account and after one that turned the request down.
+fn came_to(s: Scene, t: Truth) -> u64 {
+    let next = if t.last() is .Some(v) { v.account + 1 } else { 0 }
+    let n = next.saturating_sub(1)
+    if next > 0 && !s.at(n).fate.is_rebuff() { return n }
+    while next < s.accounts() && !s.reaches(next) {
+        n = next
+        next += 1
+    }
+    n
+}
+
+fn failed(from: u64, to: u64, why: ix.core.Reason) -> Ending { Ending { from, to, state: .Failed, reason: .Some(why) } }
+
+fn push_provider_endings(mut out: Vec<Ending>, s: Scene, v: ServerTruth, asked: u64, c: ClientTruth) {
+    let whole = answer_of(s)
+    let head = std.bytes.find(whole, 0, whole.len(), "\r\n\r\n") + 4
+    // A client that takes its time also delays what the gateway notices behind the bytes still waiting.
+    let slow = !is_hurried(s)
+    let heard = if c.heard_ns is .Some(h) { h + LAG } else { NEVER }
+    match s.fate {
+        .Garbage => { if v.broke_ns is .Some(at) { out.push(failed(at, at + LAG, .ProviderUnreachable)) } }
+        // Once the status is known, nothing that follows changes whose fault it was.
+        .Refuses { word } => { if v.sent >= head { out.push(failed(asked, heard, if word is .Moved { .ProviderFailed } else { reason_of(word.status()) })) } }
+        .Early { .. } => { if v.sent >= head { out.push(failed(c.asked_ns ?? 0, heard, .ProviderRejected)) } }
+        // An error counts as soon as it has begun, and who hangs up in the middle of it may be named too.
+        .ErrorInside => { if v.sent >= wire_of(s, error_at(s)) { out.push(failed(asked, heard, .StreamBroken)) } }
+        .Whole | .Absent | .Unreached { .. } | .Breaks { .. } | .Silent { .. } => {
+            if v.told_ns is .Some(at) { out.push(Ending { from: at, to: heard, state: .Ok }) }
+            // A reset throws away what the gateway has not read yet, so it may know less than was sent. A client
+            // that takes its time makes that possible even after the last byte.
+            if slow && s.slams && v.quit_ns is .Some(at) { out.push(failed(at, NEVER, .StreamBroken)) }
+            let reset = s.slams && s.fate is .Breaks { .. }
+            if v.sent == whole.len() && !reset { return }
+            let why: ix.core.Reason = if v.sent >= head { .StreamBroken } else if s.fate is .Silent { .. } { .ProviderTimeout } else { .ProviderUnreachable }
+            if v.broke_ns is .Some(at) {
+                out.push(failed(at, if slow { NEVER } else { at + LAG }, why))
+                if reset { out.push(failed(at, if slow { NEVER } else { at + LAG }, .ProviderUnreachable)) }
+            } else if s.fate is .Silent { .. } {
+                // The answer has to begin in time, and half a head is no beginning. After it every byte counts, once
+                // the client has made room for it.
+                let since = std.num.max(v.said_ns, v.met_ns)
+                out.push(failed((if v.sent >= head { since } else { v.met_ns }) + SILENCE, since + s.drag(c) + SILENCE + SILENCE_SLACK, why))
+            }
+        }
+    }
+}
+
+/// Why the desk should have refused, if it should have.
+fn refusal_of(s: Scene, standing: Standing, asked: Option<u64>, revoked_ns: Option<u64>) -> Option<ix.core.Reason> {
+    match standing {
+        .Unknown => return .Some(.KeyNotFound)
+        .Spent => { if !(s.call is .Models) { return .Some(.BudgetExceeded) } }
+        .Good | .Listed | .Recorded => ()
+    }
+    if revoked_ns is .Some(at) && asked is .Some(a) && at < a { return .Some(.KeyInactive) }
+    // Nobody could be asked.
+    let shut = [n for n in 0..s.accounts() if s.at(n).fate is .Unreached { barrier: .NoCredential }].len()
+    if shut == s.accounts() { .Some(.ProviderNotConfigured) } else { .None }
+}
+
+fn code_of(r: Option<ix.core.Reason>) -> Option<str> { if r is .Some(x) { .Some(x.code()) } else { .None } }
+
+fn named(state: ix.core.State, reason: Option<ix.core.Reason>, at: u64) -> str {
+    let why = if reason is .Some(r) { " (${r.code()})" } else { "" }
+    "${state.word()}$why at ${show_ns(at)}"
+}
+
+fn holds(d: std.bytes.Bytes, what: str) -> bool { std.bytes.find(d, 0, d.len(), what) < d.len() }
+
+fn show_ns(at: u64) -> str { if at == NEVER { "never" } else { "${at / MS}.${(at % MS) / 1000} ms" } }
+
+/// What happened to a request, in the order one would ask.
+fn tell(t: Truth, notes: Vec<Note>, scene: u64) -> str {
+    let address = address_of(scene)
+    let c: view ClientTruth = t.client
+    let out = "client"
+    for (what, at) in [("asked", c.asked_ns), ("stopped reading", c.deaf_ns), ("was full", c.full_ns), ("left", c.left_ns), ("heard the end", c.heard_ns), ("was cut off", c.lost_ns)] {
+        if at is .Some(x) { out.push(" $what ${show_ns(x)},") }
+    }
+    out.push(" ${c.sent} bytes out, ${c.rx.len()} in")
+    if c.asked_ns is .None && c.time_up(.Must) is .Some(end) {
+        out.push(", its body had time until ${show_ns(end)}")
+        if c.log.len() <= 40 { for (at, total) in c.log { out.push(" $total@${show_ns(at)}") } }
+    }
+    for v in t.servers {
+        out.push("; account ${v.account} called ${show_ns(v.met_ns)}, got ${v.rx.len()} bytes, said ${v.sent} until ${show_ns(v.said_ns)}")
+        for (what, at) in [("finished", v.finished_ns), ("broke off", v.broke_ns), ("was let go", v.let_go_ns), ("closed", v.quit_ns)] {
+            if at is .Some(x) { out.push(", $what ${show_ns(x)}") }
+        }
+        out.push(" on line ${v.line}")
+    }
+    if t.stopped_ns is .Some(x) { out.push("; stopped ${show_ns(x)}") }
+    let id = ""
+    for n in notes {
+        match n.told {
+            .Started { s } => { if s.ip == address { id = s.id.clone(); out.push("; started ${show_ns(n.at_ns)}") } }
+            .Refused { s, f } => { if s.ip == address { out.push("; refused ${show_ns(n.at_ns)} ${code_of(f.reason) ?? ""}") } }
+            .Rested { account, trouble, .. } => { if account_at(account) is .Some((i, which)) && i == scene { out.push("; account $which rests ${show_ns(n.at_ns)} for $trouble") } }
+            .Finished { f } => { if f.id == id { out.push("; ended ${show_ns(n.at_ns)} as ${f.state.word()} ${code_of(f.reason) ?? ""}, ${f.http_status}, ${f.response_bytes} bytes") } }
+            .Waited { .. } => ()
+        }
+    }
+    out
+}
+
+/// The part of the answer's body that is in the first `sent` bytes on the wire.
+fn words_in(s: Scene, sent: u64) -> std.bytes.Bytes {
+    let wire = answer_of(s)
+    if read_message(wire.view_of()[0..std.num.min(sent, wire.len())], false) is .Some(m) { m.body.clone() } else { std.bytes.Bytes.new() }
+}
+
+/// What all requests of a run have in common.
+struct Run {
+    notes: Vec<Note>
+    taped: Vec<Taped>
+    /// When the key of the script was switched off.
+    revoked_ns: Option<u64>
+    leave: Leave
+    /// From when to when the disk was slower than the journal.
+    lags: Vec<(u64, u64)>
+}
+
+/// Every rule that request `i` breaks, in words.
+fn judge(script: Script, i: u64, t: Truth, run: Run, fit: Fit) -> Vec<str> {
+    let bad: Vec<str> = []
+    let s: view Scene = script.scenes[i]
+    let c: view ClientTruth = t.client
+    let closed = run.leave.closed_ns
+    judge_connection(mut bad, c, run.leave)
+    judge_patience(mut bad, s, c, closed)
+    if s.call is .Console {
+        judge_console(mut bad, s, i, t, run, fit)
+        return bad
+    }
+    let revoked_ns: Option<u64> = if script.revoked is .Some((_, key)) && key == s.key { run.revoked_ns } else { .None }
+
+    // What the desk was told about it, and when the first time.
+    let started: Vec<ix.core.Started> = []
+    let refused: Vec<(ix.core.Started, ix.core.Finished)> = []
+    let begun: u64 = 0
+    for n in run.notes {
+        match n.told {
+            .Started { s: x } => { if scene_at(x.ip) == .Some(i) { started.push(x.clone()); begun = n.at_ns } }
+            .Refused { s: x, f } => { if scene_at(x.ip) == .Some(i) { refused.push((x.clone(), f.clone())); begun = n.at_ns } }
+            .Finished { .. } | .Rested { .. } | .Waited { .. } => ()
+        }
+    }
+    let waits = catches_up(run.lags, begun)
+    let finished: Vec<(u64, ix.core.Finished)> = []
+    for x in started { for n in run.notes { if n.told is .Finished { f } && f.id == x.id { finished.push((n.at_ns, f.clone())) } } }
+    if started.len() + refused.len() > 1 { bad.push("told the desk ${started.len()} starts and ${refused.len()} refusals") }
+    if finished.len() != started.len() { bad.push("${started.len()} starts and ${finished.len()} finishes") }
+    if started.is_empty() && !t.servers.is_empty() { bad.push("a provider was asked about a request that never started") }
+
+    let heard = read_message(c.rx.view_of(), c.lost_ns is .Some(_) || c.heard_ns is .Some(_))
+    let want = refusal_of(s, script.keys[s.key], c.asked_ns, revoked_ns)
+    if refused.get_view(0) is .Some(r) && r.1.reason == .Some(.Busy) {
+        if !fit.own && !fit.all { bad.push("refused as busy, though there was room") }
+        if heard is .Some(m) && c.heard_ns is .Some(_) {
+            if holds(m.body, SLOW_DISK) != (waits is .Some(_)) { bad.push("refused as busy, and the disk is blamed for it wrongly or not at all") }
+            if waits is .None && !(if holds(m.body, ITS_KEY) { fit.own } else { fit.all }) { bad.push("refused as busy, and its key is blamed for it wrongly or not at all") }
+        }
+        return bad
+    }
+    if fit.is_full && want is .None && refused.is_empty() && c.left_ns is .None { bad.push("let in, though there was no room for it") }
+    if started.is_empty() {
+        judge_refusal(mut bad, s, c, refused.get_view(0), heard, want, revoked_ns, closed)
+        return bad
+    }
+    if want is .Some(why) && !(why is .KeyInactive) { bad.push("let through, though it should be refused with ${why.code()}") }
+
+    let fin = finished.get_view(0) ?? return bad
+    let (at, f) = (fin.0, fin.1.clone())
+    let fair = endings_of(s, script.keys[s.key], t, revoked_ns, begun, waits)
+    // Its first bytes went into a connection that the provider was closing.
+    let fumbled = f.reason == .Some(.ProviderUnreachable) && was_fumbled(t, c.asked_ns ?? 0, at)
+    // «Not now» for no reason, which real networks do not say, can hide an answer that came before the whole
+    // request was sent.
+    let hidden = script.faults.eagain_one_in > 0 && f.reason == .Some(.ProviderUnreachable) && t.last() is .Some(v) && s.at(v.account).cuts_in()
+    if hidden { return bad }
+    if !fumbled && !fair.any({ e => e.state == f.state && e.reason == f.reason && e.from <= at + MS && at <= e.to.saturating_add(MS) }) {
+        let could = [ named(e.state, e.reason, e.from) for e in fair ]
+        let rest = if could.is_empty() { "nothing had happened that could end it" } else { "it could only end as ${std.text.join(could, " or ")}" }
+        bad.push("ended as ${named(f.state, f.reason, at)}, but $rest")
+    }
+    judge_accounts(mut bad, s, i, t, run, started[0], waits, f, at, fumbled)
+    judge_answer(mut bad, s, i, script.keys[s.key], c, t.last(), heard, started[0].id, f)
+    let k = f.marks
+    let order: Vec<u64> = []
+    for x in [k.checked, k.sent, k.head, k.first_token, k.done] { if x > 0 { order.push(x) } }
+    for j in 1..order.len() { if order[j] < order[j - 1] { bad.push("marks out of order: $k") } }
+    if script.keys[s.key] is .Recorded { judge_tape(mut bad, s, question_of(s, i), run.taped.filter({ x => x.id == started[0].id }), heard, f) }
+    bad
+}
+
+/// After a whole answer the connection serves the next request, whoever sends it: a reverse proxy in front
+/// of us shares it between people. With a refusal of ours it may be closed, if the refusal says so.
+fn judge_connection(mut bad: Vec<str>, c: ClientTruth, leave: Leave) {
+    let heard = c.heard_ns ?? return
+    // On its way out the gateway closes with every answer, so that the proxy in front turns to another one.
+    if leave.warned_ns is .Some(at) && leave.closed_ns is .None && c.asked_ns is .Some(asked) && asked > at + LAG && !(c.again is .SaidClose) {
+        bad.push("the connection was kept, though the gateway is leaving")
+    }
+    // Whoever is leaving may close, and somebody who stopped reading for minutes has lost it anyway.
+    let last_ns = heard + 1_000 * MS
+    if c.deaf_ns is .Some(_) || (leave.closed_ns is .Some(at) && at <= last_ns) { return }
+    if leave.warned_ns is .Some(at) && at <= last_ns && c.again is .SaidClose { return }
+    match c.again {
+        .Served => (),
+        .SaidClose => if read_message(c.rx.view_of(), true) is .Some(m) && m.field("x-kept") is .Some(_) { bad.push("the connection was closed after a whole answer") },
+        _ => bad.push("the connection was dead after a whole answer: ${c.again}"),
+    }
+}
+
+/// Whether a request found a place, and its body room among the others.
+@derive(Copy, Show)
+struct Fit {
+    /// Surely not.
+    is_full: bool = false
+    /// Its own key, or all together, may have taken what it did not find.
+    own: bool = false
+    all: bool = false
+}
+
+/// Reckons it from what the stage saw, at every piece of the body. A piece counts when it has arrived.
+fn fit_of(script: Script, truths: Vec<Truth>, run: Run, i: u64) -> Fit {
+    let s: view Scene = script.scenes[i]
+    let c: view ClientTruth = truths[i].client
+    let room = script.size.bodies
+    let share = room / 4
+    // The only body of a key may be larger than its share. All visitors together never get more than theirs.
+    let visits = s.call is .Console
+    let over = c.first_end()
+    let out = place_of(script, truths, run, i)
+    for (at, brought) in c.log {
+        if out.is_full { return out }
+        let h = held_by_others(script, truths, i, at)
+        let least = without_frames(s, brought)
+        if h.may + brought > room { out.all = true }
+        if (visits || h.may_share > 0) && h.may_share + brought > share { out.own = true }
+        out.is_full = at + LAG < over && (h.sure + least > room || ((visits || h.sure_share > 0) && h.sure_share + least > share))
+    }
+    out
+}
+
+/// Whether the head of a request to a model found a place. A request has one until the journal gets its line. Visitors
+/// of the console have addresses of their own here, and there are never more of them than places.
+fn place_of(script: Script, truths: Vec<Truth>, run: Run, i: u64) -> Fit {
+    let at = truths[i].client.head_ns ?? return Fit {}
+    if script.scenes[i].call is .Console { return Fit {} }
+    let h = Held {}
+    for j in 0..script.scenes.len() {
+        let from = truths[j].client.head_ns ?? continue
+        if j == i || script.scenes[j].call is .Console { continue }
+        let (to, was_let_in) = run.end_of(j) ?? (NEVER, false)
+        let shares = script.scenes[j].key == script.scenes[i].key
+        if from <= at + LAG && at <= to {
+            h.may += 1
+            if shares { h.may_share += 1 }
+        }
+        if was_let_in && from + LAG <= at && at + LAG <= to {
+            h.sure += 1
+            if shares { h.sure_share += 1 }
+        }
+    }
+    let (all, own) = (script.size.running, of_holder(script.size))
+    Fit { is_full: h.sure >= all || h.sure_share >= own, own: h.may_share >= own, all: h.may >= all }
+}
+
+/// When request `i` was over for the desk, and whether it had surely been let in.
+fn Run.end_of(r: Run, i: u64) -> Option<(u64, bool)> {
+    let id: Option<str> = .None
+    for n in r.notes {
+        match n.told {
+            .Started { s } => { if scene_at(s.ip) == .Some(i) { id = .Some(s.id.clone()) } }
+            .Refused { s, .. } => { if scene_at(s.ip) == .Some(i) { return .Some((n.at_ns, false)) } }
+            .Finished { f } => { if id == .Some(f.id.clone()) { return .Some((n.at_ns, true)) } }
+            .Rested { .. } | .Waited { .. } => ()
+        }
+    }
+    .None
+}
+
+/// Bytes that others may hold and surely hold at one moment, in all and out of the same share.
+@derive(Copy)
+struct Held { may: u64 = 0, may_share: u64 = 0, sure: u64 = 0, sure_share: u64 = 0 }
+
+/// A body may be there until its answer begins to reach the client, whatever the answer is, or some seconds after the end
+/// of a request without one. It surely is until the last provider begins to answer.
+fn held_by_others(script: Script, truths: Vec<Truth>, i: u64, at: u64) -> Held {
+    let s: view Scene = script.scenes[i]
+    let h = Held {}
+    for j in 0..script.scenes.len() {
+        if j == i { continue }
+        let c: view ClientTruth = truths[j].client
+        let x: view Scene = script.scenes[j]
+        let shares = if s.call is .Console { x.call is .Console } else { !(x.call is .Console) && x.key == s.key }
+        let last: u64 = 0
+        for y in [c.left_ns, c.heard_ns, c.lost_ns] { if y is .Some(z) { last = std.num.max(last, z) } }
+        // «Go on» is no answer.
+        let answered = if x.asks_first { c.first_ns } else { c.heard_from_ns }
+        if at <= (if answered is .Some(z) { z + LAG } else { last + 6_000 * MS }) {
+            let may = c.brought(at + LAG)
+            h.may += may
+            if shares { h.may_share += may }
+        }
+        // Without a provider it may have been turned away before.
+        let began = if truths[j].last() is .Some(v) { std.num.min(v.began_ns ?? NEVER, c.first_end()) } else { 0 }
+        if at + LAG <= began {
+            let sure = without_frames(x, c.brought(at.saturating_sub(LAG)))
+            h.sure += sure
+            if shares { h.sure_share += sure }
+        }
+    }
+    h
+}
+
+/// Bytes of the body among `brought` on the wire, at least.
+fn without_frames(s: Scene, brought: u64) -> u64 { if s.unsized { brought.saturating_sub(brought / 400 + 40) } else { brought } }
+
+/// How much of its body had left by `at`.
+fn ClientTruth.brought(c: ClientTruth, at: u64) -> u64 {
+    let out: u64 = 0
+    for (when, total) in c.log { if when <= at { out = total } }
+    out
+}
+
+/// The first sign that the request is over: an answer begins, or the connection does not go on.
+fn ClientTruth.first_end(c: ClientTruth) -> u64 {
+    let out = NEVER
+    for x in [c.heard_from_ns, c.lost_ns, c.left_ns] { if x is .Some(at) { out = std.num.min(out, at) } }
+    out
+}
+
+/// Something that comes at the last moment may be in time or not. From one moment on the gateway may have stopped waiting,
+/// and from another it must have.
+@derive(Copy, Eq, Show)
+enum Limit { May, Must }
+
+/// When the time for a body runs out. `.None`: it was whole before. The head is its first piece.
+fn ClientTruth.time_up(c: ClientTruth, limit: Limit) -> Option<u64> {
+    let head = c.head_ns?
+    let (early, late, change): (u64, u64, u64) = if limit is .May { (LAG, 0, CHANGE) } else { (0, LAG, 0) }
+    let (due, last, before) = (head + BODY, head, 0u64)
+    for (when, total) in c.log {
+        let end = std.num.min(due - change, last + PAUSE)
+        if when + early > end + late { return .Some(end) }
+        due = std.num.min(when + BODY, due + (total - before) * PER_MIB / (1 << 20))
+        last = when
+        before = total
+    }
+    if c.asked_ns is .Some(_) { .None } else { .Some(std.num.min(due - change, last + PAUSE)) }
+}
+
+/// Nobody holds a connection for long without using it, and nobody is cut off before his time.
+fn judge_patience(mut bad: Vec<str>, s: Scene, c: ClientTruth, closed: Option<u64>) {
+    if c.refused || !c.called || closed is .Some(_) { return }
+    // «Go on» is no sign of the end, and whoever reads slowly has the rest late.
+    if s.asks_first && !is_hurried(s) { return }
+    let ended = if s.asks_first { NEVER } else { c.first_end() }
+    if s.asks_first { for x in [c.heard_ns, c.lost_ns, c.left_ns] { if x is .Some(at) { ended = std.num.min(ended, at) } } }
+    let head = c.head_ns ?? NEVER
+    let first = c.calls_ns + FIRST_HEAD
+    let (what, from, to) = if c.is_fresh && head > first + LAG {
+        ("its first head", first, first)
+    } else if head == NEVER {
+        ("a head", c.calls_ns, c.calls_ns + NEXT_HEAD)
+    } else {
+        ("a body", if c.is_fresh && head + LAG > first { first } else { c.time_up(.May) ?? NEVER }, c.time_up(.Must) ?? NEVER)
+    }
+    if to != NEVER && (ended == NEVER || ended > to + CLOCK) { bad.push("the gateway waited for $what for more than ${show_ns(to - c.calls_ns)}") }
+    let is_timed_out = read_message(c.rx.view_of(), true) is .Some(m) && m.status() == 408
+    if is_timed_out && ended + LAG < from { bad.push("cut off ${show_ns(ended - c.calls_ns)} after the call, though it was in time") }
+}
+
+/// The console's side: everything passes as it came, except who asks, and the desk never hears of it.
+fn judge_console(mut bad: Vec<str>, s: Scene, i: u64, t: Truth, run: Run, fit: Fit) {
+    let leave = run.leave
+    let closed = leave.closed_ns
+    let c: view ClientTruth = t.client
+    for n in run.notes {
+        let ip = match n.told { .Started { s: x } => x.ip.clone(), .Refused { s: x, .. } => x.ip.clone(), _ => "" }
+        if scene_at(ip) == .Some(i) { bad.push("the desk heard of a request for the console") }
+    }
+    if t.servers.len() > 1 { bad.push("the console got it ${t.servers.len()} times") }
+    if c.full_ns is .Some(full) && c.lost_ns is .Some(at) {
+        // How much of the answer had already gone out by then is not known here.
+        let most = full + UNREAD + UNREAD * words_of(s).len() / (1 << 20)
+        if at + LAG < full + UNREAD { bad.push("a visitor who did not read was cut off after ${show_ns(at - full)}") }
+        if at > most + CLOCK { bad.push("a visitor who did not read was kept for ${show_ns(at - full)}") }
+    }
+    if t.last() is .Some(v) {
+        // It writes nothing into the journal, so it never waits for the disk.
+        if c.asked_ns is .Some(asked) && v.met_ns > asked + LAG { bad.push("the console was called ${show_ns(v.met_ns - asked)} after the visitor had asked") }
+        let over: u64 = 0
+        for x in [c.left_ns, c.heard_ns, c.lost_ns] { if x is .Some(at) { over = std.num.max(over, at) } }
+        judge_line(mut bad, "the console", s, v, over, leave)
+        let got = read_message(v.rx.view_of(), true) ?? return
+        if got.start != "POST ${path_of(s)} HTTP/1.1" { bad.push("the console got ${got.start}") }
+        for (name, value) in [("cookie", COOKIE), ("authorization", PASS), ("x-ix-client-ip", address_of(i))] {
+            let all = [f.1.clone() for f in got.fields if f.0 == name]
+            if all.len() != 1 || all[0] != value { bad.push("the console got $all as $name") }
+        }
+        if !std.bytes.starts_with(question_of(s, i), got.body.view_of()) { bad.push("the console got another body") }
+    }
+    if c.asked_ns is .None || c.time_up(.May) is .Some(_) || c.left_ns is .Some(_) || c.deaf_ns is .Some(_) || closed is .Some(_) { return }
+    let words = words_of(s)
+    let heard = read_message(c.rx.view_of(), c.lost_ns is .Some(_) || c.heard_ns is .Some(_))
+    let status = if heard is .Some(m) { m.status() } else { 0 }
+    if t.servers.is_empty() && status == 503 && !(s.fate is .Absent) {
+        if !fit.own && !fit.all { bad.push("the console was full, though there was room") }
+        return
+    }
+    if s.unsized {
+        if status != 411 || !t.servers.is_empty() { bad.push("a body of unknown length for the console heard $status") }
+        return
+    }
+    if t.servers.is_empty() && status >= 500 && was_fumbled(t, c.asked_ns ?? 0, c.got_ns) { return }
+    let cut: Option<u64> = match s.fate { .Breaks { after } | .Silent { after } => .Some(after), _ => .None }
+    // A reset may take with it what had already been said.
+    let lost_all = status >= 500 && s.slams && s.fate is .Breaks { .. }
+    let lost_some = s.slams && !is_hurried(s) && t.last() is .Some(v) && v.quit_ns is .Some(_)
+    if s.fate is .Absent || lost_all || (cut is .Some(after) && after < wire_of(s, 0)) {
+        if status < 500 { bad.push("no answer came from the console, the client heard $status") }
+        return
+    }
+    let m = heard ?? {
+        bad.push("the console answered, the client heard nothing")
+        return
+    }
+    if status != 200 || m.field("set-cookie") != .Some(NEW_COOKIE) || m.field("x-kept") != .Some("yes") { bad.push("the console's answer came with another head: ${m.start}") }
+    if !std.bytes.starts_with(words.view_of(), m.body.view_of()) { bad.push("the client heard other bytes than the console said") }
+    if cut is .None && !lost_some && (c.heard_ns is .None || m.body.len() != words.len()) { bad.push("the client heard ${m.body.len()} of ${words.len()} bytes of the console's answer") }
+    if t.last() is .Some(v) && c.heard_ns is .Some(_) && c.got_ns > v.said_ns + s.drag(c) + LAG { bad.push("the last byte came ${show_ns(c.got_ns - v.said_ns)} after the console said it") }
+}
+
+/// A request that never started: refused by us, or gone before it was whole.
+fn judge_refusal(
+    mut bad: Vec<str>, s: Scene, c: ClientTruth, refused: Option<view (ix.core.Started, ix.core.Finished)>, heard: Option<Message>,
+    want: Option<ix.core.Reason>, revoked_ns: Option<u64>, closed: Option<u64>,
+) {
+    // Whoever is told 408 may still be busy with its head, and nobody knows whose request that was.
+    if c.is_fresh && c.head_ns is .Some(at) && at + LAG > c.calls_ns + FIRST_HEAD { return }
+    let late = closed is .Some(at) && at <= (c.asked_ns ?? NEVER).saturating_add(LAG)
+    let left_at_once = c.left_ns is .Some(l) && c.asked_ns is .Some(a) && l <= a + LAG
+    let revoked_just_then = revoked_ns is .Some(at) && c.asked_ns is .Some(a) && at <= a + LAG
+    // Broken off in the middle of its body, or not whole in time: that gets a line, but it is no refusal. A client that
+    // hangs up at once may take its last bytes with it.
+    let may_be_cut = c.time_up(.May) is .Some(_)
+    if refused is .Some(r) && (may_be_cut || left_at_once) && r.1.state is .Cancelled && r.1.reason == .Some(.ClientLeft) { return }
+    let was_seen = !(c.left_ns is .Some(l) && l <= (c.head_ns ?? 0) + LAG)
+    if c.time_up(.Must) is .Some(_) && refused is .None && was_seen && !late { bad.push("a request that broke off in its body left no trace") }
+    if refused is .Some(r) {
+        let got = r.1.reason
+        let fair = want == got || (revoked_ns is .Some(_) && got == .Some(.KeyInactive))
+        if !fair { bad.push("refused with ${code_of(got) ?? "nothing"}, expected ${code_of(want) ?? "no refusal"}") }
+        if r.1.state != .Failed { bad.push("a refusal was recorded as ${r.1.state.word()}") }
+        if heard is .Some(m) && c.heard_ns is .Some(_) {
+            if m.field("x-ix-reason") != code_of(got) { bad.push("the refusal names ${m.field("x-ix-reason") ?? "nothing"}, the desk heard ${code_of(got) ?? "nothing"}") }
+            if m.field("x-ix-request-id") != .Some(r.0.id.clone()) { bad.push("the refusal carries another number than its record") }
+        }
+    } else if c.asked_ns is .Some(_) && !late && !left_at_once {
+        bad.push("a whole request left no trace")
+    }
+    if c.asked_ns is .Some(_) && want is .None && !late && !left_at_once && !revoked_just_then && !may_be_cut { bad.push("a good request was not let through") }
+    if s.leaves is .Stalls { .. } && c.asked_ns is .None && c.lost_ns is .None && !c.refused && c.heard_ns is .None && c.left_ns is .None {
+        bad.push("a stalled upload was kept for ever")
+    }
+}
+
+/// One entry of `Finished.attempts`. Status 0: no answer came, and `why` says why.
+@derive(Eq, Show, std.Json)
+struct Attempt { account: str, status: u16, why: str = "", us: u64 }
+
+/// Whether a provider was closing a connection just when the gateway sent something into it, at a time
+/// that explains an end at `at` of a request made at `asked`. Before that the gateway knew better.
+fn was_fumbled(t: Truth, asked: u64, at: u64) -> bool { t.fumbles.any({ q => q + 5 * MS >= asked && q <= at && at <= q + LAG }) }
+
+/// Whether a request that began at `at` may have had to wait for the disk. For a moment after it has caught up, newcomers
+/// still wait behind the others.
+fn Run.may_wait(r: Run, at: u64) -> bool { r.lags.any({ l => l.0 <= at && at <= l.1 + LAG }) }
+
+/// Whoever has to wait for the disk is counted once, and once more when that takes too long. First come, first served.
+fn judge_waits(mut bad: Vec<str>, script: Script, truths: Vec<Truth>, run: Run) {
+    let must = run.notes.count({ n => n.told is .Started { .. } && catches_up(run.lags, n.at_ns) is .Some(_) })
+    let may = run.notes.count({ n => n.told is .Started { .. } && run.may_wait(n.at_ns) })
+    let waited = run.notes.count({ n => n.told is .Waited { refused: false } })
+    if waited < must || waited > may { bad.push("$waited requests are said to have waited for the disk, there were $must") }
+    let ended = run.notes.count({ n => n.told is .Finished { f } && f.reason == .Some(.Busy) })
+    let refused = run.notes.count({ n => n.told is .Waited { refused: true } })
+    if refused != ended { bad.push("$refused requests are said to have waited too long, there were $ended") }
+    // Lines have numbers in the order in which the gateway opens them, so whoever got a new one from its first account
+    // tells when it went.
+    let lines = lines_of(truths)
+    let last: u64 = 0
+    for n in run.notes {
+        let .Started { s } = n.told else { continue }
+        let i = scene_at(s.ip) ?? continue
+        let v = truths[i].servers.get_view(0) ?? continue
+        let (first, _) = lines.get_cloned(v.line) ?? continue
+        if !run.may_wait(n.at_ns) || first != v.met_ns || v.account != script.scenes[i].blind() { continue }
+        if v.line < last { bad.push("request $i went before somebody who had waited for the disk longer") }
+        last = v.line
+    }
+}
+
+/// What only the whole run can show.
+fn judge_run(script: Script, truths: Vec<Truth>, run: Run) -> Vec<str> {
+    let bad: Vec<str> = []
+    judge_waits(mut bad, script, truths, run)
+    judge_spells(mut bad, script, truths, run)
+    // A request whose first bytes are lost ends there. Sent again, it could be paid twice. Somebody may have stopped it
+    // while they were on their way.
+    for q in truths[0].fumbles {
+        let lost = run.notes.any({ n => n.told is .Finished { f } && !(f.state is .Ok) && n.at_ns + 5 * MS >= q && n.at_ns <= q + LAG })
+        for i in 0..truths.len() {
+            let c: view ClientTruth = truths[i].client
+            // Whoever reads slowly has the rest of the bad news later.
+            let hears = [c.heard_from_ns ?? 0, c.got_ns].any({ at => at >= q && at <= q + LAG })
+            lost = lost || (script.scenes[i].call is .Console && truths[i].servers.is_empty() && hears)
+        }
+        if !lost { bad.push("a provider closed a connection at ${show_ns(q)} with a request on its way, and nobody lost one") }
+    }
+    let lines = lines_of(truths)
+    for line in lines.keys() {
+        let (first, last) = lines.get_cloned(line) ?? continue
+        if last - first > AGE + LAG { bad.push("line $line was used for ${show_ns(last - first)}") }
+    }
+    bad
+}
+
+/// How long a connection may be used at all.
+const AGE: u64 = 240_000 * MS
+
+/// When each connection got its first and its last request.
+fn lines_of(truths: Vec<Truth>) -> Map<u64, (u64, u64)> {
+    let out: Map<u64, (u64, u64)> = Map.new()
+    for t in truths {
+        for v in t.servers {
+            let (first, last) = out.get_cloned(v.line) ?? (v.met_ns, v.met_ns)
+            out.insert(v.line, (std.num.min(first, v.met_ns), std.num.max(last, v.met_ns)))
+        }
+    }
+    out
+}
+
+/// The answer is whole, and the connection can serve the next request.
+fn ServerTruth.is_free(v: ServerTruth, s: Scene) -> bool { v.finished_ns is .Some(_) && v.got_all && s.keeps_line() }
+
+/// How long a connection may wait for the next request.
+const IDLE: u64 = 30_000 * MS
+
+/// A connection to a provider that waited for its next request, from somewhere between `early` and `late`.
+@derive(Copy)
+struct Spell {
+    line: u64
+    early: u64
+    late: u64
+    until: u64
+    /// The client has heard the answer to its end, so the gateway has nothing left to do on this connection.
+    is_sure: bool
+    /// The gateway ended it, and not the provider or the next request.
+    let_go: bool
+}
+
+fn spells_of(script: Script, truths: Vec<Truth>) -> Vec<Spell> {
+    let out: Vec<Spell> = []
+    for i in 0..truths.len() {
+        let t: view Truth = truths[i]
+        for k in 0..t.servers.len() {
+            let v: view ServerTruth = t.servers[k]
+            let early = v.finished_ns ?? continue
+            // Nobody ended it: that is far away, but one can still reckon with it.
+            let until = v.let_go_ns ?? v.quit_ns ?? NEVER / 2
+            if v.passed_on {
+                for j in 0..truths.len() {
+                    for n in 0..truths[j].servers.len() {
+                        let w: view ServerTruth = truths[j].servers[n]
+                        if w.line == v.line && w.met_ns >= early && (j != i || n != k) { until = std.num.min(until, w.met_ns) }
+                    }
+                }
+            }
+            // Of an answer that nobody heard, because another account was asked, the gateway may not have read the end.
+            let is_heard = k + 1 == t.servers.len() && v.account == came_to(script.scenes[i], t) && v.is_free(script.scenes[i].at(v.account))
+            let heard: Option<u64> = if is_heard { t.client.heard_ns } else { .None }
+            out.push(Spell {
+                line: v.line, early, late: std.num.max(early, heard ?? 0) + LAG, until, is_sure: heard is .Some(_), let_go: v.let_go_ns is .Some(_),
+            })
+        }
+    }
+    out
+}
+
+/// A quarter of the places is how many connections may wait, those to all providers and to the console together. Who has
+/// waited longest goes first, and nobody without need.
+fn judge_spells(mut bad: Vec<str>, script: Script, truths: Vec<Truth>, run: Run) {
+    let most = script.size.running / 4
+    let lines = lines_of(truths)
+    let all = spells_of(script, truths)
+    for w in all {
+        if !w.is_sure { continue }
+        let together = all.count({ o => o.is_sure && o.late <= w.late && o.until > w.late + LAG })
+        if together > most { bad.push("$together connections to providers waited together at ${show_ns(w.late)}, and only $most may") }
+        let (born, _) = lines.get_cloned(w.line) ?? continue
+        // Whoever leaves takes along the connection he has just been given.
+        let is_taken = run.notes.any({ n => n.told is .Finished { f } && !(f.state is .Ok) && n.at_ns <= w.until + LAG && n.at_ns + LAG >= w.until })
+        let leaves = [run.leave.closed_ns, run.leave.left_ns].any({ at => at is .Some(x) && x <= w.until + LAG })
+        if !w.let_go || is_taken || leaves || w.until + LAG >= w.early + IDLE || w.until + LAG >= born + AGE { continue }
+        let others = all.count({ o => o.line != w.line && o.early <= w.until + LAG && o.until + LAG >= w.until })
+        if others < most { bad.push("line ${w.line} was closed after ${show_ns(w.until - w.early)}, though only $others others waited") }
+        if all.any({ o => o.is_sure && o.line != w.line && o.late + LAG < w.early && o.until > w.until + LAG }) { bad.push("line ${w.line} was closed at ${show_ns(w.until)}, though another had waited longer") }
+    }
+}
+
+/// What happened to the connection after this request, which was over at `over`.
+fn judge_line(mut bad: Vec<str>, who: str, s: Scene, v: ServerTruth, over: u64, leave: Leave) {
+    if v.rushed { bad.push("$who got the next request before its answer had ended") }
+    let free = v.is_free(s)
+    if v.wasted && !free { bad.push("$who had said that it closes, and got another request") }
+    if v.passed_on || v.quit_ns is .Some(_) || v.broke_ns is .Some(_) { return }
+    let gone = v.let_go_ns ?? {
+        bad.push("the connection to $who was never closed")
+        return
+    }
+    if !free { return }
+    // For a client that does not read, the gateway keeps the end of the answer waiting.
+    let done = std.num.max(v.finished_ns ?? return, over)
+    // It only hears of the end when it looks.
+    let lag = LAG + s.takes.pause_ms * MS
+    if gone > done + IDLE + lag { bad.push("the connection to $who was kept for ${show_ns(gone - done)}") }
+    if leave.left_ns is .Some(left) && gone > std.num.max(left, done) + LAG + lag { bad.push("the connection to $who was closed ${show_ns(gone - left)} after the gateway had left") }
+}
+
+/// Which accounts were asked, with what, and what the desk and the journal know about them. `waits`: see [[endings_of]].
+fn judge_accounts(mut bad: Vec<str>, s: Scene, i: u64, t: Truth, run: Run, started: ix.core.Started, waits: Option<u64>, f: ix.core.Finished, at: u64, fumbled: bool) {
+    let leave = run.leave
+    let called = [v.account for v in t.servers]
+    let seen = if t.last() is .Some(v) { v.account + 1 } else { 0 }
+    let walk = [n for n in 0..seen if s.reaches(n)]
+    // Whoever waited too long was on its way to the first account that has a credential.
+    let held = f.reason == .Some(.Busy)
+    let came = if held { s.blind() } else { came_to(s, t) }
+    if called != walk { bad.push("accounts were called in the order $called") }
+    // Nothing else that goes on may keep a request waiting, only the disk, and that keeps everybody waiting.
+    if t.servers.get_view(0) is .Some(first) && t.client.asked_ns is .Some(asked) {
+        let due = waits ?? asked
+        if first.met_ns < due { bad.push("a provider was called ${show_ns(due - first.met_ns)} too early") }
+        if first.met_ns > due + LAG { bad.push("a provider was called ${show_ns(first.met_ns - due)} later than it could have been") }
+    }
+    if t.servers.len() > s.last_account() + 1 { bad.push("asked ${t.servers.len()} accounts, though account ${s.last_account()} may already have worked") }
+    if started.account != account_of(i, 0) { bad.push("started at account ${started.account}") }
+    for v in t.servers {
+        if holds(v.rx, "sk-ix-") { bad.push("the client's key reached account ${v.account}") }
+        judge_line(mut bad, "account ${v.account}", s.at(v.account), v, at, leave)
+        // A provider that works for nobody costs money. One that reads nothing hears of the end when it writes.
+        if !v.is_free(s.at(v.account)) && !s.at(v.account).cuts_in() && v.let_go_ns is .Some(gone) && s.takes == (Pace {}) && gone > at + LAG + s.writes.pause_ms * MS { bad.push("account ${v.account} was let go ${show_ns(gone - at)} after the end") }
+        let got = read_message(v.rx.view_of(), true) ?? continue
+        let question = question_to(s, i, model_at(s, v.account))
+        if !std.bytes.starts_with(question, got.body.view_of()) || (got.whole && got.body.len() != question.len()) { bad.push("account ${v.account} got another body") }
+        if !got.whole && !s.at(v.account).cuts_in() && f.state is .Ok { bad.push("account ${v.account} got half a request") }
+        // Nobody waits for this answer any more.
+        for gone in [t.client.left_ns, t.stopped_ns] {
+            if gone is .Some(x) && v.met_ns > x + LAG { bad.push("account ${v.account} was called ${show_ns(v.met_ns - x)} after the request was over") }
+        }
+    }
+    // Every account that turned the request down has to rest, and no other.
+    for n in 0..s.accounts() {
+        let told: Vec<ix.desk.Trouble> = []
+        for x in run.notes {
+            if x.told is .Rested { account, model, trouble } && account == account_of(i, n) {
+                told.push(trouble)
+                // A list of models names none.
+                if model != (if s.call is .Models { "" } else { model_at(s, n) }) { bad.push("account $n was rested for the model $model") }
+            }
+        }
+        let fate = s.at(n).fate
+        let due: Option<ix.desk.Trouble> = if fate.means() is .Rest { trouble } && !(trouble is .Missing && s.second) { .Some(trouble) } else { .None }
+        // Its answer had arrived, and nobody ended the request before anybody could look at it.
+        let met = if s.reaches(n) {
+            t.of_account(n) is .Some(v) && v.sent >= wire_of(s.at(n), words_of(s.at(n)).len().saturating_sub(1)) && (n + 1 < seen || !(f.state is .Cancelled))
+        } else { n <= came && !(held && n == came) && !fumbled && !(f.state is .Cancelled | .Interrupted) }
+        if told.len() > 1 { bad.push("account $n was rested ${told.len()} times") }
+        if told.len() == 1 && due is .None { bad.push("account $n was rested, though it is well") }
+        if told.len() == 0 && due is .Some(_) && met { bad.push("account $n turned the request down and was not rested") }
+        if told.len() == 1 && due is .Some(want) && told[0] != want { bad.push("account $n was rested for ${told[0]}, it said $fate") }
+    }
+    let last = came
+    let earlier: Vec<Attempt> = []
+    if !f.attempts.is_empty() {
+        match (try std.json.decode<Vec<Attempt>>(f.attempts)) {
+            .Ok(list) => { earlier = list }
+            .Err(e) => bad.push("the record's attempts cannot be read, $e: ${f.attempts}")
+        }
+    }
+    // The request ended while the gateway was on its way from the account that was asked last to the next one.
+    if f.state is .Cancelled | .Interrupted && earlier.len() + 1 >= seen && earlier.len() <= std.num.min(came + 1, s.last_account()) { last = earlier.len() }
+    // Nobody has seen the call that got lost.
+    if fumbled {
+        last = seen
+        while last + 1 < s.accounts() && !s.reaches(last) { last += 1 }
+    }
+    if earlier.len() != last { bad.push("the record tells of ${earlier.len()} earlier attempts, there were $last: ${f.attempts}") }
+    for n in 0..std.num.min(earlier.len(), last) {
+        let status = if s.at(n).fate is .Refuses { word } { word.status() } else { 0 }
+        if earlier[n].account != account_of(i, n) || earlier[n].status != status || (s.at(n).fate is .Unreached { barrier } && earlier[n].why != barrier.word()) { bad.push("attempt $n is recorded as ${earlier[n]}") }
+    }
+    // The gateway would have gone on from the last one too.
+    let in_vain = last + 1 == s.accounts() && s.at(last).fate.is_rebuff()
+    if f.passed_over && !in_vain { bad.push("account $last is said to have been asked in vain, it did ${s.at(last).fate}") }
+    if !f.passed_over && in_vain && f.state is .Failed && !held && !fumbled { bad.push("account $last was asked in vain, and the record does not say so") }
+    if s.call is .Models { return }
+    if started.model != model_at(s, 0) || started.asked != (if s.alias { asked_model(s) } else { "" }) || started.billing != billing_of(0) {
+        bad.push("started with ${started.model} for ${started.asked}, ${started.billing}")
+    }
+    let answered = (f.provider.clone(), f.account.clone(), f.model.clone(), f.billing)
+    let paid: Option<ix.core.Billing> = if last == 0 { .None } else { .Some(billing_of(last)) }
+    let expected = if last == 0 { ("", "", "", paid) } else { (provider_of(s), account_of(i, last), model_at(s, last), paid) }
+    if answered != expected { bad.push("the record names $answered as the one that answered, it was $expected") }
+}
+
+/// What the client heard, against what the last account said and the journal believes.
+fn judge_answer(
+    mut bad: Vec<str>, scene: Scene, i: u64, standing: Standing, c: ClientTruth, last: Option<view ServerTruth>, heard: Option<Message>, id: str,
+    f: ix.core.Finished,
+) {
+    let s = scene.at(if last is .Some(v) { v.account } else { 0 })
+    let words = words_of(s)
+    let m = heard ?? {
+        if f.state is .Ok && c.left_ns is .None { bad.push("recorded as ok, but the client heard nothing") }
+        return
+    }
+    let ours = m.field("x-ix-reason") is .Some(_)
+    if m.field("x-ix-request-id") != .Some(id.clone()) { bad.push("the client heard number ${m.field("x-ix-request-id") ?? "none"}, the record has $id") }
+    if m.status() != f.http_status { bad.push("the client heard ${m.status()}, the record says ${f.http_status}") }
+    if m.field("location") is .Some(_) { bad.push("the client was sent to another address") }
+    if ours {
+        if m.field("x-ix-reason") != code_of(f.reason) { bad.push("the answer names ${m.field("x-ix-reason") ?? "nothing"}, the record ${code_of(f.reason) ?? "nothing"}") }
+        // Whoever hangs up in the middle of it has not heard the reason.
+        if f.reason == .Some(.Busy) && c.heard_ns is .Some(_) && !holds(m.body, SLOW_DISK) { bad.push("whoever waited too long for the disk was not told so") }
+    } else if !(s.fate is .Early { .. }) {
+        if s.call is .Models && standing is .Listed {
+            if holds(m.body, "secret-model") { bad.push("a model outside the key's list was shown") }
+        } else if !std.bytes.starts_with(words.view_of(), m.body.view_of()) {
+            bad.push("the client heard other bytes than the provider sent")
+        } else if m.whole && c.heard_ns is .Some(_) && m.body.len() != words.len() && !(s.framing is .Close && (m.body.len() >= point_of(s) || s.is_torn())) {
+            // Without a length nobody can tell a break from an end once the model has said it stops, nor in
+            // an error.
+            bad.push("a clean end after ${m.body.len()} of ${words.len()} bytes")
+        }
+        if m.field("set-cookie") is .Some(_) { bad.push("the provider's cookie reached the client") }
+        if m.field("x-kept") is .None { bad.push("a field of the provider's answer is missing") }
+    }
+    let v = last ?? return
+    // The last event has passed, but the provider never closed its body: there was no end to pass on.
+    let endless = v.finished_ns is .None
+    if f.state is .Ok && !endless && c.left_ns is .None && !(m.whole && c.heard_ns is .Some(_)) { bad.push("recorded as ok, but the client heard no end") }
+    // For a client that does not read, or has left, the gateway does not read on either.
+    let left_before = c.left_ns is .Some(l) && l <= v.said_ns + LAG
+    // A reset takes with it what is still on its way. The record tells how much had arrived.
+    let lost_some = s.slams && s.fate is .Breaks { .. } && f.response_bytes < words.len()
+    if !left_before && !lost_some && f.state is .Ok && v.sent >= wire_of(s, words.len()) && !(s.call is .Models) && c.deaf_ns is .None {
+        let used = if s.call is .Chat | .Responses { USED_OPENAI } else { USED }
+        if f.bill is .Some(b) {
+            // A reset takes along what the gateway has not read yet. Sent is not heard then, and the usage comes last.
+            let swallowed = s.slams && s.fate is .Breaks { .. } && f.response_bytes < words.len()
+            let right = if b.usage is .Final { b.tokens == used } else { swallowed }
+            if !right { bad.push("billed ${b.tokens} (${b.usage}), the provider said $used") }
+            if b.cost != .Some(price_of(account_of(i, v.account))) { bad.push("billed by the prices of another account than ${v.account}") }
+        } else {
+            bad.push("a finished request has no bill")
+        }
+    }
+    if ours || s.call is .Models || s.fate is .Early { .. } { return }
+    if f.response_bytes < m.body.len() || f.response_bytes > words.len() {
+        bad.push("the record counts ${f.response_bytes} bytes, the client heard ${m.body.len()} of ${words.len()}")
+    }
+    if f.state is .Cancelled || c.left_ns is .Some(_) || c.deaf_ns is .Some(_) || (s.slams && s.fate is .Breaks { .. }) { return }
+    // Whoever takes everything at once gets every byte. And nobody waits for the next piece longer than he needs to make
+    // room for it.
+    let said = words_in(s, v.sent)
+    if is_hurried(s) && m.body.len() != said.len() { bad.push("the provider said ${said.len()} bytes, the client heard ${m.body.len()}") }
+    if c.got_ns > v.said_ns + s.drag(c) + LAG { bad.push("the last byte came ${show_ns(c.got_ns - v.said_ns)} after the provider said it") }
+}
+
+/// A recording has to hold what really passed, and no secret.
+fn judge_tape(mut bad: Vec<str>, s: Scene, question: str, taped: Vec<Taped>, heard: Option<Message>, f: ix.core.Finished) {
+    let x = taped.get_view(0) ?? {
+        bad.push("a recorded key left no recording")
+        return
+    }
+    if holds(x.head, "sk-ix-") || holds(x.answer_head, "provider=secret") { bad.push("a secret is in the recording") }
+    if !std.bytes.eq(x.question, question) { bad.push("the recording has another question") }
+    if x.closed != [f.state is .Ok] { bad.push("the recording was closed ${x.closed}, the request ended as ${f.state.word()}") }
+    if heard is .Some(m) && m.field("x-ix-reason") is .None && !(s.call is .Models) {
+        if !std.bytes.starts_with(x.answer.view_of(), m.body.view_of()) { bad.push("the recording has another answer than the client heard") }
+        if x.answer.len() != f.response_bytes { bad.push("the recording has ${x.answer.len()} bytes of the answer, the record ${f.response_bytes}") }
+    }
+}

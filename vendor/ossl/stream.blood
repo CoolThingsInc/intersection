@@ -1,0 +1,371 @@
+/// Outgoing TLS by OpenSSL. Our own C in `c/ix_tls.c` is the only code that calls the library, and it works
+/// on memory only: the socket, the waiting and the deadlines stay here and with the caller, so nothing here
+/// blocks. The functions follow Blood's own `tls.io`, whose place they take in `vendor/http`.
+namespace ossl
+
+/// Provide it in `main` as `ossl.Native`.
+pub shareable extern service Native {
+    priv fn ctx_new() -> u64 = "ix_tls_ctx_new"
+    priv fn ctx_add_pem(ctx: u64, pem: [u8]) -> i64 = "ix_tls_ctx_add_pem"
+    priv fn ctx_add_der(ctx: u64, der: [u8]) -> i64 = "ix_tls_ctx_add_der"
+    priv fn ctx_use(ctx: u64) = "ix_tls_ctx_use"
+    priv fn ctx_free(ctx: u64) = "ix_tls_ctx_free"
+    priv fn conn_new(host: std.ffi.CStr, alpn: [u8]) -> u64 = "ix_tls_conn_new"
+    priv fn conn_free(conn: u64) = "ix_tls_conn_free"
+    priv fn feed(conn: u64, bytes: [u8]) -> i64 = "ix_tls_feed"
+    priv fn take(conn: u64, mut into: [u8]) -> i64 = "ix_tls_take"
+    priv fn handshake(conn: u64) -> i64 = "ix_tls_handshake"
+    priv fn read(conn: u64, mut into: [u8]) -> i64 = "ix_tls_read"
+    priv fn write(conn: u64, bytes: [u8]) -> i64 = "ix_tls_write"
+    priv fn shutdown(conn: u64) = "ix_tls_shutdown"
+    priv fn alpn(conn: u64, mut into: [u8]) -> i64 = "ix_tls_alpn"
+    priv fn who(conn: u64, mut into: [u8]) -> i64 = "ix_tls_who"
+    priv fn rs256(pem: [u8], data: [u8], mut into: [u8]) -> i64 = "ix_tls_sign"
+    priv fn fault(conn: u64, mut code: i64, mut when: i64, mut words: [u8]) -> i32 = "ix_tls_fault"
+}
+
+/// What is wrong with the certificates we should trust, for a person.
+@derive(Eq, Show)
+pub struct TrustError { pub why: str }
+
+/// RSA with SHA-256 over `data`, as a JWT wants it. `pem`: a private key. `.None`: it is no such key.
+pub fn sign_rs256(pem: [u8], data: [u8]) -> Option<Vec<u8>> needs { Native } {
+    // Room for a key of 8192 bits.
+    let out: Vec<u8> = [0u8 for _ in 0..1024]
+    let n = Native.rs256(pem, data, mut out)
+    if n <= 0 { return .None }
+    out.truncate(n.to_u64())
+    .Some(out)
+}
+
+/// Every connection from now on believes the authorities in `pem`, a list of certificates, and those in
+/// `extra`, which may be empty. An empty `pem` stands for the list of this computer. Until the first call every
+/// connection is refused.
+pub fn trust(pem: [u8], extra: [u8]) needs { Native, std.sys.TlsRoots } fails { TrustError } {
+    let ctx = Native.ctx_new()
+    if ctx == 0 { fail TrustError { why: "OpenSSL did not start" } }
+    errdefer { Native.ctx_free(ctx) }
+    let known = if pem.len() > 0 { Native.ctx_add_pem(ctx, pem) } else { add_system(ctx)? }
+    if known <= 0 { fail TrustError { why: "the list of certificate authorities is empty" } }
+    if extra.len() > 0 && Native.ctx_add_pem(ctx, extra) <= 0 { fail TrustError { why: "there is no certificate in it" } }
+    Native.ctx_use(ctx)
+}
+
+priv fn add_system(ctx: u64) -> i64 needs { Native, std.sys.TlsRoots } fails { TrustError } {
+    let source = std.sys.TlsRoots.system_roots() catch { std.sys.IoError { path, kind } => fail TrustError { why: "the certificate authorities of this computer cannot be read: $path: $kind" } }
+    match source {
+        .Pem { bytes } => Native.ctx_add_pem(ctx, bytes.view_of())
+        .Der { certs, .. } => {
+            let added: i64 = 0
+            for cert in certs { if Native.ctx_add_der(ctx, cert) > 0 { added += 1 } }
+            added
+        }
+    }
+}
+
+/// One OpenSSL connection. Linear, so it is freed exactly once. 0 stands for none.
+linear struct Secret { conn: u64 }
+
+fn Secret.free(move s: Secret) needs { Native } {
+    let Secret { conn } = move s
+    if conn != 0 { Native.conn_free(conn) }
+}
+
+/// Gives OpenSSL the first complete record, if there is one.
+fn Secret.feed(s: Secret, mut w: Wire) -> bool needs { Native } {
+    let n = w.record()
+    if n == 0 { return false }
+    let _ = Native.feed(s.conn, w.rx.view_range(0, n))
+    w.rx.consume(n)
+    true
+}
+
+/// Moves what OpenSSL wants to send into the wire.
+fn Secret.collect(s: Secret, mut w: Wire) needs { Native } {
+    let buf: [u8; 16_384] = [0u8; 16_384]
+    loop {
+        let n = Native.take(s.conn, mut buf)
+        if n <= 0 { return }
+        w.tx.push_bytes(buf[0..n.to_u64()])
+    }
+}
+
+fn Secret.fault(s: Secret) -> Error needs { Native } {
+    let (code, when): (i64, i64) = (0, 0)
+    let buf: [u8; 256] = [0u8; 256]
+    let kind = Native.fault(s.conn, mut code, mut when, mut buf)
+    let text: [u8] = buf
+    let words = std.text.from_utf8_lossy(text[0..text.find_byte(0, text.len(), 0)])
+    match kind {
+        1 => {
+            let n = Native.who(s.conn, mut buf)
+            cert_error(code, when, std.text.from_utf8_lossy(buf[0..n.to_u64()]), words)
+        }
+        2 => .Protocol { why: "it refused our TLS: $words" }
+        _ => .Protocol { why: "its TLS is broken: $words" }
+    }
+}
+
+pub struct Handshake {
+    priv wire: Wire
+    priv secret: Secret
+    /// Something that looks like TLS has come.
+    priv met: bool
+}
+
+pub enum Drive {
+    Waiting { hs: Handshake }
+    Open { stream: Stream }
+}
+
+/// `name` is sent as SNI unless it is an address, and the certificate must be issued to it. `alpn`: the
+/// protocols we offer.
+pub fn Handshake.start(name: tls.ServerName, alpn: [str], move fd: std.os.Fd) -> Handshake needs { Native } {
+    let host = match name {
+        .Dns { name } => name.clone()
+        .Ip4 { addr } => std.text.show(std.sys.Ipv4Addr.from_bits(addr))
+        .Ip6 { hi, lo } => std.text.show(std.sys.Ipv6Addr { hi, lo })
+    }
+    let offer = std.bytes.Bytes.new()
+    for p in alpn {
+        offer.push_byte(p.len.to_u8())
+        offer.push_str(p)
+    }
+    let conn = provide { std.mem.Arena } {
+        try { Native.conn_new(std.ffi.CStr.from_str(host)?, offer.view_of()) } catch { std.Malformed { .. } => 0 }
+    }
+    Handshake { wire: Wire.new(move fd), secret: Secret { conn }, met: false }
+}
+
+pub fn Handshake.borrow_fd(h: Handshake) -> std.os.BorrowedFd from { h } { h.wire.fd.borrow() }
+pub fn Handshake.wants_write(h: Handshake) -> bool { h.wire.waiting() > 0 }
+pub fn Handshake.pending_write(h: Handshake) -> u64 { h.wire.waiting() }
+pub fn Handshake.buffered_read(h: Handshake) -> u64 { h.wire.rx.len() }
+
+pub fn Handshake.close(move h: Handshake) needs { Native, std.sys.Net } {
+    let Handshake { wire, secret, .. } = move h
+    secret.free()
+    wire.close()
+}
+
+/// Goes as far as the socket allows. Any failure closes the socket.
+pub fn Handshake.advance(move h: Handshake) -> Drive needs { Native, std.sys.Net } fails { Error } {
+    let Handshake { wire, secret, met } = move h
+    let step: Result<bool, Error> = try shake(mut wire, secret, mut met)
+    match move step {
+        .Ok(true) => .Open { stream: Stream { wire, secret, failed: false, ended: false, silent: true } }
+        .Ok(false) => .Waiting { hs: Handshake { wire, secret, met } }
+        .Err(err) => {
+            secret.free()
+            wire.close()
+            fail err.clone()
+        }
+    }
+}
+
+fn shake(mut w: Wire, s: Secret, mut met: bool) -> bool needs { Native, std.sys.Net } fails { Error } {
+    if s.conn == 0 { fail Error.Protocol { why: "we have no list of certificate authorities yet" } }
+    loop {
+        let r = Native.handshake(s.conn)
+        s.collect(mut w)
+        let sent = try w.drain()
+        // The alert that has just left tells the peer why. It is a courtesy: the socket closes anyway.
+        if r < 0 { fail s.fault() }
+        if sent is .Err(err) { fail err.clone() }
+        if r == 1 { return true }
+        if s.feed(mut w) { continue }
+        match w.receive() {
+            .Moved { .. } => {
+                if !met && !w.speaks_tls() { fail Error.NotTls }
+                met = met || w.rx.len() >= 2
+            }
+            .Blocked => return false
+            .Ended => fail Error.Cut
+            .Failed { error } => fail error.clone()
+        }
+    }
+}
+
+pub struct Stream {
+    priv wire: Wire
+    priv secret: Secret
+    priv failed: bool
+    /// The peer has said goodbye.
+    priv ended: bool
+    priv silent: bool
+}
+
+pub fn Stream.alpn(s: Stream) -> Option<str> needs { Native } {
+    let buf: [u8; 32] = [0u8; 32]
+    let n = Native.alpn(s.secret.conn, mut buf)
+    if n <= 0 { .None } else { .Some(std.text.from_utf8_lossy(buf[0..n.to_u64()])) }
+}
+
+pub fn Stream.borrow_fd(s: Stream) -> std.os.BorrowedFd from { s } { s.wire.fd.borrow() }
+pub fn Stream.is_alive(s: Stream) -> bool { !s.failed }
+pub fn Stream.peer_closed(s: Stream) -> bool { s.ended }
+pub fn Stream.wants_write(s: Stream) -> bool { s.wire.waiting() > 0 }
+/// True when no complete record is here.
+pub fn Stream.needs_recv(s: Stream) -> bool { s.wire.record() == 0 }
+pub fn Stream.readable(s: Stream) -> u64 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.readable(s.wire.fd)? }
+
+/// After a write or a flush has failed: whether the socket had taken nothing at all since everything before
+/// was sent. Then the peer cannot have seen a byte of that write.
+pub fn Stream.took_nothing(s: Stream) -> bool { s.silent }
+
+/// Reads until one record gives data, the peer ends, or the socket is empty. An end without a goodbye is a
+/// failure, never an end.
+pub fn Stream.read(move s: Stream, mut plain: std.bytes.Bytes) -> (Stream, Flow) needs { Native, std.sys.Net } {
+    read_on(move s, mut plain, true)
+}
+
+/// Only what is here already; never asks the socket.
+pub fn Stream.read_buffered(move s: Stream, mut plain: std.bytes.Bytes) -> (Stream, Flow) needs { Native, std.sys.Net } {
+    read_on(move s, mut plain, false)
+}
+
+/// For whoever goes on after a failure.
+fn dead() -> Flow { .Failed { error: .Protocol { why: "the connection has failed before" } } }
+
+fn read_on(move s: Stream, mut plain: std.bytes.Bytes, from_socket: bool) -> (Stream, Flow) needs { Native, std.sys.Net } {
+    if s.failed { return (s, dead()) }
+    if s.ended { return (s, .Ended) }
+    let flow = open_records(mut s.wire, s.secret, mut plain, from_socket)
+    if flow is .Failed { .. } { s.failed = true }
+    if flow is .Ended {
+        s.ended = true
+        s.wire.rx.clear()
+    }
+    (s, flow)
+}
+
+fn open_records(mut w: Wire, s: Secret, mut plain: std.bytes.Bytes, from_socket: bool) -> Flow needs { Native, std.sys.Net } {
+    loop {
+        if (try w.drain()) is .Err(error) { return .Failed { error: error.clone() } }
+        if !s.feed(mut w) {
+            if !from_socket { return .Blocked }
+            match w.receive() {
+                .Moved { .. } => continue
+                .Blocked => return .Blocked
+                .Ended => return .Failed { error: .Cut }
+                .Failed { error } => return .Failed { error: error.clone() }
+            }
+        }
+        let mark = plain.len()
+        let buf: [u8; 16_384] = [0u8; 16_384]
+        let r: i64 = 1
+        while r > 0 {
+            r = Native.read(s.conn, mut buf)
+            if r > 0 { plain.push_bytes(buf[0..r.to_u64()]) }
+        }
+        // An answer to a key update, or the alert that says why we stop.
+        s.collect(mut w)
+        if r == -2 {
+            let _ = try w.drain()
+            return .Failed { error: s.fault() }
+        }
+        if plain.len() > mark { return .Moved { n: plain.len() - mark } }
+        if r == -1 { return .Ended }
+    }
+}
+
+pub fn Stream.write(move s: Stream, plain: [u8]) -> (Stream, Flow) needs { Native, std.sys.Net } { s.write_pair(plain, "") }
+
+/// Takes both only after everything earlier has left, and then takes all of them. When the socket fails,
+/// reading still works: the peer may have answered before it stopped listening.
+pub fn Stream.write_pair(move s: Stream, head: [u8], body: [u8]) -> (Stream, Flow) needs { Native, std.sys.Net } {
+    if s.failed { return (s, dead()) }
+    match s.push_out() {
+        .Done => ()
+        .Pending => return (s, .Blocked)
+        .Failed { error } => return (s, .Failed { error: error.clone() })
+    }
+    for part in [head, body] {
+        let at: u64 = 0
+        while at < part.len() {
+            let r = Native.write(s.secret.conn, part[at..part.len()])
+            if r <= 0 {
+                s.failed = true
+                let error = s.secret.fault()
+                return (s, .Failed { error })
+            }
+            at += r.to_u64()
+        }
+    }
+    s.secret.collect(mut s.wire)
+    if s.push_out() is .Failed { error } { return (s, .Failed { error: error.clone() }) }
+    (s, .Moved { n: head.len() + body.len() })
+}
+
+pub fn Stream.flush(mut s: Stream) -> Flush needs { std.sys.Net } { s.push_out() }
+
+fn Stream.push_out(mut s: Stream) -> Flush needs { std.sys.Net } {
+    match (try s.wire.drain()) {
+        .Ok(done) => if done { .Done } else { .Pending }
+        .Err(error) => {
+            s.silent = s.wire.sent == 0
+            // It can never be sent, and reading must not try to.
+            s.wire.tx.clear()
+            s.wire.sent = 0
+            .Failed { error: error.clone() }
+        }
+    }
+}
+
+/// Says goodbye, and closes the socket once that is sent.
+pub fn Stream.shutdown_write(move s: Stream) -> Shutdown needs { Native, std.sys.Net } {
+    let Stream { wire, secret, failed, .. } = move s
+    if !failed {
+        Native.shutdown(secret.conn)
+        secret.collect(mut wire)
+    }
+    secret.free()
+    Closing { wire }.finish()
+}
+
+pub fn Stream.into_fd(move s: Stream) -> std.os.Fd needs { Native } {
+    let Stream { wire, secret, .. } = move s
+    secret.free()
+    let Wire { fd, .. } = move wire
+    fd
+}
+
+/// Without a goodbye.
+pub fn Stream.close(move s: Stream) needs { Native, std.sys.Net } {
+    let Stream { wire, secret, .. } = move s
+    secret.free()
+    wire.close()
+}
+
+/// A socket with only its goodbye left to send.
+pub struct Closing { priv wire: Wire }
+
+pub enum Shutdown {
+    Done
+    Pending { closing: Closing }
+    Failed { error: Error }
+}
+
+pub fn Closing.borrow(c: Closing) -> std.os.BorrowedFd from { c } { c.wire.fd.borrow() }
+pub fn Closing.wants_write(c: Closing) -> bool { c.wire.waiting() > 0 }
+
+pub fn Closing.close(move c: Closing) needs { std.sys.Net } {
+    let Closing { wire } = move c
+    wire.close()
+}
+
+pub fn Closing.finish(move c: Closing) -> Shutdown needs { std.sys.Net } {
+    let Closing { wire } = move c
+    match (try wire.drain()) {
+        .Ok(false) => .Pending { closing: Closing { wire } }
+        .Ok(true) => {
+            std.sys.Net.shutdown_write(wire.fd) ?? ()
+            wire.close()
+            .Done
+        }
+        .Err(error) => {
+            wire.close()
+            .Failed { error: error.clone() }
+        }
+    }
+}

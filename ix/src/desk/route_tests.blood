@@ -1,0 +1,637 @@
+namespace ix.desk
+
+/// Where a request would go: `provider/account` and the model to write, one after the other. Or the refusal.
+priv fn way(r: Rules, key: str, a: Ask) -> str {
+    match answer(r, key, a) {
+        .Ok(x) => std.text.join([
+            "${t.provider}/${t.account}${if t.model is .Some(m) { "=$m" } else { "" }}" for t in x.targets
+        ], " "),
+        .Err(why) => why.reason().code(),
+    }
+}
+
+/// A request for Chat on the common address.
+priv fn chat(model: str) -> Ask { Ask { format: "chat", family: .Chat, ..ask("", model) } }
+
+fn Rules.alias(mut r: Rules, name: str, targets: Vec<(str, str)>) {
+    r.directory.aliases.insert(name.clone(), [AliasTarget { provider: t.0.clone(), model: t.1.clone() } for t in targets])
+}
+
+/// More models on the lists of providers, each with the places of those who have it.
+fn Rules.lists(mut r: Rules, rows: Vec<(str, Vec<u64>)>) {
+    for x in rows { for at in x.1 { r.directory.providers[at].models.push(x.0.clone()) } }
+    r.directory.index()
+}
+
+test "the model finds its provider on the common address" {
+    let r = rules()
+    r.alias("fast", [("openai", "gpt-4o-mini"), ("anthropic", "claude-haiku")])
+    r.alias("m", [("openai", "gpt-4o")])
+    r.lists([("shared", [0, 1, 2]), ("vendor/model", [2])])
+    assert way(r, "mine", chat("fast")) == "openai/acc_openai=gpt-4o-mini anthropic/acc_anthropic=claude-haiku"
+    // An alias comes before a model of the same name.
+    assert way(r, "mine", chat("m")) == "openai/acc_openai=gpt-4o"
+    assert way(r, "mine", chat("openai/released-today")) == "openai/acc_openai=released-today"
+    assert way(r, "mine", chat("gpt-4o")) == "openai/acc_openai"
+    assert way(r, "mine", chat("claude-opus-4-5-20251101")) == "anthropic/acc_anthropic" && way(r, "mine", chat("claude-opus-4-5")) == "anthropic/acc_anthropic"
+    // Whoever has it, in the owner's order.
+    assert way(r, "mine", chat("shared")) == "openai/acc_openai anthropic/acc_anthropic gemini/acc_gemini"
+    // A slash of the model's own, and a provider that is not here.
+    assert way(r, "mine", chat("vendor/model")) == "gemini/acc_gemini"
+    assert way(r, "mine", chat("nobody/model")) == "model_not_found"
+    // Only one speaks Messages, so there is nothing to look up.
+    assert way(r, "mine", Ask { format: "messages", ..chat("claude-next") }) == "anthropic/acc_anthropic"
+    assert way(r, "mine", Ask { format: "messages", ..chat("fast") }) == "anthropic/acc_anthropic=claude-haiku"
+    // One that is switched off is not one that nobody knows. What another has on its list under this name is still found.
+    r.directory.off = ["acme"]
+    assert way(r, "mine", Ask { format: "messages", ..chat("acme/claude-next") }) == "model_not_found"
+    assert way(r, "mine", Ask { format: "messages", ..chat("other/claude-next") }) == "anthropic/acc_anthropic"
+    r.lists([("acme/listed", [1])])
+    assert way(r, "mine", Ask { format: "messages", ..chat("acme/listed") }) == "anthropic/acc_anthropic"
+    // The path names the provider: nothing is looked up and nothing rewritten.
+    assert way(r, "mine", Ask { provider: "openai", ..chat("fast") }) == "openai/acc_openai"
+    for odd in ["", "/", "openai/", "/gpt-4o", "//"] { assert way(r, "mine", chat(odd)) == "model_not_found" }
+}
+
+test "a provider that is gone or does not speak the format is a wrong path" {
+    let r = rules()
+    assert refused(r, "mine", ask("nobody", "m")) == .Some(.PathNotFound { path: "/nobody" })
+    assert way(r, "mine", Ask { provider: "openai", family: .Gemini, format: "gemini", ..chat("m") }) == "path_not_found"
+    // Another maker counts tokens in another way, so that is never translated.
+    assert way(r, "mine", Ask { provider: "openai", family: .CountTokens, format: "messages", costs_nothing: true, ..chat("m") }) == "path_not_found"
+    // A list of models needs no format.
+    assert way(r, "mine", Ask { model: .None, costs_nothing: true, ..ask("openai", "") }) == "openai/acc_openai"
+    assert way(r, "mine", Ask { model: .None, costs_nothing: true, ..ask("", "") }) == ""
+    assert way(r, "mine", Ask { model: .None, trouble: "the body is compressed", ..chat("") }) == "model_unreadable"
+}
+
+/// What a refusal suggests instead of a name that nobody serves.
+priv fn meant(key: str, asked: str) -> str {
+    match answer(rules(), key, chat(asked)) { .Err(.ModelNotFound { near, .. }) => std.text.join(near, " "), _ => "found" }
+}
+
+test "an unknown name brings up the ones that were meant" {
+    assert meant("mine", "gpt4o") == "gpt-4o gpt-4o-mini"
+    assert meant("mine", "claude-opus-45") == "claude-opus-4-5-20251101"
+    assert meant("mine", "GPT 4o mini") == "gpt-4o-mini gpt-4o"
+    assert meant("mine", "llama") == ""
+    // Only what the key may use.
+    assert meant("few", "gpt4o") == "gpt-4o" && meant("none", "gpt4o") == ""
+}
+
+test "a key's list closes ways, and a price is needed on every way that stays" {
+    let r = rules()
+    r.alias("fast", [("anthropic", "gpt-4o"), ("openai", "gpt-4o"), ("openai", "gpt-4o-mini")])
+    r.lists([("shared", [0, 1])])
+    // Key `few` may use openai/gpt-4o and anthropic/claude-*.
+    assert way(r, "few", chat("fast")) == "openai/acc_openai=gpt-4o"
+    assert refused(r, "few", chat("shared")) is .Some(.ModelBlocked { model, .. }) && model == "openai/shared"
+    r.alias("claude", [("openai", "x"), ("anthropic", "x")])
+    assert refused(r, "few", chat("claude")) is .Some(.ModelBlocked { model, .. }) && model == "openai/x"
+    let _ = r.directory.keys.modify("few") { mut k => k.access.models = .Some(["claude"]) }
+    assert way(r, "few", chat("claude")) == "openai/acc_openai=x anthropic/acc_anthropic=x"
+    assert way(r, "few", chat("openai/x")) == "model_blocked"
+
+    // With a money limit a spare that nobody can price is no spare.
+    let paid = rules_with([(.Key, "mine", limit(.Money, 100, .Day), 0)])
+    paid.alias("fast", [("openai", "gpt-4o"), ("anthropic", "new")])
+    paid.alias("new", [("anthropic", "new"), ("openai", "new")])
+    assert way(paid, "mine", chat("fast")) == "openai/acc_openai=gpt-4o"
+    assert refused(paid, "mine", chat("new")) == .Some(.ModelUnpriced { model: "anthropic/new", limited: "Key mine" })
+    paid.directory.prices.insert("openai/new", ix.price.Custom.read(r#"[{"in":1,"out":1}]"#)?)
+    // This alias is called like the model, so nothing has to be rewritten.
+    assert way(paid, "mine", chat("new")) == "openai/acc_openai"
+}
+
+test "a format that the provider keeps apart is called there, the others below its address" {
+    let r = rules()
+    r.directory.providers[0].provider.prefix = "/openai"
+    r.directory.providers[0].provider.formats = ["chat", "messages"]
+    r.directory.providers[0].provider.paths = [("messages", "/anthropic/v1/messages"), ("models", "/list")]
+    let places: Vec<str> = []
+    for format in ["chat", "messages", ""] {
+        let .Ok(x) = answer(r, "mine", Ask { format: format.clone(), ..ask("openai", "gpt-4o") }) else { assert false; return }
+        places.push("${x.targets[0].prefix} ${x.targets[0].path}")
+    }
+    assert places == ["/openai ", "/openai /anthropic/v1/messages", "/openai /list"]
+}
+
+test "somebody has to have an account" {
+    let r = rules()
+    r.lists([("shared", [0, 1])])
+    r.directory.providers[0].accounts.clear()
+    // The next provider of the same model has one.
+    assert way(r, "mine", chat("shared")) == "anthropic/acc_anthropic"
+    assert refused(r, "mine", ask("openai", "gpt-4o")) == .Some(.ProviderNotConfigured { provider: "openai" })
+    // Money comes first: a key that has none left hears that.
+    let poor = rules_with([(.Key, "mine", limit(.Tokens, 1, .Day), 1)])
+    poor.directory.providers[0].accounts.clear()
+    assert way(poor, "mine", ask("openai", "gpt-4o")) == "token_limited"
+}
+
+priv fn talk(i: u64) -> Ask { Ask { session: "session $i", ..ask("openai", "gpt-4o") } }
+
+/// The account that a request tries first.
+priv fn first(r: Rules, a: Ask) -> str { match answer(r, "mine", a) { .Ok(x) => x.targets[0].account.clone(), .Err(_) => "" } }
+
+test "a conversation stays with its account, and many are shared by weight" {
+    let r = rules()
+    r.directory.providers[0].accounts = [
+        AccountEntry { weight: 3, ..account("big") }, account("small"), AccountEntry { weight: 0, ..account("spare") },
+    ]
+    let big: u64 = 0
+    let before: Vec<str> = []
+    for i in 0..600u64 {
+        before.push(first(r, talk(i)))
+        if before[i] == "big" { big += 1 }
+        assert before[i] != "spare"
+    }
+    // Three quarters of 600, and four times the spread that chance has.
+    assert big > 407 && big < 493
+    for i in 0..50u64 { assert first(r, talk(i)) == before[i] }
+    // A fourth account takes over some conversations. The others stay where the provider's cache is.
+    r.directory.providers[0].accounts.push(account("new"))
+    for i in 0..600u64 {
+        let now = first(r, talk(i))
+        assert now == before[i] || now == "new"
+    }
+    // Without a session the key is the conversation.
+    let a = ask("openai", "gpt-4o")
+    for _ in 0..5 { assert first(r, a) == first(r, a) }
+}
+
+/// The accounts, or the providers, that a request at `now` would try, as the running desk answers it.
+priv fn tries(mut r: Rules, a: Ask, now: i64) -> str {
+    let c = caller(r, "mine")
+    match r.admit(book() ?? return "", c, a, now) {
+        .Ok(x) => std.text.join([if a.provider.is_empty() { t.provider.clone() } else { t.account.clone() } for t in x.targets], " "),
+        .Err(why) => why.reason().code(),
+    }
+}
+
+test "an alias is shared by conversations, and a reserve only stands in" {
+    let r = rules()
+    r.directory.aliases.insert("both", [
+        AliasTarget { provider: "openai", model: "gpt-4o", share: .Some(80) }, AliasTarget { provider: "gemini", model: "m", share: .Some(20) }, AliasTarget { provider: "openai", model: "gpt-4o-mini" },
+    ])
+    let book = book()?
+    let c = caller(r, "mine")
+    let first = [0u64, 0u64]
+    for i in 0..2000 {
+        let a = Ask { session: "s$i", ..chat("both") }
+        let t = r.admit(book, c, a, NOW)?.targets
+        assert t.len() == 3 && t[2].model == .Some("gpt-4o-mini")
+        assert r.admit(book, c, a, NOW + 5_000)?.targets[0].provider == t[0].provider
+        first[if t[0].provider == "openai" { 0 } else { 1 }] += 1
+    }
+    assert first[0] > 1520 && first[0] < 1680
+    // A bot has no number of a conversation. Its requests are shared all the same.
+    let seen: Set<str> = Set.new()
+    for i in 0..100 { let _ = seen.insert(r.admit(book, c, chat("both"), NOW + i.to_i64())?.targets[0].provider.clone()) }
+    assert seen.len() == 2
+}
+
+test "an account that fails is left alone, then tried by one request, then used again" {
+    let r = rules()
+    r.directory.providers[0].accounts = [account("one"), AccountEntry { weight: 0, ..account("two") }]
+    let a = ask("openai", "gpt-4o")
+    assert tries(mut r, a, NOW) == "one two"
+    r.account_failed("one", "gpt-4o", .Chat, .Limited { retry_after_s: 60 }, NOW)
+    r.account_failed("nobody", "gpt-4o", .Chat, .Away, NOW)
+    assert tries(mut r, a, NOW + 59_999) == "two one"
+    // Its minute is over. One request finds out, the next ones still go elsewhere.
+    assert tries(mut r, a, NOW + 60_000) == "one two" && tries(mut r, a, NOW + 60_001) == "two one"
+    let s = ix.core.Started { id: "r", at_ms: NOW, account: "one", model: "gpt-4o", method: "POST", path: "/" }
+    let f = ix.core.Finished { id: "r", at_ms: NOW, state: .Failed, marks: ix.core.Marks {} }
+    r.close(s, f)
+    assert tries(mut r, a, NOW + 60_002) == "two one"
+    r.close(s, ix.core.Finished { state: .Ok, ..f.clone() })
+    assert tries(mut r, a, NOW + 60_003) == "one two"
+    // It was the other one that answered in the end.
+    r.account_failed("one", "gpt-4o", .Chat, .Away, NOW)
+    r.close(s, ix.core.Finished { state: .Ok, account: "two", model: "gpt-4o", ..f.clone() })
+    assert tries(mut r, a, NOW + 9_999) == "two one" && tries(mut r, a, NOW + 10_000) == "one two"
+}
+
+test "a limit rests the model it was for, everything else rests the account" {
+    let r = rules()
+    r.directory.providers[0].accounts = [account("one"), AccountEntry { weight: 0, ..account("two") }]
+    r.alias("fast", [("openai", "gpt-4o")])
+    let (busy, other) = (ask("openai", "gpt-4o"), ask("openai", "gpt-4o-mini"))
+    r.account_failed("one", "gpt-4o", .Chat, .Limited { retry_after_s: 60 }, NOW)
+    // By whatever name somebody asks for it: an alias leads to the same model.
+    assert tries(mut r, busy, NOW) == "two one" && r.rests.condition("one", "gpt-4o", .Embeddings, NOW) == .Tired { until_ms: NOW + 60_000 }
+    assert r.admit(book()?, caller(r, "mine"), chat("fast"), NOW).ok().map({ move x => x.targets[0].account.clone() }) == .Some("two")
+    assert tries(mut r, other, NOW) == "one two"
+    // Its neighbour works, and that says nothing about the busy one.
+    let s = ix.core.Started { id: "r", at_ms: NOW, account: "one", model: "gpt-4o-mini", method: "POST", path: "/" }
+    let ok = ix.core.Finished { id: "r", at_ms: NOW, state: .Ok, marks: ix.core.Marks {} }
+    r.close(s, ok)
+    assert tries(mut r, busy, NOW) == "two one"
+    // The trial after the rest is this model's own too.
+    assert tries(mut r, busy, NOW + 60_000) == "one two" && tries(mut r, busy, NOW + 60_001) == "two one" && tries(mut r, other, NOW + 60_001) == "one two"
+
+    for trouble in [Trouble.Refused, .Unpaid, .Away] {
+        r.account_failed("one", "gpt-4o", .Chat, trouble, NOW + 100_000)
+        for a in [busy.clone(), other.clone()] { assert tries(mut r, a, NOW + 100_000) == "two one" }
+        r.close(s, ok)
+        assert tries(mut r, other, NOW + 100_000) == "one two"
+    }
+}
+
+test "clients choose the names of models, so the memory of busy ones has an end" (seed: u64) {
+    let dice = std.rand.seeded(seed)
+    let r = rules()
+    let waits: Vec<(u64, u64)> = []
+    for i in 0..250u64 {
+        let wait = 1 + dice.below(80_000)
+        r.account_failed("acc_openai", "m$i", .Chat, .Limited { retry_after_s: wait }, NOW)
+        waits.push((wait, i))
+    }
+    let kept = [(x.model ?? "").clone() for x in r.rests.now(NOW)]
+    assert kept.len() == MOST_MODELS && kept.contains("m249")
+    // Whoever wakes first is forgotten first. The newest one is there anyway.
+    let _ = waits.pop()?
+    waits.sort_by { a, b => b.0.cmp(a.0) }
+    let shortest = waits[MOST_MODELS - 2].0
+    for (wait, i) in waits { if wait > shortest { assert kept.contains("m$i") } }
+}
+
+test "when all of them rest, the one that wakes first is tried" {
+    let r = rules()
+    r.alias("fast", [("openai", "gpt-4o"), ("anthropic", "x"), ("gemini", "m")])
+    let a = chat("fast")
+    r.account_failed("acc_openai", "gpt-4o", .Chat, .Refused, NOW)
+    r.account_failed("acc_anthropic", "x", .Chat, .Limited { retry_after_s: 0 }, NOW)
+    assert tries(mut r, a, NOW) == "gemini anthropic openai"
+    r.account_failed("acc_gemini", "m", .Chat, .Limited { retry_after_s: std.u64.MAX }, NOW)
+    assert tries(mut r, a, NOW) == "anthropic openai gemini"
+    assert r.rests.now(NOW) == [
+        Resting { account: "acc_anthropic", model: .Some("x"), trouble: .Limited { retry_after_s: 0 }, since_ms: NOW, until_ms: NOW + 30_000 },
+        Resting { account: "acc_gemini", model: .Some("m"), trouble: .Limited { retry_after_s: std.u64.MAX }, since_ms: NOW, until_ms: NOW + 86_400_000 },
+        Resting { account: "acc_openai", trouble: .Refused, since_ms: NOW, until_ms: NOW + 300_000 },
+    ]
+    // What waits for a person stays on the list until it works or another credential is entered.
+    r.account_failed("acc_anthropic", "x", .Chat, .Unpaid, NOW + 1000)
+    r.account_failed("acc_anthropic", "x", .Chat, .Unpaid, NOW + 2000)
+    assert r.rests.now(NOW + 400_000) == [
+        Resting { account: "acc_anthropic", trouble: .Unpaid, since_ms: NOW + 1000, until_ms: NOW + 302_000 },
+        Resting { account: "acc_gemini", model: .Some("m"), trouble: .Limited { retry_after_s: std.u64.MAX }, since_ms: NOW, until_ms: NOW + 86_400_000 },
+        Resting { account: "acc_openai", trouble: .Refused, since_ms: NOW, until_ms: NOW + 300_000 },
+    ]
+    r.directory.providers[0].accounts[0].credential = ix.core.Digest.of("another")
+    r.directory.providers[2].accounts.clear()
+    r.rests.follow(r.directory.clone())
+    assert r.rests.now(NOW + 400_000) == [Resting { account: "acc_anthropic", trouble: .Unpaid, since_ms: NOW + 1000, until_ms: NOW + 302_000 }]
+    // The model was busy for the old credential, not for the new one.
+    r.directory.providers[1].accounts[0].credential = ix.core.Digest.of("another")
+    r.rests.follow(r.directory.clone())
+    assert r.rests.now(NOW).is_empty()
+}
+
+/// What stands on the list for this key: provider and model.
+fn Rules.named(r: Rules, key: str) -> Vec<(str, str)> { [(l.open.provider.clone(), l.open.model.clone()) for l in r.sight_of(key).list_for(key, ix.price.Book.none(), NOW)] }
+
+test "what a key may name" {
+    let r = rules()
+    r.alias("fast", [("openai", "gpt-4o-mini")])
+    r.alias("best", [("openai", "gpt-4o"), ("gemini", "m")])
+    let all: Vec<(str, str)> = [("", "best"), ("", "fast"), ("openai", "gpt-4o"), ("openai", "gpt-4o-mini"), ("anthropic", "claude-opus-4-5-20251101"), ("gemini", "m")]
+    let few: Vec<(str, str)> = [("", "best"), ("openai", "gpt-4o"), ("anthropic", "claude-opus-4-5-20251101")]
+    assert r.named("mine") == all && r.named("few") == few
+    assert r.named("none").is_empty() && r.named("nobody").is_empty()
+}
+
+/// Three providers who write one model in three ways, and one more.
+priv fn spelled() -> Rules {
+    let r = rules()
+    r.lists([
+        ("anthropic/claude-opus-5.6", [0]), ("claude-opus-5-6", [1]), ("Claude-Opus-5-6-20260801", [2]),
+        ("openai/gpt-oss-120b", [0]), ("openai/gpt-oss-120b:free", [0]), ("gpt-oss-120b-20260101", [2]), ("gpt-oss-120b-20260202", [1, 2]),
+        ("meta/llama-4", [0]), ("nvidia/llama-4", [0]), ("meta/llama-4", [1]),
+    ])
+    r
+}
+
+test "a bare name finds the model however it is written, the nearest spelling first" {
+    let r = spelled()
+    std.test.assert_eq("exact", way(r, "mine", chat("claude-opus-5-6")), "anthropic/acc_anthropic gemini/acc_gemini=Claude-Opus-5-6 openai/acc_openai=anthropic/claude-opus-5.6")
+    std.test.assert_eq("a dot", way(r, "mine", chat("claude-opus-5.6")), "anthropic/acc_anthropic=claude-opus-5-6 gemini/acc_gemini=Claude-Opus-5-6 openai/acc_openai=anthropic/claude-opus-5.6")
+    std.test.assert_eq("a day", way(r, "mine", chat("claude-opus-5-6-20260801")),
+        "anthropic/acc_anthropic gemini/acc_gemini=Claude-Opus-5-6-20260801 openai/acc_openai=anthropic/claude-opus-5.6-20260801")
+    // No day: whoever has it on any. A day: first whoever has that one.
+    std.test.assert_eq("any day", way(r, "mine", chat("gpt-oss-120b")), "anthropic/acc_anthropic gemini/acc_gemini openai/acc_openai=openai/gpt-oss-120b")
+    std.test.assert_eq("that day", way(r, "mine", chat("gpt-oss-120b-20260101")), "gemini/acc_gemini anthropic/acc_anthropic openai/acc_openai=openai/gpt-oss-120b-20260101")
+    // The free one is another model.
+    std.test.assert_eq("free", way(r, "mine", chat("gpt-oss-120b:free")), "openai/acc_openai=openai/gpt-oss-120b:free")
+    // Two makers at one provider: nobody guesses which is meant, but a provider that has only one is no guess.
+    std.test.assert_eq("two makers", way(r, "mine", chat("llama-4")), "anthropic/acc_anthropic=meta/llama-4")
+    std.test.assert_eq("a part", way(r, "mine", chat("claude-opus")), "model_not_found")
+    // A list of the key holds for every spelling, and names what the provider would get.
+    let _ = r.directory.keys.modify("few") { mut k => k.access.models = .Some(["claude-opus-5-6", "gemini/*"]) }
+    std.test.assert_eq("a key", way(r, "few", chat("Claude-Opus-5-6")), "gemini/acc_gemini anthropic/acc_anthropic=claude-opus-5-6 openai/acc_openai=anthropic/claude-opus-5.6")
+    let _ = r.directory.keys.modify("few") { mut k => k.access.models = .Some(["openai/*"]) }
+    std.test.assert_eq("a key for one", way(r, "few", chat("claude-opus-5-6")), "openai/acc_openai=anthropic/claude-opus-5.6")
+}
+
+test "a model that a vendor gives away stays free, although the vendor takes money for others" {
+    let gift = ix.price.Custom.read(r#"[{"in":0,"out":0}]"#)?
+    // Who gives it away, and who is asked. The price of the others is not known, and that is no gift.
+    let rows: Vec<(Vec<str>, str)> = [
+        ([], "openai anthropic gemini"), (["openai"], "openai"), (["openai", "gemini"], "openai gemini"), (["anthropic"], "openai anthropic"), (["openai", "anthropic", "gemini"], "openai anthropic gemini"),
+    ]
+    for (givers, want) in rows {
+        let r = rules()
+        r.lists([("m1", [0, 1, 2])])
+        r.are_paid([.Billed, .Billed, .Billed])
+        for p in givers { r.directory.prices.insert("$p/m1", gift.clone()) }
+        std.test.assert_eq("free at ${std.text.join(givers, ", ")}", std.text.join([w.split("/")[0].clone() for w in way(r, "mine", chat("m1")).split(" ")], " "), want)
+    }
+}
+
+priv fn Rules.are_paid(mut r: Rules, how: Vec<ix.core.Billing>) { for i in 0..3u64 { r.directory.providers[i].provider.billing = how[i] } }
+
+test "one provider stands in for another, but nobody is sent from where it costs nothing to where it is billed" {
+    let r = rules()
+    r.lists([("m1", [0, 1, 2])])
+    let rows: Vec<(Vec<ix.core.Billing>, str)> = [
+        ([.Billed, .Billed, .Billed], "openai anthropic gemini"), ([.Free, .Billed, .Billed], "openai"), ([.Subscription, .Billed, .Free], "openai gemini"),
+        ([.Billed, .Free, .Billed], "openai anthropic"), ([.Free, .Subscription, .Free], "openai anthropic gemini"),
+    ]
+    for x in rows {
+        r.are_paid(x.0)
+        std.test.assert_eq("${x.0}", tries(mut r, chat("m1"), NOW), x.1)
+        // Not even while the first one rests.
+        r.account_failed("acc_openai", "m1", .Chat, .Limited { retry_after_s: 60 }, NOW)
+        let rest = [w.clone() for w in x.1.split(" ") if w != "openai"]
+        rest.push("openai")
+        std.test.assert_eq("${x.0}, resting", tries(mut r, chat("m1"), NOW), std.text.join(rest, " "))
+        r.rests = Rests.new()
+        // An alias says what its owner wants.
+        r.alias("any", [("openai", "m1"), ("anthropic", "m1"), ("gemini", "m1")])
+        std.test.assert_eq("${x.0}, by an alias", tries(mut r, chat("any"), NOW), "openai anthropic gemini")
+    }
+    // Whoever has no account, or is closed to the key, has not begun anything.
+    r.are_paid([.Free, .Billed, .Billed])
+    r.directory.providers[0].accounts.clear()
+    std.test.assert_eq("no account", tries(mut r, chat("m1"), NOW), "anthropic gemini")
+    // A price that nobody knows does not open a way either: with a limit in money this key hears it.
+    let poor = rules_with([(.Key, "mine", limit(.Money, 100, .Day), 0)])
+    poor.lists([("m", [0])])
+    poor.directory.providers[0].provider.billing = .Subscription
+    std.test.assert_eq("no price", way(poor, "mine", chat("m")), "model_unpriced")
+}
+
+/// OpenRouter as people use it: two accounts for what is free and one for two models that are paid.
+priv fn shared_out() -> Rules {
+    let r = rules()
+    let free: Option<Vec<str>> = .Some(["*:free"])
+    r.directory.providers[0].accounts = [
+        AccountEntry { models: free.clone(), ..account("free-1") }, AccountEntry { models: free, ..account("free-2") },
+        AccountEntry { models: .Some(["google/gemma-4", "x/one"]), ..account("paid") },
+    ]
+    r.directory.providers[0].models = ["google/gemma-4", "google/gemma-4:free", "x/two"]
+    r.directory.index()
+    r
+}
+
+/// The accounts in the order of their names: which of two equals goes first is for the conversation to say.
+priv fn who(mut r: Rules, a: Ask) -> str {
+    let names = tries(mut r, a, NOW).split(" ")
+    names.sort()
+    std.text.join(names, " ")
+}
+
+priv fn direct(model: str) -> Ask { ask("openai", model) }
+
+test "an account is not there for what its own list leaves out" {
+    let r = shared_out()
+    assert who(mut r, direct("google/gemma-4:free")) == "free-1 free-2" && who(mut r, direct("google/gemma-4")) == "paid" && who(mut r, direct("x/one")) == "paid"
+    // Nobody may, and the refusal says so. The provider's list of models has nothing to do with it.
+    for a in [direct("x/two"), chat("openai/x/two"), chat("x/two"), chat("two"), direct("x/new")] {
+        let model: str = if a.model == .Some("x/new") { "x/new" } else { "x/two" }
+        std.test.assert_eq(a.model ?? "", refused(r, "mine", a), .Some(.ModelNotOffered { provider: "openai", model }))
+    }
+    // An alias goes past it, and so does a bare name when somebody else has the model.
+    r.alias("fast", [("openai", "x/two"), ("gemini", "m")])
+    assert way(r, "mine", chat("fast")) == "gemini/acc_gemini=m"
+    r.lists([("two", [1])])
+    assert way(r, "mine", chat("two")) == "anthropic/acc_anthropic"
+    // Resting or not, a paid account is no stand-in for a free one.
+    for free in ["free-1", "free-2"] { r.account_failed(free, "google/gemma-4:free", .Chat, .Refused, NOW) }
+    assert who(mut r, direct("google/gemma-4:free")) == "free-1 free-2"
+}
+
+test "a request that names more, or nothing that can be read, spends no money past the list of an account" {
+    let r = shared_out()
+    let free = Ask { others: ["x/one"], ..ask("openai", "google/gemma-4:free") }
+    assert refused(r, "mine", free) == .Some(.ModelNotOffered { provider: "openai", model: "google/gemma-4:free with x/one" })
+    assert who(mut r, Ask { others: ["x/one"], ..ask("openai", "google/gemma-4") }) == "paid" && who(mut r, Ask { others: ["y:free"], ..free.clone() }) == "free-1 free-2"
+    let unread = Ask { model: .None, trouble: "the body is compressed", ..ask("openai", "") }
+    assert way(r, "mine", unread) == "model_unreadable"
+    // The list of models itself costs nothing, and anybody may bring it.
+    assert who(mut r, Ask { model: .None, costs_nothing: true, ..ask("openai", "") }) == "free-1 free-2 paid"
+    r.directory.providers[0].accounts.push(account("open"))
+    assert who(mut r, unread) == "open" && who(mut r, free) == "open"
+}
+
+test "what nobody may use is on no list and in no suggestion" {
+    let r = shared_out()
+    r.directory.providers[2].accounts.clear()
+    assert r.named("mine") == [("openai", "google/gemma-4"), ("openai", "google/gemma-4:free"), ("anthropic", "claude-opus-4-5-20251101")]
+    // With the maker or without.
+    for asked in ["google/gemma4", "gemma4"] {
+        let .Err(.ModelNotFound { near, .. }) = answer(r, "mine", chat(asked)) else { assert false; return }
+        assert near == ["google/gemma-4", "google/gemma-4:free"]
+    }
+    // The provider's own list is cut down to what its accounts may use together, and to what the key may.
+    assert r.sieve("mine", "openai") == .Some(ix.wire.Sieve { accounts: .Some([["*:free"], ["*:free"], ["google/gemma-4", "x/one"]]) })
+    assert r.sieve("mine", "anthropic") is .None && r.sieve("few", "anthropic") is .Some(s) && s.accounts is .None && s.rules.len() == 1
+    r.directory.providers[0].accounts.push(account("open"))
+    assert r.sieve("mine", "openai") is .None
+}
+
+test "whoever does not have the model is not asked for an hour, unless nobody else is left" {
+    let r = rules()
+    r.directory.providers[0].accounts = [account("one"), AccountEntry { weight: 0, ..account("two") }]
+    r.alias("fast", [("openai", "gpt-4o"), ("gemini", "m")])
+    let a = Ask { family: .Chat, ..ask("openai", "gpt-4o") }
+    r.account_failed("one", "gpt-4o", .Chat, .Missing, NOW)
+    assert tries(mut r, a, NOW) == "two" && tries(mut r, a, NOW + 3_599_999) == "two"
+    // Its other models go on, and so do other calls of this one.
+    assert tries(mut r, ask("openai", "gpt-4o-mini"), NOW) == "one two" && tries(mut r, Ask { family: .Embeddings, ..a.clone() }, NOW) == "one two"
+    // The other one is only busy, and still the better choice.
+    r.account_failed("two", "gpt-4o", .Chat, .Limited { retry_after_s: 60 }, NOW)
+    assert tries(mut r, a, NOW) == "two" && tries(mut r, chat("fast"), NOW) == "gemini openai"
+    // Neither has it: one of them is asked, not both, and the next time the other.
+    r.account_failed("two", "gpt-4o", .Chat, .Missing, NOW + 1)
+    assert tries(mut r, a, NOW + 2) == "one"
+    r.account_failed("one", "gpt-4o", .Chat, .Missing, NOW + 3)
+    assert tries(mut r, a, NOW + 4) == "two" && tries(mut r, chat("fast"), NOW + 4) == "gemini"
+    // It is there again, for this kind of call.
+    let s = ix.core.Started { id: "r", at_ms: NOW, account: "two", model: "gpt-4o", family: .Embeddings, method: "POST", path: "/" }
+    let ok = ix.core.Finished { id: "r", at_ms: NOW, state: .Ok, marks: ix.core.Marks {} }
+    r.close(s, ok)
+    assert r.rests.condition("two", "gpt-4o", .Chat, NOW + 5) is .Without { .. }
+    r.close(ix.core.Started { family: .Chat, ..s.clone() }, ok)
+    assert tries(mut r, a, NOW + 5) == "two"
+    // After the hour one request finds out.
+    assert tries(mut r, a, NOW + 3_600_003) == "one two" && tries(mut r, a, NOW + 3_600_004) == "two"
+}
+
+test "names that exist nowhere push out no limit, and only a promise that was broken is told" {
+    let r = rules()
+    r.account_failed("acc_openai", "gpt-4o", .Chat, .Limited { retry_after_s: 60 }, NOW)
+    for i in 0..300u64 { r.account_failed("acc_openai", "nonsense-$i", .Chat, .Missing, NOW) }
+    r.account_failed("acc_openai", "", .Chat, .Missing, NOW)
+    assert r.rests.now(NOW).len() == MOST_MODELS + 1 && r.rests.condition("acc_openai", "gpt-4o", .Chat, NOW) is .Tired { .. }
+    for family in [ix.core.Family.Chat, .Responses] { r.account_failed("acc_openai", "gpt-4o-mini", family, .Missing, NOW) }
+    // It is on the provider's list, and the provider says that it is not there.
+    let told = r.resting(NOW)
+    assert [(x.model ?? "").clone() for x in told] == ["gpt-4o", "gpt-4o-mini"] && told[0].trouble is .Limited { .. } && told[1].trouble is .Missing
+}
+
+/// The nearest of what each provider has, by asking for every nearness in turn.
+priv fn slow_same(d: Directory, asked: str) -> Vec<Way> {
+    let out: Vec<Way> = []
+    let day: str = asked[(ix.price.without_date(asked) ?? asked).len()..].clone()
+    for spelling in [ix.wire.Spelling.Same, .Case, .Version, .Maker] {
+        for other_day in [false, true] {
+            for at in 0..d.providers.len() {
+                if out.any({ w => w.at == at }) { continue }
+                let found: Set<str> = Set.new()
+                for m in d.providers[at].models {
+                    if ix.wire.spelling(asked, m) == .Some(spelling) && (day == "" || m.ends_with(day)) != other_day { let _ = found.insert(ix.price.without_date(m) ?? m.clone()) }
+                }
+                if found.is_empty() { continue }
+                let names = [n.clone() for n in found.items_view()]
+                // Marked so that no farther one of this provider comes in its place, and taken out below.
+                let model: str = if spelling is .Same { asked.clone() } else if names.len() > 1 { "" } else { "${names[0]}$day" }
+                out.push(Way { at, model, rewrite: !(spelling is .Same) })
+            }
+        }
+    }
+    [w.clone() for w in out if !w.model.is_empty()]
+}
+
+/// One of a few names that are often the same in all but their spelling.
+priv fn drawn_name(mut t: std.Tape, with_maker: bool) -> str {
+    let maker = if with_maker { ["", "", "a/", "b/"][t.pick(4)] } else { "" }
+    "$maker${["m", "M"][t.pick(2)]}${["", "1.5", "1-5"][t.pick(3)]}${["", "", "-20261101", "-20260909"][t.pick(4)]}"
+}
+
+priv fn in_words(ways: Vec<Way>) -> str { std.text.join(["${w.at}:${w.model}${if w.rewrite { "!" } else { "" }}" for w in ways], " ") }
+
+test "providers of a bare name agree with the plain definition" {
+    let sizes: Map<u64, u64> = Map.new()
+    verify.property(.{ name: "bare names", seed: 5, trials: 20_000 }) { mut t =>
+        let d = company()
+        for at in 0..3u64 {
+            d.providers[at].models = [drawn_name(mut t, true) for _ in 0..t.pick(5)]
+            d.providers[at].models.sort()
+        }
+        d.index()
+        let asked = drawn_name(mut t, t.pick(5) == 0)
+        let got = d.same_model(asked)
+        let _ = sizes.insert(got.len(), (sizes.get_cloned(got.len()) ?? 0) + 1)
+        std.test.assert_eq("$asked", in_words(got), in_words(slow_same(d, asked)))
+        true
+    }
+    for n in 0..4u64 { assert (sizes.get_cloned(n) ?? 0) > 500 }
+}
+
+priv const WORDS: [str; 9] = ["gpt-4o", "m", "openai", "anthropic", "claude-x", "fast", "", "/", "*"]
+
+priv fn word(mut t: std.Tape) -> str { if t.pick(6) == 0 { t.utf8(12) } else { WORDS[t.pick(WORDS.len())].clone() } }
+
+priv fn name(mut t: std.Tape) -> str { if t.bool() { word(mut t) } else { "${word(mut t)}/${word(mut t)}" } }
+
+/// Whatever a client writes and whatever the owner has set up: no trap, and nobody goes where they may not.
+priv fn stays_inside(mut t: std.Tape, b: ix.price.Book) -> bool {
+    let r = rules()
+    for _ in 0..t.pick(4) { r.alias(word(mut t), [(word(mut t), name(mut t)) for _ in 0..t.pick(4)]) }
+    for _ in 0..t.pick(4) { r.lists([(name(mut t), [t.pick(3)])]) }
+    for i in 0..3u64 {
+        match t.pick(4) {
+            0 => r.directory.providers[i].accounts.clear(),
+            1 => {
+                r.directory.providers[i].accounts[0].models = .Some([name(mut t) for _ in 0..t.pick(3)])
+                if t.bool() { r.directory.providers[i].accounts.push(account("more_$i")) }
+            },
+            _ => (),
+        }
+        r.directory.providers[i].provider.billing = [ix.core.Billing.Billed, .Billed, .Subscription, .Free][t.pick(4)]
+    }
+    let patterns: Option<Vec<str>> = if t.bool() { .Some([name(mut t) for _ in 0..t.pick(4)]) } else { .None }
+    let _ = r.directory.keys.modify("mine") { mut k => k.access.models = patterns.clone() }
+    for account in ["acc_openai", "acc_anthropic", "acc_gemini"] {
+        if t.pick(3) == 0 { r.account_failed(account, word(mut t), .Chat, .Limited { retry_after_s: t.pick(100) }, NOW - t.int_span(0, 50_000)) }
+        if t.pick(3) == 0 { r.account_failed(account, word(mut t), .Models, .Missing, NOW - t.int_span(0, 4_000_000)) }
+        if t.pick(5) == 0 { r.account_failed(account, word(mut t), .Chat, .Away, NOW - t.int_span(0, 20_000)) }
+    }
+    let a = Ask {
+        provider: if t.bool() { "" } else { word(mut t) }, format: if t.bool() { "chat" } else { word(mut t) }, session: word(mut t),
+        model: if t.pick(5) == 0 { .None } else { .Some(name(mut t)) }, others: [name(mut t) for _ in 0..t.pick(3)], costs_nothing: t.bool(),
+    }
+    let c = caller(r, "mine")
+    // Admission itself keeps the others away from whoever has rested long enough.
+    let before = r.rests.clone()
+    let .Ok(x) = r.admit(b, c, a, NOW) else { return true }
+    if x.targets.is_empty() { return a.provider.is_empty() && a.model is .None && a.costs_nothing }
+    let resting = false
+    // Without an alias nobody is billed whose first choice would have cost nothing.
+    if a.model is .Some(asked) && r.directory.ways(a, asked) is .Some(ways) && !ways.alias {
+        let d: view Directory = r.directory
+        let bounds = d.bounds(d.keys.get_view("mine") ?? return false)
+        let open = ways.list.filter({ w => bounds.lets(d.providers[w.at], a, w, "") })
+        let first = open.find({ w => d.is_offered(w, a) && !d.providers[w.at].accounts.is_empty() })
+        if first is .Some(w) && !(d.providers[w.at].provider.billing is .Billed) && x.targets.any({ y => y.billing is .Billed }) { return false }
+    }
+    for y in x.targets {
+        let at = r.directory.provider_at(y.provider) ?? return false
+        let who = r.directory.account(y.account) ?? return false
+        if !r.directory.providers[at].speaks(a.format, "") { return false }
+        let model = y.model ?? a.model ?? ""
+        // With a list of its own an account gets nothing that is not on it.
+        if who.models is .Some(list) && !(a.model is .None && a.costs_nothing) {
+            if a.model is .None || !ix.wire.serves(list, model) || !a.others.all({ o => ix.wire.serves(list, o) }) { return false }
+        }
+        // Whoever works stands before whoever rests, and whoever lacks the model stands alone.
+        let how = before.condition(y.account, model, a.family, NOW)
+        if how is .Without { .. } && x.targets.len() > 1 { return false }
+        let rests = !(how is .Well)
+        if resting && !rests { return false }
+        resting = rests
+        if patterns is .Some(list) && a.model is .Some(asked) {
+            let alias = if r.directory.aliases.contains(asked) { asked.clone() } else { "" }
+            if !ix.wire.allows_by(list, y.provider, y.model ?? asked, alias) { return false }
+        }
+    }
+    true
+}
+
+test "no request and no setup leads anywhere it may not go" {
+    let b = book()?
+    verify.property(.{ name: "ways", seed: 11, trials: 3_000 }) { mut t => stays_inside(mut t, b) }
+}
+
+/// Where a request in Messages would go, `>` before a provider that needs a translation.
+priv fn claude(r: Rules, model: str) -> str {
+    match answer(r, "mine", Ask { format: "messages", family: .Messages, ..ask("", model) }) {
+        .Ok(x) => std.text.join(["${if t.through is .Some(_) { ">" } else { "" }}${t.provider}${if t.model is .Some(m) { "=$m" } else { "" }}" for t in x.targets], " "),
+        .Err(why) => why.reason().code(),
+    }
+}
+
+test "a request is translated only where nobody who has the model speaks its format" {
+    let r = rules()
+    r.alias("smart", [("openai", "gpt-4o"), ("gemini", "m"), ("anthropic", "claude-haiku")])
+    r.lists([("shared", [0, 1])])
+    assert claude(r, "gpt-4o") == ">openai" && claude(r, "openai/gpt-9") == ">openai=gpt-9"
+    assert claude(r, "claude-opus-4-5") == "anthropic" && claude(r, "shared") == "anthropic"
+    // Nobody has it on a list: the only one who speaks the format knows best.
+    assert claude(r, "claude-next") == "anthropic"
+    // The owner has set the order. Who speaks neither format is asked in Chat.
+    assert claude(r, "smart") == ">openai=gpt-4o >gemini=m anthropic=claude-haiku"
+    assert claude(r, "gemini/m") == ">gemini=m"
+}

@@ -1,0 +1,20 @@
+ok       data         /data can be written to by user 501
+ok       disk         /data is on apfs, a disk of this computer
+ok       space        115 GB of 460 GB are free, the database takes 768 KB
+ok       database     /data/ix.db, 768 KB, read through and whole, with the tables of this version
+ok       backup       none yet; the first one comes within an hour of the start
+ok       secret key   /data/secret.key fits, and nothing is encrypted with it yet. Is there a copy
+                      of it, apart from the backups?
+ok       gateway      version dev answers on port 18210, running for 1 second
+ok       address      https://ix.example.com leads here
+ok       streaming    5 events of a test stream came through one by one, in 801 ms
+ok       account      Anthropic, account Main, is accepted, and has 17 models. It took 0 ms
+broken   account      OpenAI, account Old. OpenAI does not accept this key. Check that it was copied
+                      whole, and that nobody has withdrawn it.
+           do this    Put it right in the console, under Providers. Until then its requests go to
+                      the other accounts of OpenAI.
+ok       account      OpenAI, account Main, is accepted, and has 17 models. It took 0 ms
+unknown  clock        nobody outside told the time
+ok       prices       the price list is from 2026-12-23
+
+Of 14 checks: 1 to repair, 1 not looked at.

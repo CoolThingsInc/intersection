@@ -1,0 +1,260 @@
+/// The installation as it is, in the words of a file.
+namespace ix.apply
+
+@derive(sql.Row)
+priv struct PersonNow { id: str, email: str, name: str, role: str, role_sign_in: str, active: bool, blocked: bool, access: Option<str> }
+
+@derive(sql.Row)
+priv struct ProjectNow { id: str, name: str, open: bool, blocked: bool, access: Option<str>, expires_ms: Option<i64>, pays_alone: bool }
+
+@derive(sql.Row)
+priv struct MemberNow { project: str, person: str }
+
+@derive(sql.Row)
+priv struct LimitNow { scope: i64, subject: str, unit: i64, amount: i64, period: i64, raised_to: Option<i64>, raised_until_ms: Option<i64>, only_model: str, each_person: i64 }
+
+/// Everything a file can speak of, read at one moment. A file can hold twenty thousand people, so whatever is looked up
+/// for each of them is a map: nobody else can write as long as this takes.
+pub struct Installation {
+    settings: ix.settings.Settings
+    providers: Vec<ix.store.ProviderRow>
+    accounts: Vec<ix.store.AccountRow>
+    aliases: Vec<ix.store.AliasRow>
+    people: Vec<PersonNow>
+    projects: Vec<ProjectNow>
+    /// The numbers of a project's people.
+    members: Map<str, Vec<str>>
+    /// By `scope subject`.
+    limits: Map<str, Vec<ix.core.Limit>>
+    /// Places in `people` by address and by number, in `projects` by ID.
+    person_at: Map<str, u64>
+    known_at: Map<str, u64>
+    project_at: Map<str, u64>
+    sign_ins: Vec<ix.store.SignInRow>
+    rules: Map<str, Vec<ix.store.GroupRule>>
+    channels: Vec<ix.store.ChannelRow>
+}
+
+pub fn look(tx: sql.Tx) -> Installation needs { sql.Db } fails { sql.Error } {
+    let rules: Map<str, Vec<ix.store.GroupRule>> = Map.new()
+    let sign_ins = ix.store.sign_ins(tx)?
+    for s in sign_ins { rules.insert(s.id.clone(), ix.store.group_rules(tx, s.id)?) }
+    let people = tx.query_as<PersonNow>(sql"SELECT id, email, name, role, role_sign_in, active, blocked, access FROM person WHERE deleted_ms IS NULL ORDER BY email")?
+    let projects = tx.query_as<ProjectNow>(sql"SELECT id, name, open, blocked, access, expires_ms, pays_alone FROM project WHERE deleted_ms IS NULL ORDER BY id")?
+    let (person_at, known_at, project_at): (Map<str, u64>, Map<str, u64>, Map<str, u64>) = (Map.new(), Map.new(), Map.new())
+    for i in 0..people.len() {
+        person_at.insert(people[i].email.clone(), i)
+        known_at.insert(people[i].id.clone(), i)
+    }
+    for i in 0..projects.len() { project_at.insert(projects[i].id.clone(), i) }
+    let members: Map<str, Vec<str>> = Map.new()
+    for m in tx.query_as<MemberNow>(sql"SELECT project, person FROM project_member ORDER BY project, person")? {
+        let _ = members.update_or_insert(m.project.clone(), || [m.person.clone()], |mut list| list.push(m.person.clone()))
+    }
+    Installation {
+        settings: ix.settings.load_in(tx)?,
+        providers: ix.store.providers(tx)?,
+        accounts: ix.store.accounts(tx)?,
+        aliases: ix.store.aliases(tx)?,
+        people, projects, members, limits: limits_now(tx)?, person_at, known_at, project_at,
+        sign_ins, rules, channels: ix.store.channels(tx)?,
+    }
+}
+
+priv fn limits_now(tx: sql.Tx) -> Map<str, Vec<ix.core.Limit>> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, Vec<ix.core.Limit>> = Map.new()
+    for l in tx.query_as<LimitNow>(sql"SELECT scope, subject, unit, amount, period, raised_to, raised_until_ms, only_model, each_person FROM every_limit WHERE from_settings = 0 ORDER BY scope, subject, unit, only_model, each_person, period")? {
+        // A kind of limit that only a newer version knows cannot be put into words here.
+        let .Some(unit) = ix.core.Unit.from_number(l.unit) else { continue }
+        let .Some(period) = ix.core.Period.from_number(l.period) else { continue }
+        let .Some(each) = ix.core.Each.from_number(l.each_person) else { continue }
+        let limit = ix.core.Limit { unit, amount: l.amount, period, raised_to: l.raised_to, raised_until_ms: l.raised_until_ms ?? 0, only: l.only_model.clone(), each }
+        let _ = out.update_or_insert("${l.scope} ${l.subject}", || [limit.clone()], |mut list| list.push(limit.clone()))
+    }
+    out
+}
+
+fn Installation.limits_of(i: Installation, scope: ix.core.Scope, subject: str) -> Vec<ix.core.Limit> {
+    i.limits.get_cloned("${scope.number()} $subject") ?? []
+}
+
+/// `email` in lower case.
+fn Installation.person(i: Installation, email: str) -> Option<PersonNow> { .Some(i.people[i.person_at.get_cloned(email)?].clone()) }
+
+fn Installation.project(i: Installation, id: str) -> Option<ProjectNow> { .Some(i.projects[i.project_at.get_cloned(id)?].clone()) }
+
+/// A stored rule in the words of a file. What is gone is left out, because it opens nothing, and so is a provider of which
+/// nothing is left.
+fn Installation.named(i: Installation, stored: Option<ix.core.Access>) -> Option<ix.core.Access> {
+    let rule = stored?
+    let .Some(list) = rule.providers else { return .Some(rule.clone()) }
+    let out: Vec<ix.core.OpenProvider> = []
+    for p in list {
+        if !i.providers.any({ x => x.id == p.id }) { continue }
+        let .Some(ids) = p.accounts else { out.push(p.clone()); continue }
+        let names = [a.name.clone() for a in i.accounts if a.provider == p.id && ids.contains(a.id)]
+        if !names.is_empty() { out.push(ix.core.OpenProvider { id: p.id.clone(), accounts: .Some(names) }) }
+    }
+    .Some(ix.core.Access { providers: .Some(out), ..rule.clone() })
+}
+
+/// The other way round.
+fn Installation.numbered(i: Installation, written: ix.core.Access) -> ix.core.Access fails { BadFile } {
+    let .Some(list) = written.providers else { return written.clone() }
+    let out: Vec<ix.core.OpenProvider> = []
+    for p in list {
+        let .Some(names) = p.accounts else { out.push(p.clone()); continue }
+        let ids: Vec<str> = []
+        for name in names {
+            let a = i.accounts.find({ a => a.provider == p.id && std.text.eq_fold(a.name, name) })
+                ?? fail BadFile { why: "The access names the account \"$name\", and there is none of that name at the provider \"${p.id}\"." }
+            ids.push(a.id)
+        }
+        out.push(ix.core.OpenProvider { id: p.id.clone(), accounts: .Some(ids) })
+    }
+    ix.core.Access { providers: .Some(out), ..written.clone() }
+}
+
+/// Addresses of the people a project is open to, in alphabetical order.
+fn Installation.members_of(i: Installation, project: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in i.members.get_cloned(project) ?? [] { if i.known_at.get_cloned(id) is .Some(at) { out.push(i.people[at].email.clone()) } }
+    out.sort()
+    out
+}
+
+/// What a file cannot say, for whoever keeps it.
+pub struct Export {
+    pub file: File
+    /// Places with a secret that was typed in the console.
+    pub kept: Vec<str>
+}
+
+/// The file that brings an empty installation to this state, as far as secrets come from outside. What is switched
+/// off is written and what is on is not: otherwise an old file would switch on again what somebody has stopped.
+pub fn export(i: Installation) -> Export {
+    let kept: Vec<str> = []
+    if i.settings.otlp_headers != "" { kept.push("settings, header fields of the OpenTelemetry collector") }
+    for a in i.accounts { if a.kept || a.source == ix.vault.LOST { kept.push("provider ${a.provider}, account ${a.name}") } }
+    for s in i.sign_ins { if s.kept { kept.push("sign-in ${s.id}, client_secret") } }
+    for c in i.channels { if c.kept { kept.push("channel ${c.name}, address") } }
+    let file = File {
+        settings: .Some(settings_part(i)),
+        providers: .Some(Section { items: [provider_part(i, p) for p in i.providers] }),
+        aliases: .Some(Section { items: [alias_part(a) for a in i.aliases] }),
+        people: .Some(Section { items: [person_part(i, p) for p in i.people] }),
+        projects: .Some(Section { items: [project_part(i, p) for p in i.projects] }),
+        sign_in: .Some(Section { items: [sign_in_part(i, s) for s in i.sign_ins] }),
+        channels: .Some(Section { items: [channel_part(c) for c in i.channels] }),
+    }
+    Export { file, kept }
+}
+
+/// Somebody without a rule is left as they are: an old file would open what has been closed since.
+priv fn access_part(rule: Option<ix.core.Access>) -> Option<std.json.Value> { .Some(std.json.Value.parse(std.json.encode(rule?)) ?? return .None) }
+
+priv fn settings_part(i: Installation) -> SettingsPart {
+    let s = i.settings
+    SettingsPart {
+        name: .Some(s.name.clone()), public_url: .Some(s.public_url.clone()), time_zone: .Some(s.time_zone.clone()),
+        passwords: .Some(s.passwords), own_keys: .Some(s.own_keys), member_limit_usd: .Some(usd(s.member_limit_nusd)), member_access: access_part(i.named(s.member_access)),
+        request_days: .Some(s.request_days), text_days: .Some(s.text_days), fresh_prices: .Some(s.fresh_prices),
+        otlp_url: .Some(s.otlp_url.clone()), otlp_texts: .Some(s.otlp_texts),
+    }
+}
+
+priv fn usd(nano: i64) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: ix.words.usd_number(nano) } } }
+
+priv fn off(on: bool) -> Option<bool> { if on { .None } else { .Some(false) } }
+
+priv fn stopped(is: bool) -> Option<bool> { if is { .Some(true) } else { .None } }
+
+priv fn words_of(json: str) -> Vec<str> { std.json.decode<Vec<str>>(json) ?? [] }
+
+/// How a file names a secret. `.None`: it was typed in the console and is not told, or it is lost.
+priv fn secret_part(source: str, kept: bool) -> Option<str> { if kept || source == ix.vault.LOST { .None } else if source == "" { .Some("none") } else { .Some(source.clone()) } }
+
+priv fn provider_part(i: Installation, p: ix.store.ProviderRow) -> ProviderPart {
+    let accounts: Vec<AccountPart> = []
+    for a in i.accounts {
+        if a.provider == p.id {
+            accounts.push(AccountPart {
+                name: a.name.clone(), secret: secret_part(a.source, a.kept), weight: .Some(a.weight), enabled: off(a.enabled),
+                // One without a list is left as it is: an old file would open what somebody has closed since.
+                models: if a.models is .Some(list) { .Some(words_of(list)) } else { .None },
+            })
+        }
+    }
+    ProviderPart {
+        id: p.id.clone(), name: .Some(p.name.clone()), kind: .Some(p.kind.clone()), address: .Some(p.address.clone()),
+        // What is only assumed is nobody's word, and must not become one in a file.
+        formats: if p.is_untested() { .None } else { .Some(words_of(p.formats)) }, paths: if p.paths == "{}" { .None } else { .Some(std.json.decode<Map<str, str>>(p.paths) ?? Map.new()) },
+        billing: .Some(ix.store.billing_word(p.billing)), prices: if p.open_prices { .None } else { .Some(p.prices.clone()) }, zone: if p.zone == "" { .None } else { .Some(p.zone.clone()) }, enabled: off(p.enabled), accounts: .Some(accounts),
+        native: if p.native == "[]" { .None } else { .Some(std.json.decode<Vec<ix.core.FormatRule>>(p.native) ?? []) }, keeps_encoding: stopped(p.keeps_encoding),
+        headers: if p.headers == "[]" { .None } else { .Some(ix.store.headers_in(p.headers)) }, most_at_once: if p.most_at_once == 0 { .None } else { .Some(p.most_at_once) },
+        proxy: if p.proxy == "" { .None } else { .Some(p.proxy.clone()) },
+    }
+}
+
+priv fn alias_part(a: ix.store.AliasRow) -> AliasPart {
+    let all = ix.store.alias_targets(a.targets)
+    AliasPart { name: a.name.clone(), targets: [target_text(t) for t in all], shares: if all.any({ t => t.share is .Some(_) }) { .Some([t.share ?? 0 for t in all]) } else { .None } }
+}
+
+fn target_text(t: ix.desk.AliasTarget) -> str { "${t.provider}/${t.model}" }
+
+priv fn limit_parts(limits: Vec<ix.core.Limit>) -> Vec<LimitPart> {
+    let out: Vec<LimitPart> = []
+    for l in limits {
+        let part = match l.unit {
+            .Money => LimitPart { usd: if l.each is .Equal { .None } else { .Some(usd(l.amount / ix.core.PICO_PER_NANO)) }, per: l.period.word() },
+            .Tokens => LimitPart { tokens: .Some(l.amount), per: l.period.word() },
+            .Requests => LimitPart { requests: .Some(l.amount), per: l.period.word() },
+        }
+        if l.only != "" { part.only = .Some(l.only.clone()) }
+        part.each = l.each.word()
+        out.push(part)
+    }
+    out
+}
+
+/// A role that came from a group is left to the rule: a file that repeats it would hold it when the group changes.
+priv fn person_part(i: Installation, p: PersonNow) -> PersonPart {
+    PersonPart {
+        email: p.email.clone(), name: .Some(p.name.clone()), role: if p.role_sign_in == "" { .Some(p.role.clone()) } else { .None }, active: off(p.active), blocked: stopped(p.blocked),
+        limits: .Some(limit_parts(i.limits_of(.Person, p.id))), access: access_part(i.named(ix.store.access_in(p.access))),
+    }
+}
+
+priv fn project_part(i: Installation, p: ProjectNow) -> ProjectPart {
+    ProjectPart {
+        id: p.id.clone(), name: .Some(p.name.clone()), open: stopped(p.open), members: if p.open { .None } else { .Some(i.members_of(p.id)) },
+        blocked: stopped(p.blocked), limits: .Some(limit_parts(i.limits_of(.Project, p.id))), access: access_part(i.named(ix.store.access_in(p.access))),
+        expires_at: p.expires_ms.map({ move at => ix.manage.instant_text(at) }), pays_alone: stopped(p.pays_alone),
+    }
+}
+
+priv fn sign_in_part(i: Installation, s: ix.store.SignInRow) -> SignInPart {
+    let rules: Vec<RulePart> = []
+    if i.rules.get_view(s.id) is .Some(list) { for r in list.view_of() { rules.push(rule_part(r)) } }
+    SignInPart {
+        id: s.id.clone(), name: .Some(s.name.clone()), issuer: .Some(s.issuer.clone()), client_id: .Some(s.client_id.clone()),
+        client_secret: secret_part(s.source, s.kept), scopes: if s.scopes == "" { .None } else { .Some(s.scopes.clone()) }, groups_claim: .Some(s.groups_claim.clone()),
+        domains: .Some(words_of(s.domains)), default_role: .Some(if s.default_role == "" { "none" } else { s.default_role.clone() }),
+        trust_email: .Some(s.trust_email), enabled: off(s.enabled), rules: .Some(rules),
+    }
+}
+
+priv fn rule_part(r: ix.store.GroupRule) -> RulePart {
+    RulePart {
+        group: r.group.clone(), role: if r.role == "" { .None } else { .Some(r.role.clone()) },
+        project: if r.project == "" { .None } else { .Some(r.project.clone()) },
+    }
+}
+
+priv fn channel_part(c: ix.store.ChannelRow) -> ChannelPart {
+    ChannelPart {
+        name: c.name.clone(), kind: .Some(c.kind.clone()), address: if c.kept { .None } else { .Some(c.source.clone()) },
+        events: .Some(words_of(c.events)), enabled: off(c.enabled),
+    }
+}

@@ -1,0 +1,5207 @@
+{
+ "machine": {
+  "arch": "arm64",
+  "cpu": "Apple M4",
+  "cpus": "10",
+  "go": "go1.27.4",
+  "mem_bytes": "25769803776",
+  "os": "darwin",
+  "os_version": "27.3"
+ },
+ "started": "2026-12-24T03:46:54+05:00",
+ "finished": "2026-12-24T04:21:04+05:00",
+ "args": [
+  "-targets",
+  "targets/bifrost-2.9.2.json,targets/bifrost-2.2.0.json,targets/blood-example.json",
+  "-out",
+  "results/20261224-034654",
+  "-rounds",
+  "3",
+  "-hold-rounds",
+  "2",
+  "-quiet-for",
+  "60s"
+ ],
+ "targets": [
+  {
+   "name": "direct",
+   "note": "load generator straight to the fake provider",
+   "url": "http://127.0.0.1:18160"
+  },
+  {
+   "name": "bifrost-2.9.2",
+   "note": "defaults plus one virtual key with a budget and a rate limit, SQLite config and log stores, logging on, content logging off",
+   "cmd": [
+    "bin/bifrost-v2.9.2",
+    "-app-dir",
+    ".",
+    "-host",
+    "127.0.0.1",
+    "-port",
+    "18161",
+    "-log-level",
+    "info",
+    "-log-style",
+    "json"
+   ],
+   "env": {
+    "FAKE_UPSTREAM_KEY": "sk-fake"
+   },
+   "dir": "run/bifrost-2.9.2",
+   "files": {
+    "config.json": "targets/bifrost.config.json"
+   },
+   "url": "http://127.0.0.1:18161",
+   "headers": {
+    "x-bf-vk": "sk-bf-bench-0123456789"
+   },
+   "paths": {
+    "chat": "/openai/v1/chat/completions",
+    "embeddings": "/openai/v1/embeddings",
+    "messages": "/anthropic/v1/messages",
+    "responses": "/openai/v1/responses"
+   },
+   "ship": [
+    "bin/bifrost-v2.9.2"
+   ],
+   "records_cmd": [
+    "/usr/bin/sqlite3",
+    "run/bifrost-2.9.2/logs.db",
+    "select count(*) from logs"
+   ]
+  },
+  {
+   "name": "bifrost-2.2.0",
+   "note": "defaults plus one virtual key with a budget and a rate limit, SQLite config and log stores, logging on, content logging off",
+   "cmd": [
+    "bin/bifrost-v2.2.0",
+    "-app-dir",
+    ".",
+    "-host",
+    "127.0.0.1",
+    "-port",
+    "18162",
+    "-log-level",
+    "info",
+    "-log-style",
+    "json"
+   ],
+   "env": {
+    "FAKE_UPSTREAM_KEY": "sk-fake"
+   },
+   "dir": "run/bifrost-2.2.0",
+   "files": {
+    "config.json": "targets/bifrost.config.json"
+   },
+   "url": "http://127.0.0.1:18162",
+   "headers": {
+    "x-bf-vk": "sk-bf-bench-0123456789"
+   },
+   "paths": {
+    "chat": "/openai/v1/chat/completions",
+    "embeddings": "/openai/v1/embeddings",
+    "messages": "/anthropic/v1/messages",
+    "responses": "/openai/v1/responses"
+   },
+   "ship": [
+    "bin/bifrost-v2.2.0"
+   ],
+   "records_cmd": [
+    "/usr/bin/sqlite3",
+    "run/bifrost-2.2.0/logs.db",
+    "select count(*) from logs"
+   ]
+  },
+  {
+   "name": "blood-example",
+   "note": "examples/llm-gateway of Blood 0.0.20: no keys, limits, records or usage reading",
+   "cmd": [
+    "bin/gw-bin",
+    "--serve",
+    "--upstream",
+    "http://127.0.0.1:18160",
+    "--port",
+    "18163",
+    "--streams",
+    "5000"
+   ],
+   "dir": "run/blood-example",
+   "url": "http://127.0.0.1:18163",
+   "paths": {
+    "chat": "/v1/chat/completions"
+   },
+   "ship": [
+    "bin/gw-bin"
+   ]
+  }
+ ],
+ "ship_mb": {
+  "bifrost-2.2.0": 116.71696662902832,
+  "bifrost-2.9.2": 165.26921272277832,
+  "blood-example": 2.502200126647949
+ },
+ "cells": [
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "start",
+   "host_busy_pct": 0,
+   "values": {
+    "cold_ms": 225.605,
+    "warm_ms": 163.311
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "idle",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_ms_per_s": 0.020892411659524206,
+    "private_mb": 2.2972640991210938,
+    "processes": 1,
+    "rss_mb": 4.5,
+    "settled_after_s": 0.0016007079999997842,
+    "threads": 7
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 2,
+    "chunk_max_us": 6038.5,
+    "chunk_p50_us": 175.375,
+    "chunk_p99_us": 2473.125,
+    "chunks": 400,
+    "cpu_s": 0.04505479166666665,
+    "cpu_s_per_1000_chunks": 0.11263697916666662,
+    "first_max_us": 777.583,
+    "first_p50_us": 473.541,
+    "first_p99_us": 777.583,
+    "peak_private_mb": 3.5316619873046875,
+    "peak_processes": 1,
+    "peak_rss_mb": 5.734375,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 10
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 9,
+    "chunk_max_us": 28659.875,
+    "chunk_p50_us": 85,
+    "chunk_p99_us": 5951.459,
+    "chunks": 10000,
+    "cpu_s": 0.37678654166666664,
+    "cpu_s_per_1000_chunks": 0.037678654166666666,
+    "first_max_us": 61665.625,
+    "first_p50_us": 48870.791,
+    "first_p99_us": 61665.625,
+    "peak_private_mb": 26.859786987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 17.25,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 100
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 0.1880850833333334,
+    "cpu_s_per_1000": 0.17912865079365087,
+    "lat_max_us": 19426.875,
+    "lat_p50_us": 711.876,
+    "lat_p99_us": 10709.459,
+    "peak_private_mb": 26.937911987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 17.328125,
+    "peak_threads": 7,
+    "rps": 300
+   },
+   "answers": {
+    "exact": 1050,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1050,
+    "request_changed": 0,
+    "connection_closed": 1050
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 19.799498746867165,
+   "values": {
+    "cpu_s": 1.916197875,
+    "cpu_s_per_1000": 0.06778202599929253,
+    "lat_max_us": 19870.625,
+    "lat_p50_us": 74.25,
+    "lat_p99_us": 201.5,
+    "peak_private_mb": 26.937911987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 13.6875,
+    "peak_threads": 7,
+    "rps": 7967.666666666667
+   },
+   "answers": {
+    "exact": 28270,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 28270,
+    "request_changed": 0,
+    "connection_closed": 28270
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 22,
+   "values": {
+    "cpu_s": 4.269187625,
+    "cpu_s_per_1000": 0.045172764474965085,
+    "lat_max_us": 69497.749,
+    "lat_p50_us": 415.499,
+    "lat_p99_us": 679.208,
+    "peak_private_mb": 27.000411987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 12.609375,
+    "peak_threads": 7,
+    "rps": 26662.666666666668
+   },
+   "answers": {
+    "exact": 94508,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 94508,
+    "request_changed": 0,
+    "connection_closed": 94508
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 13.681592039800993,
+   "values": {
+    "cpu_s": 2.175671958333333,
+    "cpu_s_per_1000": 0.06567075032699465,
+    "lat_max_us": 1536118.124,
+    "lat_p50_us": 5771.999,
+    "lat_p99_us": 20639.542,
+    "peak_private_mb": 20.984786987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 5.578125,
+    "peak_threads": 7,
+    "rps": 7099
+   },
+   "answers": {
+    "exact": 33130,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 533,
+    "request_exact": 33130,
+    "request_changed": 0,
+    "connection_closed": 33130,
+    "note": "dial tcp 127.0.0.1:18163: connect: can't assign requested address"
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "body10mb/chat",
+   "host_busy_pct": 15.789473684210526,
+   "values": {
+    "body_mb": 10.056612014770508,
+    "cpu_ms_per_request": 5.873312500000161,
+    "cpu_s": 0.05873312500000161,
+    "first_max_us": 0,
+    "first_p50_us": 0,
+    "first_p99_us": 0,
+    "peak_private_mb": 20.984786987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 5.125,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 10,
+    "request_exact": 0,
+    "request_changed": 0,
+    "connection_closed": 0,
+    "note": "status 413: Content Too Large\n"
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "hold/100",
+   "host_busy_pct": 16.455696202531644,
+   "values": {
+    "chunk_max_us": 248615.167,
+    "chunk_p50_us": 99.458,
+    "chunk_p99_us": 87301.167,
+    "chunks": 6000,
+    "cpu_pct_of_core": 1.301548864894789,
+    "cpu_s": 0.39176620833333153,
+    "first_max_us": 1068.458,
+    "first_p50_us": 434.666,
+    "first_p99_us": 1068.458,
+    "open_at_once": 100,
+    "peak_private_mb": 21.156661987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 7.515625,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 100
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "hold/1000",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 68254.5,
+    "chunk_p50_us": 75.084,
+    "chunk_p99_us": 10696.375,
+    "chunks": 62000,
+    "cpu_pct_of_core": 16.01006008064516,
+    "cpu_s": 4.963118625,
+    "first_max_us": 1243.582,
+    "first_p50_us": 351.125,
+    "first_p99_us": 959.376,
+    "open_at_once": 1000,
+    "peak_private_mb": 42.68793487548828,
+    "peak_processes": 1,
+    "peak_rss_mb": 34.984375,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 1000,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1000,
+    "request_changed": 0,
+    "connection_closed": 1000
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "hold/4000",
+   "host_busy_pct": 18.387909319899247,
+   "values": {
+    "chunk_max_us": 55306.875,
+    "chunk_p50_us": 82.25,
+    "chunk_p99_us": 4419.792,
+    "chunks": 272000,
+    "cpu_pct_of_core": 64.80641115196079,
+    "cpu_s": 22.034179791666666,
+    "first_max_us": 3996.251,
+    "first_p50_us": 409.582,
+    "first_p99_us": 2115.375,
+    "open_at_once": 4000,
+    "peak_private_mb": 117.53173065185547,
+    "peak_processes": 1,
+    "peak_rss_mb": 112.375,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 4000,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 4000,
+    "request_changed": 0,
+    "connection_closed": 4000
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 0,
+   "scenario": "after",
+   "host_busy_pct": 18.387909319899247,
+   "values": {
+    "private_mb": 37.17235565185547,
+    "processes": 1,
+    "rss_mb": 89.59375,
+    "threads": 7
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "start",
+   "host_busy_pct": 23.55889724310777,
+   "values": {
+    "cold_ms": 5507.728,
+    "warm_ms": 5198.212
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "idle",
+   "host_busy_pct": 23.55889724310777,
+   "values": {
+    "cpu_ms_per_s": 2.1303732924057712,
+    "private_mb": 389.7669982910156,
+    "processes": 1,
+    "rss_mb": 480.96875,
+    "settled_after_s": 3.002150917,
+    "threads": 17
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "stream/messages/1",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 1,
+    "chunk_max_us": 1328.25,
+    "chunk_p50_us": 217.917,
+    "chunk_p99_us": 928.875,
+    "chunks": 400,
+    "cpu_s": 0.13690904166666673,
+    "cpu_s_per_1000_chunks": 0.3422726041666668,
+    "first_max_us": 3320.375,
+    "first_p50_us": 2179.626,
+    "first_p99_us": 3320.375,
+    "peak_private_mb": 400.8138732910156,
+    "peak_processes": 1,
+    "peak_rss_mb": 444.15625,
+    "peak_threads": 17
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "stream/messages/100",
+   "host_busy_pct": 12.373737373737374,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 4943.542,
+    "chunk_p50_us": 107.834,
+    "chunk_p99_us": 340.584,
+    "chunks": 10000,
+    "cpu_s": 1.2549546249999999,
+    "cpu_s_per_1000_chunks": 0.1254954625,
+    "first_max_us": 29603,
+    "first_p50_us": 14337.458,
+    "first_p99_us": 29603,
+    "peak_private_mb": 547.5327606201172,
+    "peak_processes": 1,
+    "peak_rss_mb": 605.078125,
+    "peak_threads": 18
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "stream/responses/1",
+   "host_busy_pct": 21.287128712871286,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 1952.25,
+    "chunk_p50_us": 270.5,
+    "chunk_p99_us": 966.5,
+    "chunks": 400,
+    "cpu_s": 0.2538621249999995,
+    "cpu_s_per_1000_chunks": 0.6346553124999987,
+    "first_max_us": 9283.833,
+    "first_p50_us": 7930.75,
+    "first_p99_us": 9283.833,
+    "peak_private_mb": 547.5796356201172,
+    "peak_processes": 1,
+    "peak_rss_mb": 607.28125,
+    "peak_threads": 18
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "stream/responses/100",
+   "host_busy_pct": 14.035087719298245,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 5665.209,
+    "chunk_p50_us": 106.208,
+    "chunk_p99_us": 1762.917,
+    "chunks": 10000,
+    "cpu_s": 1.2112185416666659,
+    "cpu_s_per_1000_chunks": 0.12112185416666658,
+    "first_max_us": 39803.875,
+    "first_p50_us": 28525.458,
+    "first_p99_us": 39803.875,
+    "peak_private_mb": 562.2983856201172,
+    "peak_processes": 1,
+    "peak_rss_mb": 633.640625,
+    "peak_threads": 18
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 10.804020100502512,
+   "values": {
+    "burst": 1,
+    "chunk_max_us": 3590.084,
+    "chunk_p50_us": 278.334,
+    "chunk_p99_us": 995.75,
+    "chunks": 400,
+    "cpu_s": 0.2637278333333324,
+    "cpu_s_per_1000_chunks": 0.659319583333331,
+    "first_max_us": 9066.042,
+    "first_p50_us": 7984,
+    "first_p99_us": 9066.042,
+    "peak_private_mb": 568.5015106201172,
+    "peak_processes": 1,
+    "peak_rss_mb": 637.875,
+    "peak_threads": 18
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 23.869346733668344,
+   "values": {
+    "burst": 496,
+    "chunk_max_us": 37448.25,
+    "chunk_p50_us": 81.291,
+    "chunk_p99_us": 34146.25,
+    "chunks": 10000,
+    "cpu_s": 0.819242083333334,
+    "cpu_s_per_1000_chunks": 0.08192420833333341,
+    "first_max_us": 21291.584,
+    "first_p50_us": 20638.167,
+    "first_p99_us": 21291.584,
+    "peak_private_mb": 523.0171585083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 571.75,
+    "peak_threads": 19
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 16,
+   "values": {
+    "cpu_s": 1.700153583333332,
+    "cpu_s_per_1000": 1.6191938888888877,
+    "lat_max_us": 13609.168,
+    "lat_p50_us": 1423.667,
+    "lat_p99_us": 3244.001,
+    "peak_private_mb": 442.5327835083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 552.40625,
+    "peak_threads": 19,
+    "rps": 300
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1050,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1050,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 10.85858585858586,
+   "values": {
+    "cpu_s": 6.972315916666666,
+    "cpu_s_per_1000": 0.45481512828875836,
+    "lat_max_us": 5286.042,
+    "lat_p50_us": 202.875,
+    "lat_p99_us": 722.708,
+    "peak_private_mb": 394.1577835083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 595.421875,
+    "peak_threads": 19,
+    "rps": 4410
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 15330,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 15330,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 19.691195500000003,
+    "cpu_s_per_1000": 1.0811022016031626,
+    "lat_max_us": 116464.75,
+    "lat_p50_us": 2093.041,
+    "lat_p99_us": 23771.959,
+    "peak_private_mb": 626.5641021728516,
+    "peak_processes": 1,
+    "peak_rss_mb": 724.921875,
+    "peak_threads": 28,
+    "rps": 4851
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 18214,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 18214,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 16.624685138539043,
+   "values": {
+    "cpu_s": 25.514362125000005,
+    "cpu_s_per_1000": 1.0737915965237155,
+    "lat_max_us": 264893.666,
+    "lat_p50_us": 17415.208,
+    "lat_p99_us": 67863.5,
+    "peak_private_mb": 950.2207641601562,
+    "peak_processes": 1,
+    "peak_rss_mb": 1029.359375,
+    "peak_threads": 39,
+    "rps": 6253.333333333333
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 23761,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 23761,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "rps/messages/16",
+   "host_busy_pct": 20.85427135678392,
+   "values": {
+    "cpu_s": 23.141184374999995,
+    "cpu_s_per_1000": 1.137997756331448,
+    "lat_max_us": 61748.542,
+    "lat_p50_us": 2245.709,
+    "lat_p99_us": 14992.459,
+    "peak_private_mb": 722.2363891601562,
+    "peak_processes": 1,
+    "peak_rss_mb": 1071.8125,
+    "peak_threads": 39,
+    "rps": 5186.666666666667
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 20335,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 20335,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "rps/responses/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 8.408769041666673,
+    "cpu_s_per_1000": 1.6507202673079453,
+    "lat_max_us": 152101.958,
+    "lat_p50_us": 5462.208,
+    "lat_p99_us": 71084.833,
+    "peak_private_mb": 723.2676391601562,
+    "peak_processes": 1,
+    "peak_rss_mb": 1027.4375,
+    "peak_threads": 39,
+    "rps": 1519.3333333333333
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 5094,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 5094,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "rps/embeddings/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 8.106034875000006,
+    "cpu_s_per_1000": 2.169128947016325,
+    "lat_max_us": 178090.083,
+    "lat_p50_us": 7957.667,
+    "lat_p99_us": 95053.917,
+    "peak_private_mb": 709.2051391601562,
+    "peak_processes": 1,
+    "peak_rss_mb": 950.796875,
+    "peak_threads": 39,
+    "rps": 1044.6666666666667
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 3737,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 3737,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "body10mb/messages",
+   "host_busy_pct": 0,
+   "values": {
+    "body_mb": 10.060382843017578,
+    "cpu_ms_per_request": 299.14507499999985,
+    "cpu_s": 2.9914507499999985,
+    "first_max_us": 256168.625,
+    "first_p50_us": 202926.334,
+    "first_p99_us": 256168.625,
+    "peak_private_mb": 824.9240036010742,
+    "peak_processes": 1,
+    "peak_rss_mb": 1241.25,
+    "peak_threads": 39
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "hold/100",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 75480.792,
+    "chunk_p50_us": 283.667,
+    "chunk_p99_us": 26254.792,
+    "chunks": 6000,
+    "cpu_pct_of_core": 5.84698754152826,
+    "cpu_s": 1.7599432500000063,
+    "first_max_us": 18549.709,
+    "first_p50_us": 5557.708,
+    "first_p99_us": 18549.709,
+    "open_at_once": 100,
+    "peak_private_mb": 794.7990036010742,
+    "peak_processes": 1,
+    "peak_rss_mb": 1192.78125,
+    "peak_threads": 39
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "hold/1000",
+   "host_busy_pct": 22.25,
+   "values": {
+    "chunk_max_us": 43375.75,
+    "chunk_p50_us": 106.209,
+    "chunk_p99_us": 2321.792,
+    "chunks": 62000,
+    "cpu_pct_of_core": 39.54393413978493,
+    "cpu_s": 12.258619583333328,
+    "first_max_us": 8916.458,
+    "first_p50_us": 1823.041,
+    "first_p99_us": 7049.5,
+    "open_at_once": 1000,
+    "peak_private_mb": 1703.377426147461,
+    "peak_processes": 1,
+    "peak_rss_mb": 1751.125,
+    "peak_threads": 39
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1000,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1000,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "hold/4000",
+   "host_busy_pct": 17.884130982367758,
+   "values": {
+    "chunk_max_us": 713284.375,
+    "chunk_p50_us": 78.916,
+    "chunk_p99_us": 404330.25,
+    "chunks": 272000,
+    "cpu_pct_of_core": 134.64193737745106,
+    "cpu_s": 45.778258708333354,
+    "first_max_us": 730328.958,
+    "first_p50_us": 1386.959,
+    "first_p99_us": 651304.709,
+    "open_at_once": 4000,
+    "peak_private_mb": 6039.83455657959,
+    "peak_processes": 1,
+    "peak_rss_mb": 3807.59375,
+    "peak_threads": 201
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 4000,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 4000,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "after",
+   "host_busy_pct": 17.884130982367758,
+   "values": {
+    "private_mb": 6040.00643157959,
+    "processes": 1,
+    "rss_mb": 2528.5625,
+    "threads": 201
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 0,
+   "scenario": "records",
+   "host_busy_pct": 17.884130982367758,
+   "values": {
+    "answered": 93569,
+    "kept_pct": 100,
+    "stored": 93569
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "stream/messages/1",
+   "host_busy_pct": 17.75,
+   "values": {
+    "burst": 3,
+    "chunk_max_us": 15099.834,
+    "chunk_p50_us": 77.917,
+    "chunk_p99_us": 2972.667,
+    "chunks": 400,
+    "first_max_us": 224.125,
+    "first_p50_us": 146.709,
+    "first_p99_us": 224.125
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "stream/messages/100",
+   "host_busy_pct": 11.557788944723619,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 1525.208,
+    "chunk_p50_us": 27.5,
+    "chunk_p99_us": 54.5,
+    "chunks": 10000,
+    "first_max_us": 549.249,
+    "first_p50_us": 139.584,
+    "first_p99_us": 549.249
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "stream/responses/1",
+   "host_busy_pct": 10.526315789473683,
+   "values": {
+    "burst": 2,
+    "chunk_max_us": 2032.292,
+    "chunk_p50_us": 77,
+    "chunk_p99_us": 1673.583,
+    "chunks": 400,
+    "first_max_us": 177.417,
+    "first_p50_us": 135.958,
+    "first_p99_us": 177.417
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "stream/responses/100",
+   "host_busy_pct": 12.531328320802004,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 1532.5,
+    "chunk_p50_us": 26.541,
+    "chunk_p99_us": 47.875,
+    "chunks": 10000,
+    "first_max_us": 208.709,
+    "first_p50_us": 96.042,
+    "first_p99_us": 208.709
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 11.72069825436409,
+   "values": {
+    "burst": 2,
+    "chunk_max_us": 319,
+    "chunk_p50_us": 81.209,
+    "chunk_p99_us": 201.417,
+    "chunks": 400,
+    "first_max_us": 208.583,
+    "first_p50_us": 132.249,
+    "first_p99_us": 208.583
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 14.640198511166252,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 1755.084,
+    "chunk_p50_us": 33.084,
+    "chunk_p99_us": 57.208,
+    "chunks": 10000,
+    "first_max_us": 332.625,
+    "first_p50_us": 131.042,
+    "first_p99_us": 332.625
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 11.386138613861387,
+   "values": {
+    "lat_max_us": 8077.834,
+    "lat_p50_us": 508.501,
+    "lat_p99_us": 733.334,
+    "rps": 300
+   },
+   "answers": {
+    "exact": 1050,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1050,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 13.647642679900745,
+   "values": {
+    "lat_max_us": 1611.75,
+    "lat_p50_us": 14.792,
+    "lat_p99_us": 31.167,
+    "rps": 59610
+   },
+   "answers": {
+    "exact": 212648,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 212648,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 8.312342569269521,
+   "values": {
+    "lat_max_us": 9821.832,
+    "lat_p50_us": 151.541,
+    "lat_p99_us": 376.959,
+    "rps": 96110.66666666667
+   },
+   "answers": {
+    "exact": 350008,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 350008,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 19.106699751861044,
+   "values": {
+    "lat_max_us": 32660.876,
+    "lat_p50_us": 1026.541,
+    "lat_p99_us": 4330.75,
+    "rps": 110842
+   },
+   "answers": {
+    "exact": 396895,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 396895,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "rps/messages/16",
+   "host_busy_pct": 22.613065326633166,
+   "values": {
+    "lat_max_us": 20336.459,
+    "lat_p50_us": 138.208,
+    "lat_p99_us": 476.959,
+    "rps": 98310.33333333333
+   },
+   "answers": {
+    "exact": 343654,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 343654,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "rps/responses/16",
+   "host_busy_pct": 0,
+   "values": {
+    "lat_max_us": 4748.334,
+    "lat_p50_us": 166.917,
+    "lat_p99_us": 418.124,
+    "rps": 86948.33333333333
+   },
+   "answers": {
+    "exact": 316720,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 316720,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "rps/embeddings/16",
+   "host_busy_pct": 16.458852867830423,
+   "values": {
+    "lat_max_us": 50855.792,
+    "lat_p50_us": 183.667,
+    "lat_p99_us": 560.251,
+    "rps": 72048
+   },
+   "answers": {
+    "exact": 267482,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 267482,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "body10mb/messages",
+   "host_busy_pct": 15.365239294710328,
+   "values": {
+    "body_mb": 10.060382843017578,
+    "first_max_us": 15922.75,
+    "first_p50_us": 3753.624,
+    "first_p99_us": 15922.75
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "hold/100",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 114820.208,
+    "chunk_p50_us": 71.292,
+    "chunk_p99_us": 7550.791,
+    "chunks": 6000,
+    "first_max_us": 4362.125,
+    "first_p50_us": 198.666,
+    "first_p99_us": 4362.125,
+    "open_at_once": 100
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "hold/1000",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 202205.791,
+    "chunk_p50_us": 56.666,
+    "chunk_p99_us": 32735.917,
+    "chunks": 62000,
+    "first_max_us": 4627.25,
+    "first_p50_us": 175,
+    "first_p99_us": 2215.75,
+    "open_at_once": 1000
+   },
+   "answers": {
+    "exact": 1000,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1000,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 0,
+   "scenario": "hold/4000",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 121433.875,
+    "chunk_p50_us": 68.708,
+    "chunk_p99_us": 27791.875,
+    "chunks": 272000,
+    "first_max_us": 160899.709,
+    "first_p50_us": 332.584,
+    "first_p99_us": 60835.708,
+    "open_at_once": 4000
+   },
+   "answers": {
+    "exact": 4000,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 4000,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "start",
+   "host_busy_pct": 16.957605985037407,
+   "values": {
+    "cold_ms": 4703.165,
+    "warm_ms": 275.395
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "idle",
+   "host_busy_pct": 16.957605985037407,
+   "values": {
+    "cpu_ms_per_s": 0.09631776462602348,
+    "private_mb": 315.64188385009766,
+    "processes": 1,
+    "rss_mb": 386.1875,
+    "settled_after_s": 6.002611625,
+    "threads": 16
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "stream/messages/1",
+   "host_busy_pct": 20.199501246882793,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 1206.167,
+    "chunk_p50_us": 263.875,
+    "chunk_p99_us": 575.875,
+    "chunks": 400,
+    "cpu_s": 0.20502800000000043,
+    "cpu_s_per_1000_chunks": 0.5125700000000011,
+    "first_max_us": 4144.75,
+    "first_p50_us": 3393.917,
+    "first_p99_us": 4144.75,
+    "peak_private_mb": 315.65750885009766,
+    "peak_processes": 1,
+    "peak_rss_mb": 387.15625,
+    "peak_threads": 16
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "stream/messages/100",
+   "host_busy_pct": 10.945273631840797,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 11316.292,
+    "chunk_p50_us": 103.791,
+    "chunk_p99_us": 425.042,
+    "chunks": 10000,
+    "cpu_s": 1.2337999999999996,
+    "cpu_s_per_1000_chunks": 0.12337999999999995,
+    "first_max_us": 42041.167,
+    "first_p50_us": 28489.166,
+    "first_p99_us": 42041.167,
+    "peak_private_mb": 423.3138732910156,
+    "peak_processes": 1,
+    "peak_rss_mb": 504,
+    "peak_threads": 16
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "stream/responses/1",
+   "host_busy_pct": 11.662531017369728,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 639.125,
+    "chunk_p50_us": 123.959,
+    "chunk_p99_us": 575.333,
+    "chunks": 400,
+    "cpu_s": 0.08900058333333405,
+    "cpu_s_per_1000_chunks": 0.22250145833333512,
+    "first_max_us": 3305.959,
+    "first_p50_us": 849.375,
+    "first_p99_us": 3305.959,
+    "peak_private_mb": 385.1888732910156,
+    "peak_processes": 1,
+    "peak_rss_mb": 504.125,
+    "peak_threads": 16
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "stream/responses/100",
+   "host_busy_pct": 13.032581453634084,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 5913.125,
+    "chunk_p50_us": 71.875,
+    "chunk_p99_us": 658.291,
+    "chunks": 10000,
+    "cpu_s": 0.8815092499999988,
+    "cpu_s_per_1000_chunks": 0.08815092499999988,
+    "first_max_us": 19026.708,
+    "first_p50_us": 8263.334,
+    "first_p99_us": 19026.708,
+    "peak_private_mb": 457.4701461791992,
+    "peak_processes": 1,
+    "peak_rss_mb": 538.546875,
+    "peak_threads": 19
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 13.533834586466165,
+   "values": {
+    "burst": 2,
+    "chunk_max_us": 3539.834,
+    "chunk_p50_us": 175.542,
+    "chunk_p99_us": 1229.208,
+    "chunks": 400,
+    "cpu_s": 0.09070158333333289,
+    "cpu_s_per_1000_chunks": 0.22675395833333223,
+    "first_max_us": 2564.332,
+    "first_p50_us": 750.042,
+    "first_p99_us": 2564.332,
+    "peak_private_mb": 360.8451461791992,
+    "peak_processes": 1,
+    "peak_rss_mb": 538.578125,
+    "peak_threads": 19
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 100,
+    "chunk_max_us": 43291,
+    "chunk_p50_us": 138.458,
+    "chunk_p99_us": 21758.333,
+    "chunks": 10000,
+    "cpu_s": 1.0539254166666687,
+    "cpu_s_per_1000_chunks": 0.10539254166666687,
+    "first_max_us": 10159.959,
+    "first_p50_us": 4470.916,
+    "first_p99_us": 10159.959,
+    "peak_private_mb": 492.2982940673828,
+    "peak_processes": 1,
+    "peak_rss_mb": 521.640625,
+    "peak_threads": 19
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 1.5598185416666652,
+    "cpu_s_per_1000": 1.5292338643790835,
+    "lat_max_us": 126298.375,
+    "lat_p50_us": 1149.917,
+    "lat_p99_us": 102854.626,
+    "peak_private_mb": 336.3139419555664,
+    "peak_processes": 1,
+    "peak_rss_mb": 418.5,
+    "peak_threads": 20,
+    "rps": 279.3333333333333
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1020,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1020,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 7.339985541666666,
+    "cpu_s_per_1000": 2.1531198420846773,
+    "lat_max_us": 14826.75,
+    "lat_p50_us": 878.958,
+    "lat_p99_us": 3599.875,
+    "peak_private_mb": 301.4701919555664,
+    "peak_processes": 1,
+    "peak_rss_mb": 449.046875,
+    "peak_threads": 20,
+    "rps": 958.3333333333334
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 3409,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 3409,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 17.316308666666664,
+    "cpu_s_per_1000": 1.1357935633390177,
+    "lat_max_us": 166225.333,
+    "lat_p50_us": 2289.417,
+    "lat_p99_us": 28413.125,
+    "peak_private_mb": 644.5640563964844,
+    "peak_processes": 1,
+    "peak_rss_mb": 693.96875,
+    "peak_threads": 27,
+    "rps": 4320.666666666667
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 15246,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 15246,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 19.271441250000002,
+    "cpu_s_per_1000": 1.1202372405975705,
+    "lat_max_us": 288327.708,
+    "lat_p50_us": 21895.083,
+    "lat_p99_us": 101909.875,
+    "peak_private_mb": 817.8769226074219,
+    "peak_processes": 1,
+    "peak_rss_mb": 856.390625,
+    "peak_threads": 45,
+    "rps": 4804.666666666667
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 17203,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 17203,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "rps/messages/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 12.760820166666662,
+    "cpu_s_per_1000": 1.2634475412541248,
+    "lat_max_us": 281528.376,
+    "lat_p50_us": 2677.583,
+    "lat_p99_us": 54850.334,
+    "peak_private_mb": 675.5644226074219,
+    "peak_processes": 1,
+    "peak_rss_mb": 870,
+    "peak_threads": 45,
+    "rps": 2795.3333333333335
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "rps/responses/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 17.45042620833334,
+    "cpu_s_per_1000": 1.3564264444876286,
+    "lat_max_us": 116573.625,
+    "lat_p50_us": 3166.084,
+    "lat_p99_us": 31179.583,
+    "peak_private_mb": 701.9081954956055,
+    "peak_processes": 1,
+    "peak_rss_mb": 892.078125,
+    "peak_threads": 45,
+    "rps": 3170
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 12865,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 12865,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "rps/embeddings/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 9.198605291666667,
+    "cpu_s_per_1000": 2.1421996487346684,
+    "lat_max_us": 273125.916,
+    "lat_p50_us": 6544.667,
+    "lat_p99_us": 129935.417,
+    "peak_private_mb": 769.2050704956055,
+    "peak_processes": 1,
+    "peak_rss_mb": 792.78125,
+    "peak_threads": 45,
+    "rps": 1031
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 4294,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 4294,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "body10mb/messages",
+   "host_busy_pct": 23.05764411027569,
+   "values": {
+    "body_mb": 10.060382843017578,
+    "cpu_ms_per_request": 149.0785333333335,
+    "cpu_s": 1.490785333333335,
+    "first_max_us": 105870.917,
+    "first_p50_us": 95752.875,
+    "first_p99_us": 105870.917,
+    "peak_private_mb": 707.9082412719727,
+    "peak_processes": 1,
+    "peak_rss_mb": 1008.625,
+    "peak_threads": 45
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "hold/100",
+   "host_busy_pct": 19.5,
+   "values": {
+    "chunk_max_us": 99209.041,
+    "chunk_p50_us": 171.5,
+    "chunk_p99_us": 20717.5,
+    "chunks": 6000,
+    "cpu_pct_of_core": 4.7103749999999955,
+    "cpu_s": 1.4178228749999988,
+    "first_max_us": 2726.75,
+    "first_p50_us": 854.375,
+    "first_p99_us": 2726.75,
+    "open_at_once": 100,
+    "peak_private_mb": 773.9082412719727,
+    "peak_processes": 1,
+    "peak_rss_mb": 1018.1875,
+    "peak_threads": 45
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "hold/1000",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 158989.917,
+    "chunk_p50_us": 143.792,
+    "chunk_p99_us": 50480.583,
+    "chunks": 62000,
+    "cpu_pct_of_core": 37.719040456989255,
+    "cpu_s": 11.692902541666669,
+    "first_max_us": 371955.208,
+    "first_p50_us": 3930.083,
+    "first_p99_us": 276605.751,
+    "open_at_once": 1000,
+    "peak_private_mb": 1394.752197265625,
+    "peak_processes": 1,
+    "peak_rss_mb": 1117.625,
+    "peak_threads": 45
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1000,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1000,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "hold/4000",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 1647368.625,
+    "chunk_p50_us": 122.167,
+    "chunk_p99_us": 471137.75,
+    "chunks": 267376,
+    "cpu_pct_of_core": 125.00287401960786,
+    "cpu_s": 42.50097716666667,
+    "first_max_us": 5801630.25,
+    "first_p50_us": 1584873.501,
+    "first_p99_us": 4822748.875,
+    "open_at_once": 3932,
+    "peak_private_mb": 4216.240005493164,
+    "peak_processes": 1,
+    "peak_rss_mb": 2612.765625,
+    "peak_threads": 293
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 3932,
+    "broken": 0,
+    "errors": 68,
+    "request_exact": 0,
+    "request_changed": 3932,
+    "connection_closed": 0,
+    "note": "dial tcp 127.0.0.1:18162: connect: connection reset by peer"
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "after",
+   "host_busy_pct": 0,
+   "values": {
+    "private_mb": 4158.630630493164,
+    "processes": 1,
+    "rss_mb": 1958.671875,
+    "threads": 293
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 0,
+   "scenario": "records",
+   "host_busy_pct": 0,
+   "values": {
+    "answered": 70117,
+    "kept_pct": 71.70301068214555,
+    "stored": 50276
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "start",
+   "host_busy_pct": 15.326633165829145,
+   "values": {
+    "cold_ms": 4500.479,
+    "warm_ms": 4350.466
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "idle",
+   "host_busy_pct": 15.326633165829145,
+   "values": {
+    "cpu_ms_per_s": 7.562681606278699,
+    "private_mb": 350.7514419555664,
+    "processes": 1,
+    "rss_mb": 526.296875,
+    "settled_after_s": 0.001427000000000067,
+    "threads": 17
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "stream/messages/1",
+   "host_busy_pct": 16.331658291457288,
+   "values": {
+    "burst": 2,
+    "chunk_max_us": 8252.625,
+    "chunk_p50_us": 240.625,
+    "chunk_p99_us": 1281.875,
+    "chunks": 400,
+    "cpu_s": 0.22738125000000053,
+    "cpu_s_per_1000_chunks": 0.5684531250000013,
+    "first_max_us": 3461.209,
+    "first_p50_us": 3104.583,
+    "first_p99_us": 3461.209,
+    "peak_private_mb": 350.7514419555664,
+    "peak_processes": 1,
+    "peak_rss_mb": 528.046875,
+    "peak_threads": 17
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "stream/messages/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 17867.083,
+    "chunk_p50_us": 140.291,
+    "chunk_p99_us": 3132.833,
+    "chunks": 10000,
+    "cpu_s": 1.6696169583333322,
+    "cpu_s_per_1000_chunks": 0.16696169583333323,
+    "first_max_us": 33431.708,
+    "first_p50_us": 17466.374,
+    "first_p99_us": 33431.708,
+    "peak_private_mb": 491.4546585083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 597.109375,
+    "peak_threads": 17
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "stream/responses/1",
+   "host_busy_pct": 11.586901763224182,
+   "values": {
+    "burst": 2,
+    "chunk_max_us": 7268.416,
+    "chunk_p50_us": 159.083,
+    "chunk_p99_us": 1819.375,
+    "chunks": 400,
+    "cpu_s": 0.08505462499999972,
+    "cpu_s_per_1000_chunks": 0.2126365624999993,
+    "first_max_us": 8844.584,
+    "first_p50_us": 6760.584,
+    "first_p99_us": 8844.584,
+    "peak_private_mb": 443.3765335083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 597.421875,
+    "peak_threads": 17
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "stream/responses/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 14,
+    "chunk_max_us": 20194.542,
+    "chunk_p50_us": 90.709,
+    "chunk_p99_us": 10257.25,
+    "chunks": 10000,
+    "cpu_s": 1.0567925000000002,
+    "cpu_s_per_1000_chunks": 0.10567925000000002,
+    "first_max_us": 40116.874,
+    "first_p50_us": 24988.417,
+    "first_p99_us": 40116.874,
+    "peak_private_mb": 599.876579284668,
+    "peak_processes": 1,
+    "peak_rss_mb": 733.8125,
+    "peak_threads": 21
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 20.35175879396985,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 933.75,
+    "chunk_p50_us": 163.209,
+    "chunk_p99_us": 640.667,
+    "chunks": 400,
+    "cpu_s": 0.16228158333333198,
+    "cpu_s_per_1000_chunks": 0.40570395833332995,
+    "first_max_us": 7467.542,
+    "first_p50_us": 7006.584,
+    "first_p99_us": 7467.542,
+    "peak_private_mb": 564.6891250610352,
+    "peak_processes": 1,
+    "peak_rss_mb": 628.703125,
+    "peak_threads": 21
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 16.5,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 5189.708,
+    "chunk_p50_us": 78.167,
+    "chunk_p99_us": 216.791,
+    "chunks": 10000,
+    "cpu_s": 0.8073659583333335,
+    "cpu_s_per_1000_chunks": 0.08073659583333335,
+    "first_max_us": 22029.166,
+    "first_p50_us": 20993.917,
+    "first_p99_us": 22029.166,
+    "peak_private_mb": 540.3141250610352,
+    "peak_processes": 1,
+    "peak_rss_mb": 676.203125,
+    "peak_threads": 21
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 13.784461152882205,
+   "values": {
+    "cpu_s": 1.8026853333333328,
+    "cpu_s_per_1000": 1.7168431746031743,
+    "lat_max_us": 4849.251,
+    "lat_p50_us": 1339.96,
+    "lat_p99_us": 2599.792,
+    "peak_private_mb": 456.39225006103516,
+    "peak_processes": 1,
+    "peak_rss_mb": 685.171875,
+    "peak_threads": 21,
+    "rps": 300
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1050,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1050,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 17.042606516290725,
+   "values": {
+    "cpu_s": 6.279054791666667,
+    "cpu_s_per_1000": 0.49363638299266255,
+    "lat_max_us": 12760.791,
+    "lat_p50_us": 214.042,
+    "lat_p99_us": 1310.166,
+    "peak_private_mb": 335.17350006103516,
+    "peak_processes": 1,
+    "peak_rss_mb": 701.796875,
+    "peak_threads": 21,
+    "rps": 3525
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 12720,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 12720,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 22.194513715710723,
+   "values": {
+    "cpu_s": 27.812392583333338,
+    "cpu_s_per_1000": 0.859362025192601,
+    "lat_max_us": 63041.667,
+    "lat_p50_us": 1486.667,
+    "lat_p99_us": 6441.916,
+    "peak_private_mb": 689.4548187255859,
+    "peak_processes": 1,
+    "peak_rss_mb": 837.0625,
+    "peak_threads": 27,
+    "rps": 9015.666666666666
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 32364,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 32364,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 10.473815461346634,
+   "values": {
+    "cpu_s": 28.659170791666654,
+    "cpu_s_per_1000": 0.9521002887500964,
+    "lat_max_us": 88886.291,
+    "lat_p50_us": 14055.916,
+    "lat_p99_us": 45810.208,
+    "peak_private_mb": 862.4862289428711,
+    "peak_processes": 1,
+    "peak_rss_mb": 1005.03125,
+    "peak_threads": 32,
+    "rps": 8242.333333333334
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 30101,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 30101,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "rps/messages/16",
+   "host_busy_pct": 12.814070351758794,
+   "values": {
+    "cpu_s": 27.13304308333332,
+    "cpu_s_per_1000": 0.9820138647605254,
+    "lat_max_us": 87167.042,
+    "lat_p50_us": 1707.5,
+    "lat_p99_us": 9327.667,
+    "peak_private_mb": 712.5956039428711,
+    "peak_processes": 1,
+    "peak_rss_mb": 1017.265625,
+    "peak_threads": 32,
+    "rps": 7418
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 27630,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 27630,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "rps/responses/16",
+   "host_busy_pct": 15.326633165829145,
+   "values": {
+    "cpu_s": 24.764811374999994,
+    "cpu_s_per_1000": 0.8994265771409892,
+    "lat_max_us": 43996.333,
+    "lat_p50_us": 1703.001,
+    "lat_p99_us": 9469.126,
+    "peak_private_mb": 830.3299789428711,
+    "peak_processes": 1,
+    "peak_rss_mb": 1019.09375,
+    "peak_threads": 32,
+    "rps": 7424.333333333333
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 27534,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 27534,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "rps/embeddings/16",
+   "host_busy_pct": 20.25,
+   "values": {
+    "cpu_s": 21.56632049999999,
+    "cpu_s_per_1000": 1.230743622667351,
+    "lat_max_us": 92995.458,
+    "lat_p50_us": 2301.167,
+    "lat_p99_us": 17296.376,
+    "peak_private_mb": 732.7049789428711,
+    "peak_processes": 1,
+    "peak_rss_mb": 970.109375,
+    "peak_threads": 32,
+    "rps": 4708.666666666667
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 17523,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 17523,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "body10mb/messages",
+   "host_busy_pct": 0,
+   "values": {
+    "body_mb": 10.060382843017578,
+    "cpu_ms_per_request": 155.31001250000145,
+    "cpu_s": 1.5531001250000145,
+    "first_max_us": 237519.125,
+    "first_p50_us": 88383.375,
+    "first_p99_us": 237519.125,
+    "peak_private_mb": 811.1426620483398,
+    "peak_processes": 1,
+    "peak_rss_mb": 1232.5625,
+    "peak_threads": 32
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "hold/100",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 24584.5,
+    "chunk_p50_us": 154.542,
+    "chunk_p99_us": 13534.083,
+    "chunks": 6000,
+    "cpu_pct_of_core": 4.730067691029891,
+    "cpu_s": 1.4237503749999973,
+    "first_max_us": 43179.75,
+    "first_p50_us": 14696.458,
+    "first_p99_us": 43179.75,
+    "open_at_once": 100,
+    "peak_private_mb": 903.6895370483398,
+    "peak_processes": 1,
+    "peak_rss_mb": 1232.609375,
+    "peak_threads": 32
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "hold/1000",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 130583.875,
+    "chunk_p50_us": 113.083,
+    "chunk_p99_us": 31596.041,
+    "chunks": 62000,
+    "cpu_pct_of_core": 38.418470161290344,
+    "cpu_s": 11.909725750000007,
+    "first_max_us": 22413.625,
+    "first_p50_us": 1571.208,
+    "first_p99_us": 17283.708,
+    "open_at_once": 1000,
+    "peak_private_mb": 1798.9243698120117,
+    "peak_processes": 1,
+    "peak_rss_mb": 1466.390625,
+    "peak_threads": 32
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1000,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1000,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "hold/4000",
+   "host_busy_pct": 19.950124688279303,
+   "values": {
+    "chunk_max_us": 203246,
+    "chunk_p50_us": 55.041,
+    "chunk_p99_us": 37643.25,
+    "chunks": 272000,
+    "cpu_pct_of_core": 91.32904178921564,
+    "cpu_s": 31.051874208333317,
+    "first_max_us": 474503.126,
+    "first_p50_us": 977.958,
+    "first_p99_us": 327267.375,
+    "open_at_once": 4000,
+    "peak_private_mb": 6290.178123474121,
+    "peak_processes": 1,
+    "peak_rss_mb": 3912.71875,
+    "peak_threads": 132
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 4000,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 4000,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "after",
+   "host_busy_pct": 19.950124688279303,
+   "values": {
+    "private_mb": 6290.178123474121,
+    "processes": 1,
+    "rss_mb": 1920.203125,
+    "threads": 132
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 1,
+   "scenario": "records",
+   "host_busy_pct": 19.950124688279303,
+   "values": {
+    "answered": 154970,
+    "kept_pct": 94.65251338968834,
+    "stored": 146683
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "start",
+   "host_busy_pct": 17.91044776119403,
+   "values": {
+    "cold_ms": 3330.692,
+    "warm_ms": 243.428
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "idle",
+   "host_busy_pct": 17.91044776119403,
+   "values": {
+    "cpu_ms_per_s": 0.11546264433532517,
+    "private_mb": 356.67317962646484,
+    "processes": 1,
+    "rss_mb": 402.40625,
+    "settled_after_s": 6.003193292000001,
+    "threads": 18
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "stream/messages/1",
+   "host_busy_pct": 20.151133501259448,
+   "values": {
+    "burst": 2,
+    "chunk_max_us": 9241.042,
+    "chunk_p50_us": 274.833,
+    "chunk_p99_us": 901.667,
+    "chunks": 400,
+    "cpu_s": 0.22229804166666778,
+    "cpu_s_per_1000_chunks": 0.5557451041666694,
+    "first_max_us": 4852.084,
+    "first_p50_us": 3101.959,
+    "first_p99_us": 4852.084,
+    "peak_private_mb": 356.67317962646484,
+    "peak_processes": 1,
+    "peak_rss_mb": 403.46875,
+    "peak_threads": 18
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "stream/messages/100",
+   "host_busy_pct": 17.70573566084788,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 15323.708,
+    "chunk_p50_us": 87.542,
+    "chunk_p99_us": 503.458,
+    "chunks": 10000,
+    "cpu_s": 1.0801020416666658,
+    "cpu_s_per_1000_chunks": 0.10801020416666658,
+    "first_max_us": 38913.375,
+    "first_p50_us": 24437.583,
+    "first_p99_us": 38913.375,
+    "peak_private_mb": 442.1888961791992,
+    "peak_processes": 1,
+    "peak_rss_mb": 491.546875,
+    "peak_threads": 18
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "stream/responses/1",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 70,
+    "chunk_max_us": 48370.5,
+    "chunk_p50_us": 396.5,
+    "chunk_p99_us": 43537.625,
+    "chunks": 400,
+    "cpu_s": 0.12609125,
+    "cpu_s_per_1000_chunks": 0.31522812499999997,
+    "first_max_us": 26349.667,
+    "first_p50_us": 4024.292,
+    "first_p99_us": 26349.667,
+    "peak_private_mb": 368.0795211791992,
+    "peak_processes": 1,
+    "peak_rss_mb": 491.6875,
+    "peak_threads": 18
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "stream/responses/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 15529.541,
+    "chunk_p50_us": 80.333,
+    "chunk_p99_us": 1560.833,
+    "chunks": 10000,
+    "cpu_s": 1.0090663333333314,
+    "cpu_s_per_1000_chunks": 0.10090663333333313,
+    "first_max_us": 20237.958,
+    "first_p50_us": 10231.417,
+    "first_p99_us": 20237.958,
+    "peak_private_mb": 583.2515335083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 674.3125,
+    "peak_threads": 19
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 22.25,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 797.584,
+    "chunk_p50_us": 165.458,
+    "chunk_p99_us": 658.792,
+    "chunks": 400,
+    "cpu_s": 0.09554074999999962,
+    "cpu_s_per_1000_chunks": 0.23885187499999905,
+    "first_max_us": 1937.792,
+    "first_p50_us": 875.875,
+    "first_p99_us": 1937.792,
+    "peak_private_mb": 414.2046585083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 674.359375,
+    "peak_threads": 19
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 14.962593516209477,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 1157.584,
+    "chunk_p50_us": 85,
+    "chunk_p99_us": 220.166,
+    "chunks": 10000,
+    "cpu_s": 1.0005956666666673,
+    "cpu_s_per_1000_chunks": 0.10005956666666672,
+    "first_max_us": 16151.542,
+    "first_p50_us": 10729.042,
+    "first_p99_us": 16151.542,
+    "peak_private_mb": 609.5796585083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 711.5,
+    "peak_threads": 19
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 13.647642679900745,
+   "values": {
+    "cpu_s": 1.9623125833333344,
+    "cpu_s_per_1000": 1.8688691269841278,
+    "lat_max_us": 23965.625,
+    "lat_p50_us": 1297.792,
+    "lat_p99_us": 17294.084,
+    "peak_private_mb": 596.5796585083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 716.4375,
+    "peak_threads": 19,
+    "rps": 296.6666666666667
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1050,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1050,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 7.2673707499999995,
+    "cpu_s_per_1000": 1.7579513183357522,
+    "lat_max_us": 8211.249,
+    "lat_p50_us": 723.374,
+    "lat_p99_us": 3523.167,
+    "peak_private_mb": 323.4077835083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 592.09375,
+    "peak_threads": 19,
+    "rps": 1130.3333333333333
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 4134,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 4134,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 18.546365914786968,
+   "values": {
+    "cpu_s": 24.6148755,
+    "cpu_s_per_1000": 0.8892657333815028,
+    "lat_max_us": 62228.708,
+    "lat_p50_us": 1653.334,
+    "lat_p99_us": 9251.999,
+    "peak_private_mb": 643.782829284668,
+    "peak_processes": 1,
+    "peak_rss_mb": 729.296875,
+    "peak_threads": 27,
+    "rps": 7518.333333333333
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 27680,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 27680,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 25,
+   "values": {
+    "cpu_s": 24.65943345833334,
+    "cpu_s_per_1000": 0.9335743718608821,
+    "lat_max_us": 139007.875,
+    "lat_p50_us": 15415.75,
+    "lat_p99_us": 62569.792,
+    "peak_private_mb": 725.8923187255859,
+    "peak_processes": 1,
+    "peak_rss_mb": 794.484375,
+    "peak_threads": 38,
+    "rps": 6925.333333333333
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 26414,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 26414,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "rps/messages/16",
+   "host_busy_pct": 24.93765586034913,
+   "values": {
+    "cpu_s": 19.647635541666673,
+    "cpu_s_per_1000": 1.1579911322960261,
+    "lat_max_us": 109098.083,
+    "lat_p50_us": 2570.583,
+    "lat_p99_us": 19362.792,
+    "peak_private_mb": 719.4548187255859,
+    "peak_processes": 1,
+    "peak_rss_mb": 799.0625,
+    "peak_threads": 38,
+    "rps": 4105
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 16967,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 16967,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "rps/responses/16",
+   "host_busy_pct": 24.438902743142144,
+   "values": {
+    "cpu_s": 22.292307291666646,
+    "cpu_s_per_1000": 1.2035583247849393,
+    "lat_max_us": 132393.292,
+    "lat_p50_us": 2337.458,
+    "lat_p99_us": 17267.541,
+    "peak_private_mb": 687.4860687255859,
+    "peak_processes": 1,
+    "peak_rss_mb": 781.546875,
+    "peak_threads": 38,
+    "rps": 4778
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 18522,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 18522,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "rps/embeddings/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 16.860845499999996,
+    "cpu_s_per_1000": 1.803684798887462,
+    "lat_max_us": 105281.125,
+    "lat_p50_us": 4215.875,
+    "lat_p99_us": 31842.083,
+    "peak_private_mb": 751.9392166137695,
+    "peak_processes": 1,
+    "peak_rss_mb": 852.28125,
+    "peak_threads": 38,
+    "rps": 2513.6666666666665
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 9348,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 9348,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "body10mb/messages",
+   "host_busy_pct": 0,
+   "values": {
+    "body_mb": 10.060382843017578,
+    "cpu_ms_per_request": 456.85778750000173,
+    "cpu_s": 4.568577875000017,
+    "first_max_us": 155971.25,
+    "first_p50_us": 144137.833,
+    "first_p99_us": 155971.25,
+    "peak_private_mb": 833.6581497192383,
+    "peak_processes": 1,
+    "peak_rss_mb": 1103.875,
+    "peak_threads": 38
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "hold/100",
+   "host_busy_pct": 23.173803526448363,
+   "values": {
+    "chunk_max_us": 19842.542,
+    "chunk_p50_us": 122.708,
+    "chunk_p99_us": 1172.166,
+    "chunks": 6000,
+    "cpu_pct_of_core": 7.284414036544821,
+    "cpu_s": 2.192608624999991,
+    "first_max_us": 3970.625,
+    "first_p50_us": 1329.958,
+    "first_p99_us": 3970.625,
+    "open_at_once": 100,
+    "peak_private_mb": 679.4393997192383,
+    "peak_processes": 1,
+    "peak_rss_mb": 1103.9375,
+    "peak_threads": 38
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "hold/1000",
+   "host_busy_pct": 17.293233082706767,
+   "values": {
+    "chunk_max_us": 5830,
+    "chunk_p50_us": 92.375,
+    "chunk_p99_us": 495.459,
+    "chunks": 62000,
+    "cpu_pct_of_core": 31.081719220430166,
+    "cpu_s": 9.63533295833335,
+    "first_max_us": 3203.875,
+    "first_p50_us": 827.751,
+    "first_p99_us": 2551.416,
+    "open_at_once": 1000,
+    "peak_private_mb": 1217.1738891601562,
+    "peak_processes": 1,
+    "peak_rss_mb": 1280.625,
+    "peak_threads": 38
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1000,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1000,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "hold/4000",
+   "host_busy_pct": 15.151515151515152,
+   "values": {
+    "chunk_max_us": 1255430.208,
+    "chunk_p50_us": 178.083,
+    "chunk_p99_us": 678291.792,
+    "chunks": 272000,
+    "cpu_pct_of_core": 156.08699424019605,
+    "cpu_s": 53.06957804166666,
+    "first_max_us": 147321.333,
+    "first_p50_us": 936.875,
+    "first_p99_us": 97885.5,
+    "open_at_once": 4000,
+    "peak_private_mb": 4208.974311828613,
+    "peak_processes": 1,
+    "peak_rss_mb": 3090.828125,
+    "peak_threads": 219
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 4000,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 4000,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "after",
+   "host_busy_pct": 15.151515151515152,
+   "values": {
+    "private_mb": 3893.5993118286133,
+    "processes": 1,
+    "rss_mb": 2747.640625,
+    "threads": 219
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 1,
+   "scenario": "records",
+   "host_busy_pct": 15.151515151515152,
+   "values": {
+    "answered": 110163,
+    "kept_pct": 44.432341167179544,
+    "stored": 48948
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "start",
+   "host_busy_pct": 13.283208020050125,
+   "values": {
+    "cold_ms": 200.806,
+    "warm_ms": 264.19
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "idle",
+   "host_busy_pct": 13.283208020050125,
+   "values": {
+    "cpu_ms_per_s": 0.013688400445287626,
+    "private_mb": 2.2659912109375,
+    "processes": 1,
+    "rss_mb": 4.484375,
+    "settled_after_s": 0.0014399589999998241,
+    "threads": 7
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 16.08040201005025,
+   "values": {
+    "burst": 3,
+    "chunk_max_us": 4021.833,
+    "chunk_p50_us": 164.083,
+    "chunk_p99_us": 1601.417,
+    "chunks": 400,
+    "cpu_s": 0.04276866666666668,
+    "cpu_s_per_1000_chunks": 0.10692166666666669,
+    "first_max_us": 710.458,
+    "first_p50_us": 497.667,
+    "first_p99_us": 710.458,
+    "peak_private_mb": 3.4379119873046875,
+    "peak_processes": 1,
+    "peak_rss_mb": 5.640625,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 10
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 9.226932668329177,
+   "values": {
+    "burst": 126,
+    "chunk_max_us": 33305.166,
+    "chunk_p50_us": 67.375,
+    "chunk_p99_us": 6442.209,
+    "chunks": 10000,
+    "cpu_s": 0.22231833333333334,
+    "cpu_s_per_1000_chunks": 0.022231833333333333,
+    "first_max_us": 11501.207,
+    "first_p50_us": 7662,
+    "first_p99_us": 11501.207,
+    "peak_private_mb": 26.359786987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 28.578125,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 100
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 22.474747474747474,
+   "values": {
+    "cpu_s": 0.2846004583333333,
+    "cpu_s_per_1000": 0.2710480555555555,
+    "lat_max_us": 15218.917,
+    "lat_p50_us": 801.501,
+    "lat_p99_us": 5092.417,
+    "peak_private_mb": 26.484786987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 28.703125,
+    "peak_threads": 7,
+    "rps": 300
+   },
+   "answers": {
+    "exact": 1050,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1050,
+    "request_changed": 0,
+    "connection_closed": 1050
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 22.727272727272727,
+   "values": {
+    "cpu_s": 1.9449049999999999,
+    "cpu_s_per_1000": 0.0625411602032285,
+    "lat_max_us": 20483.625,
+    "lat_p50_us": 72.25,
+    "lat_p99_us": 130.208,
+    "peak_private_mb": 26.484786987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 28.703125,
+    "peak_threads": 7,
+    "rps": 8876.666666666666
+   },
+   "answers": {
+    "exact": 31098,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 31098,
+    "request_changed": 0,
+    "connection_closed": 31098
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 16.290726817042607,
+   "values": {
+    "cpu_s": 4.063837125000001,
+    "cpu_s_per_1000": 0.04593826938946227,
+    "lat_max_us": 68258.416,
+    "lat_p50_us": 422.667,
+    "lat_p99_us": 781.292,
+    "peak_private_mb": 26.562911987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 28.78125,
+    "peak_threads": 7,
+    "rps": 25560.666666666668
+   },
+   "answers": {
+    "exact": 88463,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 88463,
+    "request_changed": 0,
+    "connection_closed": 88463
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 11.586901763224182,
+   "values": {
+    "cpu_s": 1.3091030833333335,
+    "cpu_s_per_1000": 0.049087070506330696,
+    "lat_max_us": 2337182.499,
+    "lat_p50_us": 4246.376,
+    "lat_p99_us": 8882.167,
+    "peak_private_mb": 26.859786987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 24.25,
+    "peak_threads": 7,
+    "rps": 4672.666666666667
+   },
+   "answers": {
+    "exact": 26669,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 1825,
+    "request_exact": 26669,
+    "request_changed": 0,
+    "connection_closed": 26669,
+    "note": "status 502: Bad Gateway\n"
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "body10mb/chat",
+   "host_busy_pct": 13.25,
+   "values": {
+    "body_mb": 10.056612014770508,
+    "cpu_ms_per_request": 7.415829166666654,
+    "cpu_s": 0.07415829166666654,
+    "first_max_us": 0,
+    "first_p50_us": 0,
+    "first_p99_us": 0,
+    "peak_private_mb": 26.859786987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 8.234375,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 10,
+    "request_exact": 0,
+    "request_changed": 0,
+    "connection_closed": 0,
+    "note": "status 413: Content Too Large\n"
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "hold/100",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 10379.166,
+    "chunk_p50_us": 110.875,
+    "chunk_p99_us": 552.792,
+    "chunks": 6000,
+    "cpu_pct_of_core": 1.3789065614617952,
+    "cpu_s": 0.4150508750000004,
+    "first_max_us": 1469.833,
+    "first_p50_us": 447.334,
+    "first_p99_us": 1469.833,
+    "open_at_once": 100,
+    "peak_private_mb": 26.859786987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 10.265625,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 100
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "hold/1000",
+   "host_busy_pct": 11.75,
+   "values": {
+    "chunk_max_us": 11277.333,
+    "chunk_p50_us": 81.708,
+    "chunk_p99_us": 974.583,
+    "chunks": 62000,
+    "cpu_pct_of_core": 20.234440591397846,
+    "cpu_s": 6.2726765833333324,
+    "first_max_us": 10312.542,
+    "first_p50_us": 299.208,
+    "first_p99_us": 1297.917,
+    "open_at_once": 1000,
+    "peak_private_mb": 38.75043487548828,
+    "peak_processes": 1,
+    "peak_rss_mb": 36.421875,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 1000,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1000,
+    "request_changed": 0,
+    "connection_closed": 1000
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "hold/4000",
+   "host_busy_pct": 12.280701754385964,
+   "values": {
+    "chunk_max_us": 13298.583,
+    "chunk_p50_us": 65.459,
+    "chunk_p99_us": 1950.458,
+    "chunks": 272000,
+    "cpu_pct_of_core": 55.099855269607836,
+    "cpu_s": 18.733950791666665,
+    "first_max_us": 3723.625,
+    "first_p50_us": 406.792,
+    "first_p99_us": 1925.293,
+    "open_at_once": 4000,
+    "peak_private_mb": 116.10985565185547,
+    "peak_processes": 1,
+    "peak_rss_mb": 113.96875,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 4000,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 4000,
+    "request_changed": 0,
+    "connection_closed": 4000
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 1,
+   "scenario": "after",
+   "host_busy_pct": 12.280701754385964,
+   "values": {
+    "private_mb": 34.96923065185547,
+    "processes": 1,
+    "rss_mb": 93.125,
+    "threads": 7
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "stream/messages/1",
+   "host_busy_pct": 15.92039800995025,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 520.709,
+    "chunk_p50_us": 86.459,
+    "chunk_p99_us": 287.334,
+    "chunks": 400,
+    "first_max_us": 382.333,
+    "first_p50_us": 184.833,
+    "first_p99_us": 382.333
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "stream/messages/100",
+   "host_busy_pct": 10.075566750629724,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 2644.375,
+    "chunk_p50_us": 32,
+    "chunk_p99_us": 79.709,
+    "chunks": 10000,
+    "first_max_us": 3198.792,
+    "first_p50_us": 170.084,
+    "first_p99_us": 3198.792
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "stream/responses/1",
+   "host_busy_pct": 15.288220551378446,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 1086.166,
+    "chunk_p50_us": 95,
+    "chunk_p99_us": 259.042,
+    "chunks": 400,
+    "first_max_us": 310.334,
+    "first_p50_us": 145.125,
+    "first_p99_us": 310.334
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "stream/responses/100",
+   "host_busy_pct": 10.301507537688442,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 2254.416,
+    "chunk_p50_us": 27.542,
+    "chunk_p99_us": 69.583,
+    "chunks": 10000,
+    "first_max_us": 1123,
+    "first_p50_us": 142.917,
+    "first_p99_us": 1123
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 23.809523809523807,
+   "values": {
+    "burst": 3,
+    "chunk_max_us": 2769.042,
+    "chunk_p50_us": 51.291,
+    "chunk_p99_us": 1136.166,
+    "chunks": 400,
+    "first_max_us": 114.084,
+    "first_p50_us": 79.458,
+    "first_p99_us": 114.084
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 1765.708,
+    "chunk_p50_us": 30.667,
+    "chunk_p99_us": 154.709,
+    "chunks": 10000,
+    "first_max_us": 4409.125,
+    "first_p50_us": 461.751,
+    "first_p99_us": 4409.125
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 13.994910941475828,
+   "values": {
+    "lat_max_us": 14931.083,
+    "lat_p50_us": 509.417,
+    "lat_p99_us": 2363.792,
+    "rps": 300
+   },
+   "answers": {
+    "exact": 1050,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1050,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 12.5,
+   "values": {
+    "lat_max_us": 168.626,
+    "lat_p50_us": 13.584,
+    "lat_p99_us": 20.916,
+    "rps": 71223.66666666667
+   },
+   "answers": {
+    "exact": 247512,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 247512,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 10.75,
+   "values": {
+    "lat_max_us": 7216.792,
+    "lat_p50_us": 85.166,
+    "lat_p99_us": 244.876,
+    "rps": 168540.33333333334
+   },
+   "answers": {
+    "exact": 587990,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 587990,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 18.090452261306535,
+   "values": {
+    "lat_max_us": 95056.917,
+    "lat_p50_us": 569.542,
+    "lat_p99_us": 2220.584,
+    "rps": 198267.66666666666
+   },
+   "answers": {
+    "exact": 699307,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 699307,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "rps/messages/16",
+   "host_busy_pct": 11.41439205955335,
+   "values": {
+    "lat_max_us": 7411.458,
+    "lat_p50_us": 86.125,
+    "lat_p99_us": 237.333,
+    "rps": 168473.33333333334
+   },
+   "answers": {
+    "exact": 588962,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 588962,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "rps/responses/16",
+   "host_busy_pct": 10.44776119402985,
+   "values": {
+    "lat_max_us": 5914.042,
+    "lat_p50_us": 87.333,
+    "lat_p99_us": 252.75,
+    "rps": 164056.33333333334
+   },
+   "answers": {
+    "exact": 574663,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 574663,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "rps/embeddings/16",
+   "host_busy_pct": 16.3727959697733,
+   "values": {
+    "lat_max_us": 1311,
+    "lat_p50_us": 91.583,
+    "lat_p99_us": 242.792,
+    "rps": 148568.66666666666
+   },
+   "answers": {
+    "exact": 520587,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 520587,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "body10mb/messages",
+   "host_busy_pct": 11.662531017369728,
+   "values": {
+    "body_mb": 10.060382843017578,
+    "first_max_us": 14770.625,
+    "first_p50_us": 3638.417,
+    "first_p99_us": 14770.625
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "hold/100",
+   "host_busy_pct": 21.052631578947366,
+   "values": {
+    "chunk_max_us": 36426,
+    "chunk_p50_us": 47.375,
+    "chunk_p99_us": 3422.291,
+    "chunks": 6000,
+    "first_max_us": 295.5,
+    "first_p50_us": 121.583,
+    "first_p99_us": 295.5,
+    "open_at_once": 100
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "hold/1000",
+   "host_busy_pct": 0,
+   "values": {
+    "chunk_max_us": 30751.833,
+    "chunk_p50_us": 36.959,
+    "chunk_p99_us": 2760.75,
+    "chunks": 62000,
+    "first_max_us": 6359.333,
+    "first_p50_us": 121.457,
+    "first_p99_us": 4106.834,
+    "open_at_once": 1000
+   },
+   "answers": {
+    "exact": 1000,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1000,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 1,
+   "scenario": "hold/4000",
+   "host_busy_pct": 15.07537688442211,
+   "values": {
+    "chunk_max_us": 11161.958,
+    "chunk_p50_us": 28.083,
+    "chunk_p99_us": 1110,
+    "chunks": 272000,
+    "first_max_us": 2857.708,
+    "first_p50_us": 118.25,
+    "first_p99_us": 901.582,
+    "open_at_once": 4000
+   },
+   "answers": {
+    "exact": 4000,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 4000,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "stream/messages/1",
+   "host_busy_pct": 19.106699751861044,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 226.542,
+    "chunk_p50_us": 67.25,
+    "chunk_p99_us": 169.458,
+    "chunks": 400,
+    "first_max_us": 223.999,
+    "first_p50_us": 127.624,
+    "first_p99_us": 223.999
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "stream/messages/100",
+   "host_busy_pct": 9.273182957393484,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 2251.208,
+    "chunk_p50_us": 32.584,
+    "chunk_p99_us": 66.459,
+    "chunks": 10000,
+    "first_max_us": 1239.333,
+    "first_p50_us": 248.166,
+    "first_p99_us": 1239.333
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "stream/responses/1",
+   "host_busy_pct": 12.030075187969924,
+   "values": {
+    "burst": 2,
+    "chunk_max_us": 5315.583,
+    "chunk_p50_us": 61.458,
+    "chunk_p99_us": 2618.791,
+    "chunks": 400,
+    "first_max_us": 244.458,
+    "first_p50_us": 195.625,
+    "first_p99_us": 244.458
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "stream/responses/100",
+   "host_busy_pct": 16.458852867830423,
+   "values": {
+    "burst": 54,
+    "chunk_max_us": 11889.709,
+    "chunk_p50_us": 26.583,
+    "chunk_p99_us": 2584.291,
+    "chunks": 10000,
+    "first_max_us": 132.959,
+    "first_p50_us": 84.083,
+    "first_p99_us": 132.959
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 13.466334164588527,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 342.083,
+    "chunk_p50_us": 70.916,
+    "chunk_p99_us": 209.584,
+    "chunks": 400,
+    "first_max_us": 240,
+    "first_p50_us": 162.083,
+    "first_p99_us": 240
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 0,
+    "chunk_max_us": 16620.667,
+    "chunk_p50_us": 37.958,
+    "chunk_p99_us": 5326.625,
+    "chunks": 10000,
+    "first_max_us": 2664.917,
+    "first_p50_us": 178.792,
+    "first_p99_us": 2664.917
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 0,
+   "values": {
+    "lat_max_us": 63280.583,
+    "lat_p50_us": 2559.792,
+    "lat_p99_us": 45615.542,
+    "rps": 300.3333333333333
+   },
+   "answers": {
+    "exact": 1050,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1050,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 16.957605985037407,
+   "values": {
+    "lat_max_us": 1829.125,
+    "lat_p50_us": 13.959,
+    "lat_p99_us": 24.792,
+    "rps": 66808
+   },
+   "answers": {
+    "exact": 236335,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 236335,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 12.030075187969924,
+   "values": {
+    "lat_max_us": 13781.791,
+    "lat_p50_us": 153.417,
+    "lat_p99_us": 728.709,
+    "rps": 83649.33333333333
+   },
+   "answers": {
+    "exact": 312540,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 312540,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 23.690773067331673,
+   "values": {
+    "lat_max_us": 30971.126,
+    "lat_p50_us": 768.584,
+    "lat_p99_us": 1533.875,
+    "rps": 159840.66666666666
+   },
+   "answers": {
+    "exact": 567226,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 567226,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "rps/messages/16",
+   "host_busy_pct": 11.055276381909549,
+   "values": {
+    "lat_max_us": 1359,
+    "lat_p50_us": 106.833,
+    "lat_p99_us": 282.083,
+    "rps": 136090.33333333334
+   },
+   "answers": {
+    "exact": 488505,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 488505,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "rps/responses/16",
+   "host_busy_pct": 12.91139240506329,
+   "values": {
+    "lat_max_us": 3963.583,
+    "lat_p50_us": 112.791,
+    "lat_p99_us": 289.833,
+    "rps": 128831
+   },
+   "answers": {
+    "exact": 463156,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 463156,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "rps/embeddings/16",
+   "host_busy_pct": 13.466334164588527,
+   "values": {
+    "lat_max_us": 2202.541,
+    "lat_p50_us": 118.125,
+    "lat_p99_us": 299.167,
+    "rps": 115631.33333333333
+   },
+   "answers": {
+    "exact": 414340,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 414340,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "direct",
+   "round": 2,
+   "scenario": "body10mb/messages",
+   "host_busy_pct": 14.214463840399002,
+   "values": {
+    "body_mb": 10.060382843017578,
+    "first_max_us": 25389.958,
+    "first_p50_us": 4049.333,
+    "first_p99_us": 25389.958
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "start",
+   "host_busy_pct": 12.967581047381547,
+   "values": {
+    "cold_ms": 5025.671,
+    "warm_ms": 5162.772
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "idle",
+   "host_busy_pct": 12.967581047381547,
+   "values": {
+    "cpu_ms_per_s": 1.6248676056559703,
+    "private_mb": 402.2670211791992,
+    "processes": 1,
+    "rss_mb": 504.25,
+    "settled_after_s": 3.0021074160000003,
+    "threads": 17
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "stream/messages/1",
+   "host_busy_pct": 15.365239294710328,
+   "values": {
+    "burst": 7,
+    "chunk_max_us": 6236.083,
+    "chunk_p50_us": 155.958,
+    "chunk_p99_us": 2952.083,
+    "chunks": 400,
+    "cpu_s": 0.09202512500000015,
+    "cpu_s_per_1000_chunks": 0.23006281250000038,
+    "first_max_us": 3703.917,
+    "first_p50_us": 1672.75,
+    "first_p99_us": 3703.917,
+    "peak_private_mb": 402.7670211791992,
+    "peak_processes": 1,
+    "peak_rss_mb": 505.421875,
+    "peak_threads": 17
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "stream/messages/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 407,
+    "chunk_max_us": 104906.625,
+    "chunk_p50_us": 755.125,
+    "chunk_p99_us": 69258.458,
+    "chunks": 10000,
+    "cpu_s": 1.3100344166666673,
+    "cpu_s_per_1000_chunks": 0.13100344166666672,
+    "first_max_us": 23360.834,
+    "first_p50_us": 5381.459,
+    "first_p99_us": 23360.834,
+    "peak_private_mb": 559.939079284668,
+    "peak_processes": 1,
+    "peak_rss_mb": 617.515625,
+    "peak_threads": 21
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "stream/responses/1",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 253,
+    "chunk_max_us": 95599.042,
+    "chunk_p50_us": 7937.916,
+    "chunk_p99_us": 92141.292,
+    "chunks": 400,
+    "cpu_s": 0.1528151666666666,
+    "cpu_s_per_1000_chunks": 0.38203791666666653,
+    "first_max_us": 116096.333,
+    "first_p50_us": 49486.125,
+    "first_p99_us": 116096.333,
+    "peak_private_mb": 540.314079284668,
+    "peak_processes": 1,
+    "peak_rss_mb": 532.96875,
+    "peak_threads": 21
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "stream/responses/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 763,
+    "chunk_max_us": 214849.75,
+    "chunk_p50_us": 688.75,
+    "chunk_p99_us": 51730.375,
+    "chunks": 10000,
+    "cpu_s": 2.0560925833333332,
+    "cpu_s_per_1000_chunks": 0.20560925833333332,
+    "first_max_us": 77318.166,
+    "first_p50_us": 49963.499,
+    "first_p99_us": 77318.166,
+    "peak_private_mb": 624.5328750610352,
+    "peak_processes": 1,
+    "peak_rss_mb": 548.640625,
+    "peak_threads": 21
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 136,
+    "chunk_max_us": 144445.75,
+    "chunk_p50_us": 1096.458,
+    "chunk_p99_us": 144274,
+    "chunks": 400,
+    "cpu_s": 0.20327845833333136,
+    "cpu_s_per_1000_chunks": 0.5081961458333284,
+    "first_max_us": 181721.458,
+    "first_p50_us": 21051.417,
+    "first_p99_us": 181721.458,
+    "peak_private_mb": 501.82975006103516,
+    "peak_processes": 1,
+    "peak_rss_mb": 315.46875,
+    "peak_threads": 21
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 669,
+    "chunk_max_us": 110920.667,
+    "chunk_p50_us": 414,
+    "chunk_p99_us": 65596.25,
+    "chunks": 10000,
+    "cpu_s": 2.033828416666669,
+    "cpu_s_per_1000_chunks": 0.2033828416666669,
+    "first_max_us": 158534.292,
+    "first_p50_us": 93633.083,
+    "first_p99_us": 158534.292,
+    "peak_private_mb": 622.4235458374023,
+    "peak_processes": 1,
+    "peak_rss_mb": 500.15625,
+    "peak_threads": 23
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 23.690773067331673,
+   "values": {
+    "cpu_s": 1.6024682500000011,
+    "cpu_s_per_1000": 1.5261602380952393,
+    "lat_max_us": 7319.459,
+    "lat_p50_us": 1127.917,
+    "lat_p99_us": 3411.917,
+    "peak_private_mb": 502.67354583740234,
+    "peak_processes": 1,
+    "peak_rss_mb": 549.484375,
+    "peak_threads": 23,
+    "rps": 300
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1050,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1050,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 3.5613241249999987,
+    "cpu_s_per_1000": 1.3438958962264147,
+    "lat_max_us": 71189.125,
+    "lat_p50_us": 914.584,
+    "lat_p99_us": 7536.084,
+    "peak_private_mb": 392.23602294921875,
+    "peak_processes": 1,
+    "peak_rss_mb": 463.046875,
+    "peak_threads": 23,
+    "rps": 763
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 2650,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 2650,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 17.317758541666663,
+    "cpu_s_per_1000": 1.0436156768510705,
+    "lat_max_us": 101288.249,
+    "lat_p50_us": 2032.084,
+    "lat_p99_us": 23166.375,
+    "peak_private_mb": 615.4547958374023,
+    "peak_processes": 1,
+    "peak_rss_mb": 687.765625,
+    "peak_threads": 28,
+    "rps": 4859.666666666667
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 16594,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 16594,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 15.637459708333338,
+    "cpu_s_per_1000": 1.0408319827165429,
+    "lat_max_us": 226677.166,
+    "lat_p50_us": 22878.958,
+    "lat_p99_us": 126135.25,
+    "peak_private_mb": 972.8300476074219,
+    "peak_processes": 1,
+    "peak_rss_mb": 994.640625,
+    "peak_threads": 35,
+    "rps": 4024.3333333333335
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 15024,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 15024,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "rps/messages/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 17.424767333333335,
+    "cpu_s_per_1000": 1.0758021444300385,
+    "lat_max_us": 158098.458,
+    "lat_p50_us": 2083.208,
+    "lat_p99_us": 31303.625,
+    "peak_private_mb": 1012.4863204956055,
+    "peak_processes": 1,
+    "peak_rss_mb": 958.296875,
+    "peak_threads": 35,
+    "rps": 4406.333333333333
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 16197,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 16197,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "rps/responses/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 9.504935916666682,
+    "cpu_s_per_1000": 1.2318475786245051,
+    "lat_max_us": 225929.916,
+    "lat_p50_us": 2995.166,
+    "lat_p99_us": 98400.459,
+    "peak_private_mb": 761.8144454956055,
+    "peak_processes": 1,
+    "peak_rss_mb": 750.21875,
+    "peak_threads": 35,
+    "rps": 1924
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 7716,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 7716,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "rps/embeddings/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 11.42707979166667,
+    "cpu_s_per_1000": 1.5163322441171274,
+    "lat_max_us": 226396.792,
+    "lat_p50_us": 3610.667,
+    "lat_p99_us": 69121.292,
+    "peak_private_mb": 708.4081954956055,
+    "peak_processes": 1,
+    "peak_rss_mb": 792.953125,
+    "peak_threads": 35,
+    "rps": 2127
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 7536,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 7536,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "body10mb/messages",
+   "host_busy_pct": 0,
+   "values": {
+    "body_mb": 10.060382843017578,
+    "cpu_ms_per_request": 221.95093333333347,
+    "cpu_s": 2.2195093333333347,
+    "first_max_us": 211467.709,
+    "first_p50_us": 136584.541,
+    "first_p99_us": 211467.709,
+    "peak_private_mb": 786.9082870483398,
+    "peak_processes": 1,
+    "peak_rss_mb": 1031.84375,
+    "peak_threads": 35
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "after",
+   "host_busy_pct": 0,
+   "values": {
+    "private_mb": 748.5957870483398,
+    "processes": 1,
+    "rss_mb": 985.078125,
+    "threads": 35
+   }
+  },
+  {
+   "target": "bifrost-2.9.2",
+   "round": 2,
+   "scenario": "records",
+   "host_busy_pct": 0,
+   "values": {
+    "answered": 67715,
+    "kept_pct": 100,
+    "stored": 67715
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "start",
+   "host_busy_pct": 23.55889724310777,
+   "values": {
+    "cold_ms": 4766.019,
+    "warm_ms": 230.802
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "idle",
+   "host_busy_pct": 23.55889724310777,
+   "values": {
+    "cpu_ms_per_s": 0.08709531419824013,
+    "private_mb": 353.23563385009766,
+    "processes": 1,
+    "rss_mb": 254.0625,
+    "settled_after_s": 6.006133332999999,
+    "threads": 17
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "stream/messages/1",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 89,
+    "chunk_max_us": 52464.958,
+    "chunk_p50_us": 1925,
+    "chunk_p99_us": 49464.875,
+    "chunks": 400,
+    "cpu_s": 0.11721312499999925,
+    "cpu_s_per_1000_chunks": 0.29303281249999813,
+    "first_max_us": 18206.751,
+    "first_p50_us": 5012.708,
+    "first_p99_us": 18206.751,
+    "peak_private_mb": 333.67313385009766,
+    "peak_processes": 1,
+    "peak_rss_mb": 272,
+    "peak_threads": 17
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "stream/messages/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 1065,
+    "chunk_max_us": 319128.792,
+    "chunk_p50_us": 3220.833,
+    "chunk_p99_us": 123164.417,
+    "chunks": 10000,
+    "cpu_s": 1.0673351249999996,
+    "cpu_s_per_1000_chunks": 0.10673351249999996,
+    "first_max_us": 524110.708,
+    "first_p50_us": 165417.583,
+    "first_p99_us": 524110.708,
+    "peak_private_mb": 426.28260040283203,
+    "peak_processes": 1,
+    "peak_rss_mb": 453.375,
+    "peak_threads": 19
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "stream/responses/1",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 39,
+    "chunk_max_us": 44190.5,
+    "chunk_p50_us": 1098.75,
+    "chunk_p99_us": 32508.625,
+    "chunks": 400,
+    "cpu_s": 0.16161120833333253,
+    "cpu_s_per_1000_chunks": 0.40402802083333134,
+    "first_max_us": 10137.709,
+    "first_p50_us": 5381.791,
+    "first_p99_us": 10137.709,
+    "peak_private_mb": 404.29822540283203,
+    "peak_processes": 1,
+    "peak_rss_mb": 456.453125,
+    "peak_threads": 19
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "stream/responses/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 646,
+    "chunk_max_us": 320765.875,
+    "chunk_p50_us": 3106.166,
+    "chunk_p99_us": 175968.75,
+    "chunks": 10000,
+    "cpu_s": 1.3688815000000005,
+    "cpu_s_per_1000_chunks": 0.13688815000000004,
+    "first_max_us": 652284.792,
+    "first_p50_us": 278926.333,
+    "first_p99_us": 652284.792,
+    "peak_private_mb": 523.8764419555664,
+    "peak_processes": 1,
+    "peak_rss_mb": 566.125,
+    "peak_threads": 22
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 70,
+    "chunk_max_us": 16731.625,
+    "chunk_p50_us": 2246.125,
+    "chunk_p99_us": 13818.167,
+    "chunks": 400,
+    "cpu_s": 0.14137520833333284,
+    "cpu_s_per_1000_chunks": 0.3534380208333321,
+    "first_max_us": 17846.334,
+    "first_p50_us": 6164.917,
+    "first_p99_us": 17846.334,
+    "peak_private_mb": 444.3920669555664,
+    "peak_processes": 1,
+    "peak_rss_mb": 455.25,
+    "peak_threads": 22
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 396,
+    "chunk_max_us": 346230.791,
+    "chunk_p50_us": 1977.875,
+    "chunk_p99_us": 55486.583,
+    "chunks": 10000,
+    "cpu_s": 1.1257947083333342,
+    "cpu_s_per_1000_chunks": 0.11257947083333342,
+    "first_max_us": 86131.875,
+    "first_p50_us": 42493.5,
+    "first_p99_us": 86131.875,
+    "peak_private_mb": 516.45458984375,
+    "peak_processes": 1,
+    "peak_rss_mb": 528.59375,
+    "peak_threads": 22
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 100,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 100,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 1.8780717083333336,
+    "cpu_s_per_1000": 1.7886397222222223,
+    "lat_max_us": 43469.084,
+    "lat_p50_us": 3413.792,
+    "lat_p99_us": 31044.209,
+    "peak_private_mb": 446.03271484375,
+    "peak_processes": 1,
+    "peak_rss_mb": 535.75,
+    "peak_threads": 22,
+    "rps": 300
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1050,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1050,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 0.9945357083333342,
+    "cpu_s_per_1000": 1.2653126060220536,
+    "lat_max_us": 71261.209,
+    "lat_p50_us": 2059.792,
+    "lat_p99_us": 30724.542,
+    "peak_private_mb": 302.22021484375,
+    "peak_processes": 1,
+    "peak_rss_mb": 411.796875,
+    "peak_threads": 22,
+    "rps": 218.33333333333334
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 786,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 786,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 1.660166083333337,
+    "cpu_s_per_1000": 1.1978110269360296,
+    "lat_max_us": 699355.541,
+    "lat_p50_us": 19218.459,
+    "lat_p99_us": 353763.457,
+    "peak_private_mb": 407.07958984375,
+    "peak_processes": 1,
+    "peak_rss_mb": 371.34375,
+    "peak_threads": 22,
+    "rps": 355
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1386,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1386,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 1.725254958333334,
+    "cpu_s_per_1000": 1.0552018093781859,
+    "lat_max_us": 1758572.458,
+    "lat_p50_us": 155274.292,
+    "lat_p99_us": 1234478.5,
+    "peak_private_mb": 542.01708984375,
+    "peak_processes": 1,
+    "peak_rss_mb": 453.109375,
+    "peak_threads": 24,
+    "rps": 350
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1635,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1635,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "rps/messages/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 0.8878203749999969,
+    "cpu_s_per_1000": 1.8305574742267976,
+    "lat_max_us": 645130,
+    "lat_p50_us": 88726.333,
+    "lat_p99_us": 542715.417,
+    "peak_private_mb": 544.75146484375,
+    "peak_processes": 1,
+    "peak_rss_mb": 297.625,
+    "peak_threads": 24,
+    "rps": 112
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 485,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 485,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "rps/responses/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 2.1521751249999994,
+    "cpu_s_per_1000": 2.1478793662674645,
+    "lat_max_us": 624521.876,
+    "lat_p50_us": 28487.083,
+    "lat_p99_us": 399191.208,
+    "peak_private_mb": 653.5952835083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 403,
+    "peak_threads": 24,
+    "rps": 232
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 1002,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 1002,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "rps/embeddings/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 2.788417291666665,
+    "cpu_s_per_1000": 3.1507540018832376,
+    "lat_max_us": 431570.584,
+    "lat_p50_us": 38686.959,
+    "lat_p99_us": 304683.626,
+    "peak_private_mb": 656.1421585083008,
+    "peak_processes": 1,
+    "peak_rss_mb": 517.90625,
+    "peak_threads": 24,
+    "rps": 250
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 885,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 885,
+    "request_changed": 0,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "body10mb/messages",
+   "host_busy_pct": 0,
+   "values": {
+    "body_mb": 10.060382843017578,
+    "cpu_ms_per_request": 716.7849666666665,
+    "cpu_s": 7.167849666666665,
+    "first_max_us": 3928315.709,
+    "first_p50_us": 2603337,
+    "first_p99_us": 3928315.709,
+    "peak_private_mb": 900.1736602783203,
+    "peak_processes": 1,
+    "peak_rss_mb": 840.96875,
+    "peak_threads": 24
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 10,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 0,
+    "request_changed": 10,
+    "connection_closed": 0
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "after",
+   "host_busy_pct": 0,
+   "values": {
+    "private_mb": 737.1580352783203,
+    "processes": 1,
+    "rss_mb": 81.25,
+    "threads": 24
+   }
+  },
+  {
+   "target": "bifrost-2.2.0",
+   "round": 2,
+   "scenario": "records",
+   "host_busy_pct": 0,
+   "values": {
+    "answered": 8177,
+    "kept_pct": 100,
+    "stored": 8177
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 2,
+   "scenario": "start",
+   "host_busy_pct": 0,
+   "values": {
+    "cold_ms": 489.775,
+    "warm_ms": 224.167
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 2,
+   "scenario": "idle",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_ms_per_s": 0.011398352211751997,
+    "private_mb": 2.3753890991210938,
+    "processes": 1,
+    "rss_mb": 4.578125,
+    "settled_after_s": 0.006197666999999907,
+    "threads": 7
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 2,
+   "scenario": "stream/chat/1",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 81,
+    "chunk_max_us": 90279.875,
+    "chunk_p50_us": 860.958,
+    "chunk_p99_us": 28628.5,
+    "chunks": 400,
+    "cpu_s": 0.035622083333333325,
+    "cpu_s_per_1000_chunks": 0.08905520833333332,
+    "first_max_us": 14670.833,
+    "first_p50_us": 3118.751,
+    "first_p99_us": 14670.833,
+    "peak_private_mb": 3.5472640991210938,
+    "peak_processes": 1,
+    "peak_rss_mb": 4.515625,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 10,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 10,
+    "request_changed": 0,
+    "connection_closed": 10
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 2,
+   "scenario": "stream/chat/100",
+   "host_busy_pct": 0,
+   "values": {
+    "burst": 3051,
+    "chunk_max_us": 151513.5,
+    "chunk_p50_us": 10869.5,
+    "chunk_p99_us": 114056,
+    "chunks": 10000,
+    "cpu_s": 0.1568655,
+    "cpu_s_per_1000_chunks": 0.01568655,
+    "first_max_us": 22467.375,
+    "first_p50_us": 16171.167,
+    "first_p99_us": 22467.375,
+    "peak_private_mb": 12.203536987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 17.609375,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 100,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 100,
+    "request_changed": 0,
+    "connection_closed": 100
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 2,
+   "scenario": "steady/chat/300",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 0.039492666666666676,
+    "cpu_s_per_1000": 0.20252649572649575,
+    "lat_max_us": 2941485.833,
+    "lat_p50_us": 2317114.417,
+    "lat_p99_us": 2823941.041,
+    "peak_private_mb": 9.422286987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 17.609375,
+    "peak_threads": 7,
+    "rps": 45
+   },
+   "answers": {
+    "exact": 195,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 195,
+    "request_changed": 0,
+    "connection_closed": 195
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 2,
+   "scenario": "rps/chat/1",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 0.250250375,
+    "cpu_s_per_1000": 0.239474043062201,
+    "lat_max_us": 132886.667,
+    "lat_p50_us": 732.167,
+    "lat_p99_us": 37513.417,
+    "peak_private_mb": 9.531661987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 12.640625,
+    "peak_threads": 7,
+    "rps": 307
+   },
+   "answers": {
+    "exact": 1045,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1045,
+    "request_changed": 0,
+    "connection_closed": 1045
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 2,
+   "scenario": "rps/chat/16",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 0.12009829166666675,
+    "cpu_s_per_1000": 0.16451820776255718,
+    "lat_max_us": 389121.708,
+    "lat_p50_us": 23983.625,
+    "lat_p99_us": 348793.708,
+    "peak_private_mb": 9.609786987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 4.40625,
+    "peak_threads": 7,
+    "rps": 190.33333333333334
+   },
+   "answers": {
+    "exact": 730,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 730,
+    "request_changed": 0,
+    "connection_closed": 730
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 2,
+   "scenario": "rps/chat/128",
+   "host_busy_pct": 0,
+   "values": {
+    "cpu_s": 0.25111654166666664,
+    "cpu_s_per_1000": 0.14841403171788808,
+    "lat_max_us": 962781.209,
+    "lat_p50_us": 197896.583,
+    "lat_p99_us": 961890.5,
+    "peak_private_mb": 9.812911987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 6.359375,
+    "peak_threads": 7,
+    "rps": 420
+   },
+   "answers": {
+    "exact": 1692,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 0,
+    "request_exact": 1692,
+    "request_changed": 0,
+    "connection_closed": 1692
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 2,
+   "scenario": "body10mb/chat",
+   "host_busy_pct": 0,
+   "values": {
+    "body_mb": 10.056612014770508,
+    "cpu_ms_per_request": 11.463849999999997,
+    "cpu_s": 0.11463849999999998,
+    "first_max_us": 0,
+    "first_p50_us": 0,
+    "first_p99_us": 0,
+    "peak_private_mb": 9.812911987304688,
+    "peak_processes": 1,
+    "peak_rss_mb": 3.03125,
+    "peak_threads": 7
+   },
+   "answers": {
+    "exact": 0,
+    "content_only": 0,
+    "broken": 0,
+    "errors": 10,
+    "request_exact": 0,
+    "request_changed": 0,
+    "connection_closed": 0,
+    "note": "status 413: Content Too Large\n"
+   }
+  },
+  {
+   "target": "blood-example",
+   "round": 2,
+   "scenario": "after",
+   "host_busy_pct": 0,
+   "values": {
+    "private_mb": 9.812911987304688,
+    "processes": 1,
+    "rss_mb": 2.90625,
+    "threads": 7
+   }
+  }
+ ],
+ "note": "**Measured on a busy machine.** Other builds ran on the same ten cores during all three rounds and the third was hit hardest, also without a gateway. Memory, sizes, threads and byte checks hold; treat latency, request rates and start times as rough. No round was left out."
+}

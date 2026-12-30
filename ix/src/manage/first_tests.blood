@@ -1,0 +1,67 @@
+namespace ix.manage
+
+@derive(sql.Row, Eq, Show)
+priv struct Begun { id: str, name: str, account: str, tail: str, secret: str }
+
+priv fn begun() -> Vec<Begun> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT p.id, p.name, a.name AS account, a.tail, hex(a.secret) AS secret FROM provider p JOIN account a ON a.provider = p.id
+        WHERE p.deleted_ms IS NULL ORDER BY p.position
+        """.query_as<Begun>()?
+}
+
+/// Starts with these variables. Answers what the log says, or why there is no start.
+priv fn started(secrets: Vec<(str, str)>) -> Vec<str>
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Env, std.sys.Fs, std.sys.Random, ix.vault.Vault } fails { sql.Error }
+{
+    begin(ix.core.Config { assets: ".", provider_secrets: secrets.clone(), ..ix.core.Config {} }, NOW) catch {
+        ix.config.BadConfig { why } => ["no start: $why"],
+        _ => ?,
+    }
+}
+
+test "the first start makes the providers that variables name, and no later one does anything" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()), ix.vault.Vault.Plain, Dice(std.sync.Atomic.new(0)) } {
+        assert started([])?.is_empty()
+        // The order of the presets, whatever the order of the variables.
+        let said = started([("openai", "sk-abcdefgh-1234"), ("anthropic", "sk-ant-abcdefgh-wxyz")])?
+        assert said == [
+            "IX_PROVIDER_ANTHROPIC has added Anthropic. From now on it is changed in the console",
+            "IX_PROVIDER_OPENAI has added OpenAI. From now on it is changed in the console",
+        ]
+        let first = begun()?
+        assert first == [
+            Begun { id: "anthropic", name: "Anthropic", account: "Main", tail: "wxyz", secret: "736B2D616E742D61626364656667682D7778797A" },
+            Begun { id: "openai", name: "OpenAI", account: "Main", tail: "1234", secret: "736B2D61626364656667682D31323334" },
+        ]
+        assert sql"SELECT count(*) FROM audit WHERE actor = 'server' AND action = 'create'".scalar<i64>()? == 4
+        // Another key, another provider, a name that is wrong: too late for all of them.
+        assert started([("openai", "sk-other"), ("mistral", "x"), ("compatible", "x")])?.is_empty() && begun()? == first
+        // What an owner has removed stays removed.
+        sql.tx_write { mut tx =>
+            for id in ["anthropic", "openai"] { ix.store.delete_provider(mut tx, ix.store.Author { actor: "per_1", now_ms: NOW }, id)? }
+        }?
+        assert started([("openai", "sk-abcdefgh-1234")])?.is_empty() && begun()?.is_empty()
+    } }
+}
+
+test "a variable that leads to no provider ends the start, and nothing is half done" {
+    provide { std.sys.Host } { provide { sql.sqlite.MemoryWith(migrations: ix.store.migrations()), ix.vault.Vault.Plain, Dice(std.sync.Atomic.new(0)) } {
+        let enough = "A key alone is enough for IX_PROVIDER_ANTHROPIC, IX_PROVIDER_OPENAI, IX_PROVIDER_GEMINI, IX_PROVIDER_OPENROUTER, "
+        let cases: Vec<(str, str, str)> = [
+            ("compatible", "x", "no start: IX_PROVIDER_COMPATIBLE: there is no such provider. $enough"),
+            ("opneai", "x", "no start: IX_PROVIDER_OPNEAI: there is no such provider. $enough"),
+            ("azure", "x", "no start: IX_PROVIDER_AZURE: Azure OpenAI needs its address too, like https://"),
+            ("mistral", "two words", "no start: IX_PROVIDER_MISTRAL: The key has a space"),
+            ("mistral", "env:SET_BY_NOBODY", "no start: IX_PROVIDER_MISTRAL: The variable SET_BY_NOBODY is not set."),
+        ]
+        for (id, secret, want) in cases {
+            // A good one beside it must not be there afterwards: the next start would take it for a finished installation.
+            let said = started([("openai", "sk-abcdefgh-1234"), (id.clone(), secret.clone())])?
+            assert said.len() == 1
+            std.test.assert_eq("${said[0]}", said[0].starts_with(want), true)
+            assert begun()?.is_empty()
+        }
+        for word in ["AZURE", "BEDROCK", "OLLAMA", "VLLM", "LMSTUDIO", "CLIPROXY"] { assert !started([("x", "x")])?[0].contains("IX_PROVIDER_$word") }
+    } }
+}

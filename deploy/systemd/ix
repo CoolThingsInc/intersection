@@ -1,0 +1,9 @@
+#!/bin/sh
+# `ix` on a computer where Intersection is a systemd service: `ix doctor`, `ix backup`, `ix restore FILE`.
+# The service's user exists only through systemd, so systemd runs the command, with the service's user, settings
+# and folder. Started by root directly, it would leave files that the service cannot read.
+exec systemd-run --quiet --pipe --wait --collect \
+  -p User=intersection -p DynamicUser=yes -p StateDirectory=intersection -p StateDirectoryMode=0700 \
+  -p WorkingDirectory=/var/lib/intersection -p EnvironmentFile=-/etc/intersection.env \
+  -E IX_ASSETS=/opt/intersection/app -E IX_DATA=/var/lib/intersection \
+  /opt/intersection/bin/ix "$@"

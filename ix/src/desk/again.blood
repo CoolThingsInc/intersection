@@ -1,0 +1,72 @@
+/// Whether a request that a rule of access has refused would pass the rules now, for whoever reads about it in the journal.
+/// The same code answers that refuses. Limits and prices are not asked, and nothing is remembered.
+namespace ix.desk
+
+/// Such a request, as the journal keeps it.
+@derive(Eq, Show)
+pub struct Blocked {
+    pub key: str
+    pub method: str
+    pub path: str
+    /// As the client wrote it. Empty: it named none, or nobody could read it.
+    pub model: str
+    pub project: Option<str>
+    pub project_from: ix.core.ProjectFrom
+    /// `provider/model`, when a model was closed: the one that was asked for, or another one that the request names beside it.
+    /// Which of them the journal does not know. `.None`: the whole provider was closed.
+    pub closed: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum Passage {
+    Open
+    /// By `ProviderBlocked` or `ModelBlocked`.
+    Closed { why: ix.refusal.Refusal }
+}
+
+/// So many bytes of a path and of a model the journal keeps. A name that long may have been cut.
+pub const MOST_KEPT: u64 = 200
+
+/// `.None`: it cannot be said, or something else than a rule of access stands in the way now.
+pub fn Directory.again(d: Directory, b: Blocked, now_ms: i64) -> Option<Passage> {
+    let key = d.keys.get_view(b.key)?
+    if b.model.len() >= MOST_KEPT || (b.closed ?? "").len() >= MOST_KEPT { return .None }
+    let route = (try ix.wire.route(b.method, b.path)).ok()?
+    let is_list = route.family is .Models
+    let ask = Ask {
+        provider: route.provider.clone() ?? "", family: route.family, format: route.format.clone(),
+        model: if b.model == "" { .None } else { .Some(b.model.clone()) },
+        trouble: if b.model == "" && !is_list { "the journal has no model" } else { "" }, costs_nothing: is_list,
+        project_header: if b.project_from is .Header { b.project.clone() } else { .None },
+    }
+    if !ask.provider.is_empty() && d.refuses_path(ask) is .Some(_) { return .None }
+    let placed = project_of(d, key, ask, if b.project_from is .Header { .None } else { b.project.clone() }).ok()?
+    let project = if placed.project is .Some(id) { d.projects.get_view(id) } else { Option<view OwnerEntry>.None }
+    let bounds = d.bounds(key, project)
+    let found = d.passage(bounds, ask, b.closed)?
+    if found is .Open && (standing(d, key, now_ms) is .Some(_) || (project is .Some(p) && p.blocked)) { return .None }
+    .Some(found)
+}
+
+/// `closed` was either the model asked for or one beside it. Where both can be, the answer is what holds for both.
+priv fn Directory.passage(d: Directory, bounds: Bounds, ask: Ask, closed: Option<str>) -> Option<Passage> {
+    let alone = d.passes(bounds, ask)
+    let whole = closed ?? return alone
+    let slash = whole.find("/") ?? return .None
+    let name: str = whole[slash + 1..].clone()
+    let ways = d.ways(ask, ask.model ?? "") ?? return .None
+    let is_same = ways.list.any({ w => "${d.providers[w.at].provider.id}/${w.model}" == whole })
+    if is_same && !ways.alias { return alone }
+    let beside = d.passes(bounds, Ask { others: [name.clone()], ..ask.clone() })
+    // An alias may have led there, and providers spell one model differently.
+    if !ways.alias && !ways.list.any({ w => ix.wire.spelling(w.model, name) is .Some(_) }) { return beside }
+    if alone is .Some(.Closed { .. }) || alone == beside { alone } else { .None }
+}
+
+priv fn Directory.passes(d: Directory, bounds: Bounds, ask: Ask) -> Option<Passage> {
+    match d.open_ways(bounds, ask, false) {
+        // Without an account that is on it goes nowhere, whatever the rules say.
+        .Ok(open) => if open.list.any({ w => bounds.has_account(d.providers[w.at]) }) { .Some(.Open) } else { .None },
+        .Err(why) => if why.reason() is .ProviderBlocked | .ModelBlocked { .Some(.Closed { why }) } else { .None },
+    }
+}

@@ -1,0 +1,285 @@
+namespace ix.fake
+
+/// What a connection does, in order. The bytes are what goes over the wire, framing included.
+@derive(Eq, Show)
+pub enum Step {
+    /// Goes out by itself, so that whoever reads can tell where one piece ends.
+    Send { bytes: Vec<u8> }
+    /// Silence with the connection open.
+    Wait { ms: u64 }
+    /// The connection closes here, whatever its framing has promised.
+    HangUp
+}
+
+/// Bytes of the head of an answer. Names are in lower case.
+pub fn head(status: u16, fields: Vec<(str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("HTTP/1.1 $status ${reason_phrase(status)}\r\n")
+    for f in fields { out.push_str("${f.0}: ${f.1}\r\n") }
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+priv fn reason_phrase(status: u16) -> str { if status == 529 { "Overloaded" } else { http.reason(status) } }
+
+/// One piece of a body with `transfer-encoding: chunked`.
+pub fn chunk(bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    out.push_str(std.text.fmt_hex_u64(bytes.len(), 1))
+    out.push_str("\r\n")
+    out.push_bytes(bytes)
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+pub const LAST_CHUNK: str = "0\r\n\r\n"
+
+/// An answer before it is cut into steps.
+priv struct Reply {
+    status: u16 = 200
+    fields: Vec<(str, str)>
+    /// The events of a stream, or the two halves of one body: a cut and a silence fall between them.
+    pieces: Vec<Vec<u8>>
+    stream: bool = false
+}
+
+/// The provider's answer to `req`. Depends on nothing but the request.
+pub fn answer(req: http.Request) -> Vec<Step> {
+    let path = std.text.from_utf8_lossy(req.path())
+    let query = std.text.from_utf8_lossy(req.query())
+    let id = digest(req)
+    if req.method() is .Get { return list_models(path, caller_tongue(req, path), id) }
+
+    let .Some(family) = family_of(path) else { return refuse(.OpenAi, 404, "The fake provider serves nothing at $path.", id) }
+    let ask = read(req, path, query, family, id) catch {
+        Unreadable { why } => return refuse(tongue(family), 400, why, id),
+    }
+    let .Some(act) = Act.of(ask.model) else {
+        let names = std.text.join([t.model.clone() for t in TRICKS], ", ")
+        return refuse(tongue(family), 404, "The fake provider has no model ${ask.model}. It has $names.", id)
+    }
+    perform(ask, act)
+}
+
+priv struct Unreadable { why: str }
+
+/// Which API a path belongs to, whatever stands before it. Google serves its calls at two versions, and its clients
+/// choose one.
+pub fn family_of(path: str) -> Option<ix.core.Family> {
+    if path.ends_with("/messages") { .Some(.Messages) }
+    else if path.ends_with("/messages/count_tokens") { .Some(.CountTokens) }
+    else if path.ends_with("/responses") { .Some(.Responses) }
+    else if path.ends_with("/responses/compact") { .Some(.Compact) }
+    else if path.ends_with("/chat/completions") { .Some(.Chat) }
+    else if path.ends_with("/embeddings") { .Some(.Embeddings) }
+    else if path.ends_with("/images/generations") { .Some(.ImagesGenerate) }
+    else if path.ends_with("/images/edits") { .Some(.ImagesEdit) }
+    else if (path.contains("/v1/models/") || path.contains("/v1beta/models/")) && path.contains(":") {
+        if path.ends_with("enerateContent") { .Some(.Gemini) } else { .Some(.GeminiOther) }
+    } else { .None }
+}
+
+/// The model that a request asks for, wherever its API puts the name. A model that it only mentions, in a text or in
+/// the description of a tool, is not meant. Empty when it asks for none.
+pub fn model_of(req: http.Request) -> str {
+    let path = std.text.from_utf8_lossy(req.path())
+    let family = family_of(path) ?? return ""
+    let ask = read(req, path, "", family, "") catch { Unreadable { .. } => return "" }
+    ask.model.clone()
+}
+
+priv fn read(req: http.Request, path: str, query: str, family: ix.core.Family, id: str) -> Ask fails { Unreadable } {
+    let openrouter = path.starts_with("/api/")
+    if family is .Gemini | .GeminiOther {
+        // models/NAME:ACTION
+        let last = last_part(path)
+        let colon = last.find(":") ?? last.len()
+        let model: view str = last[0..colon]
+        let action: view str = last[std.num.min(colon + 1, last.len())..last.len()]
+        return Ask {
+            family, model: model.to_owned(), stream: action == "streamGenerateContent", action: action.to_owned(),
+            sse: query.contains("alt=sse"), id: id.clone(),
+        }
+    }
+    if family is .ImagesEdit && (req.header("content-type") ?? "").starts_with("multipart/form-data") {
+        let body = req.body_bytes()
+        return Ask { family, model: form_field(body, "model") ?? "", stream: form_field(body, "stream") == .Some("true"), id: id.clone() }
+    }
+    let ask = Ask { family, model: "", openrouter, id: id.clone() }
+    try {
+        let body = std.json.Cursor.new(req.body_bytes())
+        ask.model = body.str_or("model", "")?
+        ask.stream = body.bool_or("stream", false)?
+        if body.opt_field("stream_options")? is .Some(options) { ask.include_usage = options.bool_or("include_usage", false)? }
+        ask.base64 = body.str_or("encoding_format", "")? == "base64"
+        if family is .Embeddings { ask.inputs = count_inputs(body)? }
+    } catch {
+        std.json.Bad { at, .. } => fail Unreadable { why: "The body is not the JSON it should be, look at byte $at." },
+    }
+    if ask.model.is_empty() { fail Unreadable { why: "The body names no model." } }
+    ask
+}
+
+/// `input` is one text, a list of texts, one text as tokens or a list of those.
+priv fn count_inputs(body: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let .Some(input) = body.opt_field("input")? else { return 1 }
+    if !(input.kind()? is .Array) { return 1 }
+    let n: u64 = 0
+    while input.next_elem()? is .Some(e) {
+        if e.kind()? is .Number { return 1 }
+        n += 1
+    }
+    n
+}
+
+/// The value of a plain field of a multipart form.
+priv fn form_field(body: [u8], name: str) -> Option<str> {
+    let mark = "name=\"$name\"\r\n\r\n"
+    let at = std.bytes.find(body, 0, body.len(), mark)
+    if at == body.len() { return .None }
+    let from = at + mark.len()
+    let to = std.bytes.find_byte(body, from, body.len(), '\r')
+    .Some(std.text.from_utf8_lossy(body[from..to]))
+}
+
+/// Hex digits that stand for this very request, so that asking twice gets the same answer.
+priv fn digest(req: http.Request) -> str {
+    let seen = std.bytes.Bytes.new()
+    seen.push_bytes(req.path())
+    seen.push_byte('\n')
+    seen.push_bytes(req.body_bytes())
+    let d = ix.core.Digest.of(seen)
+    "${std.text.fmt_hex_u64(d.a, 16)}${std.text.fmt_hex_u64(d.b >> 32, 8)}"
+}
+
+priv fn perform(a: Ask, act: Act) -> Vec<Step> {
+    match act {
+        .HangUp => return [.HangUp],
+        .Refuse { status } => return refuse(tongue(a.family), status, "The fake provider refuses with $status, as ${a.model} asks.", a.id),
+        .ErrorEvent => if !a.stream { return refuse(tongue(a.family), 500, "The fake provider breaks down, as ${a.model} asks.", a.id) },
+        _ => (),
+    }
+    let r = compose(a, act)
+    let gap: u64 = if act is .Slow { ms } { ms } else { 0 }
+    let steps: Vec<Step> = []
+    let pause = if act is .Late { ms } { ms } else { gap }
+    if pause > 0 { steps.push(.Wait { ms: pause }) }
+    steps.push(.Send { bytes: head(r.status, r.fields) })
+    // A body that is no stream breaks in its middle, however many events the name speaks of.
+    let most = if act is .Cut { after } { if r.stream { after } else { std.num.min(after, 1) } } else { r.pieces.len() }
+    for i in 0..std.num.min(most, r.pieces.len()) {
+        if gap > 0 { steps.push(.Wait { ms: gap }) }
+        if i == 1 && act is .Silent { ms } { steps.push(.Wait { ms }) }
+        steps.push(.Send { bytes: if r.stream { chunk(r.pieces[i]) } else { r.pieces[i].clone() } })
+    }
+    if act is .Cut { .. } { steps.push(.HangUp) } else if r.stream { steps.push(.Send { bytes: std.bytes.of_str(LAST_CHUNK) }) }
+    steps
+}
+
+/// The whole answer, before anything goes wrong with it.
+priv fn compose(a: Ask, act: Act) -> Reply {
+    let told = !(act is .NoUsage)
+    let long: u64 = if act is .Big { bytes } { bytes } else { 0 }
+    let text = text_of(long)
+    if !a.stream {
+        let body = match a.family {
+            .Messages => messages_body(a, std.text.join(text, ""), told),
+            .CountTokens => "{\"input_tokens\":1000}",
+            .Responses => responses_body(a, std.text.join(text, ""), told),
+            .Compact => compact_body(a, told),
+            .Chat => chat_body(a, std.text.join(text, ""), told),
+            .Embeddings | .Speech | .Transcribe | .Rerank => embeddings_body(a, told),
+            .ImagesGenerate | .ImagesEdit => image_body(a, long, told),
+            .Gemini => gemini_part(a, std.text.join(text, ""), true, 30, told),
+            .GeminiOther => gemini_other(a),
+            .Models => "",
+        }
+        return whole_body(tongue(a.family), body, a.id, act is .Gzip)
+    }
+    let events: Vec<str> = match a.family {
+        .Messages => messages_events(a, text, told),
+        .Responses => responses_events(a, text, told),
+        .Chat => chat_events(a, text, told),
+        .Gemini => gemini_events(a, text, told),
+        .ImagesGenerate | .ImagesEdit => image_events(a, long, told),
+        // These have no streams: a request that asks for one gets what it would get without asking.
+        .CountTokens | .Compact | .Embeddings | .Speech | .Transcribe | .Rerank | .GeminiOther | .Models => return compose(Ask { stream: false, ..a.clone() }, act),
+    }
+    if act is .ErrorEvent {
+        // The last event says that all went well.
+        events.truncate(std.num.min(4, events.len().saturating_sub(1)))
+        events.push(error_event(a))
+    }
+    let fields: Vec<(str, str)> = [("content-type", if a.sse { "text/event-stream; charset=utf-8" } else { "application/json; charset=UTF-8" }), ("cache-control", "no-cache")]
+    fields.push(id_field(tongue(a.family), a.id))
+    let pieces: Vec<Vec<u8>> = [std.bytes.of_str(e) for e in events]
+    if act is .Gzip {
+        // One compressed piece: nobody can read events inside it anyway.
+        pieces = [gzip(std.text.join(events, ""))]
+        fields.push(("content-encoding", "gzip"))
+    }
+    fields.push(("transfer-encoding", "chunked"))
+    Reply { fields, pieces, stream: true }
+}
+
+/// The provider's own number of the request, under the name its API uses.
+priv fn id_field(t: Tongue, id: str) -> (str, str) {
+    match t {
+        .Anthropic => ("request-id", "req_$id"),
+        .OpenAi | .Gemini => ("x-request-id", "req_$id"),
+    }
+}
+
+priv fn whole_body(t: Tongue, body: str, id: str, packed: bool) -> Reply {
+    let bytes: Vec<u8> = if packed { gzip(body) } else { std.bytes.of_str(body) }
+    let fields: Vec<(str, str)> = [("content-type", "application/json"), ("content-length", "${bytes.len()}")]
+    if packed { fields.push(("content-encoding", "gzip")) }
+    fields.push(id_field(t, id))
+    let half = bytes.len() / 2
+    Reply { fields, pieces: [bytes.slice(0, half), bytes.slice(half, bytes.len())] }
+}
+
+priv fn gzip(bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // Magic, deflate, no flags, no time, no hints, unknown system.
+    out.push_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff")
+    out.push_bytes(std.compress.deflate.deflate(bytes))
+    out.push_u32_le(std.hash.crc32(bytes))
+    out.push_u32_le(bytes.len().to_u32())
+    out.into_vec()
+}
+
+/// A refusal of `req` whatever its model says, for a provider that knows one account and not another.
+pub fn refused(req: http.Request, status: u16, why: str) -> Vec<Step> {
+    refuse(caller_tongue(req, std.text.from_utf8_lossy(req.path())), status, why, digest(req))
+}
+
+/// Whose words the caller of `req` understands.
+priv fn caller_tongue(req: http.Request, path: str) -> Tongue {
+    // Names of models can have a colon in them, so only a `POST` is a call.
+    if !(req.method() is .Get) && family_of(path) is .Some(family) { return tongue(family) }
+    // A list of models stands at one path for everybody. There the header tells that each API wants.
+    if path.contains("/v1beta/models") || req.header("x-goog-api-key") is .Some(_) { .Gemini }
+    else if req.header("anthropic-version") is .Some(_) { .Anthropic }
+    else { .OpenAi }
+}
+
+priv fn refuse(t: Tongue, status: u16, message: str, id: str) -> Vec<Step> {
+    let body = error_body(t, status, message, id)
+    let fields: Vec<(str, str)> = [("content-type", "application/json"), ("content-length", "${body.len()}"), id_field(t, id)]
+    if status == 429 { fields.push(("retry-after", "30")) }
+    [.Send { bytes: head(status, fields) }, .Send { bytes: std.bytes.of_str(body) }]
+}
+
+priv fn list_models(path: str, t: Tongue, id: str) -> Vec<Step> {
+    let body = if path.ends_with("/models") {
+        model_list(t)
+    } else {
+        let start = path.find("/models/") ?? path.len()
+        let name: str = path[std.num.min(start + 8, path.len())..path.len()]
+        if !model_ids().contains(name) { return refuse(t, 404, "The fake provider has no model $name.", id) }
+        model_entry(t, name)
+    }
+    let r = whole_body(t, body, id, false)
+    [.Send { bytes: head(r.status, r.fields) }, .Send { bytes: std.bytes.of_str(body) }]
+}

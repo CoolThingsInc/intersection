@@ -1,0 +1,139 @@
+/// The cryptography of Blood against other people's: official vectors, and hundreds of drawn cases that OpenSSL
+/// and BoringSSL have answered. `tests/vectors/crypto.ts` writes the file and says where each case is from.
+///
+/// We take four things and nothing else: SHA-256, random bytes, Argon2id and AES-256-GCM. If a new version of the
+/// compiler breaks one of them, this is where it shows. The machine code differs between processors: these tests
+/// speak for the one they run on.
+namespace ix.vault
+
+@derive(std.Json)
+priv struct CryptoFile {
+    argon2id: ArgonGroup
+    gcm: GcmGroup
+    sha256: ShaGroup
+}
+
+@derive(std.Json)
+priv struct ArgonGroup { official: Vec<ArgonCase>, drawn: Vec<ArgonCase> }
+
+@derive(std.Json)
+priv struct ArgonCase {
+    password: str
+    salt: str
+    secret: str
+    data: str
+    memory: u32
+    passes: u32
+    lanes: u32
+    tag: str
+}
+
+@derive(std.Json)
+priv struct GcmGroup { wycheproof: Vec<GcmCase>, nist: Vec<GcmCase>, drawn: Vec<GcmCase> }
+
+@derive(std.Json)
+priv struct GcmCase {
+    key: str
+    nonce: str
+    aad: str
+    plain: str
+    sealed: str
+    ok: bool
+}
+
+@derive(std.Json)
+priv struct ShaGroup { official: Vec<ShaCase>, drawn: Vec<ShaCase> }
+
+@derive(std.Json)
+priv struct ShaCase { data: str, digest: str }
+
+priv fn vectors() -> CryptoFile needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.decode<CryptoFile>(std.sys.Fs.read_text("tests/vectors/crypto.json")?)?
+}
+
+priv fn raw(hex: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(hex)? }
+
+priv fn same(a: [u8], b: [u8]) -> bool { std.bytes.eq(a, b) }
+
+test "Argon2id answers like the RFC and like OpenSSL" {
+    provide { std.sys.Host } {
+        let file = vectors()?
+        let checked: u64 = 0
+        for group in [file.argon2id.official, file.argon2id.drawn] {
+            for c in group {
+                let want = raw(c.tag)?
+                let params = std.crypto.Argon2Params { mem_kib: c.memory, iterations: c.passes, parallelism: c.lanes, variant: .Argon2id }
+                let got = std.crypto.argon2(raw(c.password)?, raw(c.salt)?, raw(c.secret)?, raw(c.data)?, params, want.len())?
+                assert same(got, want)
+                // The shorter call is the one we use.
+                if c.secret.is_empty() && c.data.is_empty() {
+                    let short = std.crypto.argon2id(raw(c.password)?, raw(c.salt)?, c.memory, c.passes, c.lanes, want.len())?
+                    assert same(short, want)
+                }
+                checked += 1
+            }
+        }
+        assert checked == 241
+    }
+}
+
+test "AES-256-GCM seals and opens like Wycheproof, NIST and BoringSSL" {
+    provide { std.sys.Host } {
+        let file = vectors()?
+        let (good, bad): (u64, u64) = (0, 0)
+        for group in [file.gcm.wycheproof, file.gcm.nist, file.gcm.drawn] {
+            for c in group {
+                let (key, nonce, aad, plain, sealed) = (raw(c.key)?, raw(c.nonce)?, raw(c.aad)?, raw(c.plain)?, raw(c.sealed)?)
+                let made = std.bytes.Bytes.new()
+                std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut made)?
+                assert same(made, sealed) == c.ok
+                let opened = std.bytes.Bytes.new()
+                let ok = (try std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut opened)).is_ok()
+                assert ok == c.ok
+                if ok {
+                    assert same(opened, plain)
+                    good += 1
+                } else {
+                    // Nothing of a forged text may come out.
+                    assert opened.is_empty()
+                    bad += 1
+                }
+            }
+        }
+        assert good == 289 && bad == 77
+    }
+}
+
+test "SHA-256 answers like NIST and BoringSSL" {
+    provide { std.sys.Host } {
+        let file = vectors()?
+        let checked: u64 = 0
+        for group in [file.sha256.official, file.sha256.drawn] {
+            for c in group {
+                assert same(std.crypto.sha256(raw(c.data)?), raw(c.digest)?)
+                assert same(ix.core.Digest.of(raw(c.data)?).to_bytes(), raw(c.digest)?)
+                checked += 1
+            }
+        }
+        assert checked == 370
+    }
+}
+
+test "a comparison in constant time says the same as an ordinary one" {
+    let (equal, different): (u64, u64) = (0, 0)
+    verify.property(seed: 11, trials: 2000) { mut t =>
+        let a: Vec<u8> = [t.pick(3).to_u8() for _ in 0..t.pick(40)]
+        // Often the same bytes, sometimes one bit apart, sometimes of another length.
+        let b = a.clone()
+        match t.pick(4) {
+            0 => {},
+            1 => if !b.is_empty() { b[t.pick(b.len())] ^= 1u8 << t.pick(8).to_u8() },
+            2 => b.push(0),
+            _ => { let _ = b.pop() ?? 0 },
+        }
+        if same(a, b) { equal += 1 } else { different += 1 }
+        std.crypto.ct_eq(a, b) == same(a, b)
+    }
+    // A property proves nothing about cases that were never drawn.
+    assert equal > 200 && different > 1000
+}

@@ -1,0 +1,236 @@
+namespace ix.notify
+
+/// 2026-12-24T09:02:11Z
+priv const NOW: i64 = 1_798_102_931_000
+/// 2027-01-01T00:00:00Z
+priv const JANUARY: i64 = 1_798_761_600_000
+priv const USD: i64 = ix.core.PICO_PER_USD
+
+priv fn bot() -> Subject { Subject { scope: .Key, id: "key_1", name: "Support bot" } }
+priv fn monthly(amount: i64) -> ix.core.Limit { ix.core.Limit { unit: .Money, amount, period: .Month } }
+priv fn near() -> Event { .LimitNear { who: bot(), limit: monthly(200 * USD), used: 160 * USD, resets_ms: JANUARY } }
+priv fn reached() -> Event { .LimitReached { who: bot(), limit: monthly(200 * USD), used: 200 * USD, resets_ms: JANUARY } }
+priv fn trouble() -> Event { .ProviderInTrouble { provider: "openai", failed: 14, requests: 15, reason: .ProviderUnreachable } }
+
+/// What the test wants the far side to do, and what it got.
+priv shareable service Far {
+    /// Status of the next answer. 0: none comes.
+    fn answer(status: u16)
+    fn letters() -> Vec<str>
+}
+
+priv struct Desk { status: u16 = 200, letters: Vec<str> = [] }
+
+/// Keeps the letter and answers what the place answers with.
+priv fn Desk.take(mut d: Desk, move letter: str) -> u16 {
+    d.letters.push(move letter)
+    d.status
+}
+
+priv fn reply_of(status: u16) -> ix.egress.Reply fails { ix.egress.EgressError } {
+    if status == 0 { fail ix.egress.EgressError.NoAnswer { cause: .NoName, why: "the name was not found" } }
+    ix.egress.Reply { status, headers: [], body: b"no_service".to_vec() }
+}
+
+priv layer Egress.Far: ix.egress.Egress, Far {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {})
+    fn apply(move _places: Vec<ix.egress.Destination>) {}
+    fn call(to: str, method: str, target: str, headers: Vec<(str, str)>, body: [u8], _timeout_ms: u64) -> ix.egress.Reply fails { ix.egress.EgressError } {
+        reply_of(desk.with { mut d => d.take("$method $to $target ${headers[0].1} ${std.text.from_utf8_lossy(body)}") })?
+    }
+    fn ask(place: ix.egress.Destination, method: str, target: str, headers: Vec<(str, str)>, body: [u8], _timeout_ms: u64) -> ix.egress.Reply fails { ix.egress.EgressError } {
+        reply_of(desk.with { mut d => d.take("$method ${place.id} $target ${headers[0].1} ${std.text.from_utf8_lossy(body)}") })?
+    }
+    fn answer(status: u16) { desk.with { mut d => d.status = status } }
+    fn letters() -> Vec<str> { desk.with { mut d => std.mem.take(mut d.letters) } }
+}
+
+/// A database with three channels: a team in Slack that wants limits, an operator's webhook that wants
+/// everything, and one that is switched off.
+priv fn fill() needs { sql.Db, ix.vault.Vault } fails { sql.Error, ix.vault.Sealed } {
+    let _ = sql.migrate(ix.store.migrations())?
+    let all = std.json.encode([k.0.clone() for k in KINDS])
+    let rows: Vec<(str, str, str, str, i64)> = [
+        ("chn_1", "slack", "https://hooks.slack.example/services/T1/B1/xyz?a=1", "[\"limit_near\",\"limit_reached\"]", 1),
+        ("chn_2", "webhook", "http://ops.internal:9000", all.clone(), 1),
+        ("chn_3", "webhook", "https://off.example/x", all.clone(), 0),
+    ]
+    for (id, kind, url, events, enabled) in rows {
+        let sealed = ix.vault.Vault.seal(purpose(id), url)?
+        let _ = sql"INSERT INTO channel(id, name, kind, address, events, enabled, created_ms) VALUES($id, $id, $kind, $sealed, $events, $enabled, 0)".exec()?
+    }
+    let _ = sql"INSERT INTO setting(name, value) VALUES('name', '\"Acme\"'), ('public_url', '\"https://gw.example.com\"'), ('time_zone', '\"Europe/Berlin\"')".exec()?
+}
+
+priv fn channels_told(e: Event, at_ms: i64) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite, ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { sql.Error } {
+    [l.channel.clone() for l in address(Note { event: e.clone(), at_ms }, ix.core.Config {})?]
+}
+
+test "a condition is told once, until it changes" {
+    provide { std.sys.Host, ix.vault.Vault.Plain } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        provide { sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000) } {
+            fill()?
+            let minute: i64 = 60_000
+            assert channels_told(near(), NOW)? == ["chn_1", "chn_2"]
+            for i in 1..5i64 { assert channels_told(near(), NOW + i * minute)?.is_empty() }
+            // A night without a request does not make it news.
+            assert channels_told(near(), NOW + 600 * minute)?.is_empty()
+            assert channels_told(reached(), NOW + 601 * minute)?.len() == 2
+            // Somebody raised the limit, and the bot is close to the new one too.
+            let raised = ix.core.Limit { raised_to: .Some(300 * USD), raised_until_ms: JANUARY, ..monthly(200 * USD) }
+            assert channels_told(.LimitNear { who: bot(), limit: raised, used: 250 * USD, resets_ms: JANUARY }, NOW + 602 * minute)?.len() == 2
+            // The next month is another window.
+            assert channels_told(.LimitNear { who: bot(), limit: monthly(200 * USD), used: 170 * USD, resets_ms: JANUARY + 31 * DAY_MS }, JANUARY + minute)?.len() == 2
+
+            assert channels_told(.ProviderRecovered { provider: "openai" }, NOW)?.is_empty()
+            assert channels_told(trouble(), NOW)? == ["chn_2"] && channels_told(trouble(), NOW + 300 * minute)?.is_empty()
+            assert channels_told(.ProviderRecovered { provider: "groq" }, NOW + 301 * minute)?.is_empty()
+            assert channels_told(.ProviderRecovered { provider: "openai" }, NOW + 301 * minute)? == ["chn_2"]
+            assert channels_told(.ProviderRecovered { provider: "openai" }, NOW + 302 * minute)?.is_empty()
+            assert channels_told(trouble(), NOW + 303 * minute)? == ["chn_2"]
+
+            // Nobody says that an account is well again, so silence does.
+            let refused: Event = .AccountRefused { provider: "openai", account: "acc_1", name: "Main" }
+            assert channels_told(refused, NOW)?.len() == 1 && channels_told(refused, NOW + 14 * minute)?.is_empty() && channels_told(refused, NOW + 28 * minute)?.is_empty()
+            assert channels_told(refused, NOW + 60 * minute)?.len() == 1
+
+            // Every hour a new copy takes up the room for a moment. That is no news, and nearly nothing left is.
+            let low: Event = .DiskLow { free: 480 << 20, size: 20 << 30 }
+            let hour = 60 * minute
+            for i in 0..30i64 { assert channels_told(low, NOW + i * hour)?.len() == if i == 0 { 1 } else { 0 } }
+            let full: Event = .DiskLow { free: 90 << 20, size: 20 << 30 }
+            assert channels_told(full, NOW + 30 * hour)?.len() == 1 && channels_told(full, NOW + 31 * hour)?.is_empty()
+            // After more than a day with enough room it is news again.
+            assert channels_told(low, NOW + 60 * hour)?.len() == 1
+        }
+    }
+}
+
+test "without anybody to tell nothing counts as told" {
+    provide { std.sys.Host, ix.vault.Vault.Plain } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        provide { sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000) } {
+            fill()?
+            let _ = sql"UPDATE channel SET enabled = 0".exec()?
+            assert channels_told(near(), NOW)?.is_empty()
+            let _ = sql"UPDATE channel SET enabled = 1 WHERE id = 'chn_3'".exec()?
+            assert channels_told(near(), NOW + 1)? == ["chn_3"]
+            // Nor when the only one who wants it cannot be reached, and the console says why.
+            let _ = sql"UPDATE channel SET address = x'ff' WHERE id = 'chn_3'".exec()?
+            for i in 0..2i64 { assert channels_told(reached(), NOW + i)?.is_empty() }
+            assert sql"SELECT last_error FROM channel WHERE id = 'chn_3'".scalar<str>()? == "not text"
+            let _ = sql"UPDATE channel SET enabled = 1 WHERE id = 'chn_2'".exec()?
+            assert channels_told(reached(), NOW + 2)? == ["chn_2"]
+        }
+    }
+}
+
+test "an address that is kept elsewhere is read where the setup says, every time" {
+    provide { std.sys.Host, ix.vault.Vault.Plain, Egress.Far } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        let config = ix.core.Config { data: dir.path().clone() }
+        let file = dir.join("webhook")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("IX_SECRETS_DIR", dir.path().clone())])?), sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000) } {
+            fill()?
+            let _ = sql"UPDATE channel SET address = NULL, source = ${"file:$file"} WHERE id = 'chn_2'".exec()?
+            assert (try_out("chn_2", config, NOW) catch { Undelivered { why } => { assert why == "The file $file cannot be read: No such file or directory."; () }, _ => ? }) == ()
+            std.sys.Fs.write(file, b"http://ops.internal:9000/first\n")?
+            try_out("chn_2", config, NOW)?
+            assert destinations()?.contains(ix.egress.Destination { id: "chn_2", address: "http://ops.internal:9000" })
+            // Somebody has put another address there.
+            std.sys.Fs.write(file, b"http://ops.internal:9000/second")?
+            for l in address(Note { event: near(), at_ms: NOW }, config)? { if l.channel == "chn_2" { assert l.target == "/second" } }
+            let sent = Far.letters()
+            assert sent.len() == 1 && sent[0].starts_with("POST chn_2 /first ")
+        }
+    }
+}
+
+test "messages say what happened, how much, until when, and where to fix it" {
+    let berlin = provide { std.sys.Host } { ix.desk.Calendar.load("/none", "Europe/Berlin")? }
+    let h = Home { name: "Acme", public_url: "https://gw.example.com", calendar: berlin }
+    let people = Subject { scope: .Project, id: "support", name: "Support" }
+    let tokens = ix.core.Limit { unit: .Tokens, amount: 1_000_000, period: .Hour }
+    let wants: Vec<(Event, str, str)> = [
+        (near(), "Support bot has used $$160 of $$200 this month. A new month begins Jan 1, 01:00 (UTC+1).", "#keys/key_1"),
+        (reached(), "Support bot has used $$200 of $$200 this month, so its requests are refused. A new month begins Jan 1, 01:00 (UTC+1).", "#keys/key_1"),
+        (.LimitReached { who: people, limit: tokens, used: 1_200_000, resets_ms: JANUARY },
+            "Support has used 1,200,000 of 1,000,000 tokens this hour, so the requests of all its keys are refused. A new hour begins at 01:00 (UTC+1).", "#projects/support"),
+        (trouble(), "openai is in trouble: 14 of the last 15 requests failed, it cannot be reached.", "#providers/openai"),
+        (.ProviderRecovered { provider: "openai" }, "openai works again.", "#providers/openai"),
+        (.AccountRefused { provider: "openai", account: "acc_1", name: "Main" }, "openai does not accept the key of account Main. Replace it.", "#providers/openai"),
+        (.ProjectExpires { project: "pilot", name: "Pilot", at_ms: JANUARY }, "Project Pilot ends Jan 1, 01:00 (UTC+1), with all its keys. Extend it if the work goes on.", "#projects/pilot"),
+        (.KeyExpires { key: "key_1", name: "Partner API", at_ms: JANUARY }, "Key Partner API expires Jan 1, 01:00 (UTC+1). Extend it if it is still needed.", "#keys/key_1"),
+        (.BackupFailed { why: "the disk is full" }, "The last backup was not made: the disk is full.", "#settings/backups"),
+        (.DiskLow { free: 480 << 20, size: 20 << 30 }, "Only 480 MB of 20 GB are free on the gateway's disk. When it is full, the gateway stops. Make room, for example by deleting old copies in the folder backups, or take a larger disk.", "#settings/backups"),
+    ]
+    for (event, text, link) in wants {
+        let (said, place) = event.message(h, NOW)
+        assert said == text && place == link
+        assert KINDS.find_index({ k => k.0 == event.kind() }) is .Some(_)
+    }
+}
+
+test "a name cannot call the whole channel" {
+    let h = Home { name: "A&B", public_url: "https://gw.example.com", calendar: ix.desk.Calendar.utc() }
+    let (text, link) = Event.KeyExpires { key: "k", name: "<!channel> \"x\"", at_ms: JANUARY }.message(h, NOW)
+    assert body_of(true, "key_expires", text, link, h, NOW) == "{\"text\":\"*A&amp;B*: Key &lt;!channel&gt; \\\"x\\\" expires Jan 1, 00:00 (UTC). Extend it if it is still needed. <https://gw.example.com/#keys/k|Open>\"}"
+    assert body_of(false, "key_expires", "Hi", "#keys/k", h, NOW) == "{\"event\":\"key_expires\",\"installation\":\"A&B\",\"text\":\"Hi\",\"link\":\"https://gw.example.com/#keys/k\",\"at\":\"2026-12-24T09:02:11Z\"}"
+}
+
+test "letters go to the path of each webhook, and what goes wrong is kept for the console" {
+    provide { std.sys.Host, ix.vault.Vault.Plain, Egress.Far } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        let config = ix.core.Config { data: dir.path().clone() }
+        let path = std.path.join(dir.path(), "ix.db")
+        provide { sql.sqlite.Open(path, busy_ms: 2000) } { fill()? }
+        let notes = line()
+        for e in [near(), trouble(), near()] { let _ = notes.try_send(Note { event: e.clone(), at_ms: NOW }).is_ok() }
+        notes.close()
+        run(notes, config)
+        notes.release()
+        let sent = Far.letters()
+        assert sent.len() == 3
+        assert sent[0].starts_with("POST chn_1 /services/T1/B1/xyz?a=1 application/json {\"text\":\"*Acme*: Support bot has used $$160")
+        assert sent[1].starts_with("POST chn_2 / application/json {\"event\":\"limit_near\",\"installation\":\"Acme\",")
+        assert sent[2].contains("\"event\":\"provider_in_trouble\"")
+        // Tried four times in all, then left for the next time somebody says it.
+        let letter = Letter { channel: "chn_2", target: "/", body: "{}", what: "provider_in_trouble openai" }
+        Far.answer(404)
+        for i in 0..PAUSES_S.len() {
+            letter = post(Letter { due_ns: 0, ..letter.clone() }, config) ?? { assert false; return }
+            assert letter.tries == i + 1 && letter.due_ns > std.sys.Clock.now()
+            // Not before its time.
+            assert (post(letter, config) is .Some(same) && same.tries == i + 1) && Far.letters().len() == 1
+        }
+        assert post(Letter { due_ns: 0, ..letter.clone() }, config) is .None
+        provide { sql.sqlite.Open(path, busy_ms: 2000) } {
+            assert sql"SELECT last_error FROM channel WHERE id = 'chn_2'".scalar<str>()? == "It answered 404. no_service"
+            assert channels_told(trouble(), NOW)? == ["chn_2"]
+            // The buttons of the console.
+            Far.answer(0)
+            assert (try_out("chn_3", config, NOW) catch { Undelivered { why } => { assert why == "the name was not found"; () }, _ => ? }) == ()
+            Far.answer(204)
+            try_out("chn_1", config, NOW)?
+            let tests = Far.letters()
+            assert tests[tests.len() - 1].contains("This is a test. Notifications arrive here. <https://gw.example.com/#settings/notifications|Open>")
+        }
+        assert post(Letter { due_ns: 0, ..letter.clone() }, config) is .None
+        provide { sql.sqlite.Open(path, busy_ms: 2000) } {
+            assert sql"SELECT count(*) FROM channel WHERE last_error IS NOT NULL".scalar<i64>()? == 0
+            // The egress learns origins only, and a seal that does not open spoils nothing.
+            let _ = sql"UPDATE channel SET address = x'ff' WHERE id = 'chn_3'".exec()?
+            assert destinations()? == [ix.egress.Destination { id: "chn_1", address: "https://hooks.slack.example" }, ix.egress.Destination { id: "chn_2", address: "http://ops.internal:9000" }]
+        }
+    }
+}
+
+test "an address is checked before it is saved" {
+    assert place("https://hooks.example/a/b?c=d")? == ("https://hooks.example", "/a/b?c=d") && place("http://10.0.0.1:8080")? == ("http://10.0.0.1:8080", "/")
+    for wrong in ["", "hooks.example/a", "ftp://x/y", "https://", "https:///a", "https://a b/c", "https://a/\nb"] { assert (try place(wrong)) is .Err(_) }
+}

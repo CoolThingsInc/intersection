@@ -1,0 +1,58 @@
+# Intersection behind Caddy, with a certificate from Let's Encrypt.
+#   echo "DOMAIN=ix.example.com" > .env
+#   docker compose -f compose.caddy.yaml up -d
+#
+# To upgrade without breaking an answer or refusing a request, run a new copy beside the old one:
+#   docker compose -f compose.caddy.yaml pull intersection
+#   old=$(docker compose -f compose.caddy.yaml ps -q intersection)
+#   docker compose -f compose.caddy.yaml up -d --wait --no-recreate --scale intersection=2 intersection
+#   docker kill --signal TERM $old
+#   docker wait $old && docker rm $old
+# The last line waits until the old copy has finished its answers, an hour at most. To go back, do the same
+# with the previous version in `image`.
+services:
+  caddy:
+    image: caddy:2.11
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?}
+    configs: [{source: caddyfile, target: /etc/caddy/Caddyfile}]
+    ports: ['80:80', '443:443']
+    volumes: ['certificates:/data']
+  intersection:
+    image: ghcr.io/coolthingsinc/intersection:latest
+    restart: unless-stopped
+    environment:
+      IX_PUBLIC_URL: https://${DOMAIN:?}
+      # Only the proxy on this network may say who the client is.
+      IX_TRUSTED_PROXIES: 172.30.81.0/24
+    volumes: ['data:/data']
+    stop_grace_period: 1h
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+configs:
+  caddyfile:
+    content: |
+      {$$DOMAIN} {
+        # Browsers that have been here come back over HTTPS only. This holds for every port of the name: leave it out
+        # if something else on it speaks plain HTTP.
+        header Strict-Transport-Security max-age=31536000
+        reverse_proxy {
+          # Every copy that runs now.
+          dynamic a intersection 8080 {
+            refresh 1s
+          }
+          # A copy that has just closed its port: ask the other one. Nothing was sent to it yet.
+          lb_try_duration 5s
+          flush_interval -1
+        }
+      }
+networks:
+  default:
+    ipam:
+      # Any free range does. If this one is taken, change it here and in IX_TRUSTED_PROXIES.
+      config: [{subnet: 172.30.81.0/24}]
+volumes:
+  data:
+  certificates:

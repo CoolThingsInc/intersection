@@ -1,0 +1,92 @@
+namespace ix.wire
+
+/// Which headers pass, and which do not. A `*` at an end stands for anything there.
+priv const REQUEST_ENDS_HERE: [str; 51] = [
+    "authorization", "x-api-key", "x-goog-api-key", "api-key", "proxy-authorization", "cookie",
+    "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade", "proxy-connection", "expect",
+    "host", "content-length",
+    "x-forwarded-*", "x-real-ip", "x-scheme", "forwarded", "via", "cf-*", "cdn-loop", "*client-ip",
+    "origin", "referer", "sec-*",
+    "x-http-method-override", "x-http-method", "x-method-override", "x-original-url", "x-rewrite-url",
+    "x-ix-*",
+    "openai-organization", "openai-project", "chatgpt-account-id", "anthropic-workspace-id", "x-goog-user-project", "x-goog-fieldmask",
+    // The same prefixes with names that are really sent.
+    "x-forwarded-for", "x-forwarded-proto", "x-forwarded-tls-client-cert-info", "x-ix-project",
+    "cf-connecting-ip", "cf-ray", "true-client-ip", "x-client-ip", "fly-client-ip",
+    "sec-fetch-mode", "sec-websocket-key", "sec-ch-ua",
+]
+
+priv const ANSWER_ENDS_HERE: [str; 20] = [
+    "connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade", "proxy-connection", "proxy-authenticate",
+    "set-cookie", "alt-svc", "strict-transport-security", "server", "via", "access-control-*", "www-authenticate",
+    "x-upstream-error", "x-ix-*",
+    "access-control-allow-origin", "access-control-expose-headers", "x-ix-reason",
+]
+
+/// The plain way: a lower-case copy of the name and a look through the list.
+priv fn slow_ends_here(list: [str], name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for entry in list {
+        if entry.ends_with("*") {
+            if low.starts_with(entry[..entry.len() - 1]) { return true }
+        } else if entry.starts_with("*") {
+            if low.ends_with(entry[1..]) { return true }
+        } else if low == entry {
+            return true
+        }
+    }
+    false
+}
+
+test "fields of a request that end at the gateway" {
+    for name in REQUEST_ENDS_HERE { assert !keeps_request_header(name) && !keeps_request_header(std.text.ascii_upper_str(name)) }
+}
+
+test "fields of an answer that end at the gateway" {
+    for name in ANSWER_ENDS_HERE { assert !keeps_response_header(name) && !keeps_response_header(std.text.ascii_upper_str(name)) }
+}
+
+test "the fields that providers look at go through" {
+    for name in [
+        "User-Agent", "X-App", "anthropic-beta", "anthropic-version", "anthropic-dangerous-direct-browser-access", "Accept",
+        "Content-Type", "Accept-Encoding", "X-Stainless-Lang", "X-Stainless-Runtime-Version", "X-Stainless-Retry-Count",
+        "X-Claude-Code-Session-Id", "x-claude-code-prompt-id", "x-claude-code-request-class", "x-claude-1p-request-class",
+        "x-client-request-id", "x-session-id", "x-session-affinity", "x-opencode-session", "x-opencode-project", "originator",
+        "session-id", "thread-id", "x-codex-turn-metadata", "x-codex-window-id", "x-codex-beta-features", "x-openai-subagent",
+        "openai-beta", "http-referer", "x-openrouter-title", "traceparent", "x-api-keys", "x-forwarded", "x-ixtlan", "hosts",
+        "cf", "x-client-ips", "original", "referers", "security",
+    ] { assert keeps_request_header(name) }
+    for name in [
+        "content-type", "content-encoding", "cache-control", "retry-after", "retry-after-ms", "x-should-retry", "request-id",
+        "x-request-id", "anthropic-ratelimit-unified-status", "anthropic-organization-id", "x-ratelimit-remaining-tokens",
+        "openai-model", "openai-organization", "x-codex-turn-state", "x-models-etag", "x-reasoning-included", "cf-ray", "etag",
+        "x-generation-id", "date", "servers", "host",
+    ] { assert keeps_response_header(name) }
+}
+
+test "the rules agree with a plain list for names that are nearly right" {
+    let (ends, goes) = (0u64, 0u64)
+    for seed in 0..40_000u64 {
+        let t = std.tape.fresh(seed)
+        let known: str = if t.bool() { REQUEST_ENDS_HERE[t.pick(REQUEST_ENDS_HERE.len())].clone() } else { ANSWER_ENDS_HERE[t.pick(ANSWER_ENDS_HERE.len())].clone() }
+        let name = std.bytes.Bytes.new()
+        name.push_str(known.replace("*", ["", "a", "for", "-"][t.pick(4)]))
+        // Another case, a letter too many, one too few, another letter.
+        for _ in 0..t.pick(3) {
+            let at = if name.len() > 0 { t.pick(name.len()) } else { 0 }
+            match t.pick(5) {
+                0 | 1 => if name.len() > 0 { name.set(at, std.text.ascii_upper(name.byte(at))) }
+                2 => name.push_byte("a-x_"[..].byte(t.pick(4)))
+                3 => if name.len() > 0 { name.truncate(name.len() - 1) }
+                _ => if name.len() > 0 { name.set(at, t.pick(256).to_u8()) }
+            }
+        }
+        let text = std.text.from_utf8_lossy(name)
+        let raw: [u8] = text
+        assert keeps_request_header(raw) == !slow_ends_here(REQUEST_ENDS_HERE, text)
+        assert keeps_response_header(raw) == !slow_ends_here(ANSWER_ENDS_HERE, text)
+        let _ = keeps_request_header(name) && keeps_response_header(name)
+        if keeps_request_header(raw) { goes += 1 } else { ends += 1 }
+    }
+    assert ends > 5_000 && goes > 5_000
+}

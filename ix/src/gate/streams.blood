@@ -1,0 +1,23 @@
+namespace ix.gate
+
+/// Ends running streams from other threads: management stops one request, and `ix.desk.Reload` makes
+/// every stream prove its right again after a key or an owner changed. Never waits.
+pub shareable service Streams { fn cut(move what: ix.core.Cut) }
+
+/// `cuts`: the sending end of the queue given to [[run]]. It must be unbounded: a lost cut would leave a stopped
+/// stream running. `data`: a handle of its server.
+pub layer Streams.Live(move cuts: std.sync.Sink<ix.core.Cut>, move data: http.ServerHandle): Streams {
+    defer hang_up(move cuts, move data)
+    fn cut(move what: ix.core.Cut) {
+        let _ = cuts.try_send(move what)
+        data.wake()
+    }
+}
+
+priv fn hang_up(move cuts: std.sync.Sink<ix.core.Cut>, move data: http.ServerHandle) {
+    cuts.release()
+    data.release()
+}
+
+/// For tests without a data plane.
+pub layer Streams.Nothing: Streams { fn cut(move _what: ix.core.Cut) {} }

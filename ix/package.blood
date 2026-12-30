@@ -1,0 +1,21 @@
+/// Intersection: one entrance to language models for people, bots and products.
+Package {
+    name: "ix"
+    src: "src"
+    entry: "ix.main"
+    // `dup2` and `fcntl`: the supervisor puts the listening socket where the gateway expects it and keeps
+    // it open there. The standard library closes every descriptor in children. `getpeername`: it cannot
+    // tell either who is at the other end of a connection (`ix.gate.Peers`). `statfs`: nor how much room a
+    // disk has and whether it is one (`ix.doctor`). `ix_tls_*`: OpenSSL, through `vendor/ossl`.
+    ffi: Ffi { symbols: ["dup2", "fcntl", "getpeername", "getrlimit", "setrlimit", "umask", "statfs", "ix_tls_*"] }
+    deps: [
+        Dep { name: "http", source: .Path { path: "../vendor/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ossl", source: .Path { path: "../vendor/ossl" }, caps: [.Fs, .Net], allow_ffi: true }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "metrics", source: .Blood, caps: [] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

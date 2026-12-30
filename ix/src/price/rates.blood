@@ -1,0 +1,359 @@
+namespace ix.price
+
+/// Picodollars per token, and per call for a search. `.None`: the vendor names no such price.
+@derive(Copy, Eq, Show)
+pub struct Prices {
+    pub input: Option<i64> = .None
+    pub cache_read: Option<i64> = .None
+    pub write_short: Option<i64> = .None
+    pub write_long: Option<i64> = .None
+    pub output: Option<i64> = .None
+    pub image_input: Option<i64> = .None
+    pub image_output: Option<i64> = .None
+    pub search: Option<i64> = .None
+    pub audio_input: Option<i64> = .None
+    pub audio_output: Option<i64> = .None
+    /// Of sound that is written down.
+    pub minute: Option<i64> = .None
+    /// Shorter sound costs as much as this many seconds.
+    pub least_s: i64 = 0
+    /// Of text that is read aloud, for each letter.
+    pub character: Option<i64> = .None
+}
+
+/// What these tokens cost. `.None` when a kind that was used has no price: a guess would be taken for
+/// a fact. A search without a price is left out, and `ix.core.Bill.unpriced_tools` tells so.
+fn Prices.cost(p: Prices, t: ix.core.Tokens) -> Option<i64> {
+    let sum = times(0, t.input, p.input)?
+    sum = times(sum, t.cache_read, p.cache_read)?
+    sum = times(sum, t.cache_write_short, p.write_short)?
+    sum = times(sum, t.cache_write_long, p.write_long)?
+    sum = times(sum, t.output, p.output)?
+    sum = times(sum, t.image_input, p.image_input)?
+    sum = times(sum, t.image_output, p.image_output)?
+    sum = times(sum, t.audio_input, p.audio_input)?
+    sum = times(sum, t.audio_output, p.audio_output)?
+    sum = times(sum, t.characters, p.character)?
+    if t.audio_ms > 0 { sum = plus(sum, p.lasting(t.audio_ms)?)? }
+    times(sum, t.searches, .Some(p.search ?? 0))
+}
+
+/// Halves up. Whole minutes and the rest apart: below [[MOST_PER_MINUTE]] nothing grows too large then.
+fn Prices.lasting(p: Prices, ms: i64) -> Option<i64> {
+    let billed = std.num.max(ms, p.least_s * 1000)
+    let price = p.minute?
+    plus(times(0, billed / 60_000, .Some(price))?, (billed % 60_000 * price + 30_000) / 60_000)
+}
+
+/// What the cache made cheaper, or dearer, than sending the same tokens as plain input.
+fn Prices.saved(p: Prices, t: ix.core.Tokens) -> Option<i64> {
+    let cached = ix.core.Tokens { cache_read: t.cache_read, cache_write_short: t.cache_write_short, cache_write_long: t.cache_write_long }
+    let plain = times(0, ix.core.Tokens.total(cached), p.input)?
+    // Both are sums of what cannot be below zero, so the difference fits.
+    .Some(plain - p.cost(cached)?)
+}
+
+fn times(sum: i64, n: i64, price: Option<i64>) -> Option<i64> {
+    if n == 0 { return .Some(sum) }
+    plus(sum, n.checked_mul(price?) catch { std.Overflow { .. } => return .None })
+}
+
+/// `.None` when the sum does not fit.
+fn plus(a: i64, b: i64) -> Option<i64> { .Some(a.checked_add(b) catch { std.Overflow { .. } => return .None }) }
+
+/// With the nearest price in place of every missing one: the cache costs as much as input, a picture as
+/// much as text. Good enough for a limit, and what an owner means who names only two prices.
+fn Prices.filled(p: Prices) -> Prices {
+    let input = p.input ?? p.image_input ?? p.output ?? 0
+    let output = p.output ?? p.image_output ?? input
+    let write = p.write_short ?? input
+    Prices {
+        input: .Some(input),
+        cache_read: .Some(p.cache_read ?? input),
+        write_short: .Some(write),
+        write_long: .Some(p.write_long ?? write),
+        output: .Some(output),
+        image_input: .Some(p.image_input ?? input),
+        image_output: .Some(p.image_output ?? output),
+        search: p.search,
+        audio_input: .Some(p.audio_input ?? input),
+        audio_output: .Some(p.audio_output ?? output),
+        minute: p.minute,
+        least_s: p.least_s,
+        character: p.character,
+    }
+}
+
+/// What a model costs under some conditions.
+@derive(Eq, Show)
+pub struct Rate {
+    priv tier: str
+    /// Where it was served from. Empty: anywhere. `*`: anywhere but the vendor's global zone.
+    priv zone: str
+    priv from_ms: i64
+    /// Holds for prompts larger than this many tokens.
+    priv over: i64
+    priv price: Prices
+    /// Something the gateway does not see changes this price: the hour, the size of a picture.
+    priv approx: bool
+}
+
+struct List {
+    /// The rows of a model stand in the order in which they come into force, for small prompts first.
+    models: Map<str, Vec<Rate>>
+    /// Other names of models.
+    aliases: Map<str, str>
+    /// The zones it has prices for. A model without a row for one of them costs the same there.
+    zones: Set<str>
+}
+
+fn List.empty() -> List { List { models: Map.new(), aliases: Map.new(), zones: Set.new() } }
+
+/// `prices.json`, written by `tools/prices.ts`, and `prices.override.json`, written by hand. Both may lack any part, and
+/// a newer one may have parts that this version knows nothing of. Only the rows with prices have to be understood whole.
+@derive(std.Json)
+struct File {
+    fetched: str = ""
+    lists: Map<str, Vec<Row>> = Map.new()
+    aliases: Vec<Alias> = []
+    /// Other words for the same maker: `{"qwen": "alibaba"}`. Its models and who offers them stand beside: [[catalogue_of]].
+    makers: Map<str, str> = Map.new()
+    /// The names of all providers at models.dev, divided by spaces.
+    providers: str = ""
+}
+
+/// A price as it is written down. What is left out is usual: the standard tier, any zone, any time.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct Row {
+    model: str = ""
+    tier: str = "standard"
+    zone: str = ""
+    /// The day it comes into force, UTC.
+    from: str = ""
+    over: i64 = 0
+    @std.Json(rename: "in") input: Option<i64>
+    read: Option<i64>
+    short: Option<i64>
+    long: Option<i64>
+    out: Option<i64>
+    image_in: Option<i64>
+    image_out: Option<i64>
+    search: Option<i64>
+    audio_in: Option<i64>
+    audio_out: Option<i64>
+    /// For a minute of sound, and how many seconds it costs at least.
+    minute: Option<i64>
+    least_s: i64 = 0
+    /// For a letter that is read aloud.
+    char: Option<i64>
+    approx: bool = false
+    /// Where a row written by hand comes from. For people.
+    why: str = ""
+}
+
+/// Another name of a model.
+@derive(std.Json) @std.Json(deny_unknown_fields)
+struct Alias { list: str, name: str, to: str, why: str = "" }
+
+/// Well above the dearest token, and low enough for any count of tokens not to overflow.
+priv const MOST_PER_TOKEN: i64 = 10_000_000_000
+priv const MOST_PER_SEARCH: i64 = ix.core.PICO_PER_USD
+priv const MOST_PER_MINUTE: i64 = ix.core.PICO_PER_USD
+
+/// `at` is counted from the beginning of the row that is wrong.
+fn misread(place: str, at: u64) -> BadPrices { BadPrices { why: "${place}what it says about a model goes wrong at byte $at" } }
+
+/// `what` stands before the complaint, empty when the caller names the file himself.
+fn decode<T: std.Json>(what: str, bytes: [u8]) -> T fails { BadPrices } {
+    let place = if what.is_empty() { "" } else { "$what: " }
+    let text = std.text.from_utf8_slice(bytes) ?? fail BadPrices { why: "${place}it is not text" }
+    std.json.decode<T>(text) catch {
+        std.json.Bad { at, .. } if at >= text.len() => fail BadPrices { why: "${place}it breaks off after $at bytes" },
+        std.json.Bad { at, field, .. } => fail BadPrices { why: "${place}it goes wrong at byte $at${if field is .Some(name) { ", at `$name`" } else { "" }}" },
+    }
+}
+
+/// Midnight UTC of a day such as `2026-12-24`.
+fn day(what: str, text: str) -> i64 fails { BadPrices } {
+    let date = std.time.parse_date(text) catch { _ => fail BadPrices { why: "$what: `$text` is not a day" } }
+    std.time.days_from_civil(date) * DAY_MS
+}
+
+/// The lists of one file, checked.
+fn lists_of(what: str, rows: Map<str, Vec<Row>>) -> Map<str, List> fails { BadPrices } {
+    let lists: Map<str, List> = Map.new()
+    rows.for_each { name, own =>
+        let list = List.empty()
+        for row in own {
+            let whose = "$what, list `$name`, model `${row.model}`"
+            if row.model.is_empty() { fail BadPrices { why: "$whose: a row without a model" } }
+            let rate = rate_of(whose, row)?
+            let rates = list.models.take_or(row.model, [])
+            if put(mut rates, rate) { fail BadPrices { why: "$whose: two rows with the same terms" } }
+            list.models.insert(row.model.clone(), rates)
+        }
+        if list.models.is_empty() { fail BadPrices { why: "$what, list `$name`: empty" } }
+        list.models.for_each { model, rates => check("$what, list `$name`, model `$model`", rates)? }
+        list.note_zones()
+        lists.insert(name.clone(), list)
+    }
+    lists
+}
+
+/// Puts rows on top of those in `lists`. A row with the same terms takes the place of the other one.
+fn lay_over(mut lists: Map<str, List>, rows: Map<str, Vec<Row>>) fails { BadPrices } {
+    rows.for_each { name, own =>
+        let list = lists.take_or(name, List.empty())
+        for row in own {
+            let whose = "prices.override.json, list `$name`, model `${row.model}`"
+            let rate = rate_of(whose, row)?
+            let rates = list.models.take_or(row.model, [])
+            let _ = put(mut rates, rate)
+            check(whose, rates)?
+            list.models.insert(row.model.clone(), rates)
+        }
+        list.note_zones()
+        lists.insert(name.clone(), list)
+    }
+}
+
+fn add_aliases(mut lists: Map<str, List>, aliases: Vec<Alias>) fails { BadPrices } {
+    for alias in aliases {
+        let whose = "prices.override.json, alias `${alias.name}` of list `${alias.list}`"
+        let list = lists.remove(alias.list) ?? fail BadPrices { why: "$whose: no such list" }
+        if !list.models.contains(alias.to) { fail BadPrices { why: "$whose: no model `${alias.to}`" } }
+        list.aliases.insert(alias.name.clone(), alias.to.clone())
+        lists.insert(alias.list.clone(), list)
+    }
+}
+
+fn List.note_zones(mut l: List) {
+    for rates in l.models.values_view() {
+        for r in rates { if !r.zone.is_empty() && !l.zones.contains(r.zone) { l.zones.insert(r.zone.clone()) } }
+    }
+}
+
+fn rate_of(whose: str, row: Row) -> Rate fails { BadPrices } {
+    if row.over < 0 { fail BadPrices { why: "$whose: `over` below zero" } }
+    let tokens = [row.input, row.read, row.short, row.long, row.out, row.image_in, row.image_out, row.audio_in, row.audio_out, row.char]
+    if tokens.all({ n => n is .None }) && row.minute is .None { fail BadPrices { why: "$whose: a row without a price" } }
+    if tokens.any({ n => !fits(n, MOST_PER_TOKEN) }) || !fits(row.search, MOST_PER_SEARCH) || !fits(row.minute, MOST_PER_MINUTE) || row.least_s < 0 || row.least_s > 3_600 {
+        fail BadPrices { why: "$whose: a price below zero or beyond belief" }
+    }
+    Rate {
+        tier: row.tier.clone(),
+        zone: row.zone.clone(),
+        from_ms: if row.from.is_empty() { 0 } else { day("$whose, `from`", row.from)? },
+        over: row.over,
+        price: Prices {
+            input: row.input,
+            cache_read: row.read,
+            write_short: row.short,
+            write_long: row.long,
+            output: row.out,
+            image_input: row.image_in,
+            image_output: row.image_out,
+            search: row.search,
+            audio_input: row.audio_in,
+            audio_output: row.audio_out,
+            minute: row.minute,
+            least_s: row.least_s,
+            character: row.char,
+        },
+        approx: row.approx,
+    }
+}
+
+priv fn fits(price: Option<i64>, most: i64) -> bool { if price is .Some(n) { n >= 0 && n <= most } else { true } }
+
+/// Keeps the order that `List.models` promises. True when the row took the place of another one.
+fn put(mut rates: Vec<Rate>, move rate: Rate) -> bool {
+    let at: u64 = 0
+    for i in 0..rates.len() {
+        if same_terms(rates[i], rate) {
+            rates[i] = rate
+            return true
+        }
+        let earlier = rates[i].from_ms < rate.from_ms || rates[i].from_ms == rate.from_ms && rates[i].over <= rate.over
+        if earlier { at = i + 1 }
+    }
+    // Cannot fail: `at` is within the list.
+    rates.insert(at, rate) ?? {}
+    false
+}
+
+priv fn same_terms(a: Rate, b: Rate) -> bool {
+    a.from_ms == b.from_ms && a.over == b.over && a.tier == b.tier && a.zone == b.zone
+}
+
+/// A model needs a row for the usual case, and every row for long prompts needs one for short prompts.
+fn check(whose: str, rates: [Rate]) fails { BadPrices } {
+    if !rates.any({ r => r.tier == "standard" && r.zone.is_empty() && r.over == 0 }) {
+        fail BadPrices { why: "$whose: no row for the standard tier" }
+    }
+    for r in rates {
+        if !rates.any({ o => o.over == 0 && o.from_ms == r.from_ms && o.tier == r.tier && o.zone == r.zone }) {
+            fail BadPrices { why: "$whose: a row for prompts over ${r.over} tokens, and none for shorter ones" }
+        }
+    }
+}
+
+/// The conditions that choose a row.
+struct Terms {
+    tier: str
+    zone: str
+    at_ms: i64
+}
+
+/// A price and how sure we are of it.
+@derive(Copy, Eq, Show)
+pub struct Found {
+    pub price: Prices
+    pub how: ix.core.PriceMatch
+    /// The list has no such tier: this is the standard price instead.
+    pub wrong_tier: bool = false
+    pub approx: bool = false
+}
+
+/// Looks a model up by its name, then by simpler ones. Never by the beginning of a name: `gpt-5.4` and
+/// `gpt-5.4-mini` have nothing in common.
+fn List.find(l: List, name: str, terms: Terms, prompt: i64) -> Option<Found> {
+    if l.models.contains(name) { return l.named(name, terms, prompt) }
+    if l.named(name, terms, prompt) is .Some(found) { return .Some(Found { how: .Alias, ..found }) }
+    let found = l.named(without_date(name)?, terms, prompt)?
+    .Some(Found { how: .Date, ..found })
+}
+
+/// By the exact name or by an alias.
+priv fn List.named(l: List, name: str, terms: Terms, prompt: i64) -> Option<Found> {
+    if l.models.get_view(name) is .Some(rates) { return choose(rates.view_of(), l.zones, terms, prompt) }
+    choose(l.models.get_view(l.aliases.get_view(name)?)?.view_of(), l.zones, terms, prompt)
+}
+
+/// The row in force under these terms, or the closest one. `zones`: those that the list has prices for.
+fn choose(rates: [Rate], zones: Set<str>, terms: Terms, prompt: i64) -> Option<Found> {
+    if in_force(rates, terms.tier, terms.zone, terms.at_ms, prompt) is .Some(found) { return .Some(found) }
+    if !terms.zone.is_empty() {
+        if in_force(rates, terms.tier, "*", terms.at_ms, prompt) is .Some(found) { return .Some(found) }
+    }
+    if in_force(rates, terms.tier, "", terms.at_ms, prompt) is .Some(found) {
+        let known = terms.zone.is_empty() || zones.contains(terms.zone) || zones.contains("*")
+        return .Some(Found { approx: found.approx || !known, ..found })
+    }
+    let found = in_force(rates, "standard", "", terms.at_ms, prompt)?
+    .Some(Found { wrong_tier: true, ..found })
+}
+
+/// The latest row that has begun, for the longest prompt this one exceeds. Rows stand in that order.
+/// `prompt` counts cached tokens too, as every vendor does.
+fn in_force(rates: [Rate], tier: str, zone: str, at_ms: i64, prompt: i64) -> Option<Found> {
+    let i = rates.len()
+    while i > 0 {
+        i -= 1
+        let r = rates[i]
+        if r.from_ms <= at_ms && (r.over == 0 || r.over < prompt) && r.tier == tier && r.zone == zone {
+            return .Some(Found { price: r.price, how: .Exact, approx: r.approx })
+        }
+    }
+    .None
+}

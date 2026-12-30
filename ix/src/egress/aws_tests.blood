@@ -1,0 +1,38 @@
+namespace ix.egress
+
+/// What Amazon's own `aws-bedrock-token-generator` 1.x and botocore made of these keys at this moment.
+priv const AT_MS: i64 = 1_798_358_400_000
+priv const SECRET: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+
+priv fn opened(token: str) -> str fails { std.Malformed } {
+    let raw = std.enc.base64_decode_vec_with(token["bedrock-api-key-".len()..], .Standard, .Lenient)?
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+test "a key for Bedrock is the one that Amazon's own program makes" {
+    assert aws_time(AT_MS) == "20261227T080000Z"
+    let plain = bedrock_key(AwsKeys { id: "AKIDEXAMPLE", secret: SECRET }, "eu-west-1", 43_200, AT_MS)
+    assert plain.starts_with("bedrock-api-key-YmVkcm9jay5hbWF6b25hd3MuY29tLz9BY3Rpb249Q2Fsb")
+    assert opened(plain)? == "bedrock.amazonaws.com/?Action=CallWithBearerToken&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIDEXAMPLE%2F20261227%2Feu-west-1%2Fbedrock%2Faws4_request&X-Amz-Date=20261227T080000Z&X-Amz-Expires=43200&X-Amz-SignedHeaders=host&X-Amz-Signature=3ac8a205b2b0ac0f0af2cae87863e7bf925b6257038d35b5c67c040dc910875c&Version=1"
+    let session = bedrock_key(AwsKeys { id: "ASIDEXAMPLE", secret: SECRET, session: "IQoJ+b3/Jp==" }, "eu-west-1", 43_200, AT_MS)
+    assert opened(session)? == "bedrock.amazonaws.com/?Action=CallWithBearerToken&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIDEXAMPLE%2F20261227%2Feu-west-1%2Fbedrock%2Faws4_request&X-Amz-Date=20261227T080000Z&X-Amz-Expires=43200&X-Amz-SignedHeaders=host&X-Amz-Security-Token=IQoJ%2Bb3%2FJp%3D%3D&X-Amz-Signature=4ecfcc5ccf5da01393dc25e5fe417cef7878b8be82abac8df45de0f363e1784e&Version=1"
+}
+
+test "a question to STS is signed as botocore signs it" {
+    let body = "Action=AssumeRole&Version=2011-06-15&RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fgate&RoleSessionName=intersection&DurationSeconds=3600"
+    let fields = signed_form(AwsKeys { id: "ASIDEXAMPLE", secret: SECRET, session: "IQoJ+b3/Jp==" }, "sts.eu-west-1.amazonaws.com", body, "eu-west-1", "sts", AT_MS)
+    assert fields.contains(("authorization", "AWS4-HMAC-SHA256 Credential=ASIDEXAMPLE/20261227/eu-west-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=ec99ea92b7558cc2f5237e053a2a00fb7f375d258f41bb714bcfe44860e08ae1"))
+}
+
+test "a hash with a key is that of RFC 4231, also when the key is longer than a block" {
+    let long: Vec<u8> = [0xaau8 for _ in 0..131]
+    assert std.enc.hex_32(hmac("Jefe", "what do ya want for nothing?")) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    assert std.enc.hex_32(hmac(long.view_of(), "Test Using Larger Than Block-Size Key - Hash Key First")) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+}
+
+test "the region stands in the address" {
+    assert region_in("bedrock-runtime.eu-west-1.amazonaws.com") == .Some("eu-west-1")
+    assert region_in("vpce-1a2b.bedrock-runtime.us-gov-west-1.vpce.amazonaws.com") == .Some("us-gov-west-1")
+    assert region_in("bedrock-mantle.us-east-1.api.aws") == .Some("us-east-1")
+    for other in ["localhost", "api.openai.com", "bedrock-runtime", "bedrock.example"] { assert region_in(other) is .None }
+}

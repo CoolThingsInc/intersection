@@ -1,0 +1,44 @@
+/// Numbers and lists the way people write and read them.
+namespace ix.apply
+
+/// Dollars as written, `200` or `0.5`, in nanodollars. `.None`: no such amount.
+pub fn nano_usd(written: std.json.Value) -> Option<i64> {
+    let .Number { value } = written else { return .None }
+    let text = value.text
+    let bytes: [u8] = text
+    // 1e3 and -5 are numbers to JSON, but nobody means them here.
+    for b in bytes { if !std.text.is_ascii_digit(b) && b != '.' { return .None } }
+    let parts = std.text.splitn(text, ".", 2)
+    let whole = (try std.num.parse_i64(parts[0])).ok()?
+    let nano: i64 = 0
+    if parts.len() == 2 {
+        let fraction = parts[1].clone()
+        if fraction.len() > 9 { return .None }
+        while fraction.len() < 9 { fraction.push("0") }
+        nano = (try std.num.parse_i64(fraction)).ok()?
+    }
+    (try sum(whole, nano)).ok()
+}
+
+priv fn sum(whole: i64, nano: i64) -> i64 fails { std.Overflow } { whole.checked_mul(1_000_000_000)?.checked_add(nano)? }
+
+/// `$200 a month`, `5,000,000 tokens a day`, `60 requests a minute`.
+pub fn limit_text(l: ix.core.Limit) -> str {
+    let amount = match l.unit {
+        .Money => ix.words.usd_text(l.amount / ix.core.PICO_PER_NANO),
+        .Tokens | .Requests => "${ix.words.grouped(l.amount)} ${l.unit.word()}",
+    }
+    let whole = "${if l.each is .Equal { "an equal part" } else { amount }} ${if l.period is .Hour { "an" } else { "a" }} ${l.period.word()}"
+    if l.only != "" { "$whole on ${l.only}" } else if l.each is .No { whole } else { "$whole for each person" }
+}
+
+pub fn limits_text(limits: Vec<ix.core.Limit>) -> str {
+    if limits.is_empty() { return "no limit" }
+    std.text.join([limit_text(l) for l in limits], " and ")
+}
+
+/// `a, b, c`; `none` for an empty list.
+pub fn list_text(items: Vec<str>) -> str { if items.is_empty() { "none" } else { std.text.join(items, ", ") } }
+
+/// `1 key`, `3 keys`.
+pub fn count_text(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }

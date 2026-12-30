@@ -1,0 +1,14 @@
+namespace ix.cli
+
+/// For Docker, which looks at nothing but the status.
+pub fn health() -> u8 needs { std.sys.Host } {
+    let .Some(c) = settings("health") else { return 2 }
+    match (try ix.local.get(std.sys.SocketAddr.localhost(c.listen), "/healthz")) {
+        .Ok(reply) => {
+            if reply.status == 200 { return 0 }
+            std.sys.Stdio.eprintln("ix health: port ${c.listen} answers ${reply.status}")
+        },
+        .Err(e) => std.sys.Stdio.eprintln("ix health: port ${c.listen} does not answer: ${e.kind.message()}"),
+    }
+    1
+}

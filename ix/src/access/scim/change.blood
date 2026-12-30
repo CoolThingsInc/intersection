@@ -1,0 +1,232 @@
+/// People and groups as a directory describes them, whole or change by change. Okta and Microsoft Entra write the same
+/// change in different ways, and Entra not always as the standard has it: all of them are read here and nowhere else.
+namespace ix.access.scim
+
+@derive(Eq, Show)
+pub struct User {
+    pub user_name: str = ""
+    pub external_id: str = ""
+    pub display: str = ""
+    pub given: str = ""
+    pub family: str = ""
+    pub email: str = ""
+    pub active: bool = true
+}
+
+/// What to do to the members of a group, one after the other: thousands of them need not be read for that.
+@derive(Eq, Show)
+pub enum Members { Exactly { people: Vec<str> }, Add { people: Vec<str> }, Remove { people: Vec<str> } }
+
+@derive(Eq, Show)
+pub struct Group {
+    pub name: str = ""
+    pub external_id: str = ""
+    pub members: Vec<Members> = []
+}
+
+/// Add and replace are the same for everything that has one value.
+@derive(Copy, Eq, Show)
+priv enum Op { Put, Add, Remove }
+
+/// More operations in one call than any directory sends.
+priv const MOST_OPERATIONS: u64 = 1_000
+/// A list of members is as long as the company is large.
+priv const MOST_MEMBERS: u64 = 100_000
+
+priv fn invalid(why: str) -> Wrong { Wrong { status: 400, kind: "invalidValue", why: why.clone() } }
+
+/// The body of a call as a JSON object.
+pub fn body_of(bytes: [u8]) -> std.json.Value fails { Wrong } {
+    let v = (try std.json.Value.parse_bytes(bytes)).ok() ?? std.json.Value.Null
+    if v.is_object() { v } else { fail Wrong { status: 400, kind: "invalidSyntax", why: "The body must be a JSON object." } }
+}
+
+/// Takes over what a whole description says. What it leaves out stays: Okta leaves out what it does not manage.
+pub fn User.take(mut u: User, body: std.json.Value) fails { Wrong } {
+    let was = u.clone()
+    let .Object { keys, values } = body else { return }
+    for i in 0..keys.len() { if i < values.len() { u.set(.Put, Place { attr: plain(keys[i]) }, values[i])? } }
+    u.rename(was)
+}
+
+pub fn Group.take(mut g: Group, body: std.json.Value) fails { Wrong } {
+    let .Object { keys, values } = body else { return }
+    for i in 0..keys.len() { if i < values.len() { g.set(.Put, Place { attr: plain(keys[i]) }, values[i])? } }
+}
+
+/// Goes through the operations of a PATCH.
+pub fn User.patch(mut u: User, body: std.json.Value) fails { Wrong } {
+    let was = u.clone()
+    for o in operations(body)? {
+        if o.place is .Some(place) { u.set(o.op, place, o.value)? }
+        else if o.value is .Object { keys, values } {
+            for i in 0..keys.len() { if i < values.len() { u.set(o.op, place_of(keys[i])?, values[i])? } }
+        }
+    }
+    u.rename(was)
+}
+
+pub fn Group.patch(mut g: Group, body: std.json.Value) fails { Wrong } {
+    for o in operations(body)? {
+        if o.place is .Some(place) { g.set(o.op, place, o.value)? }
+        else if o.value is .Object { keys, values } {
+            for i in 0..keys.len() { if i < values.len() { g.set(o.op, place_of(keys[i])?, values[i])? } }
+        }
+    }
+}
+
+priv struct Operation { op: Op, place: Option<Place>, value: std.json.Value }
+
+priv fn operations(body: std.json.Value) -> Vec<Operation> fails { Wrong } {
+    let list = member(body, "operations")
+    let .List { items } = list else { fail Wrong { status: 400, kind: "invalidSyntax", why: "The body must hold a list of Operations." } }
+    if items.len() > MOST_OPERATIONS { fail Wrong { status: 400, kind: "tooMany", why: "At most $MOST_OPERATIONS operations at once." } }
+    let out: Vec<Operation> = []
+    for i in items.view_of() {
+        // Entra writes the words with a capital letter.
+        let word = std.text.ascii_lower_str(member(i, "op").as_str() ?? "")
+        let op: Op = match word {
+            "add" => .Add,
+            "replace" => .Put,
+            "remove" => .Remove,
+            _ => fail Wrong { status: 400, kind: "invalidSyntax", why: "An operation must be add, replace or remove." },
+        }
+        let path = member(i, "path").as_str() ?? ""
+        if path == "" && op == .Remove { fail Wrong { status: 400, kind: "noTarget", why: "A removal needs a path." } }
+        out.push(Operation { op, place: if path == "" { .None } else { .Some(place_of(path)?) }, value: member(i, "value") })
+    }
+    out
+}
+
+/// A member of an object, whatever the case of its name. `Null` when there is none.
+priv fn member(v: std.json.Value, name: str) -> std.json.Value {
+    let .Object { keys, values } = v else { return .Null }
+    for i in 0..keys.len() { if i < values.len() && keys[i].eq_ignore_ascii_case(name) { return values[i].clone() } }
+    .Null
+}
+
+/// One attribute of a person. What we do not keep, a telephone number or a manager, is passed over in silence:
+/// refusing it would stop the whole directory.
+priv fn User.set(mut u: User, op: Op, place: Place, v: std.json.Value) fails { Wrong } {
+    let gone = op == .Remove
+    match place.attr {
+        "username" => {
+            let name = words(v)
+            if gone || name == "" { fail invalid("userName cannot be empty.") }
+            u.user_name = name
+        },
+        "externalid" => u.external_id = if gone { "" } else { words(v) },
+        "displayname" => u.display = if gone { "" } else { words(v) },
+        "name" => {
+            if gone { return }
+            let (given, family, whole) = (words(member(v, "givenName")), words(member(v, "familyName")), words(member(v, "formatted")))
+            if given != "" { u.given = given }
+            if family != "" { u.family = family }
+            if u.display == "" { u.display = whole }
+        },
+        "name.givenname" => u.given = if gone { "" } else { words(v) },
+        "name.familyname" => u.family = if gone { "" } else { words(v) },
+        "name.formatted" => if !gone && u.display == "" { u.display = words(v) },
+        "active" => if !gone { u.active = truth(v) ?? fail invalid("active must be true or false.") },
+        "emails" | "emails.value" => {
+            // A person without an address could not sign in. The old one stays until there is a new one.
+            if gone { return }
+            let given = best_email(v)
+            if given == "" { return }
+            u.email = ix.access.email_of(given) catch { ix.store.Refused.Invalid { why } => fail invalid(why), _ => fail invalid("\"$given\" is not an e-mail address.") }
+        },
+        _ => {},
+    }
+}
+
+/// A changed first or last name reaches the shown name too, when that was made of them and is not sent itself.
+priv fn User.rename(mut u: User, was: User) {
+    let made = "${was.given} ${was.family}".trim()
+    if u.display == was.display && (was.display == made || was.display == "") { u.display = "${u.given} ${u.family}".trim() }
+    if u.display == "" { u.display = was.display.clone() }
+}
+
+/// A single text. Entra wraps some of them into a list or an object.
+priv fn words(v: std.json.Value) -> str {
+    let text = match v {
+        .Str { value } => value.clone(),
+        .List { items } => if items.len() > 0 { words(items[0]) } else { "" },
+        .Object { .. } => member(v, "value").as_str() ?? "",
+        _ => "",
+    }
+    text.trim()
+}
+
+/// Entra sends `"False"` as a text unless it is asked not to.
+priv fn truth(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        .Str { value } => if value.eq_ignore_ascii_case("true") { .Some(true) } else if value.eq_ignore_ascii_case("false") { .Some(false) } else { .None },
+        .List { items } => if items.len() == 1 { truth(items[0]) } else { .None },
+        .Object { .. } => if member(v, "value").is_null() { .None } else { truth(member(v, "value")) },
+        _ => .None,
+    }
+}
+
+/// The address to go by: the primary one, else the one for work, else the first.
+priv fn best_email(v: std.json.Value) -> str {
+    let .List { items } = v else { return words(v) }
+    let best = ""
+    let weight: u64 = 0
+    for i in items.view_of() {
+        let address = words(i)
+        let w: u64 = if truth(member(i, "primary")) ?? false { 3 } else if words(member(i, "type")).eq_ignore_ascii_case("work") { 2 } else { 1 }
+        if address != "" && w > weight {
+            best = address
+            weight = w
+        }
+    }
+    best
+}
+
+priv fn Group.set(mut g: Group, op: Op, place: Place, v: std.json.Value) fails { Wrong } {
+    let gone = op == .Remove
+    match place.attr {
+        "displayname" => {
+            let name = words(v)
+            if gone || name == "" || name.len() > 500 { fail invalid("displayName must have between 1 and 500 characters.") }
+            g.name = name
+        },
+        "externalid" => g.external_id = if gone { "" } else { words(v) },
+        "members" | "members.value" => {
+            if place.only is .Some(t) {
+                if t.attr != "value" { fail Wrong { status: 400, kind: "invalidPath", why: "Members are told apart by their value." } }
+                g.members.push(if gone { Members.Remove { people: [t.value.clone()] } } else { Members.Add { people: [t.value.clone()] } })
+                return
+            }
+            let people = references(v)?
+            let step: Members = match op {
+                .Put => .Exactly { people },
+                .Add => .Add { people },
+                // By the standard a removal without a filter removes everybody. Entra names those it means in the value.
+                .Remove => if people.is_empty() && !(v is .List { .. }) { .Exactly { people } } else { .Remove { people } },
+            }
+            g.members.push(step)
+        },
+        _ => {},
+    }
+}
+
+/// `[{"value":"per_1"}, …]`, one such object, or the bare IDs.
+priv fn references(v: std.json.Value) -> Vec<str> fails { Wrong } {
+    let out: Vec<str> = []
+    match v {
+        .List { items } => {
+            if items.len() > MOST_MEMBERS { fail Wrong { status: 400, kind: "tooMany", why: "At most $MOST_MEMBERS members at once." } }
+            for i in items.view_of() {
+                let id = words(i)
+                if id != "" { out.push(id) }
+            }
+        },
+        other => {
+            let id = words(other)
+            if id != "" { out.push(id) }
+        },
+    }
+    out
+}

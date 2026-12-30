@@ -1,0 +1,18 @@
+namespace ix.cli
+
+/// Bytes of memory that this process may use, when somebody has set a limit. Docker, Kubernetes and systemd all do
+/// that through control groups, and only Linux has them.
+fn memory_limit() -> Option<u64> needs { std.sys.Fs } {
+    let least: Option<u64> = .None
+    // `0::/system.slice/intersection.service`. Inside a container the path is `/`.
+    let own = ""
+    for line in (std.sys.Fs.read_text("/proc/self/cgroup") ?? "").lines() {
+        if line.starts_with("0::/") { own = line[3..].trim_end().clone() }
+    }
+    for file in ["/sys/fs/cgroup$own/memory.max", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+        // Without a limit it says `max`.
+        let bytes = std.text.parse_u64((std.sys.Fs.read_text(file) ?? "").trim()) ?? continue
+        least = .Some(std.num.min(least ?? bytes, bytes))
+    }
+    least
+}

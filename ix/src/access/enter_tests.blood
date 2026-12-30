@@ -1,0 +1,710 @@
+/// Passwords, links, invitations, sessions and tokens through the API, and who may do what.
+namespace ix.access
+
+priv const GOOD: str = "correct horse battery"
+
+/// The first owner comes with the code from the log and is signed in at once.
+priv fn first_owner_by_code(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    wipe()?
+    settle_in("bare")?
+    let code = offer_setup(NOW)?.get()?
+    let b = browser()
+    b.at = "http://192.168.1.5:8080"
+    same(told(send(mut b, s, .Get, "/api/session", ""))?, "200 {\"me\":null,\"ways\":{\"password\":true,\"sign_in\":[],\"setup\":true},\"name\":\"Acme\"}")
+    same(refused(send(mut b, s, .Post, "/api/setup", setup_body("0000000000000000", GOOD))), "403 not_allowed")
+    same(refused(send(mut b, s, .Post, "/api/setup", setup_body(code, "short"))), "400 invalid")
+    let r = send(mut b, s, .Post, "/api/setup", setup_body(code, GOOD))
+    let id = sql"SELECT id FROM person".scalar<str>()?
+    same(told(r)?, "201 {\"me\":{\"id\":\"$id\",\"name\":\"Alice\",\"email\":\"alice@example.com\",\"role\":\"owner\",\"has_password\":true,\"may_set_password\":true,\"connected\":[]},\"ways\":{\"password\":true,\"sign_in\":[],\"setup\":false},\"name\":\"Acme\"}")
+    same(whoami(mut b, s)?, "alice@example.com")
+    // On plain HTTP the cookie cannot be `Secure`, or no browser would keep it.
+    let cookie = r.headers_all("set-cookie")
+    assert cookie.len() == 1 && cookie[0].starts_with("ix_session=") && cookie[0].contains("HttpOnly") && cookie[0].contains("SameSite=Lax") && !cookie[0].contains("Secure")
+    let set = ix.settings.load()?
+    assert set.time_zone == "Europe/Berlin" && set.public_url == "http://192.168.1.5:8080"
+    same(refused(send(mut b, s, .Post, "/api/setup", setup_body(code, GOOD))), "403 not_allowed")
+    assert sql"SELECT count(*) FROM person".scalar<i64>()? == 1
+    assert deeds()?.any({ d => d == "$id sign_in $id {\"way\":[null,\"password\"]}" })
+}
+
+priv fn setup_body(code: str, password: str) -> str {
+    "{\"code\":\"$code\",\"name\":\"Alice\",\"email\":\"Alice@example.com\",\"password\":\"$password\",\"time_zone\":\"Europe/Berlin\",\"public_url\":\"http://192.168.1.5:8080\"}"
+}
+
+/// An address given from outside is not replaced by what a browser says.
+priv fn address_from_outside(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    wipe()?
+    let code = offer_setup(NOW)?.get()?
+    // Over a plain connection the browser would drop the cookie, so there the code is not even spent.
+    let plain = browser()
+    plain.at = "http://10.0.0.5:8080"
+    same(told(send(mut plain, s, .Post, "/api/setup", setup_body(code, GOOD)))?, "403 {\"error\":{\"code\":\"not_allowed\",\"message\":\"This connection is not encrypted, so nobody can sign in here. Open https://gw.example.com.\"}}")
+    let b = browser()
+    assert send(mut b, s, .Post, "/api/setup", setup_body(code, GOOD).replace("Europe/Berlin", "Mars/Olympus")).status == 201
+    let set = ix.settings.load()?
+    assert set.public_url == "" && set.time_zone == "UTC"
+}
+
+/// A wrong password and an address that nobody has get one answer, and the fifth makes both wait.
+priv fn wrong_passwords(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_bob", GOOD)?
+    turn_page()?
+    for email in ["bob@example.com", "nobody@example.com"] {
+        let b = browser()
+        for _ in 0..5 {
+            same(told(send(mut b, s, .Post, "/api/session", "{\"email\":\"$email\",\"password\":\"wrong\"}"))?, "401 {\"error\":{\"code\":\"unauthorized\",\"message\":\"The address or the password is wrong.\"}}")
+        }
+        // Now not even the right one is looked at.
+        let r = send(mut b, s, .Post, "/api/session", "{\"email\":\"$email\",\"password\":\"$GOOD\"}")
+        assert told(r)? == "429 {\"error\":{\"code\":\"wait\",\"message\":\"Too many wrong passwords for this address. Try again in 30 seconds.\"}}" && r.header("retry-after") is .Some("30")
+        same(whoami(mut b, s)?, "")
+    }
+    let b = browser()
+    b.later_ms = 30_000
+    assert send(mut b, s, .Post, "/api/session", "{\"email\":\" Bob@Example.com\",\"password\":\"$GOOD\"}").status == 200 && whoami(mut b, s)? == "bob@example.com"
+    // Forgiven: the next mistake is the first one again.
+    same(refused(send(mut b, s, .Post, "/api/session", "{\"email\":\"bob@example.com\",\"password\":\"wrong\"}")), "401 unauthorized")
+    // Every mistake with a real address is in the log, and none of the passwords.
+    let log = std.text.join(deeds()?, "\n")
+    assert log.contains("per_bob sign_in_failed per_bob {\"email\":[null,\"bob@example.com\"],\"reason\":[null,\"Wrong password\"]}")
+    assert log.contains(" sign_in_failed  {\"email\":[null,\"nobody@example.com\"],\"reason\":[null,\"No such address\"]}")
+    assert !log.contains("wrong\"") && !log.contains("horse")
+}
+
+/// Suspended people and a switched-off way in are told so, but only with the right password.
+priv fn shut_doors(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_bob", GOOD)?
+    let _ = sql"UPDATE person SET active = 0 WHERE id = 'per_bob'".exec()?
+    let b = browser()
+    same(refused(send(mut b, s, .Post, "/api/session", "{\"email\":\"bob@example.com\",\"password\":\"wrong\"}")), "401 unauthorized")
+    same(refused(send(mut b, s, .Post, "/api/session", "{\"email\":\"bob@example.com\",\"password\":\"$GOOD\"}")), "403 not_allowed")
+    let _ = sql"UPDATE person SET active = 1 WHERE id = 'per_bob'".exec()?
+    let _ = sql"INSERT INTO setting(name, value) VALUES('passwords', 'false')".exec()?
+    same(told(send(mut b, s, .Post, "/api/session", "{\"email\":\"bob@example.com\",\"password\":\"$GOOD\"}"))?, "403 {\"error\":{\"code\":\"not_allowed\",\"message\":\"Passwords are switched off here. Come in through one of the sign-in providers.\"}}")
+    // The link from the server itself works all the same, once.
+    let (code, _) = offer_link(author_of("server"), "bob@example.com")?
+    assert send(mut b, s, .Post, "/api/session", "{\"code\":\"$code\"}").status == 200 && whoami(mut b, s)? == "bob@example.com"
+    same(refused(visit(s, .Post, "/api/session", "{\"code\":\"$code\"}")), "403 not_allowed")
+    // But not for somebody who has been suspended since.
+    let (late, _) = offer_link(author_of("server"), "bob@example.com")?
+    let _ = sql"UPDATE person SET active = 0 WHERE id = 'per_bob'".exec()?
+    same(refused(visit(s, .Post, "/api/session", "{\"code\":\"$late\"}")), "403 not_allowed")
+    // An invitation makes no new password either. The invited come in through a provider.
+    let (_, invite) = invited("per_alice", "new@example.com", .Member)?
+    same(refused(visit(s, .Post, "/api/invites/accept", "{\"code\":\"$invite\",\"name\":\"New\",\"password\":\"$GOOD\"}")), "403 not_allowed")
+    same(ends(s, Guest { sub: "n", email: "new@example.com" })?, "/#keys as new@example.com")
+}
+
+/// A session lives thirty days without use and ninety in all, and its cookie belongs to one kind of connection.
+priv fn session_life(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_bob", GOOD)?
+    let idle = signed_in(s, "bob@example.com", GOOD)
+    idle.later_ms = 30 * DAY_MS
+    same(whoami(mut idle, s)?, "")
+    let busy = signed_in(s, "bob@example.com", GOOD)
+    for day in 1..90 {
+        if day % 29 == 0 || day == 89 {
+            busy.later_ms = day.to_i64() * DAY_MS
+            same(whoami(mut busy, s)?, "bob@example.com")
+        }
+    }
+    busy.later_ms = 90 * DAY_MS
+    same(whoami(mut busy, s)?, "")
+    // The next sign-in clears away what has ended. Its cookie lives no longer than itself.
+    let next = browser()
+    next.later_ms = 90 * DAY_MS
+    let entered = send(mut next, s, .Post, "/api/session", "{\"email\":\"bob@example.com\",\"password\":\"$GOOD\"}")
+    assert entered.headers_all("set-cookie").any({ c => c.contains("; Max-Age=7776000;") }) && sql"SELECT count(*) FROM session".scalar<i64>()? == 1
+    // Whatever suspends somebody, and whether or not it ends their sessions: they are out.
+    let _ = sql"UPDATE person SET active = 0 WHERE id = 'per_bob'".exec()?
+    same(whoami(mut next, s)?, "")
+    let _ = sql"UPDATE person SET active = 1 WHERE id = 'per_bob'".exec()?
+
+    // An installation behind TLS lets nobody in without it, and there the cookie of the plain name opens nothing.
+    let plain = browser()
+    plain.at = "http://10.0.0.5:8080"
+    same(refused(send(mut plain, s, .Post, "/api/session", "{\"email\":\"bob@example.com\",\"password\":\"$GOOD\"}")), "403 not_allowed")
+    let living = signed_in(s, "bob@example.com", GOOD)
+    let _ = plain.cookies.insert("ix_session", living.cookies.get_cloned("__Host-ix_session") ?? "")
+    same(whoami(mut plain, s)?, "")
+    // One without TLS has nothing better than that name. Over TLS whoever sits on the way could have set it.
+    without_tls()?
+    let bare = browser()
+    bare.at = "http://gw.local"
+    let _ = send(mut bare, s, .Post, "/api/session", "{\"email\":\"bob@example.com\",\"password\":\"$GOOD\"}")
+    assert whoami(mut bare, s)? == "bob@example.com" && bare.cookies.contains("ix_session")
+    bare.at = "https://gw.local"
+    same(whoami(mut bare, s)?, "")
+    let _ = sql"DELETE FROM setting WHERE name = 'public_url'".exec()?
+    // Looking at a page is written down every ten minutes at most.
+    let _ = sql"DELETE FROM session".exec()?
+    let b = signed_in(s, "bob@example.com", GOOD)
+    b.later_ms = 599_999
+    assert whoami(mut b, s)? != "" && sql"SELECT max(seen_ms) FROM session".scalar<i64>()? == NOW
+    b.later_ms = 600_000
+    assert whoami(mut b, s)? != "" && sql"SELECT max(seen_ms) FROM session".scalar<i64>()? == NOW + 600_000
+}
+
+/// People see their own sessions and close them, one or all.
+priv fn own_sessions(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_bob", GOOD)?
+    give_password("per_ann", GOOD)?
+    let (one, two, ann) = (signed_in(s, "bob@example.com", GOOD), signed_in(s, "bob@example.com", GOOD), signed_in(s, "ann@example.com", GOOD))
+    let list = std.json.decode<Vec<BrowserSession>>(send(mut one, s, .Get, "/api/sessions", "").body_text()?)?
+    assert list.len() == 2 && list.any({ x => x.current }) && list[0].browser == "Chrome" && list[0].system == "macOS" && list[0].address == "10.0.0.7"
+    let other = if list[0].current { list[1].id.clone() } else { list[0].id.clone() }
+    let hers = std.json.decode<Vec<BrowserSession>>(send(mut ann, s, .Get, "/api/sessions", "").body_text()?)?[0].id.clone()
+    assert refused(send(mut one, s, .Delete, "/api/sessions/$hers", "")) == "404 not_found" && whoami(mut ann, s)? == "ann@example.com"
+    assert send(mut one, s, .Delete, "/api/sessions/$other", "").status == 204 && whoami(mut two, s)? == "" && whoami(mut one, s)? == "bob@example.com"
+    let three = signed_in(s, "bob@example.com", GOOD)
+    assert send(mut one, s, .Delete, "/api/sessions", "").status == 204
+    assert whoami(mut one, s)? == "" && whoami(mut three, s)? == "" && one.cookies.is_empty() && whoami(mut ann, s)? == "ann@example.com"
+    // Signing out closes the session itself, not only the cookie.
+    let kept = ann.cookies.get_cloned("__Host-ix_session") ?? ""
+    assert send(mut ann, s, .Delete, "/api/session", "").status == 200 && ann.cookies.is_empty()
+    let _ = ann.cookies.insert("__Host-ix_session", kept)
+    same(whoami(mut ann, s)?, "")
+}
+
+/// A new password needs the old one, and shuts out whoever knew it.
+priv fn new_password(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_bob", GOOD)?
+    let (b, thief) = (signed_in(s, "bob@example.com", GOOD), signed_in(s, "bob@example.com", GOOD))
+    let new = "staple battery horse"
+    same(refused(send(mut b, s, .Patch, "/api/me", "{\"password\":\"$new\"}")), "403 not_allowed")
+    same(refused(send(mut b, s, .Patch, "/api/me", "{\"password\":\"short\",\"old_password\":\"$GOOD\"}")), "400 invalid")
+    assert send(mut b, s, .Patch, "/api/me", "{\"password\":\"$new\",\"old_password\":\"$GOOD\"}").status == 200
+    assert whoami(mut b, s)? == "bob@example.com" && whoami(mut thief, s)? == ""
+    same(refused(visit(s, .Post, "/api/session", "{\"email\":\"bob@example.com\",\"password\":\"$GOOD\"}")), "401 unauthorized")
+    same(who_enters(s, "bob@example.com", new)?, "bob@example.com")
+    assert deeds()?.any({ d => d == "per_bob change per_bob {\"password\":[true,\"replaced\"]}" })
+    // Trying old passwords through this door is counted like at the other one.
+    for _ in 0..5 { assert refused(send(mut b, s, .Patch, "/api/me", "{\"password\":\"$new\",\"old_password\":\"no\"}")) == "403 not_allowed" }
+    same(refused(send(mut b, s, .Patch, "/api/me", "{\"password\":\"$new\",\"old_password\":\"$new\"}")), "429 wait")
+    // Whoever forgot it comes with a link, and has an hour to choose another.
+    let (code, _) = offer_link(author_of("server"), "bob@example.com")?
+    let link = browser()
+    let _ = send(mut link, s, .Post, "/api/session", "{\"code\":\"$code\"}")
+    link.later_ms = 3_600_001
+    same(refused(send(mut link, s, .Patch, "/api/me", "{\"password\":\"$GOOD\"}")), "403 not_allowed")
+    link.later_ms = 3_600_000
+    assert send(mut link, s, .Patch, "/api/me", "{\"password\":\"$GOOD\"}").status == 200 && whoami(mut b, s)? == ""
+
+    assert told(send(mut link, s, .Patch, "/api/me", "{\"name\":\" Robert \"}"))?.contains("\"name\":\"Robert\"")
+    let _ = sql"UPDATE person SET origin = 'okta' WHERE id = 'per_bob'".exec()?
+    same(refused(send(mut link, s, .Patch, "/api/me", "{\"name\":\"Bob\"}")), "409 in_use")
+}
+
+/// A password can go once there is another way in, and takes all other sessions along. Somebody at an open browser, or
+/// with a stolen cookie, does not know it and cannot take it away.
+priv fn password_removed(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_alice", GOOD)?
+    let (alice, thief) = (signed_in(s, "alice@example.com", GOOD), signed_in(s, "alice@example.com", GOOD))
+    let proven = "{\"password\":null,\"old_password\":\"$GOOD\"}"
+    same(told(send(mut alice, s, .Patch, "/api/me", proven))?, "409 {\"error\":{\"code\":\"in_use\",\"message\":\"Without your password you could not sign in any more. Connect a sign-in provider first.\"}}")
+    // An owner who was here first keeps both ways, until she says otherwise.
+    let guest = Guest { sub: "a", name: "Alice", email: "alice@example.com" }
+    same(connects(mut alice, s, guest), "/#me")
+    assert who_enters(s, "alice@example.com", GOOD)? == "alice@example.com" && ends(s, guest)? == "/#keys as alice@example.com"
+    let _ = sql"UPDATE sign_in SET enabled = 0".exec()?
+    same(refused(send(mut alice, s, .Patch, "/api/me", proven)), "409 in_use")
+    let _ = sql"UPDATE sign_in SET enabled = 1".exec()?
+
+    for body in ["{\"password\":null}", "{\"password\":null,\"old_password\":\"\"}", "{\"password\":null,\"old_password\":\"guess\"}"] {
+        same(told(send(mut thief, s, .Patch, "/api/me", body))?, "403 {\"error\":{\"code\":\"not_allowed\",\"message\":\"The password is wrong.\"}}")
+    }
+    assert whoami(mut alice, s)? == "alice@example.com" && who_enters(s, "alice@example.com", GOOD)? == "alice@example.com"
+
+    assert send(mut alice, s, .Patch, "/api/me", proven).body_text()?.contains("\"has_password\":false,\"may_set_password\":true,\"connected\":[\"okta\"]")
+    assert whoami(mut alice, s)? == "alice@example.com" && whoami(mut thief, s)? == ""
+    assert who_enters(s, "alice@example.com", GOOD)? == "" && ends(s, guest)? == "/#keys as alice@example.com"
+    assert deeds()?.any({ d => d == "per_alice change per_alice {\"password\":[true,false]}" })
+}
+
+/// A sign-in provider comes off one's own account with the password, and never as the last way in. Whoever has come
+/// through it is out.
+priv fn provider_taken_off(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_alice", GOOD)?
+    let alice = signed_in(s, "alice@example.com", GOOD)
+    let (path, proven) = ("/api/me/sign-in/okta", "{\"old_password\":\"$GOOD\"}")
+    same(refused(send(mut alice, s, .Delete, path, proven)), "404 not_found")
+    let guest = Guest { sub: "a", name: "Alice", email: "alice@example.com" }
+    same(connects(mut alice, s, guest), "/#me")
+    // Mallory's account at Okta has come to be the one that opens hers, and nobody knows how.
+    let _ = sql"UPDATE identity SET subject = 'mallory'".exec()?
+    let theirs = Guest { sub: "mallory", email: "mallory@example.com" }
+    let mallory = browser()
+    assert come(mut mallory, s, theirs) == "/#keys" && whoami(mut mallory, s)? == "alice@example.com"
+    // They have signed in just now, but there is a password, and they do not know it.
+    for body in ["{}", "{\"old_password\":\"guess\"}"] { same(refused(send(mut mallory, s, .Delete, path, body)), "403 not_allowed") }
+    assert send(mut alice, s, .Delete, path, proven).body_text()?.contains("\"has_password\":true,\"may_set_password\":true,\"connected\":[]")
+    assert whoami(mut alice, s)? == "alice@example.com" && whoami(mut mallory, s)? == ""
+    assert deeds()?.any({ d => d == "per_alice change per_alice {\"connected\":[[\"okta\"],[]]}" })
+    // From now on they are somebody of their own.
+    assert ends(s, theirs)? == "/#keys as mallory@example.com" && ends(s, guest)? == "/#sign-in?error=account_exists"
+    for _ in 0..5 { let _ = send(mut alice, s, .Delete, path, "{}") }
+    same(refused(send(mut alice, s, .Delete, path, proven)), "429 wait")
+    let _ = sql"DELETE FROM wrong_password".exec()?
+
+    // Without a password Okta is the only way, and it stays.
+    same(connects(mut alice, s, guest), "/#me")
+    assert send(mut alice, s, .Patch, "/api/me", "{\"password\":null,\"old_password\":\"$GOOD\"}").status == 200
+    same(told(send(mut alice, s, .Delete, path, "{}"))?, "409 {\"error\":{\"code\":\"in_use\",\"message\":\"Without it you could not sign in any more. Another way in has to come first.\"}}")
+    same(ends(s, guest)?, "/#keys as alice@example.com")
+    // With a second one it can go, in the first hour after signing in. A cookie that was stolen yesterday is not enough.
+    provider("other", "https://other.example.com", "")?
+    let _ = sql"INSERT INTO identity(issuer, subject, person, created_ms, seen_ms) VALUES('https://other.example.com', 'a', 'per_alice', 0, 0)".exec()?
+    alice.later_ms = 3_600_001
+    same(told(send(mut alice, s, .Delete, path, "{}"))?, "403 {\"error\":{\"code\":\"not_allowed\",\"message\":\"Sign out and in again first. This can be done within an hour of signing in.\"}}")
+    alice.later_ms = 3_600_000
+    assert send(mut alice, s, .Delete, path, "{}").body_text()?.contains("\"connected\":[\"other\"]")
+
+    // Bob has a password from before they were switched off. It opens nothing, so nobody asks him for it.
+    give_password("per_bob", GOOD)?
+    let bob = signed_in(s, "bob@example.com", GOOD)
+    same(connects(mut bob, s, Guest { sub: "b", email: "bob@example.com" }), "/#me")
+    let _ = sql"INSERT INTO identity(issuer, subject, person, created_ms, seen_ms) VALUES('https://other.example.com', 'b', 'per_bob', 0, 0)".exec()?
+    let _ = sql"INSERT INTO setting(name, value) VALUES('passwords', 'false')".exec()?
+    assert send(mut bob, s, .Delete, path, "{}").body_text()?.contains("\"connected\":[\"other\"]")
+    // It is no way in that would be left, and there is none to be had.
+    same(refused(send(mut bob, s, .Delete, "/api/me/sign-in/other", "{}")), "409 in_use")
+    same(told(send(mut bob, s, .Patch, "/api/me", "{\"password\":\"staple battery horse\"}"))?, "403 {\"error\":{\"code\":\"not_allowed\",\"message\":\"Passwords are switched off here. Come in through one of the sign-in providers.\"}}")
+
+    // Vic belongs to the directory and has a password all the same, from before that was refused. It counts as little.
+    let _ = sql"DELETE FROM setting WHERE name = 'passwords'".exec()?
+    let _ = sql"UPDATE person SET origin = 'scim' WHERE id = 'per_vic'".exec()?
+    let vic = browser()
+    same(come(mut vic, s, Guest { sub: "v", email: "vic@example.com" }), "/#keys")
+    give_password("per_vic", GOOD)?
+    let _ = sql"INSERT INTO identity(issuer, subject, person, created_ms, seen_ms) VALUES('https://other.example.com', 'v', 'per_vic', 0, 0)".exec()?
+    assert send(mut vic, s, .Delete, path, "{}").body_text()?.contains("\"connected\":[\"other\"]")
+    same(refused(send(mut vic, s, .Delete, "/api/me/sign-in/other", "{}")), "409 in_use")
+}
+
+/// An owner takes a provider off somebody else's account, but not their last way in. For their own they need the
+/// password like everybody.
+priv fn provider_taken_off_by_an_owner(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    for p in ["per_alice", "per_ann", "per_bob"] { give_password(p, GOOD)? }
+    let (alice, ann, bob) = (signed_in(s, "alice@example.com", GOOD), signed_in(s, "ann@example.com", GOOD), signed_in(s, "bob@example.com", GOOD))
+    let guest = Guest { sub: "b", name: "Bob", email: "bob@example.com" }
+    same(connects(mut bob, s, guest), "/#me")
+    same(refused(send(mut ann, s, .Delete, "/api/people/per_bob/sign-in/okta", "")), "403 not_allowed")
+    for path in ["/api/people/per_bob/sign-in/other", "/api/people/per_nobody/sign-in/okta"] { same(refused(send(mut alice, s, .Delete, path, "")), "404 not_found") }
+    assert whoami(mut bob, s)? == "bob@example.com" && send(mut alice, s, .Delete, "/api/people/per_bob/sign-in/okta", "").status == 204
+    assert whoami(mut bob, s)? == "" && ends(s, guest)? == "/#sign-in?error=account_exists" && who_enters(s, "bob@example.com", GOOD)? == "bob@example.com"
+    assert deeds()?.any({ d => d == "per_alice change per_bob {\"connected\":[[\"okta\"],[]]}" })
+
+    let vic = Guest { sub: "v", email: "vic@example.com" }
+    same(ends(s, vic)?, "/#keys as vic@example.com")
+    same(told(send(mut alice, s, .Delete, "/api/people/per_vic/sign-in/okta", ""))?, "409 {\"error\":{\"code\":\"in_use\",\"message\":\"Without it Vic could not sign in any more. Another way in has to come first.\"}}")
+    same(ends(s, vic)?, "/#keys as vic@example.com")
+
+    same(connects(mut alice, s, Guest { sub: "a", email: "alice@example.com" }), "/#me")
+    same(told(send(mut alice, s, .Delete, "/api/people/per_alice/sign-in/okta", ""))?, "403 {\"error\":{\"code\":\"not_allowed\",\"message\":\"This is your own account. Disconnect the provider on your own page.\"}}")
+    assert send(mut alice, s, .Get, "/api/session", "").body_text()?.contains("\"connected\":[\"okta\"]")
+}
+
+/// Whoever comes from a provider or a directory has no password here: it would outlive their place there.
+priv fn password_of_a_guest(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_alice", GOOD)?
+    let b = browser()
+    same(come(mut b, s, Guest { }), "/#keys")
+    let id = sql"SELECT id FROM person WHERE email = 'bea@example.com'".scalar<str>()?
+    // She has signed in just now, and nothing would be asked of her.
+    let set = "{\"password\":\"$GOOD\"}"
+    for origin in ["okta", "scim"] {
+        let _ = sql"UPDATE person SET origin = $origin WHERE id = $id".exec()?
+        same(told(send(mut b, s, .Patch, "/api/me", set))?, "409 {\"error\":{\"code\":\"in_use\",\"message\":\"You come in through your company's sign-in, so you cannot have a password here.\"}}")
+        assert send(mut b, s, .Get, "/api/session", "").body_text()?.contains("\"has_password\":false,\"may_set_password\":false,\"connected\":[\"okta\"]")
+        // One that is there all the same opens nothing, and does not stand in the way of the provider.
+        give_password(id, GOOD)?
+        same(refused(visit(s, .Post, "/api/session", "{\"email\":\"bea@example.com\",\"password\":\"$GOOD\"}")), "401 unauthorized")
+        let _ = sql"DELETE FROM identity".exec()?
+        same(ends(s, Guest { })?, "/#keys as bea@example.com")
+        let _ = sql"UPDATE person SET password = NULL WHERE id = $id".exec()?
+    }
+    // The provider is gone for good. Whoever came through it needs another way in, and nobody else decides about them.
+    let _ = sql"UPDATE person SET origin = 'okta' WHERE id = $id".exec()?
+    let alice = signed_in(s, "alice@example.com", GOOD)
+    assert send(mut alice, s, .Delete, "/api/sign-in/okta", "").status == 204
+    let (code, _) = offer_link(author_of("server"), "bea@example.com")?
+    let link = browser()
+    let _ = send(mut link, s, .Post, "/api/session", "{\"code\":\"$code\"}")
+    assert send(mut link, s, .Patch, "/api/me", set).status == 200 && who_enters(s, "bea@example.com", GOOD)? == "bea@example.com"
+}
+
+/// An invitation: shown once, opened as often as one likes, accepted once.
+priv fn invitation(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_ann", GOOD)?
+    give_password("per_alice", GOOD)?
+    let ann = signed_in(s, "ann@example.com", GOOD)
+    let made = send(mut ann, s, .Post, "/api/invites", "{\"email\":\"New@example.com\",\"role\":\"member\"}")
+    let text = made.body_text()?
+    let from = text.find("/#join/")? + 7
+    let code: str = text[from..from + 16].clone()
+    let shown = "\"email\":\"new@example.com\",\"role\":\"member\",\"created_by\":\"Ann\",\"expires_at\":\"2026-12-31T09:02:11.204Z\""
+    assert made.status == 201 && text.contains(shown) && text.ends_with("\"url\":\"https://gw.example.com/#join/$code\"}")
+    assert !send(mut ann, s, .Get, "/api/invites", "").body_text()?.contains(code)
+
+    let guest = browser()
+    for _ in 0..3 { assert send(mut guest, s, .Post, "/api/invites/open", "{\"code\":\"$code\"}").body_text()?.contains(shown) }
+    same(refused(send(mut guest, s, .Post, "/api/invites/accept", "{\"code\":\"$code\",\"name\":\"\",\"password\":\"$GOOD\"}")), "400 invalid")
+    assert send(mut guest, s, .Post, "/api/invites/accept", "{\"code\":\"$code\",\"name\":\"New\",\"password\":\"$GOOD\"}").status == 201 && whoami(mut guest, s)? == "new@example.com"
+    same(refused(visit(s, .Post, "/api/invites/accept", "{\"code\":\"$code\",\"name\":\"Other\",\"password\":\"$GOOD\"}")), "404 not_found")
+    same(refused(send(mut guest, s, .Post, "/api/invites/open", "{\"code\":\"$code\"}")), "404 not_found")
+    assert sql"SELECT role FROM person WHERE email = 'new@example.com'".scalar<str>()? == "member"
+
+    // Admins decide about everybody but owners.
+    let owner = send(mut ann, s, .Post, "/api/invites", "{\"email\":\"o@example.com\",\"role\":\"owner\"}")
+    same(told(owner)?, "403 {\"error\":{\"code\":\"not_allowed\",\"message\":\"Only an owner can make another owner.\"}}")
+    let alice = signed_in(s, "alice@example.com", GOOD)
+    assert send(mut alice, s, .Post, "/api/invites", "{\"email\":\"o@example.com\",\"role\":\"owner\"}").status == 201
+    let id = invites(NOW)?[0].id.clone()
+    assert refused(send(mut ann, s, .Delete, "/api/invites/$id", "")) == "403 not_allowed" && send(mut alice, s, .Delete, "/api/invites/$id", "").status == 204
+}
+
+/// Every path with every role, against the table of the chapter written down a second time.
+/// Nobody gets further than their role, and nobody at all from another site.
+priv fn roles_and_sites(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    for p in ["per_alice", "per_ann", "per_bob", "per_vic"] { give_password(p, GOOD)? }
+    let owners = ["/api/sign-in", "/api/tokens", "/api/people/{id}/sign-in"]
+    let checked: u64 = 0
+    for who in ["alice", "ann", "bob", "vic", ""] {
+        for i in 0..PATHS.len() {
+            let p = PATHS[i]
+            if p.gate is .Open { continue }
+            let b = if who == "" { browser() } else { signed_in(s, "$who@example.com", GOOD) }
+            let allowed = match p.gate {
+                .May(.ManagePeople) => who == "alice" || who == "ann",
+                .May(_) => who == "alice" && owners.any({ o => p.path.starts_with(o) }),
+                _ => who != "",
+            }
+            let target = p.path.replace("{id}", "x").replace("{provider}", "okta")
+            // First from a page of somebody else: the cookie comes along and must not help.
+            if p.method != .Get && who != "" {
+                let home = b.at.clone()
+                let evil = http.TestReq.new(p.method, target).header("x-forwarded-host", host_of(home)).header("x-forwarded-proto", "https")
+                    .header("cookie", "__Host-ix_session=${b.cookies.get_cloned("__Host-ix_session") ?? ""}").header("origin", "https://evil.example.com")
+                    .header("content-type", "application/json").body_text("{}")
+                same(refused(s.call(evil)), "403 not_allowed")
+            }
+            let r = refused(send(mut b, s, p.method, target, if p.method == .Get || p.method == .Delete { "" } else { "{}" }))
+            let stopped = r == (if who == "" { "401 unauthorized" } else { "403 not_allowed" })
+            if stopped == allowed { assert "$who ${p.path} $r" == "" }
+            checked += 1
+        }
+    }
+    assert checked >= 75
+    // The open ones that change something believe our own page alone.
+    for path in ["/api/session", "/api/setup", "/api/invites/open", "/api/invites/accept"] {
+        let evil = http.TestReq.post(path).header("x-forwarded-host", "gw.example.com").header("x-forwarded-proto", "https")
+            .header("origin", "https://evil.example.com").header("content-type", "application/json").body_text("{}")
+        same(refused(s.call(evil)), "403 not_allowed")
+        let form = http.TestReq.post(path).header("x-forwarded-host", "gw.example.com").header("x-forwarded-proto", "https")
+            .header("origin", HOME).header("content-type", "text/plain").body_text("{}")
+        same(refused(s.call(form)), "403 not_allowed")
+    }
+}
+
+/// A token opens what its role allows, never a person's own things, and one for a directory nothing at all.
+priv fn tokens_open(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_alice", GOOD)?
+    let alice = signed_in(s, "alice@example.com", GOOD)
+    let made = send(mut alice, s, .Post, "/api/tokens", "{\"name\":\"Terraform\",\"role\":\"owner\",\"scim\":false,\"expires_at\":null}").body_text()?
+    let secret: str = made[made.find("ixa_")?..made.find("ixa_")? + 47].clone()
+    assert made.ends_with("\"role\":\"owner\",\"scim\":false,\"expires_at\":null,\"last_used_at\":null,\"created_by\":\"Alice\",\"created_by_left\":false,\"orphaned\":null},\"secret\":\"$secret\"}")
+    assert !send(mut alice, s, .Get, "/api/tokens", "").body_text()?.contains(secret)
+    assert s.call(http.TestReq.get("/api/tokens").bearer(secret)).status == 200
+    // No browser is behind it, so it needs no `Origin`.
+    let invite = s.call(http.TestReq.post("/api/invites").bearer(secret).header("content-type", "application/json").body_text("{\"email\":\"t@example.com\",\"role\":\"viewer\"}"))
+    assert invite.status == 201 && invite.body_text()?.contains("\"created_by\":\"Terraform\"")
+    for (method, path) in [
+        (http.Method.Get, "/api/sessions"), (http.Method.Delete, "/api/sessions"), (http.Method.Patch, "/api/me"), (http.Method.Post, "/api/sign-in/okta/test"),
+        (http.Method.Post, "/api/me/sign-in/okta"), (http.Method.Delete, "/api/me/sign-in/okta"), (http.Method.Delete, "/api/people/per_alice/sign-in/okta"),
+        // One that was stolen would live on in the one it makes.
+        (http.Method.Post, "/api/tokens"),
+    ] {
+        same(refused(s.call(http.TestReq.new(method, path).bearer(secret).body_json("{\"name\":\"X\",\"role\":\"viewer\"}"))), "403 not_allowed")
+    }
+    // Beside a wrong token the cookie does not count.
+    let cookie = "__Host-ix_session=${alice.cookies.get_cloned("__Host-ix_session") ?? ""}"
+    same(refused(s.call(http.TestReq.get("/api/tokens").bearer("ixa_wrong").header("cookie", cookie))), "401 unauthorized")
+
+    let scim = send(mut alice, s, .Post, "/api/tokens", "{\"name\":\"Okta SCIM\",\"scim\":true}").body_text()?
+    let directory: str = scim[scim.find("ixa_")?..scim.find("ixa_")? + 47].clone()
+    assert scim.contains("\"role\":null,\"scim\":true")
+    same(refused(s.call(http.TestReq.get("/api/tokens").bearer(directory))), "401 unauthorized")
+    assert s.call(http.TestReq.get("/scim/v2/Users").bearer(directory)).status == 200 && s.call(http.TestReq.get("/scim/v2/Users").bearer(secret)).status == 401
+
+    same(refused(send(mut alice, s, .Post, "/api/tokens", "{\"name\":\"X\"}")), "400 invalid")
+    same(refused(send(mut alice, s, .Post, "/api/tokens", "{\"name\":\"X\",\"role\":\"admin\",\"expires_at\":\"2026-12-24T09:00:00Z\"}")), "400 invalid")
+    same(refused(send(mut alice, s, .Post, "/api/tokens", "{\"name\":\"terraform\",\"role\":\"admin\"}")), "409 name_taken")
+    let id = sql"SELECT id FROM token WHERE name = 'Terraform'".scalar<str>()?
+    assert invites(NOW)?.any({ i => i.email == "t@example.com" })
+    assert send(mut alice, s, .Delete, "/api/tokens/$id", "").status == 204
+    // Neither it nor the invitations it has sent open anything now.
+    assert s.call(http.TestReq.get("/api/tokens").bearer(secret)).status == 401 && invites(NOW)?.is_empty()
+}
+
+/// A new token, made in the console by whoever is signed in there. Returns the secret.
+priv fn minted(mut b: Browser, s: http.TestServer, body: str) -> str needs { http.Exchange } fails { std.Malformed, std.NotFound } {
+    let text = send(mut b, s, .Post, "/api/tokens", body).body_text()?
+    let at = text.find("ixa_")?
+    text[at..at + 47].clone()
+}
+
+priv fn by_token(s: http.TestServer, secret: str, method: http.Method, path: str, body: str) -> http.TestRes needs { http.Exchange } {
+    let r = http.TestReq.new(method, path).bearer(secret)
+    s.call(if body == "" { r } else { r.header("content-type", "application/json").body_text(body) })
+}
+
+/// What a script may depends on its maker at every call: less when they may less, nothing when they have left. Only the
+/// token of a directory goes on, or it could not remove the owner who has made it.
+priv fn tokens_of_those_who_left(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_ann", GOOD)?
+    let _ = sql"UPDATE person SET role = 'owner' WHERE id = 'per_ann'".exec()?
+    let ann = signed_in(s, "ann@example.com", GOOD)
+    let script = minted(mut ann, s, "{\"name\":\"Script\",\"role\":\"owner\"}")?
+    let directory = minted(mut ann, s, "{\"name\":\"Directory\",\"scim\":true}")?
+    // Before she goes, her script invites her other self.
+    let text = by_token(s, script, .Post, "/api/invites", "{\"email\":\"ann@home.example\",\"role\":\"owner\"}").body_text()?
+    let at = text.find("/#join/")? + 7
+    let back: str = text[at..at + 16].clone()
+    same(opened(back, NOW)?, "Script: ann@home.example owner")
+
+    for (role, sees_tokens, sees_invites) in [
+        ("admin", "403 not_allowed", "200"), ("member", "403 not_allowed", "403 not_allowed"), ("viewer", "403 not_allowed", "403 not_allowed"), ("owner", "200", "200"),
+    ] {
+        let _ = sql"UPDATE person SET role = $role WHERE id = 'per_ann'".exec()?
+        same(refused(by_token(s, script, .Get, "/api/tokens", "")), sees_tokens)
+        same(refused(by_token(s, script, .Get, "/api/invites", "")), sees_invites)
+        assert (opened(back, NOW)? != "refused") == (role == "owner")
+        assert tokens()?.any({ t => t.name == "Script" && t.role == .Some(role.clone()) && t.created_by == "Ann" && !t.created_by_left })
+    }
+
+    // The directory suspends her with the token that she has made herself, and later removes her.
+    assert scim(s, directory, .Patch, "/Users/per_ann", patched("\"active\":false")).status == 200
+    assert refused(by_token(s, script, .Get, "/api/tokens", "")) == "401 unauthorized" && opened(back, NOW)? == "refused"
+    assert scim(s, directory, .Get, "/Users", "").status == 200
+    assert tokens()?.len() == 2 && tokens()?.any({ t => t.name == "Script" && t.created_by_left }) && tokens()?.any({ t => t.scim && t.created_by == "Ann" && t.created_by_left })
+    assert scim(s, directory, .Patch, "/Users/per_ann", patched("\"active\":true")).status == 200 && by_token(s, script, .Get, "/api/tokens", "").status == 200
+    assert scim(s, directory, .Delete, "/Users/per_ann", "").status == 204
+    assert refused(by_token(s, script, .Get, "/api/tokens", "")) == "401 unauthorized" && opened(back, NOW)? == "refused"
+    assert scim(s, directory, .Get, "/Users", "").status == 200 && tokens()?.any({ t => t.scim && t.created_by == "Ann" && t.created_by_left })
+}
+
+/// A provider is entered, tested, switched on, changed and removed through the API.
+priv fn provider_settings(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_alice", GOOD)?
+    let _ = sql"DELETE FROM sign_in".exec()?
+    let alice = signed_in(s, "alice@example.com", GOOD)
+    let made = send(mut alice, s, .Post, "/api/sign-in", "{\"name\":\"Okta\",\"issuer\":\"https://acme.okta.com/.well-known/openid-configuration\",\"client_id\":\" client-1 \",\"client_secret\":\"secret-1\"}")
+    same(told(made)?, "201 {\"id\":\"okta\",\"name\":\"Okta\",\"issuer\":\"https://acme.okta.com\",\"client_id\":\"client-1\",\"secret_set\":true,\"scopes\":\"\",\"groups_claim\":\"groups\",\"domains\":[],\"default_role\":null,\"trust_email\":false,\"enabled\":false,\"people\":0,\"last_sign_in_at\":null,\"last_test\":null,\"callback_url\":\"https://gw.example.com/auth/okta/callback\",\"rules\":[]}")
+    // Scopes can be entered and taken back.
+    same(refused(send(mut alice, s, .Patch, "/api/sign-in/okta", "{\"scopes\":\"email groups\"}")), "400 invalid")
+    for own in ["openid email", ""] { assert send(mut alice, s, .Patch, "/api/sign-in/okta", "{\"scopes\":\"$own\"}").body_text()?.contains("\"scopes\":\"$own\"") }
+    same(refused(send(mut alice, s, .Post, "/api/sign-in", "{\"name\":\"OKTA\",\"issuer\":\"https://b.okta.com\",\"client_id\":\"c\"}")), "409 name_taken")
+    // This is how groups of the directory are marked, and those count for every provider.
+    same(refused(send(mut alice, s, .Post, "/api/sign-in", "{\"name\":\"SCIM\",\"issuer\":\"https://b.okta.com\",\"client_id\":\"c\"}")), "409 name_taken")
+    same(refused(send(mut alice, s, .Post, "/api/sign-in", "{\"name\":\"B\",\"issuer\":\"http://b.okta.com\",\"client_id\":\"c\"}")), "400 invalid")
+    same(refused(send(mut alice, s, .Post, "/api/sign-in", "{\"name\":\"B\",\"issuer\":\"https://b.okta.com\",\"client_id\":\"c\",\"client_secret\":\"env:TEST_NOT_THERE\"}")), "400 invalid")
+    // Nobody sees its button before it has worked once.
+    assert !visit(s, .Get, "/api/session", "").body_text()?.contains("Okta")
+    same(refused(send(mut alice, s, .Patch, "/api/sign-in/okta", "{\"enabled\":true}")), "409 in_use")
+    assert send(mut alice, s, .Patch, "/api/sign-in/okta", "{\"default_role\":\"member\",\"domains\":[\"example.com\"],\"rules\":[{\"group\":\"admins\",\"role\":\"admin\"},{\"group\":\"support\",\"project\":\"support\"}]}").status == 200
+    let url = std.json.decode<Address>(send(mut alice, s, .Post, "/api/sign-in/okta/test", "").body_text()?)?.url
+    same(finish(mut alice, s, url, Guest { sub: "00uAlice", email: "alice@example.com" }), "/#settings/sign-in/okta")
+    assert send(mut alice, s, .Patch, "/api/sign-in/okta", "{\"enabled\":true}").status == 200
+    assert visit(s, .Get, "/api/session", "").body_text()?.contains("\"sign_in\":[{\"id\":\"okta\",\"name\":\"Okta\"}]")
+
+    // Somebody in a group. The rule changes, and so do they, without signing in again.
+    let b = browser()
+    assert come(mut b, s, Guest { groups: ["admins"] }) == "/#keys" && send(mut b, s, .Get, "/api/session", "").body_text()?.contains("\"role\":\"admin\"")
+    assert send(mut alice, s, .Patch, "/api/sign-in/okta", "{\"rules\":[{\"group\":\"admins\",\"role\":\"viewer\"}]}").status == 200
+    assert send(mut b, s, .Get, "/api/session", "").body_text()?.contains("\"role\":\"viewer\"")
+    let view = send(mut alice, s, .Get, "/api/sign-in", "").body_text()?
+    assert view.contains("\"people\":1,\"last_sign_in_at\":\"2026-12-24T09:02:11.204Z\"") && view.contains("\"default_role\":\"member\"") && !view.contains("secret-1")
+
+    // Whoever has got hold of her browser cannot have the secret sent to a server of their own. Another path is the same server.
+    assert send(mut alice, s, .Patch, "/api/sign-in/okta", "{\"issuer\":\"https://ACME.okta.com:443/oauth2/default\"}").body_text()?.contains("\"secret_set\":true")
+    assert send(mut alice, s, .Patch, "/api/sign-in/okta", "{\"issuer\":\"https://okta.example.org\"}").body_text()?.contains("\"secret_set\":false")
+    assert sql"SELECT count(*) FROM sign_in WHERE client_secret IS NULL AND source = ''".scalar<i64>()? == 1
+    assert send(mut alice, s, .Patch, "/api/sign-in/okta", "{\"issuer\":\"https://acme.okta.com\",\"client_secret\":\"secret-2\"}").body_text()?.contains("\"secret_set\":true")
+
+    assert send(mut alice, s, .Delete, "/api/sign-in/okta", "").status == 204
+    assert send(mut b, s, .Get, "/api/session", "").body_text()?.contains("\"role\":\"member\"") && send(mut alice, s, .Get, "/api/sign-in", "").body_text()? == "[]"
+    same(refused(send(mut alice, s, .Delete, "/api/sign-in/okta", "")), "404 not_found")
+}
+
+/// No cookie, token, address or body breaks the server: one trap would end every running answer.
+priv fn garbage(s: http.TestServer)
+    needs { http.Exchange, Idp, ix.vault.Vault, sql.Db, sql.sqlite.Sqlite, std.sys.Random, std.test.Asserts }
+    fails { sql.Error, std.Malformed, std.NotFound, std.json.Bad, std.os.Errno, ix.store.Refused, ix.vault.Sealed }
+{
+    acme()?
+    give_password("per_alice", GOOD)?
+    let directory = scim_token()?
+    let bodies = [
+        "{\"email\":\"alice@example.com\",\"password\":\"$GOOD\"}", "{\"code\":\"0123456789ABCDEF\",\"name\":\"X\",\"password\":\"$GOOD\"}", "{\"name\":\"X\",\"password\":\"$GOOD\",\"old_password\":\"y\"}",
+        "{\"email\":\"x@example.com\",\"role\":\"member\"}", "{\"name\":\"T\",\"role\":\"admin\",\"expires_at\":\"2027-01-23T09:00:00Z\"}",
+        "{\"name\":\"P\",\"issuer\":\"https://p.example.com\",\"client_id\":\"c\",\"client_secret\":\"s\",\"domains\":[\"example.com\"],\"default_role\":\"viewer\",\"rules\":[{\"group\":\"g\",\"project\":\"support\"}]}",
+        "{\"userName\":\"u@example.com\",\"name\":{\"givenName\":\"U\"},\"emails\":[{\"value\":\"u@example.com\",\"primary\":true}],\"active\":\"False\",\"displayName\":\"G\",\"members\":[{\"value\":\"per_bob\"}]}",
+        "{\"Operations\":[{\"op\":\"Replace\",\"path\":\"emails[type eq \\\"work\\\"].value\",\"value\":\"v@example.com\"},{\"op\":\"add\",\"path\":\"members\",\"value\":[{\"value\":\"per_vic\"}]}]}",
+        "{\"old_password\":\"$GOOD\"}",
+    ]
+    let ids = ["okta", "p", "per_bob", "x", "%00", "..%2f", "%c3%28", "a%20b"]
+    let rests = ["Users", "Users/per_bob", "Groups", "Groups/x", "Users/%ff", "Schemas", "a/b/c/d", "%2f"]
+    let queries = [
+        "", "?to=%23keys&again=1", "?code=1&state=2", "?error=%ff&state=", "?filter=emails%5Btype%20eq%20%22work%22%5D.value%20eq%20%22a%22&startIndex=-9223372036854775808&count=9223372036854775807",
+        "?filter=%22", "?&&==&%%%", "?attributes=members&excludedAttributes=",
+    ]
+    let alice = signed_in(s, "alice@example.com", GOOD)
+    let fine: Vec<u16> = [200, 201, 204, 302, 400, 401, 403, 404, 405, 409, 429, 502]
+    let answered: Map<u16, u64> = Map.new()
+    let round: u64 = 0
+    let past: Vec<str> = []
+    verify.property(seed: 29, trials: 2500) { mut t =>
+        // Some calls end her session. Without one, most paths would never be reached.
+        round += 1
+        if round % 8 == 0 {
+            let _ = sql"DELETE FROM wrong_password".exec()?
+            alice = signed_in(s, "alice@example.com", GOOD)
+        }
+        let p = PATHS[t.pick(PATHS.len())]
+        let target = p.path.replace("{id}", ids[t.pick(ids.len())]).replace("{provider}", ids[t.pick(ids.len())]).replace("*rest", rests[t.pick(rests.len())])
+        // Every second time the body is one that the call is made for, or hardly anything would ever be created.
+        let own: Option<u64> = match p.call {
+            .Enter => .Some(0), .Setup | .Join => .Some(1), .Me => .Some(2), .NewInvite => .Some(3), .NewToken => .Some(4), .NewProvider | .Provider => .Some(5),
+            .Directory => .Some(if p.method == .Patch { 7 } else { 6 }), .Disconnect => .Some(8), _ => .None,
+        }
+        let body = bent(mut t, bodies[if own is .Some(i) && t.pick(2) == 0 { i } else { t.pick(bodies.len()) }])
+        let cookie = std.bytes.of_str("__Host-ix_session=${alice.cookies.get_cloned("__Host-ix_session") ?? ""}; __Host-ix_auth=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA")
+        if t.pick(6) == 0 { cookie = bent(mut t, std.text.from_utf8_lossy(cookie)) }
+        let r = http.TestReq.new(p.method, "$target${queries[t.pick(queries.len())]}").header("x-forwarded-host", "gw.example.com").header("x-forwarded-proto", "https")
+            .header("origin", HOME).header("cookie", printable(cookie)).body_bytes(body)
+        if p.call is .Directory { r = r.header("authorization", printable(if t.pick(6) == 0 { bent(mut t, "Bearer $directory") } else { std.bytes.of_str("Bearer $directory") })) }
+        let a = s.call(r.header("content-type", if t.pick(20) == 0 { "text/plain" } else { "application/json" }))
+        let _ = answered.update_or_insert(a.status, || 0u64, |mut n| n += 1)
+        past.push("${p.method} $target ${std.text.from_utf8_lossy(body)}: ${a.status} ${a.body_text() ?? ""}")
+        if !fine.contains(a.status) { std.test.fail_msg(std.text.join([past[i].clone() for i in past.len().saturating_sub(6)..past.len()], "\n")) }
+        true
+    }
+    // The generator has to reach both what is done and every kind of no.
+    for (status, least) in [(200u16, 100u64), (201, 5), (204, 50), (302, 50), (400, 200), (401, 10), (403, 30), (404, 100)] {
+        if (answered.get_cloned(status) ?? 0) < least { std.test.fail_msg("only ${answered.get_cloned(status) ?? 0} answers with $status") }
+    }
+    assert sql"SELECT count(*) FROM person WHERE role = 'owner' AND active = 1 AND deleted_ms IS NULL".scalar<i64>()? > 0
+}
+
+/// The text with up to three bytes changed, cut out, doubled, or its end cut off.
+priv fn bent(mut t: std.Tape, text: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(text)
+    for _ in 0..t.pick(4) {
+        if bytes.is_empty() { break }
+        let at = t.pick(bytes.len())
+        match t.pick(4) {
+            0 => bytes[at] = t.pick(256).to_u8(),
+            1 => { let _: Option<u8> = try bytes.remove(at) },
+            2 => { let _: Option<()> = try bytes.insert(at, bytes[at]) },
+            _ => bytes.truncate(at),
+        }
+    }
+    bytes
+}
+
+/// What can stand in a header field at all.
+priv fn printable(bytes: Vec<u8>) -> str {
+    let out: str = ""
+    for b in bytes { if b >= 32 && b < 127 { out.push_byte(b) } }
+    out
+}
+
+/// One root for all of them: with layers of its own each would have the whole server compiled again.
+test "passwords, links, invitations, sessions and tokens open what they should" {
+    let (c, key) = (setup_config(), test_key())
+    provide { std.sys.Host, sql.sqlite.Memory, ix.desk.Reload.Nothing, ix.vault.Vault.Live(key), Okta } {
+        let _ = sql.migrate(ix.store.migrations())?
+        provide { Access.Live(c) } { provide { Front } {
+            let s = http.TestServer.new()?
+            first_owner_by_code(s)?
+            address_from_outside(s)?
+            wrong_passwords(s)?
+            shut_doors(s)?
+            session_life(s)?
+            own_sessions(s)?
+            new_password(s)?
+            password_removed(s)?
+            provider_taken_off(s)?
+            provider_taken_off_by_an_owner(s)?
+            password_of_a_guest(s)?
+            invitation(s)?
+            roles_and_sites(s)?
+            tokens_open(s)?
+            tokens_of_those_who_left(s)?
+            garbage(s)?
+            provider_settings(s)?
+        } }
+    }
+}

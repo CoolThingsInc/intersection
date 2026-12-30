@@ -1,0 +1,71 @@
+namespace ix.manage
+
+/// The number of a route that a clerk of this kind answers.
+priv fn one(work: Work) -> u32 needs { std.test.Asserts } {
+    for r in 0..RULED + ix.access.ROUTES { if how(r) == work { return r } }
+    std.test.fail_msg("no route is $work")
+    0
+}
+
+/// Puts a call on the counter as the reactor does. `false`: it was told to come again, and has its request back.
+priv fn come(route: u32) -> bool needs { http.WorkerLane, std.test.Asserts } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /api/x HTTP/1.1\r\n\r\n")
+    let nothing = std.bytes.Span { off: rx.len().to_u32(), len: 0 }
+    let head = http.RequestHead {
+        method: .Get, target: std.bytes.Span { off: 4, len: 6 }, path_len: 6, minor: 1, headers: std.bytes.Span { off: 21, len: 0 }, header_count: 0,
+        content_length: 0, chunked: false, keep_alive: true,
+    }
+    let req = http.Request.from_wire(http.WireRequest { head, body: nothing }, move rx)
+    match http.WorkerLane.try_submit(1, http.ConnId { slot: 0, gen: 1 }, http.RequestMeta { route_id: route }, move req, .Empty) {
+        .Ok(()) => true,
+        .Err((_, back)) => {
+            assert std.text.from_utf8_lossy(back.path()) == "/api/x"
+            false
+        },
+    }
+}
+
+/// Takes one call off the line and answers it. `false`: nobody waits, but the line is open.
+priv fn serve_one(line: std.sync.Channel<Errand>) -> bool needs { std.test.Asserts } {
+    match line.try_recv() {
+        .Ok(errand) => {
+            let Errand { job, req, .. } = move errand
+            let _ = req.path()
+            job.complete(.Reply(http.Response.status(204))).is_ok()
+        },
+        .Err(.Empty) => false,
+        .Err(.Closed) => {
+            std.test.fail_msg("the line has closed behind a call")
+            false
+        },
+    }
+}
+
+test "the counter goes on taking calls, and a full slow line leaves the quick one alone" {
+    let counter = Counter.new()
+    defer counter.release()
+    provide { Lane(counter) } {
+        assert http.WorkerLane.claim_reactor(1, http.OffloadWake.none())
+        let (quick, slow) = (one(.Worker), one(.Slow))
+        let done: Vec<http.OffloadResult<http.Outcome>> = []
+        for _ in 0..200 {
+            assert come(quick) && come(slow)
+            assert serve_one(counter.quick) && serve_one(counter.slow)
+            assert http.WorkerLane.drain_into(1, mut done) == 2
+        }
+        assert http.WorkerLane.in_flight() == 0
+
+        // Strangers who guess passwords.
+        for _ in 0..SLOW_LINE { assert come(slow) }
+        assert !come(slow)
+        for _ in 0..QUICK_LINE { assert come(quick) }
+        assert !come(quick)
+        // One answer makes room for one call.
+        assert serve_one(counter.slow) && come(slow) && !come(slow)
+
+        // The reactor leaves first: an answer that comes too late goes nowhere and breaks nothing.
+        http.WorkerLane.release_reactor(1)
+        assert !serve_one(counter.quick)
+    }
+}

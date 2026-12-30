@@ -1,0 +1,2 @@
+The link for the first sign-in:
+  kubectl logs --namespace {{ .Release.Namespace }} deployment/{{ include "intersection.name" . }}

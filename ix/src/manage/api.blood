@@ -1,0 +1,292 @@
+/// The API that the console works on, open to scripts just the same.
+namespace ix.manage
+
+/// `Open` needs no sign-in, `Look` changes nothing, `Change` leaves a line in the audit log unless it is for oneself
+/// alone. The other parts of the API have a file each, with their own table and one function that answers it.
+@derive(Copy)
+priv enum Call { Open(Open), Look(Look), Change(Change), Settle(Settle), Setup(Setup), Supply(Supply) }
+
+@derive(Copy)
+pub enum Open { Reasons, Version }
+
+@derive(Copy)
+pub enum Look { State, Overview, Keys, Key, Access, Projects, Project, People, Person, Audit, Usage, Requests, RequestGroups, Request, Text, Metrics }
+
+@derive(Copy)
+pub enum Change {
+    Person
+    NewProject
+    Project
+    GoneProject
+    NewKey
+    Key
+    GoneKey
+    Connect
+    Choice
+    NewDevice
+    CopySecret
+    GoneDevice
+    Stop
+    Hide
+    ShowAgain
+}
+
+priv struct Rule {
+    method: http.Method
+    path: str
+    call: Call
+    /// What one has to be allowed. `.None`: signing in is enough, and the answer holds only what that person may see.
+    needs: Option<ix.core.Permission> = .None
+    work: Work = .Worker
+    /// The query parameters that it knows, with spaces between. Any other is refused: a filter with a slip of the pen
+    /// would show everything.
+    query: str = ""
+}
+
+priv const RULES: [Rule; 33] = [
+    Rule { method: .Get, path: "/api/reasons", call: .Open(.Reasons), work: .Here },
+    Rule { method: .Get, path: "/api/version", call: .Open(.Version), work: .Here },
+    Rule { method: .Get, path: "/metrics", call: .Look(.Metrics), needs: .Some(.SeeAll) },
+    Rule { method: .Get, path: "/api/state", call: .Look(.State) },
+    Rule { method: .Get, path: "/api/overview", call: .Look(.Overview), query: "period" },
+    Rule { method: .Post, path: "/api/overview/hide", call: .Change(.Hide) },
+    Rule { method: .Post, path: "/api/overview/show", call: .Change(.ShowAgain) },
+    Rule { method: .Get, path: "/api/usage", call: .Look(.Usage), query: "from to group project person key provider model" },
+    Rule { method: .Get, path: "/api/requests", call: .Look(.Requests), query: "status key person project provider model from to group of sort limit cursor" },
+    Rule { method: .Get, path: "/api/requests/groups", call: .Look(.RequestGroups), query: "status key person project provider model from to group sort limit" },
+    Rule { method: .Get, path: "/api/requests/{id}", call: .Look(.Request) },
+    Rule { method: .Get, path: "/api/requests/{id}/text/{side}", call: .Look(.Text), needs: .Some(.ReadText) },
+    Rule { method: .Post, path: "/api/requests/{id}/stop", call: .Change(.Stop), needs: .Some(.ManageOwn) },
+    Rule { method: .Get, path: "/api/people", call: .Look(.People), needs: .Some(.SeeAll), query: "search active role unseen_days has_limit sort group limit cursor" },
+    Rule { method: .Get, path: "/api/people/{id}", call: .Look(.Person), needs: .Some(.SeeAll) },
+    Rule { method: .Get, path: "/api/audit", call: .Look(.Audit), needs: .Some(.SeeAll), query: "search person from to limit cursor" },
+    Rule { method: .Get, path: "/api/projects", call: .Look(.Projects), query: "search state person has_limit sort group limit cursor" },
+    Rule { method: .Get, path: "/api/projects/{id}", call: .Look(.Project) },
+    Rule { method: .Get, path: "/api/keys", call: .Look(.Keys), query: "search state person project provider unused_days has_limit sort group limit cursor" },
+    Rule { method: .Get, path: "/api/keys/{id}", call: .Look(.Key) },
+    Rule { method: .Patch, path: "/api/people/{id}", call: .Change(.Person), needs: .Some(.ManagePeople) },
+    Rule { method: .Post, path: "/api/projects", call: .Change(.NewProject), needs: .Some(.ManageAll) },
+    Rule { method: .Patch, path: "/api/projects/{id}", call: .Change(.Project), needs: .Some(.ManageAll) },
+    Rule { method: .Delete, path: "/api/projects/{id}", call: .Change(.GoneProject), needs: .Some(.ManageAll), query: "keys" },
+    Rule { method: .Post, path: "/api/keys", call: .Change(.NewKey), needs: .Some(.ManageOwn) },
+    Rule { method: .Patch, path: "/api/keys/{id}", call: .Change(.Key), needs: .Some(.ManageOwn) },
+    Rule { method: .Delete, path: "/api/keys/{id}", call: .Change(.GoneKey), needs: .Some(.ManageOwn) },
+    Rule { method: .Post, path: "/api/keys/{id}/connect", call: .Change(.Connect), needs: .Some(.ManageOwn) },
+    Rule { method: .Put, path: "/api/keys/{id}/connect/{connect}", call: .Change(.Choice), needs: .Some(.ManageOwn) },
+    Rule { method: .Get, path: "/api/keys/{id}/connect/{connect}", call: .Look(.Access), needs: .Some(.ManageOwn) },
+    Rule { method: .Post, path: "/api/keys/{id}/devices", call: .Change(.NewDevice), needs: .Some(.ManageOwn) },
+    Rule { method: .Post, path: "/api/keys/{id}/devices/{device}/secret", call: .Change(.CopySecret), needs: .Some(.ManageOwn) },
+    Rule { method: .Delete, path: "/api/keys/{id}/devices/{device}", call: .Change(.GoneDevice), needs: .Some(.ManageOwn) },
+]
+
+/// How many route numbers the tables of this module take.
+priv const RULED: u32 = (RULES.len() + SETTINGS.len() + SETUP.len() + SUPPLY.len()).to_u32()
+
+/// The tables of this module first, then the paths of signing in, then those of connecting a computer.
+pub fn route(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    mount(mut b, RULES, 0)?
+    mount(mut b, SETTINGS, RULES.len())?
+    mount(mut b, SETUP, RULES.len() + SETTINGS.len())?
+    mount(mut b, SUPPLY, RULES.len() + SETTINGS.len() + SETUP.len())?
+    ix.access.route(mut b, RULED)?
+    ix.site.route(mut b, RULED + ix.access.ROUTES)?
+}
+
+/// `route`: what [[route]] gave the path, or a number beyond when nothing matches.
+pub fn answer(a: About, route: u32, req: http.Request, now_ms: i64) -> http.Response
+    needs {
+        ix.access.Access, ix.desk.Reload, ix.desk.Rest, ix.vault.Vault, ix.egress.Egress, ix.telemetry.Telemetry, sql.Db, sql.sqlite.Sqlite,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+    }
+{
+    guarded(find(a, route, req, now_ms))
+}
+
+/// On every answer of this server. A browser must not guess what an answer is. And whatever got into an answer from
+/// outside runs nothing and stands in no frame, even when somebody opens its address. Pages bring a policy of their own.
+priv fn guarded(move r: http.Response) -> http.Response {
+    let is_page = r.header("content-security-policy") is .Some(_)
+    let r = r.with_header("x-content-type-options", "nosniff")
+    if is_page { r } else { r.with_header("content-security-policy", "default-src 'none'; frame-ancestors 'none'; sandbox") }
+}
+
+priv fn find(a: About, route: u32, req: http.Request, now_ms: i64) -> http.Response
+    needs {
+        ix.access.Access, ix.desk.Reload, ix.desk.Rest, ix.vault.Vault, ix.egress.Egress, ix.telemetry.Telemetry, sql.Db, sql.sqlite.Sqlite,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+    }
+{
+    if stray(route, req) is .Some(why) { return problem(400, "invalid", why) }
+    if route < RULED {
+        let reply = perform(a, gate(route), req, now_ms) catch { e => no_database(e) }
+        return reply.with_header("cache-control", "no-store")
+    }
+    if route - RULED < ix.access.ROUTES { return ix.access.handle(a.config, route - RULED, req, now_ms) }
+    let beyond = route.saturating_sub(RULED + ix.access.ROUTES)
+    if beyond < ix.site.ROUTES { return ix.site.handle(a, beyond, req, now_ms) }
+    at_hand(a.site, route, req)
+}
+
+/// The part of [[answer]] for routes that [[how]] calls `Here`, and for whatever no route has.
+fn answer_here(site: ix.site.Files, route: u32, req: http.Request) -> http.Response { guarded(at_hand(site, route, req)) }
+
+priv fn at_hand(site: ix.site.Files, route: u32, req: http.Request) -> http.Response {
+    if route < RULED && gate(route).call is .Open(what) { return open(what).with_header("cache-control", "no-store") }
+    if std.bytes.starts_with(req.path(), b"/api/") { return problem(404, "not_found", "There is no such method.") }
+    site.answer(req)
+}
+
+priv fn mount(mut b: http.RouterBuilder, table: [Rule], first: u64) fails { http.RouteConflict } {
+    for i in 0..table.len() { b.add_with_plan(table[i].method, table[i].path, (first + i).to_u32(), plan(table[i].work))? }
+}
+
+/// A rule without its path: what a request is held against once it has found its route.
+@derive(Copy)
+priv struct Gate {
+    method: http.Method
+    call: Call
+    needs: Option<ix.core.Permission>
+    work: Work
+}
+
+priv fn Rule.gate(r: Rule) -> Gate { Gate { method: r.method, call: r.call, needs: r.needs, work: r.work } }
+
+/// `route` is below [[RULED]].
+priv fn gate(route: u32) -> Gate {
+    let i = route.to_u64()
+    if i < RULES.len() { return RULES[i].gate() }
+    i -= RULES.len()
+    if i < SETTINGS.len() { return SETTINGS[i].gate() }
+    i -= SETTINGS.len()
+    if i < SETUP.len() { SETUP[i].gate() } else { SUPPLY[i - SETUP.len()].gate() }
+}
+
+/// What is wrong with the names in the query. Only of our own API: others add parameters to `/metrics`, SCIM and sign-in.
+priv fn stray(route: u32, req: http.Request) -> Option<str> {
+    if req.query().is_empty() || route >= RULED + ix.access.ROUTES || !std.bytes.starts_with(req.path(), b"/api/") { return .None }
+    let i = route.to_u64()
+    let supply = RULED.to_u64() - SUPPLY.len()
+    let known: str = if i < RULES.len() { RULES[i].query.clone() } else if i >= supply && route < RULED { SUPPLY[i - supply].query.clone() } else { "" }
+    for (name, _) in http.Form.parse(std.text.from_utf8_lossy(req.query())) {
+        if known.split(" ").contains(name) && name != "" { continue }
+        return .Some(if known == "" { "This call takes no parameters." } else { "There is no parameter \"$name\" here. It takes ${known.replace(" ", ", ")}." })
+    }
+    .None
+}
+
+/// Where a call can run: `Here` only reads memory, `Worker` asks the database, `Slow` waits for another computer.
+@derive(Copy, Eq, Show)
+pub enum Work { Here, Worker, Slow }
+
+/// What the server does with the body of such a call, and which thread answers it.
+pub fn plan(work: Work) -> http.BodyPlan { if work == .Here { .Buffer { } } else { .Worker { } } }
+
+pub fn how(route: u32) -> Work {
+    if route < RULED { return gate(route).work }
+    if route - RULED < ix.access.ROUTES { return ix.access.how(route - RULED) }
+    if route - RULED - ix.access.ROUTES < ix.site.ROUTES { .Worker } else { .Here }
+}
+
+/// The whole server on the calling thread, for tests.
+pub layer Console(a: view About): http.Exchange
+    needs {
+        ix.access.Access, ix.desk.Reload, ix.desk.Rest, ix.vault.Vault, ix.egress.Egress, ix.telemetry.Telemetry, sql.Db, sql.sqlite.Sqlite,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+    }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { route(mut b)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(answer(a, meta.route_id, req, std.sys.Clock.wall().ns / 1_000_000))
+    }
+}
+
+priv fn perform(a: About, rule: Gate, req: http.Request, now_ms: i64) -> http.Response
+    needs {
+        ix.access.Access, ix.desk.Reload, ix.desk.Rest, ix.vault.Vault, ix.egress.Egress, ix.telemetry.Telemetry, sql.Db, sql.sqlite.Sqlite,
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random,
+    }
+    fails { sql.Error }
+{
+    if rule.call is .Open(what) { return open(what) }
+    let actor = ix.access.Access.who(req, now_ms)? ?? return problem(401, "unauthorized", "Sign in, or send an API token.")
+    if rule.needs is .Some(p) && !actor.may(p) { return problem(403, "not_allowed", "The role ${actor.role.word()} does not allow this.") }
+    if rule.method != .Get && !ix.access.Access.is_ours(req)? { return problem(403, "not_allowed", "A change has to come from the console itself, as JSON.") }
+    let h = here(a, now_ms)?
+    let reply = try {
+        match rule.call {
+            .Open(what) => open(what),
+            .Look(what) => look(a, h, actor, what, req)?,
+            .Change(what) => change(a, h, actor, what, req)?,
+            .Settle(what) => settle(a, h, actor, what, req)?,
+            .Setup(what) => setup(a, h, actor, what, req)?,
+            .Supply(what) => supply(a, h, actor, what, req)?,
+        }
+    } catch {
+        ix.store.Refused.Invalid { why } => problem(400, "invalid", why),
+        ix.store.Refused.NotAllowed { why } => problem(403, "not_allowed", why),
+        ix.store.Refused.NotFound { why } => problem(404, "not_found", why),
+        ix.store.Refused.NameTaken { why } => problem(409, "name_taken", why),
+        ix.store.Refused.InUse { why } => problem(409, "in_use", why),
+        NotInForce { why } => problem(503, "storage_unavailable", "The change is saved, but the gateway could not take it over yet: $why."),
+        ix.vault.Sealed { why } => problem(503, "storage_unavailable", why),
+        std.os.Errno { code } => problem(503, "storage_unavailable", "The system gave no random bytes: error $code."),
+        _ => ?,
+    }
+    // A recorded text goes out as it came, whatever it looks like.
+    if rule.method is .Get && wants_table(req) && !(rule.call is .Look(.Text)) { as_table(reply) } else { reply }
+}
+
+priv fn open(what: Open) -> http.Response {
+    match what {
+        .Reasons => http.Response.text(200, ix.refusal.rows()).with_content_type("application/json"),
+        .Version => http.Response.json(200, Version { version: ix.build.VERSION, newer: .None, commit: stamped(ix.build.COMMIT), built_at: stamped(ix.build.BUILT_AT) }),
+    }
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Version {
+    version: str
+    /// A version that has come out since. Nobody asks for one yet.
+    newer: Option<str>
+    /// `null`: somebody has built it from their own copy of the sources.
+    commit: Option<str>
+    built_at: Option<str>
+}
+
+priv fn stamped(by_release: str) -> Option<str> { if by_release == "none" { .None } else { .Some(by_release.clone()) } }
+
+/// Every error of the console's server: a code for the program, a sentence for the person.
+pub fn problem(status: u16, code: str, message: str) -> http.Response {
+    http.Response.json(status, ProblemBody { error: Problem { code: code.clone(), message: message.clone() } }).with_header("cache-control", "no-store")
+}
+
+pub fn no_database(e: sql.Error) -> http.Response { problem(503, "storage_unavailable", "The database did not answer: $e. Try again in a moment.") }
+
+/// What every call answers when it did not work.
+@derive(std.Json, ix.openapi.Described)
+priv struct ProblemBody { error: Problem }
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Problem {
+    /// One of `invalid`, `unauthorized`, `not_allowed`, `not_found`, `name_taken`, `in_use`, `wait`, `no_answer`, `failed` or
+    /// `storage_unavailable`.
+    code: str
+    /// A sentence for people.
+    message: str
+}
+
+/// The change is on the disk, and what makes it work has failed.
+pub struct NotInForce { pub why: str }
+
+/// The last step of every change that the data plane has to know about.
+pub fn put_in_force() needs { ix.desk.Reload } fails { NotInForce } {
+    ix.desk.Reload.now() catch { e => fail NotInForce { why: "$e" } }
+}
+
+/// A path segment by its place in the pattern, percent signs undone. A broken one names nothing.
+pub fn segment(req: http.Request, at: u64) -> str {
+    let out: str = ""
+    std.url.decode_segment(req.param(at) ?? "", mut out) catch { std.Malformed { .. } => return "" }
+    out
+}

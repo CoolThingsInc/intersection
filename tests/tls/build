@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Builds out/way, the gateway of the TLS suite. Arguments go to `blood build`; a quick build by default.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+mkdir -p out
+blood build "${@:---dev}" -o out/way way.main

@@ -1,0 +1,341 @@
+/// Plays a recorded exchange again. The recorded request goes through a gateway, a provider made of the
+/// recording answers it, and what comes back is compared with what came back then.
+namespace ix.tape
+
+/// A gateway to play through. All its providers must live on the port of the `ix.fake.Server` given to [[play]].
+pub struct Gateway {
+    pub at: std.sys.SocketAddr
+    /// One of its keys, allowed to use the provider and the model.
+    pub key: str
+}
+
+/// How long nothing may happen.
+priv const PATIENCE_NS: u64 = 10_000_000_000
+
+/// The first thing that is not as it was, in words, or `.None`. `used` is what the exchange was counted as.
+/// `split` cuts the answer in random places instead of the recorded ones; the same seed gives the same cuts.
+/// `sent`: the request as the provider has to get it, when it knows the model by another name.
+pub fn play(
+    mut provider: ix.fake.Server, gateway: Gateway, r: Recording, used: Option<Used>, split: Option<u64>, sent: Option<Side> = .None,
+) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, Unreadable }
+{
+    if r.ending is .Unknown { fail Unreadable { why: "it stopped before the exchange was over, so there is nothing to compare with" } }
+    let sizes = if split is .Some(seed) { random_sizes(r.answer.body.len(), seed) } else { [p.len for p in r.pieces] }
+    let ear = Ear {}
+    let asked = provide { Recorded(is_get(r), answer_steps(r, sizes)?) } {
+        ear.hear_out(mut provider, gateway, request_bytes(r.request, gateway.key))?
+        Heard.all()
+    }
+    let change = compare(r, if sent is .Some(s) { s.clone() } else { r.request.clone() }, asked, ear)
+    if change is .Some(_) || used is .None { return change }
+    let Some(family) = ix.fake.family_of(path_of(r.request.first)) else { return .None }
+    used?.difference(Used.of(read_usage(family, r.answer, sizes)))
+}
+
+/// A request as the provider got it.
+priv struct Asked { target: str, body: Vec<u8> }
+
+priv service Heard { fn all() -> Vec<Asked> }
+
+/// Such as a list of models.
+priv fn is_get(r: Recording) -> bool { r.request.first.starts_with("GET ") }
+
+/// Gives the same answer to everyone and remembers who asked. A gateway asks for lists of models on its own account
+/// too, at any moment, and that has nothing to do with the recording. `by_get`: what was recorded is a GET itself.
+priv layer Recorded(by_get: bool, move steps: Vec<ix.fake.Step>): ix.fake.Answers, Heard {
+    let heard: std.sync.Mutex<Vec<Asked>> = std.sync.Mutex.new([])
+
+    fn answer(req: http.Request) -> Vec<ix.fake.Step> {
+        if !by_get && req.method() is .Get { return ix.fake.refused(req, 404, "There is only a recording here.") }
+        let query = std.text.from_utf8_lossy(req.query())
+        let target = std.text.from_utf8_lossy(req.path())
+        if !query.is_empty() { target.push("?$query") }
+        heard.with { mut h => h.push(Asked { target: target.clone(), body: req.body_bytes().to_vec() }) }
+        steps.clone()
+    }
+    fn all() -> Vec<Asked> { heard.with { mut h => std.mem.take(mut h) } }
+}
+
+/// Fields that belong to one connection, one moment or, as projects do, to one installation. They are made
+/// anew or left out, and never compared.
+priv const PASSING: [str; 13] = [
+    "host", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "expect",
+    "transfer-encoding", "content-length", "date", "x-ix-request-id", "x-ix-project",
+]
+
+priv fn lasting(s: Side) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in s.fields {
+        if !is_passing(name) { out.push((std.text.ascii_lower_str(name), value.clone())) }
+    }
+    out
+}
+
+priv fn is_passing(name: str) -> bool {
+    for p in PASSING { if std.text.eq_ignore_ascii_case(name, p) { return true } }
+    false
+}
+
+fn request_bytes(s: Side, key: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${s.first}\r\nhost: 127.0.0.1\r\nauthorization: Bearer $key\r\nconnection: close\r\ncontent-length: ${s.body.len()}\r\n")
+    for (name, value) in lasting(s) { out.push_str("$name: $value\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(s.body)
+    out
+}
+
+priv fn answer_steps(r: Recording, sizes: Vec<u64>) -> Vec<ix.fake.Step> fails { Unreadable } {
+    let status = status_of(r.answer.first) ?? fail Unreadable { why: "its answer begins with ${r.answer.first}, which is not a status" }
+    let fields = lasting(r.answer)
+    // An answer that promised its length and then broke off must promise the same again.
+    let promise = r.answer.field("content-length")
+    let bare = status == 204 || status == 304
+    if promise is .Some(n) { fields.push(("content-length", n.clone())) } else if !bare { fields.push(("transfer-encoding", "chunked")) }
+    let steps: Vec<ix.fake.Step> = [.Send { bytes: ix.fake.head(status, fields) }]
+    let at: u64 = 0
+    for n in sizes {
+        // An empty chunk would end the answer.
+        if n == 0 { continue }
+        let piece = r.answer.body.slice(at, at + n)
+        at += n
+        // Far enough from the last one to be read by itself.
+        steps.push(.Wait { ms: 1 })
+        steps.push(.Send { bytes: if promise is .Some(_) { piece } else { ix.fake.chunk(piece) } })
+    }
+    if r.ending is .Broken { steps.push(.HangUp) }
+    else if promise is .None && !bare { steps.push(.Send { bytes: std.bytes.of_str(ix.fake.LAST_CHUNK) }) }
+    steps
+}
+
+/// Sizes that add up to `total`: mostly small, some of one byte, some large.
+priv fn random_sizes(total: u64, seed: u64) -> Vec<u64> {
+    let rng = std.rand.seeded(seed)
+    let out: Vec<u64> = []
+    let left = total
+    while left > 0 {
+        let most: u64 = match rng.below(4) { 0 => 1, 1 => 20, 2 => 700, _ => 20_000 }
+        let n = std.num.min(left, 1 + rng.below(most))
+        out.push(n)
+        left -= n
+    }
+    out
+}
+
+/// `HTTP/1.1 200 OK` → 200.
+priv fn status_of(first: str) -> Option<u16> {
+    let words = first.split(" ")
+    if words.len() < 2 { return .None }
+    let n = std.num.parse_u64(words[1]) ?? return .None
+    if n >= 200 && n <= 599 { .Some(n.to_u16()) } else { .None }
+}
+
+/// `POST /anthropic/v1/messages?beta=true HTTP/1.1` → `/anthropic/v1/messages?beta=true`.
+priv fn target_of(first: str) -> str {
+    let words = first.split(" ")
+    if words.len() < 2 { "" } else { words[1].clone() }
+}
+
+pub fn path_of(first: str) -> str {
+    let target = target_of(first)
+    let end = target.find("?") ?? target.len()
+    target[..end].clone()
+}
+
+/// The caller's side of the exchange.
+struct Ear {
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `rx` has been taken apart.
+    at: u64 = 0
+    head: Option<http.ReplyHead> = .None
+    chunks: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    whole: bool = false
+    closed: bool = false
+    /// Nothing has happened for too long.
+    silent: bool = false
+}
+
+/// Asks and listens until the answer is over. The provider plays on the same thread, between two looks at the
+/// socket, so the request goes out bit by bit too: a gateway hands it on while it arrives.
+priv fn Ear.hear_out(mut e: Ear, mut provider: ix.fake.Server, gateway: Gateway, request: std.bytes.Bytes)
+    needs { ix.fake.Answers, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let fd = std.sys.Net.connect(gateway.at, .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let sent: u64 = 0
+    let last = std.sys.Clock.now()
+    while !e.whole && !e.closed && !e.silent {
+        provider.turn(1)?
+        let before = sent + e.rx.len()
+        if sent < request.len() {
+            // A gateway that has heard enough may close its side and still answer.
+            sent += std.sys.Net.send_vectored2(fd, request.view_of()[sent..], b"") catch {
+                err => if err.kind is .WouldBlock || err.is_interrupted() { 0 } else { request.len() - sent },
+            }
+        }
+        e.listen(fd)
+        let now = std.sys.Clock.now()
+        if sent + e.rx.len() > before { last = now } else if now - last > PATIENCE_NS { e.silent = true }
+    }
+}
+
+fn Ear.listen(mut e: Ear, fd: std.os.Fd) needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(fd, mut e.rx, 1 << 20)) {
+        .Ok(n) => e.closed = n == 0,
+        .Err(err) => e.closed = !(err.kind is .WouldBlock || err.is_interrupted()),
+    }
+    if e.head is .None {
+        let head: Option<http.ReplyHead> = try http.parse_reply_head(e.rx, false)
+        if head is .Some(h) { e.at = h.body_start }
+        e.head = head
+    }
+    let Some(head) = e.head else { return }
+    let news = e.rx.view_of()[e.at..]
+    match head.framing {
+        .Empty => e.whole = true,
+        .Chunked => {
+            // Broken framing ends the answer where it broke.
+            let used = e.chunks.feed(news, mut e.body) catch { http.BadReply { .. } => { e.closed = true; return } }
+            e.at += used
+            e.whole = e.chunks.is_done()
+        },
+        .Sized { len } => {
+            e.body.push_bytes(news)
+            e.at += news.len()
+            e.whole = e.body.len() >= len
+        },
+        .UntilClose => {
+            e.body.push_bytes(news)
+            e.at += news.len()
+            e.whole = e.closed
+        },
+    }
+}
+
+priv fn compare(r: Recording, sent: Side, asked: Vec<Asked>, back: Ear) -> Option<str> {
+    let Some(head) = back.head else {
+        return .Some(if back.silent { "The gateway says nothing." } else { "The gateway hung up without an answer." })
+    }
+    let now = side_from(head, back.body)
+    if asked.is_empty() {
+        let reason = now.field("x-ix-reason") ?? "no reason given"
+        return .Some("The request did not reach the provider: the gateway answered ${head.status}, $reason. ${excerpt(now.body, 0)}")
+    }
+    if asked.len() > 1 && !is_get(r) { return .Some("The gateway asked the provider ${asked.len()} times.") }
+    // The first part of our path names the provider, and some providers have a prefix of their own.
+    let parts = std.text.splitn(target_of(sent.first), "/", 3)
+    let rest = if parts.len() == 3 { "/${parts[2]}" } else { "/" }
+    // Among several GETs one is the recorded one.
+    let got = asked.find({ a => a.target.ends_with(rest) }) ?? return .Some("The provider was asked for ${asked[0].target}, it should have been $rest.")
+    if differs("The request at the provider", sent.body, got.body) is .Some(change) { return .Some(change) }
+    let then = status_of(r.answer.first) ?? 0
+    if head.status != then { return .Some("The status was $then, now it is ${head.status}: ${excerpt(now.body, 0)}") }
+    if fields_differ(lasting(r.answer), lasting(now)) is .Some(change) { return .Some(change) }
+    if differs("The answer", r.answer.body, now.body) is .Some(change) { return .Some(change) }
+    if back.silent { return .Some("The whole answer has arrived, but the gateway does not end it.") }
+    if r.ending is .Whole && !back.whole { return .Some("The answer used to end properly, now it breaks off after its last byte.") }
+    if r.ending is .Broken && back.whole { return .Some("The answer used to break off, now it ends as if it were whole.") }
+    .None
+}
+
+fn side_from(head: http.ReplyHead, body: std.bytes.Bytes) -> Side {
+    Side { first: "HTTP/1.1 ${head.status}", fields: fields_of(head.headers.split("\r\n")), body: body.view_of().to_vec() }
+}
+
+fn differs(what: str, then: [u8], now: [u8]) -> Option<str> {
+    let shorter = std.num.min(then.len(), now.len())
+    let at: u64 = 0
+    while at < shorter && then[at] == now[at] { at += 1 }
+    if at == then.len() && at == now.len() { return .None }
+    .Some("$what differs after byte $at: it was ${excerpt(then, at)}, now it is ${excerpt(now, at)}.")
+}
+
+/// A few bytes from `at` on, readable and on one line.
+priv fn excerpt(bytes: [u8], at: u64) -> str {
+    if at >= bytes.len() { return "the end" }
+    std.text.fmt_quoted(std.text.from_utf8_lossy(bytes[at..std.num.min(at + 60, bytes.len())]))
+}
+
+priv fn fields_differ(then: Vec<(str, str)>, now: Vec<(str, str)>) -> Option<str> {
+    for (name, value) in then {
+        let same = now.find_index({ f => f.0 == name && f.1 == value })
+        if same is .Some(_) { continue }
+        if now.find_index({ f => f.0 == name }) is .Some(i) { return .Some("The field $name was ${std.text.fmt_quoted(value)}, now it is ${std.text.fmt_quoted(now[i].1)}.") }
+        return .Some("The field $name was ${std.text.fmt_quoted(value)}, now it is gone.")
+    }
+    for (name, value) in now {
+        if then.find_index({ f => f.0 == name && f.1 == value }) is .None { return .Some("There is a new field, $name: ${std.text.fmt_quoted(value)}.") }
+    }
+    .None
+}
+
+/// What an exchange used, all its parts together: as the journal has it, or `expect.json` beside a saved recording.
+@derive(Eq, Show, std.Json)
+pub struct Used {
+    /// `final`, `partial`, `absent` or `nothing`.
+    pub usage: str
+    pub input: i64 = 0
+    pub cache_read: i64 = 0
+    pub cache_write_short: i64 = 0
+    pub cache_write_long: i64 = 0
+    pub output: i64 = 0
+    pub reasoning: i64 = 0
+    pub image_input: i64 = 0
+    pub image_output: i64 = 0
+    pub searches: i64 = 0
+    pub audio_input: i64 = 0
+    pub audio_output: i64 = 0
+    pub audio_ms: i64 = 0
+}
+
+pub fn Used.of(r: ix.usage.Reading) -> Used {
+    let u = Used { usage: usage_word(r.state) }
+    for part in r.parts {
+        let t = part.tokens
+        u.input = u.input.saturating_add(t.input)
+        u.cache_read = u.cache_read.saturating_add(t.cache_read)
+        u.cache_write_short = u.cache_write_short.saturating_add(t.cache_write_short)
+        u.cache_write_long = u.cache_write_long.saturating_add(t.cache_write_long)
+        u.output = u.output.saturating_add(t.output)
+        u.reasoning = u.reasoning.saturating_add(t.reasoning)
+        u.image_input = u.image_input.saturating_add(t.image_input)
+        u.image_output = u.image_output.saturating_add(t.image_output)
+        u.searches = u.searches.saturating_add(t.searches)
+        u.audio_input = u.audio_input.saturating_add(t.audio_input)
+        u.audio_output = u.audio_output.saturating_add(t.audio_output)
+        u.audio_ms = u.audio_ms.saturating_add(t.audio_ms)
+    }
+    u
+}
+
+pub fn usage_word(u: ix.core.UsageState) -> str {
+    match u { .Final => "final", .Partial => "partial", .Absent => "absent", .Nothing => "nothing" }
+}
+
+fn Used.difference(then: Used, now: Used) -> Option<str> {
+    if then.usage != now.usage { return .Some("The usage was ${then.usage}, now it is ${now.usage}.") }
+    let rows: [(str, i64, i64); 12] = [
+        ("input", then.input, now.input), ("cache_read", then.cache_read, now.cache_read),
+        ("cache_write_short", then.cache_write_short, now.cache_write_short),
+        ("cache_write_long", then.cache_write_long, now.cache_write_long), ("output", then.output, now.output),
+        ("reasoning", then.reasoning, now.reasoning), ("image_input", then.image_input, now.image_input),
+        ("image_output", then.image_output, now.image_output), ("searches", then.searches, now.searches),
+        ("audio_input", then.audio_input, now.audio_input), ("audio_output", then.audio_output, now.audio_output), ("audio_ms", then.audio_ms, now.audio_ms),
+    ]
+    for (name, was, is_now) in rows { if was != is_now { return .Some("Counted $name was $was, now it is $is_now.") } }
+    .None
+}
+
+/// What the gateway's own reader makes of an answer that comes in pieces of these sizes.
+fn read_usage(family: ix.core.Family, answer: Side, sizes: Vec<u64>) -> ix.usage.Reading {
+    let o = ix.usage.Observer.new(family, status_of(answer.first) ?? 0, answer.field("content-type") ?? "", answer.field("content-encoding") ?? "")
+    let at: u64 = 0
+    for n in sizes {
+        o.feed(answer.body.view_of()[at..at + n])
+        at += n
+    }
+    o.finish()
+}

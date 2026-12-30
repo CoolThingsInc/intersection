@@ -1,0 +1,354 @@
+/// Reads the bodies of changes. Typed and strict: an unknown field, a field given twice or a number that is not
+/// whole is refused, and `std.FieldPatch` tells a field that is absent (keep it) from one that is `null` (clear it).
+namespace ix.manage
+
+/// Everything in a body as `T`, or one sentence about the first thing that is wrong.
+pub fn read<T: std.Json>(body: [u8]) -> T fails { ix.store.Refused } {
+    std.json.decode_bytes<T>(body) catch { b => fail ix.store.Refused.Invalid { why: complaint(b, spot(body, b.at)) } }
+}
+
+/// One field of a body as it came. The body has been read as its type before, so it is there and its shape is right.
+pub fn part(body: [u8], field: str) -> Option<std.json.Value> {
+    let whole = std.json.Value.parse_bytes(body) ?? return .None
+    .Some(whole.get_view(field)?.to_owned())
+}
+
+priv fn complaint(b: std.json.Bad, at: Spot) -> str {
+    let .Some(name) = b.field else { return "The body must be one JSON object of the expected shape. It goes wrong at byte ${b.at}." }
+    let field = at.of(name)
+    if b.expected == "a known field" { return "There is no field $field here." }
+    if b.expected == "a unique field" { return "The field $field is given twice." }
+    if b.found is .Missing { return "The field $field is missing." }
+    let what = match b.expected {
+        "str" => "text",
+        "bool" => "true or false",
+        "i64" | "u64" => "a whole number",
+        _ => "of another kind",
+    }
+    // The reader takes a list or a map for one field, so the wrong value in it is named by where it stands.
+    "The field ${at.of(at.name)} must be $what."
+}
+
+/// Where a byte of a body stands.
+priv struct Spot {
+    /// The names of the objects and lists around it: `setup`, `programs`, `codex`.
+    around: Vec<str>
+    /// The name of the value that begins there. Empty in a list.
+    name: str
+}
+
+/// `setup.programs.codex.on` for `on`.
+priv fn Spot.of(at: Spot, field: str) -> str {
+    let whole = std.text.join(at.around, ".")
+    if field == "" { whole } else if whole == "" { field.clone() } else { "$whole.$field" }
+}
+
+/// The reader names only the field itself, and one body can have several of that name. Up to `at` it has read the body, so
+/// that much is sound.
+priv fn spot(body: [u8], at: u64) -> Spot {
+    let open: Vec<str> = []
+    let (said, name): (str, str) = ("", "")
+    let i: u64 = 0
+    while i < body.len() && i < at {
+        match body[i] {
+            '"' => {
+                let from = i + 1
+                i = from
+                while i < body.len() && body[i] != '"' { i += if body[i] == '\\' { 2 } else { 1 } }
+                said = std.text.from_utf8_lossy(body[from..std.num.min(i, body.len())])
+            },
+            ':' => name = said.clone(),
+            ',' => name = "",
+            '{' | '[' => {
+                open.push(name.clone())
+                name = ""
+            },
+            '}' | ']' => { let _ = (try open.pop()).ok() },
+            _ => {},
+        }
+        i += 1
+    }
+    Spot { around: open.filter({ n => n != "" }), name }
+}
+
+/// A field that can be left alone or replaced, but not cleared.
+pub fn replaced<T>(move p: std.FieldPatch<T>, field: str) -> Option<T> fails { ix.store.Refused } {
+    match move p {
+        .Unchanged => .None,
+        .Set { value } => .Some(value),
+        .Clear => fail ix.store.Refused.Invalid { why: "The field $field cannot be null." },
+    }
+}
+
+priv const NAME_CHARS: u64 = 60
+
+/// A name as people will read it: 1 to 60 characters on one line.
+pub fn name(text: str) -> str fails { ix.store.Refused } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { fail ix.store.Refused.Invalid { why: "The name is empty." } }
+    if std.text.char_count(trimmed) > NAME_CHARS { fail ix.store.Refused.Invalid { why: "The name is longer than $NAME_CHARS characters." } }
+    if has_control(trimmed) { fail ix.store.Refused.Invalid { why: "The name must be one line without control characters." } }
+    trimmed
+}
+
+priv fn has_control(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < 32 || b == 127 { return true } }
+    false
+}
+
+pub fn new_name(move p: std.FieldPatch<str>) -> Option<str> fails { ix.store.Refused } {
+    let given = replaced(move p, "name")?
+    if given is .Some(text) { .Some(name(text)?) } else { .None }
+}
+
+/// A project's ID travels in a header and in addresses.
+pub fn project_id(text: str) -> str fails { ix.store.Refused } {
+    if text.len() > 64 || text == "" || ix.store.slug(text) != text {
+        fail ix.store.Refused.Invalid { why: "A project's ID is up to 64 lowercase Latin letters, digits and single hyphens between them." }
+    }
+    text.clone()
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct LimitInput {
+    /// One of `nusd`, `tokens` or `requests`.
+    priv unit: str
+    /// Not read for `equal` parts.
+    priv amount: i64 = 0
+    /// One of `minute`, `hour`, `day`, `week` or `month`. Requests are counted by the minute only, money never.
+    priv period: str
+    /// A higher amount until the period that is open now ends. Not for a minute.
+    priv raised_to: Option<i64> = .None
+    /// Leave a member the limit on money that the settings give. `amount` and `period` are not read then, `raised_to` is.
+    priv from_settings: bool = false
+    /// Only these models count: `openai/*`, `*/claude-opus*`. Not for a minute.
+    priv only: Option<str> = .None
+    /// Only of a project, in nusd: `amount` for each person apart, or `equal` parts of the limit for all, for the same period.
+    priv each: Option<str> = .None
+}
+
+/// What JavaScript holds exactly. As nanodollars it is nine million dollars, and it fits when counted in picodollars.
+priv const MOST: i64 = 9_007_199_254_740_991
+
+/// `raised_to` holds until the window that is open now ends. `of_person`: only there can the settings give a limit.
+pub fn limits(given: Vec<LimitInput>, h: Here, of_person: bool = false, of_project: bool = false) -> Vec<ix.core.Limit> fails { ix.store.Refused } {
+    let out: Vec<ix.core.Limit> = []
+    for l in given {
+        let (unit, scale): (ix.core.Unit, i64) = match l.unit {
+            "nusd" => (.Money, ix.core.PICO_PER_NANO),
+            "tokens" => (.Tokens, 1),
+            "requests" => (.Requests, 1),
+            _ => fail ix.store.Refused.Invalid { why: "The unit of a limit must be nusd, tokens or requests." },
+        }
+        if l.from_settings {
+            if !of_person || !(unit is .Money) { fail ix.store.Refused.Invalid { why: "The settings give a limit only to people, and only in nusd." } }
+            if h.settings.member_limit_nusd <= 0 { fail ix.store.Refused.Invalid { why: "The settings give members no limit." } }
+        }
+        let (amount, word): (i64, str) = if l.from_settings { (h.settings.member_limit_nusd, "month") } else { (l.amount, l.period.clone()) }
+        let period = ix.core.Period.from_word(word) ?? fail ix.store.Refused.Invalid { why: "The period of a limit must be minute, hour, day, week or month." }
+        let each: ix.core.Each = if l.each is .Some(w) { ix.core.Each.from_word(w) ?? fail ix.store.Refused.Invalid { why: "The field each must be amount or equal." } } else { .No }
+        if each is .Equal { amount = 0 }
+        if !(each is .Equal) && amount < 1 || amount > MOST { fail ix.store.Refused.Invalid { why: "A limit must be between 1 and $MOST." } }
+        let raised: Option<i64> = if l.raised_to is .Some(r) {
+            if period is .Minute { fail ix.store.Refused.Invalid { why: "A limit for a minute cannot be raised for one minute. Change its amount." } }
+            if each is .Equal { fail ix.store.Refused.Invalid { why: "Equal parts grow with the limit of the project. Raise that one." } }
+            if r <= amount || r > MOST { fail ix.store.Refused.Invalid { why: "raised_to must be above the amount and at most $MOST." } }
+            .Some(r * scale)
+        } else { .None }
+        out.push(ix.core.Limit {
+            unit, amount: amount * scale, period, raised_to: raised,
+            raised_until_ms: if raised is .Some(_) { h.calendar.window(period, h.now_ms).end_ms } else { 0 }, from_settings: l.from_settings,
+            only: std.text.trim(l.only ?? ""), each,
+        })
+    }
+    if ix.core.trouble_with(out, of_project) is .Some(why) { fail ix.store.Refused.Invalid { why } }
+    out
+}
+
+pub fn new_limits(move p: std.FieldPatch<Vec<LimitInput>>, h: Here, of_person: bool = false, of_project: bool = false) -> Option<Vec<ix.core.Limit>> fails { ix.store.Refused } {
+    let given = replaced(move p, "limits")?
+    if given is .Some(list) { .Some(limits(list, h, of_person, of_project)?) } else { .None }
+}
+
+/// An instant in RFC 3339, in Unix milliseconds.
+pub fn instant(text: str, field: str) -> i64 fails { ix.store.Refused } {
+    let t = (try std.time.parse_rfc3339(text)).ok() ?? fail ix.store.Refused.Invalid { why: "The field $field must be a time like 2027-01-23T09:00:00Z." }
+    t.ns / 1_000_000
+}
+
+priv fn new_end(move given: std.FieldPatch<str>) -> std.FieldPatch<i64> fails { ix.store.Refused } {
+    match move given { .Unchanged => .Unchanged, .Clear => .Clear, .Set { value } => .Set { value: instant(value, "expires_at")? } }
+}
+
+pub fn expiry(given: Option<str>) -> Option<i64> fails { ix.store.Refused } {
+    if given is .Some(text) { .Some(instant(text, "expires_at")?) } else { .None }
+}
+
+/// When recording stops: at most a day ahead. The console counts by its own clock, hence the minute of patience.
+pub fn recording_until(text: str, now_ms: i64) -> i64 fails { ix.store.Refused } {
+    let at = instant(text, "recording_until")?
+    if at <= now_ms { fail ix.store.Refused.Invalid { why: "recording_until is already over. Send null to stop recording." } }
+    if at > now_ms + DAY_MS + 60_000 { fail ix.store.Refused.Invalid { why: "Text can be recorded for at most 24 hours ahead." } }
+    at
+}
+
+pub fn person_change(move p: PersonPatch, h: Here) -> ix.store.PersonChange fails { ix.store.Refused } {
+    let PersonPatch { role, active, blocked, limits: list, access } = move p
+    let word = replaced(move role, "role")?
+    ix.store.PersonChange {
+        role: if word is .Some(w) { .Some(role_of(w)?) } else { .None }, active: replaced(move active, "active")?,
+        blocked: replaced(move blocked, "blocked")?, limits: new_limits(move list, h, true)?, access,
+    }
+}
+
+pub fn role_of(word: str) -> ix.core.Role fails { ix.store.Refused } {
+    ix.core.Role.from_word(word) ?? fail ix.store.Refused.Invalid { why: "The role must be owner, admin, member or viewer." }
+}
+
+pub fn project_change(move p: ProjectPatch, h: Here) -> ix.store.ProjectChange fails { ix.store.Refused } {
+    let ProjectPatch { name: called, blocked, limits: list, members, access, expires_at, pays_alone } = move p
+    ix.store.ProjectChange {
+        name: new_name(move called)?, blocked: replaced(move blocked, "blocked")?, limits: new_limits(move list, h, false, true)?, members, access,
+        expires_ms: new_end(move expires_at)?, pays_alone: replaced(move pays_alone, "pays_alone")?,
+    }
+}
+
+/// A person or a project that exists, or a new project.
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct OwnerInput {
+    /// One of `person` or `project`.
+    priv kind: str
+    priv id: Option<str> = .None
+    /// Name of a project that is made together with the key.
+    priv new: Option<str> = .None
+}
+
+pub fn owner(o: OwnerInput) -> ix.store.NewOwner fails { ix.store.Refused } {
+    match (o.kind, o.id, o.new) {
+        ("person", .Some(id), .None) => .Person { id: id.clone() },
+        ("project", .Some(id), .None) => .Project { id: id.clone() },
+        ("project", .None, .Some(new)) => .Named { name: name(new)? },
+        _ => fail ix.store.Refused.Invalid { why: "The owner must be a person or a project with an id, or a project with the name of a new one." },
+    }
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct PersonPatch {
+    /// One of `owner`, `admin`, `member` or `viewer`.
+    pub role: std.FieldPatch<str> = .Unchanged
+    /// `false`: they cannot sign in, and their keys stop working.
+    pub active: std.FieldPatch<bool> = .Unchanged
+    /// Their keys stop working, but they can sign in.
+    pub blocked: std.FieldPatch<bool> = .Unchanged
+    /// The whole list. A limit that is not in it is taken away, and then a member has the one from the settings.
+    pub limits: std.FieldPatch<Vec<LimitInput>> = .Unchanged
+    /// The whole rule. It holds for all their keys together. `null`: none of their own, and then a member has the one from the
+    /// settings. A rule with two `null` opens everything, whatever the settings say.
+    pub access: std.FieldPatch<ix.core.Access> = .Unchanged
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct ProjectPatch {
+    pub name: std.FieldPatch<str> = .Unchanged
+    /// All of its keys stop working.
+    pub blocked: std.FieldPatch<bool> = .Unchanged
+    /// The whole list. A limit that is not in it is taken away.
+    pub limits: std.FieldPatch<Vec<LimitInput>> = .Unchanged
+    /// IDs of people. `null`: open to everybody.
+    pub members: std.FieldPatch<Vec<str>> = .Unchanged
+    /// The whole rule. It holds for its keys and for every request that counts for it. `null`: there is none.
+    pub access: std.FieldPatch<ix.core.Access> = .Unchanged
+    /// `null`: it does not end.
+    pub expires_at: std.FieldPatch<str> = .Unchanged
+    /// Only with a money limit: nobody else's would hold.
+    pub pays_alone: std.FieldPatch<bool> = .Unchanged
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct ProjectInput {
+    pub name: str
+    /// Lowercase letters, digits and hyphens. It is made of the name unless it is said, and it cannot be changed later.
+    pub id: Option<str> = .None
+    pub limits: Vec<LimitInput> = []
+    /// IDs of people. Missing: open to everybody.
+    pub members: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct KeyInput {
+    pub name: str
+    pub owner: OwnerInput
+    pub limits: Vec<LimitInput> = []
+    /// Missing: never.
+    pub expires_at: Option<str> = .None
+    /// `null`: all providers. Wider than what is open to its owner, it is kept, and only what both open can be used.
+    pub providers: Option<Vec<ix.core.OpenProvider>> = .None
+    /// As in a change of a key. `null`: all models.
+    pub models: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct KeyPatch {
+    pub name: std.FieldPatch<str> = .Unchanged
+    pub enabled: std.FieldPatch<bool> = .Unchanged
+    /// The whole list. A limit that is not in it is taken away.
+    pub limits: std.FieldPatch<Vec<LimitInput>> = .Unchanged
+    /// The whole list. `null`: all providers. An empty list: none. Wider than what is open to its owner, it is kept, and only
+    /// what both open can be used.
+    pub providers: std.FieldPatch<Vec<ix.core.OpenProvider>> = .Unchanged
+    /// What it may use: `openai/*`, `*:free`, `gpt-6.3-astra` at any open provider, or the name of an alias. `*` is any run of
+    /// characters. `null`: all models. An empty list: none.
+    pub models: std.FieldPatch<Vec<str>> = .Unchanged
+    /// `null`: never.
+    pub expires_at: std.FieldPatch<str> = .Unchanged
+    /// Record its texts until then, for 24 hours at most. `null`: stop. Only an owner may.
+    pub recording_until: std.FieldPatch<str> = .Unchanged
+}
+
+/// What a member may not do to a key while the owner keeps keys to admins: loosen what an admin has set, or switch on what
+/// an admin has switched off. Switching off stays open to them.
+priv const KEPT: str = "Keys are made and limited by admins here. Ask one of them."
+
+pub fn new_key(k: KeyInput, actor: ix.access.Actor, h: Here) -> ix.store.NewKey fails { ix.store.Refused } {
+    let limits = limits(k.limits, h)?
+    let owner = owner(k.owner)?
+    if !actor.may(.ManageAll) {
+        if !may_own(h, actor) { fail ix.store.Refused.NotAllowed { why: KEPT } }
+        let own = ix.store.NewOwner.Person { id: actor.person.clone() }
+        if owner != own {
+            fail ix.store.Refused.NotAllowed { why: "Keys of projects and of other people are made by admins." }
+        }
+    }
+    ix.store.NewKey { name: name(k.name)?, owner, limits, expires_ms: expiry(k.expires_at)?, access: ix.core.Access { providers: k.providers.clone(), models: k.models.clone() } }
+}
+
+pub fn key_change(move p: KeyPatch, actor: ix.access.Actor, h: Here) -> ix.store.KeyChange fails { ix.store.Refused } {
+    let KeyPatch { name: called, enabled, limits: list, providers, models, expires_at, recording_until: until } = move p
+    if !(until is .Unchanged) && !actor.may(.ReadText) { fail ix.store.Refused.NotAllowed { why: "Only an owner can record what people send." } }
+    let (limits, on) = (new_limits(move list, h)?, replaced(move enabled, "enabled")?)
+    if !actor.may(.ManageAll) {
+        let loosens = on == .Some(true) || !(limits is .None && providers is .Unchanged && models is .Unchanged && expires_at is .Unchanged)
+        if loosens && !may_own(h, actor) { fail ix.store.Refused.NotAllowed { why: KEPT } }
+    }
+    ix.store.KeyChange {
+        name: new_name(move called)?, enabled: on, limits, providers, models,
+        expires_ms: new_end(move expires_at)?,
+        recording_until_ms: match move until { .Unchanged => .Unchanged, .Clear => .Clear, .Set { value } => .Set { value: recording_until(value, h.now_ms)? } },
+    }
+}
+
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+pub struct DeviceInput {
+    /// What people will call the machine.
+    pub name: str
+    /// How the programs there are going to be set up, for the list of machines. Missing: nobody says.
+    pub setup: ix.programs.SetupPatch = ix.programs.SetupPatch {}
+}

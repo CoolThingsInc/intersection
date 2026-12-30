@@ -1,0 +1,260 @@
+namespace ix.gate
+
+priv const HEALTH: u32 = 1
+priv const PROBE: u32 = 2
+
+/// The conversation with the client. Each hook does its own work and leaves: the same thread carries
+/// every other answer.
+layer Gate(setup: view Setup, flights: view std.sync.Mutex<Flights>, probes: view std.sync.Mutex<Probes>, balancer: view Balancer): http.Exchange
+    needs { ix.desk.Desk, ix.egress.Ways, Peers, std.sys.Clock }
+{
+    /// Everything else reaches the hooks without a route: `ix.wire` decides about it.
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", HEALTH)?
+        b.add(.Get, "/healthz/stream", PROBE)?
+    }
+
+    /// Whoever cannot be served hears it here, before one byte of the body is taken in.
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if meta.route_id == HEALTH || meta.route_id == PROBE {
+            return if req.head.content_length > 0 || req.head.chunked { .Reply(http.Response.text(413, "Nothing is read at this address.")) } else { .Proceed }
+        }
+        if ix.wire.is_ours(req.path()) {
+            if too_much_for_console(req) is .Some(answer) { return .Reply(answer) }
+            let from = origin_of(header_block(req), Peers.address(req.socket), setup.proxies)
+            let full = flights.with { mut f => f.room.enter(meta.request_id, neighbourhood(from.ip), true) }
+            return if full is .Some(_) { .Reply(console_is_full()) } else { .Proceed }
+        }
+        let now_ms = wall_ms()
+        let turned = match greet(req, now_ms) {
+            .Ok(Visit { route, caller }) => {
+                let .Some(full) = flights.with({ mut f => f.room.enter(meta.request_id, holder_of(caller), false) }) else {
+                    if !is_whole(req) { flights.with { mut f => f.expect(meta.request_id, setup, req, route, caller, now_ms) } }
+                    return .Proceed
+                }
+                Turned { why: no_room(full, caller), route: .Some(route), caller: .Some(caller) }
+            },
+            .Err(t) => t,
+        }
+        let id = flights.with { mut f => f.number(now_ms) }
+        .Reply(turn_away(setup, req, turned, id, now_ms, 1))
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == HEALTH {
+            balancer.saw(Peers.address(req.socket), wall_ms())
+            return .Reply(if balancer.is_warned() { http.Response.text(503, "leaving") } else { http.Response.text(200, "ok") })
+        }
+        if meta.route_id == PROBE { return probes.with { mut p => p.begin(meta.conn_id, std.sys.Clock.now()) } }
+        balancer.brought(Peers.address(req.socket), setup.proxies, wall_ms())
+        if ix.wire.is_ours(req.path()) {
+            return match to_console(setup, mut req) {
+                .Ok(call) => .Pipe { upstream: move call, flight: http.FlightId.new(meta.conn_id.raw()), read_ms_per_mib: SLOW_VISITOR_MS },
+                .Err(response) => .Reply(move response),
+            }
+        }
+        let t0_ns = std.sys.Clock.now()
+        let now_ms = wall_ms()
+        let id = flights.with {
+            mut f =>
+            let _ = f.arriving.remove(meta.request_id)
+            f.number(now_ms)
+        }
+        match take_in(setup, mut req, meta, id, now_ms, t0_ns) {
+            .Err(response) => .Reply(move response),
+            .Ok(departure) => {
+                let Departure { flight, call } = move departure
+                ix.desk.Desk.start(flight.started.clone())
+                let forgotten = flights.with { mut t => t.board(move flight) }
+                if move forgotten is .Some(f) { finish(move f, .Closed) }
+                .Pipe { upstream: move call, flight: http.FlightId.new(meta.conn_id.raw()) }
+            },
+        }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let now_ns = std.sys.Clock.now()
+        let note = flights.with {
+            mut t =>
+            // Nobody else will be asked, so the body is gone.
+            t.room.unload(meta.request_id)
+            t.on_head(meta.conn_id, mut head, now_ns)
+        }
+        if move note is .Some(op) { ix.desk.Desk.tape(move op) }
+    }
+
+    fn pipe_chunk(meta: http.RequestMeta, _flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        let now_ns = std.sys.Clock.now()
+        let (note, goes_on) = flights.with { mut t => t.on_chunk(meta.conn_id, chunk, done, now_ns, mut out) }
+        if move note is .Some(op) { ix.desk.Desk.tape(move op) }
+        if !goes_on { .Abort } else if done { .Done } else { .More }
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        probes.with { mut p => p.go_on(meta.conn_id, std.sys.Clock.now(), mut out) }
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.route_id == PROBE { return probes.with { mut p => p.end(meta.conn_id) } }
+        let gone = flights.with {
+            mut t =>
+            t.room.leave(meta.request_id)
+            t.land(meta.conn_id)
+        }
+        if move gone is .Some(f) { finish(move f, reason) }
+    }
+
+    fn on_body(meta: http.RequestMeta, bytes: u64) -> bool {
+        flights.with {
+            mut t =>
+            let full = t.room.grow(meta.request_id, bytes) ?? return true
+            t.full = full
+            false
+        }
+    }
+
+    fn on_lost(meta: http.RequestMeta) {
+        let late = flights.with {
+            mut t =>
+            t.room.leave(meta.request_id)
+            t.arriving.remove(meta.request_id)
+        }
+        if move late is .Some(started) { never_whole(move started, wall_ms()) }
+    }
+
+    /// The HTTP parser refused the request, or there was no room for the rest of its body. No other hook tells why.
+    fn on_refused(status: u16, received: [u8], socket: i32, meta: Option<http.RequestMeta>) -> Option<http.Response> {
+        let now_ms = wall_ms()
+        let (id, full) = flights.with {
+            mut f =>
+            // It is over, though the client may still be sending. Its line in the journal is written here.
+            if meta is .Some(m) {
+                f.room.leave(m.request_id)
+                let _ = f.arriving.remove(m.request_id)
+            }
+            (f.number(now_ms), f.full)
+        }
+        unparsed(setup, status, full, received, socket, id, now_ms)
+    }
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Hands a request that is over to the desk.
+fn finish(move f: Flight, close: http.StreamCloseReason) needs { ix.desk.Desk, std.sys.Clock } {
+    let (started, finished) = f.settle(close, std.sys.Clock.now(), wall_ms())
+    if started.recorded {
+        ix.desk.Desk.tape(.Close { id: started.id.clone(), at_us: finished.marks.done, whole: finished.state is .Ok })
+    }
+    ix.desk.Desk.finish(started, move finished)
+}
+
+/// An answer is about to go out: takes note of it and applies the header rules.
+fn Flights.on_head(mut t: Flights, conn: http.ConnId, mut head: http.ResponseHead, now_ns: u64) -> Option<ix.scribe.TapeOp> {
+    // Without a request on this connection it is the console's answer or one that the gate gave by itself.
+    let .Some(row) = t.row(conn) else { return .None }
+    if t.rows[row].stage is .Refused { .. } {
+        t.rows[row].status = head.status
+        t.rows[row].marks.head = t.rows[row].at_us(now_ns)
+    } else {
+        let type_ = head.headers.get("content-type") ?? ""
+        let encoding = head.headers.get("content-encoding") ?? ""
+        t.rows[row].provider_request_id = short(head.headers.get("request-id") ?? head.headers.get("x-request-id") ?? "")
+        t.rows[row].begin(head.status, type_, encoding, now_ns)
+        forward_response_headers(mut head.headers)
+        if t.rows[row].is_turned() { head.headers.set("content-type", t.rows[row].begin_turn(head.status)) ?? () }
+        // Our number is made of letters and digits, so it is a valid value.
+        head.headers.set("x-ix-request-id", t.rows[row].started.id) ?? ()
+    }
+    if !t.rows[row].started.recorded { return .None }
+    let at_us = t.rows[row].at_us(now_ns)
+    .Some(.Head { id: t.rows[row].started.id.clone(), at_us, head: head_text("HTTP/1.1 ${head.status}", head.headers) })
+}
+
+/// Writes the client's copy and lets the observer look at the provider's, which cannot change it. Answers what to record,
+/// and whether the stream may go on or end as it is.
+fn Flights.on_chunk(
+    mut t: Flights, conn: http.ConnId, chunk: [u8], done: bool, now_ns: u64, mut out: std.bytes.Bytes,
+) -> (Option<ix.scribe.TapeOp>, bool) {
+    let from = out.len()
+    let row = t.row(conn) ?? {
+        out.push_bytes(chunk)
+        return (.None, true)
+    }
+    let turned = true
+    if t.rows[row].turning is .None { out.push_bytes(chunk) } else { turned = t.rows[row].turn(chunk, done, mut out) }
+    let before = t.rows[row].bytes
+    let goes_on = t.rows[row].pass(chunk, done, now_ns) && turned
+    t.rows[row].bytes = before + (out.len() - from)
+    if !goes_on {
+        t.rows[row].broken = true
+        t.rows[row].whole = false
+    }
+    if !t.rows[row].started.recorded || out.len() == from { return (.None, goes_on) }
+    let at_us = t.rows[row].at_us(now_ns)
+    (.Some(.Chunk { id: t.rows[row].started.id.clone(), at_us, bytes: out.view_of()[from..].to_vec() }), goes_on)
+}
+
+/// What the parser refused, as far as it can be read. A body that is too large and a path that is not
+/// served get our own words, everything else the parser's plain answer.
+priv fn unparsed(setup: Setup, status: u16, full: Full, received: [u8], socket: i32, id: str, now_ms: i64) -> Option<http.Response>
+    needs { ix.desk.Desk, Peers }
+{
+    let scan: u64 = 0
+    if (status == 413 || status == 400 || status == 503) && http.next_head(received, mut scan, http.ConnLimits { max_head: MAX_HEAD, max_headers: MAX_HEADERS }) is .Whole { head, end } {
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes(received[0..std.num.min(end, received.len())])
+        let nothing = std.bytes.Span { off: end.to_u32(), len: 0 }
+        let req = http.Request.from_wire(http.WireRequest { head, body: nothing, trailers: nothing }, move rx)
+        req.socket = socket
+        // The console keeps no journal of its visitors.
+        if ix.wire.is_ours(req.path()) { return if status == 503 { .Some(console_is_full()) } else { .None } }
+        match greet(req, now_ms) {
+            .Err(t) => {
+                // A path with `%2F` or `|` is a path we do not serve, not a broken request.
+                if status != 400 || t.why is .PathNotFound { .. } { return .Some(turn_away(setup, req, t, id, now_ms, 1)) }
+            },
+            .Ok(visit) => {
+                if status == 503 {
+                    let Visit { route, caller } = visit
+                    return .Some(turn_away(setup, req, Turned { why: no_room(full, caller), route: .Some(route), caller: .Some(caller) }, id, now_ms, 1))
+                }
+                if status == 413 {
+                    let started = describe(setup, req, id, now_ms)
+                    note_route(mut started, visit.route)
+                    note_caller(mut started, visit.caller)
+                    return .Some(refuse(move started, too_large(visit, req, now_ms), dialect_of(req), 1))
+                }
+            },
+        }
+    }
+    let (method, path) = request_line(received)
+    let ip = if Peers.address(socket) is .Some(ip) { ip.text() } else { "" }
+    let started = ix.core.Started { id: id.clone(), at_ms: now_ms, method: move method, path: move path, ip }
+    let finished = ix.core.Finished { id: id.clone(), at_ms: now_ms, state: .Failed, http_status: status, marks: ix.core.Marks {} }
+    ix.desk.Desk.answer(move started, move finished)
+    .None
+}
+
+/// The checks before the size of the body are about the project and the provider. They come first here
+/// too, or the answer would depend on how much somebody sent.
+priv fn too_large(visit: Visit, req: http.Request, now_ms: i64) -> ix.refusal.Refusal needs { ix.desk.Desk } {
+    let large = ix.refusal.Refusal.BodyTooLarge { limit_mb: MAX_BODY >> 20 }
+    let ask = ix.desk.Ask {
+        provider: visit.route.provider.clone() ?? "", family: visit.route.family, format: visit.route.format.clone(), model: .None,
+        project_header: req.header("x-ix-project"),
+    }
+    in_order(move large, ix.desk.Desk.admit(visit.caller, ask, now_ms))
+}
+
+/// Method and path of a request that could not be parsed. No query: it can carry a key. Anything that
+/// does not look like a request line, such as a TLS greeting, leaves both empty.
+priv fn request_line(received: [u8]) -> (str, str) {
+    let line: [u8] = received[0..std.num.min(std.bytes.find(received, 0, received.len(), b"\r\n"), 300)]
+    if line.any({ c => c < ' ' || c > '~' }) { return ("", "") }
+    let gap = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if gap > 10 { return ("", "") }
+    let from = std.num.min(gap + 1, line.len())
+    let to = std.num.min(std.bytes.find_byte(line, from, line.len(), ' '), std.bytes.find_byte(line, from, line.len(), '?'))
+    (std.text.from_utf8_lossy(line[0..gap]), short(std.text.from_utf8_lossy(line[from..to])))
+}

@@ -1,0 +1,57 @@
+# Install:   tar -xzf intersection-1.2.3-linux-amd64.tar.gz -C /opt
+#            ln -sfn intersection-1.2.3 /opt/intersection
+#            cp /opt/intersection/systemd/intersection.service /etc/systemd/system/
+#            ln -sfn /opt/intersection/systemd/ix /usr/local/bin/ix
+#            systemctl enable --now intersection
+#            journalctl -u intersection      shows the link for the first sign-in
+# Upgrade:   unpack the new version, move the link, then: systemctl reload intersection
+#            Running answers go on in the old version, new requests go to the new one.
+# Go back:   move the link to the old folder and reload.
+# Commands:  (they need the package dbus, which only the smallest systems lack)
+#            ix doctor, ix backup, ix restore FILE, as root. FILE has to lie where the service can read it:
+#            /var/lib/intersection/backups is such a place, a home folder is not.
+[Unit]
+Description=Intersection, a gateway to language models
+Documentation=https://github.com/CoolThingsInc/intersection
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/opt/intersection/bin/ix start
+# The shell's own `kill`: a small system may have no other.
+ExecReload=/bin/sh -c 'kill -HUP $MAINPID'
+Environment=IX_ASSETS=/opt/intersection/app IX_DATA=/var/lib/intersection
+# Your settings, a line each: IX_PUBLIC_URL=https://ix.example.com
+# Only this computer reaches port 8080, which is enough for a proxy on it (deploy/proxy). To let the network in
+# without one, unencrypted, add: IX_ANY_ADDRESS=1
+EnvironmentFile=-/etc/intersection.env
+Restart=always
+RestartSec=1
+# Wrong settings do not get better by trying again.
+RestartPreventExitStatus=2
+# Only the first process is told to stop; it lets running answers finish.
+KillMode=mixed
+TimeoutStopSec=1h
+
+# A user of its own that exists while the service runs, and nothing it does not need.
+DynamicUser=yes
+StateDirectory=intersection
+StateDirectoryMode=0700
+RuntimeDirectory=intersection
+RuntimeDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

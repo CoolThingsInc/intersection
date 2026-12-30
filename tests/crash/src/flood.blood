@@ -1,0 +1,96 @@
+namespace crash
+
+/// What writing down costs, with everything that belongs to it: the ledger, limits on key, person and project, counters
+/// and the log. `per_second` 0: as fast as the scribe can. With 16 `at_once` a request begins and ends in one batch, with
+/// thousands never. The log goes to the standard output, the numbers to the error output, so call it with `> /dev/null`.
+fn flood(office: ix.desk.Office, instruments: ix.telemetry.Instruments, data: str, count: u64, per_second: u64, at_once: u64) needs { std.sys.Host, std.tasks.Tasks } {
+    scope {
+        let scribe = fork { write_with(office, instruments, data) }
+        if office.wait_open() {
+            let from_ns = std.perf.now_ns()
+            provide { ix.desk.Desk.Live(office.share()) } { pour(office, count, per_second, at_once) }
+            while office.waiting() > 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            let took_ns = std.perf.now_ns() - from_ns
+            std.sys.Stdio.eprintln("$count requests in ${took_ns / 1_000_000} ms, ${count * 1_000_000_000 / took_ns} a second")
+        }
+        office.retire()
+        scribe.join_ok()
+    }
+}
+
+fn prepare(data: str) needs { std.sys.Host } fails { sql.Error } {
+    provide { sql.sqlite.Open(std.path.join(data, "ix.db"), ix.store.options()) } {
+        ix.store.migrate()?
+        sql.tx_write { mut tx => settle_in(mut tx)? }?
+    }
+}
+
+/// Twenty people with a key each in five projects, and two limits on all of them.
+priv fn settle_in(mut tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    for i in 0..5u64 { let _ = tx.exec(sql"INSERT INTO project(id, name, created_ms) VALUES(${"project-$i"}, ${"Project $i"}, 1) ON CONFLICT(id) DO NOTHING")? }
+    for i in 0..20u64 {
+        let _ = tx.exec(sql"INSERT INTO person(id, name, email, role, created_ms) VALUES(${person(i)}, ${"Person $i"}, ${"p$i@example.com"}, 'member', 1) ON CONFLICT(id) DO NOTHING")?
+        let _ = tx.exec(sql"INSERT INTO key(id, name, owner_kind, owner, enabled, created_ms) VALUES(${key(i)}, ${"Key $i"}, 1, ${person(i)}, 1, 1) ON CONFLICT(id) DO NOTHING")?
+        let _ = tx.exec(sql"INSERT INTO device(id, key, kind, name, sha256, tail, created_ms) VALUES(${device(i)}, ${key(i)}, 0, 'Mac', ${ix.core.Digest.of("secret $i").to_bytes()}, 'tail', 1) ON CONFLICT(id) DO NOTHING")?
+        for (scope, subject) in [(0i64, key(i)), (1, person(i)), (2, "project-${i % 5}")] {
+            for unit in [0i64, 1] {
+                let _ = tx.exec(sql"INSERT INTO limits(scope, subject, unit, amount, period) VALUES($scope, $subject, $unit, 4000000000000000000, 3) ON CONFLICT(scope, subject, unit) DO NOTHING")?
+            }
+        }
+    }
+}
+
+priv fn key(n: u64) -> str { "key_01JFX3K0QZ8V6T4R2P9M7N5B${10 + n % 20}" }
+priv fn person(n: u64) -> str { "per_01JF8Q0QZ8V6T4R2P9M7N5B${10 + n % 20}" }
+priv fn device(n: u64) -> str { "dev_01JF9A0QZ8V6T4R2P9M7N5B${10 + n % 20}" }
+
+priv fn write_with(office: ix.desk.Office, instruments: ix.telemetry.Instruments, data: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process }
+{
+    provide {
+        ix.gate.Streams.Nothing, ix.telemetry.Telemetry.Live(instruments.share()), ix.notify.Notify.Nobody, ix.vault.Vault.Plain, ix.egress.Egress.Nowhere,
+        ix.disk.Disk.Unknown,
+    } { ix.scribe.run(office, ix.core.Config { data: data.clone(), assets: "/nowhere" }) }
+}
+
+priv fn pour(office: ix.desk.Office, count: u64, per_second: u64, at_once: u64) needs { ix.desk.Desk, std.sys.Clock } {
+    let began_ns = std.sys.Clock.now()
+    let running: std.VecDeque<(ix.core.Started, ix.core.Finished)> = std.VecDeque.new()
+    for n in 0..count {
+        if per_second > 0 {
+            let due_ns = began_ns + n * 1_000_000_000 / per_second
+            let now_ns = std.sys.Clock.now()
+            if due_ns > now_ns { std.sys.Clock.sleep(std.time.nanos(due_ns - now_ns)) }
+        } else {
+            while office.waiting() > 8_000 { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        if running.len() >= at_once { if running.pop_front() is .Some(old) { ix.desk.Desk.finish(old.0, old.1) } }
+        let (s, f) = real_request(n, std.sys.Clock.wall().ns / 1_000_000)
+        ix.desk.Desk.start(s.clone())
+        running.push_back((s, f))
+    }
+    while running.pop_front() is .Some(old) { ix.desk.Desk.finish(old.0, old.1) }
+}
+
+/// As the gate describes one: Claude Code asks Anthropic, with a long history out of the cache.
+priv fn real_request(n: u64, at_ms: i64) -> (ix.core.Started, ix.core.Finished) {
+    let id: str = "ixr_"
+    ix.core.push_base32(mut id, at_ms.to_u64(), 10)
+    // The gate's come from a counter with a random beginning, and end with what nobody can guess.
+    ix.core.push_base32(mut id, n & 0xff_ffff, 5)
+    ix.core.push_base32(mut id, n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 9, 11)
+    let s = ix.core.Started {
+        id: id.clone(), at_ms, key: key(n), device: device(n), person: .Some(person(n)), project: .Some("project-${n % 5}"), project_from: .Header,
+        provider: "anthropic", account: "acc_01JFX7K0QZ8V6T4R2P9M7N5B", family: .Messages, method: "POST", path: "/anthropic/v1/messages",
+        model: if n % 3 == 0 { "claude-haiku-5-5" } else { "claude-opus-5-6" }, stream: true, client: "claude-cli/2.1.357 (external, cli)", ip: "10.20.3.${n % 200}",
+        session: "0b5f1c9e-6f0e-4f0e-9d58-3c2a7a${100_000 + n % 300}", request_bytes: 180_000 + n % 9_000,
+    }
+    let tokens = ix.core.Tokens { input: 12 + (n % 90).to_i64(), cache_read: 91_200, cache_write_short: 462, output: 190 + (n % 300).to_i64() }
+    let cost = 45_000_000_000 + (n % 1_000).to_i64() * 1_000_000
+    let bill = ix.core.Bill { usage: .Final, tokens, cost: .Some(cost), charge_cost: cost, charge_tokens: tokens.total(), price_match: .Exact, saved: cost * 4 }
+    let marks = ix.core.Marks { checked: 80, sent: 140 + n % 50, head: 710_000 + n % 90_000, first_token: 715_000 + n % 90_000, done: 3_100_000 + n % 900_000 }
+    (s, ix.core.Finished {
+        id: id.clone(), at_ms: at_ms + 3_100, state: .Ok, http_status: 200, marks, response_bytes: 9_000 + n % 5_000, served_model: "claude-opus-5-6-20261201",
+        provider_request_id: "req_011CSHoEeqs5C35K2UUq${n * 7_919_137 % 100_000_007}", stop_reason: "end_turn", bill: .Some(bill),
+    })
+}

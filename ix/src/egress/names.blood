@@ -1,0 +1,80 @@
+namespace ix.egress
+
+/// An address that did not answer is tried last for this long.
+priv const DEAD_NS: u64 = 5 * 60_000_000_000
+/// A name that is on no list is forgotten after this long without a question.
+priv const FORGET_NS: u64 = 10 * 60_000_000_000
+
+/// The addresses of the names we call. A name keeps its last addresses until it gets new ones: they may still
+/// work when nobody can be asked, and nothing at all certainly does not.
+struct Names { rows: Map<str, Row> }
+
+priv struct Row {
+    /// In the order the resolver gave them.
+    addresses: Vec<str> = []
+    /// Addresses that did not answer, and when that was.
+    dead: Vec<(str, u64)> = []
+    /// Why the last look brought nothing. Empty: it brought something.
+    trouble: str = ""
+    /// Answers so far, good and bad.
+    answers: u64 = 0
+    used_ns: u64
+}
+
+fn Names.new() -> Names { Names { rows: Map.new() } }
+
+/// Those that work first. The longest dead come before those that have just died.
+fn Names.addresses(mut n: Names, host: str, now_ns: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let _ = n.rows.modify(host) { mut row => row.list(mut out, now_ns) }
+    out
+}
+
+priv fn Row.list(mut row: Row, mut out: Vec<str>, now_ns: u64) {
+    row.used_ns = now_ns
+    row.dead = [d.clone() for d in row.dead if now_ns.saturating_sub(d.1) < DEAD_NS]
+    for a in row.addresses { if !row.is_dead(a) { out.push(a.clone()) } }
+    for d in row.dead { if row.addresses.contains(d.0) { out.push(d.0.clone()) } }
+}
+
+priv fn Row.is_dead(row: Row, address: str) -> bool { row.dead.any({ d => d.0 == address }) }
+
+priv fn Row.bury(mut row: Row, address: str, now_ns: u64) {
+    row.dead = [d.clone() for d in row.dead if d.0 != address]
+    row.dead.push((address.clone(), now_ns))
+}
+
+fn Names.note_dead(mut n: Names, host: str, address: str, now_ns: u64) {
+    let _ = n.rows.modify(host) { mut row => row.bury(address, now_ns) }
+}
+
+/// What a look at `host` brought: addresses, or why there are none. Answers whether that is news.
+fn Names.learn(mut n: Names, host: str, found: Vec<str>, trouble: str, now_ns: u64) -> bool {
+    let row = n.rows.remove(host) ?? Row { used_ns: now_ns }
+    let news = row.trouble.is_empty() != trouble.is_empty() || row.answers == 0 && !trouble.is_empty()
+    if !found.is_empty() { row.addresses = found.clone() }
+    row.trouble = trouble.clone()
+    row.answers = row.answers.saturating_add(1)
+    n.rows.insert(host.clone(), move row)
+    news
+}
+
+fn Names.answers(n: Names, host: str) -> u64 { match n.rows.get_view(host) { .Some(row) => row.answers, .None => 0 } }
+
+fn Names.trouble(n: Names, host: str) -> str {
+    let why = match n.rows.get_view(host) { .Some(row) => row.trouble.clone(), .None => "" }
+    if why.is_empty() { "nobody has answered yet" } else { why }
+}
+
+fn Names.knows(n: Names, host: str) -> bool { match n.rows.get_view(host) { .Some(row) => !row.addresses.is_empty(), .None => false } }
+
+/// Every name to look at again: those on the list, and others that were asked for not long ago.
+fn Names.due(mut n: Names, listed: Vec<str>, now_ns: u64) -> Vec<str> {
+    let out = listed.clone()
+    let others = [host.clone() for host in n.rows.keys_view() if !listed.contains(host)]
+    for host in others {
+        let used_ns = match n.rows.get_view(host) { .Some(row) => row.used_ns, .None => 0 }
+        if now_ns.saturating_sub(used_ns) < FORGET_NS { out.push(host.clone()) } else { let _ = n.rows.remove(host) }
+    }
+    out
+}

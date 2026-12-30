@@ -1,0 +1,1075 @@
+/// Changes to what an installation consists of: providers with their accounts, aliases, prices, ways to sign in,
+/// notification channels and settings. The console and `ix apply` both come here, so everything a value has to
+/// satisfy is checked here. Otherwise the same rules as in `changes.blood`: inside the caller's transaction, one
+/// line in the audit log for a change and none for what was so already.
+namespace ix.store
+
+/// A secret of somebody else's as it is stored: a provider's key, a client secret, the address of a webhook.
+@derive(Eq, Show)
+pub enum Credential {
+    /// A server of one's own often asks for none.
+    Nothing
+    /// Typed in the console, sealed by `ix.vault`.
+    Sealed { secret: Vec<u8>, tail: str }
+    /// `env:NAME` or `file:PATH`: read there whenever it is needed. `tail` is of what is there now.
+    Outside { source: str, tail: str }
+}
+
+pub fn Credential.secret(c: Credential) -> Option<Vec<u8>> { if c is .Sealed { secret, .. } { .Some(secret.clone()) } else { .None } }
+
+pub fn Credential.source(c: Credential) -> str { if c is .Outside { source, .. } { source.clone() } else { "" } }
+
+pub fn Credential.tail(c: Credential) -> str {
+    match c { .Nothing => "", .Sealed { tail, .. } => tail.clone(), .Outside { tail, .. } => tail.clone() }
+}
+
+/// The last four characters of a secret, to tell one from another. A short one keeps them to itself.
+pub fn tail_of(secret: str) -> str {
+    // Of the secret inside, and not of a bracket.
+    if ix.egress.uses_machine(secret) { return ix.egress.OF_MACHINE }
+    if ix.egress.is_grant(secret) { return tail_of(ix.egress.known_by(secret)) }
+    let count = std.text.char_count(secret)
+    if count < 12 { return "" }
+    let out: str = ""
+    let at: u64 = 0
+    for c in secret.chars() {
+        if at + 4 >= count { out.push(std.text.from_scalar(c)) }
+        at += 1
+    }
+    out
+}
+
+/// Tells the audit log that a secret changed without telling the secret.
+priv fn note_credential(mut d: Diff, was_source: str, was_tail: str, had: bool, now: Credential) {
+    d.text("source", was_source, now.source())
+    if now is .Sealed { .. } {
+        // Two secrets can end alike, so a new one is always written down.
+        d.json("secret", "$had", "\"replaced\"")
+    } else {
+        d.text("tail", was_tail, now.tail())
+    }
+}
+
+priv fn given(new: Option<str>, was: str) -> str { if new is .Some(text) { text.clone() } else { was.clone() } }
+
+priv fn invalid(move why: str) -> Refused { Refused.Invalid { why } }
+
+/// Writes a change down unless everything was so already.
+priv fn noted(mut tx: sql.Tx, by: Author, kind: str, id: str, d: Diff) needs { sql.Db } fails { sql.Error } {
+    if !d.is_empty() { changed(mut tx, by, action: "change", kind: kind.clone(), target: id.clone(), changes: d.done())? }
+}
+
+// Providers
+
+@derive(sql.Row, Eq, Show)
+pub struct ProviderRow {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub address: str
+    /// JSON list.
+    pub formats: str
+    /// JSON object, sorted: `ix.core.Provider.paths`.
+    pub paths: str
+    pub billing: i64
+    pub prices: str
+    pub zone: str
+    pub enabled: bool
+    /// When we found out by ourselves what it speaks. 0: not yet. `.None`: we were told.
+    pub found_ms: Option<i64>
+    /// When its address last began to lead to another server. What it listed and answered before was that one's.
+    pub moved_ms: Option<i64> = .None
+    /// JSON list: `ix.core.Provider.native`.
+    pub native: str = "[]"
+    pub keeps_encoding: bool = false
+    /// JSON list: `ix.core.Provider.headers`.
+    pub headers: str = "[]"
+    pub most_at_once: i64 = 0
+    /// `ix.egress.own_proxy` reads both.
+    pub proxy: str = ""
+    pub proxy_secret: Option<Vec<u8>> = .None
+    /// Nobody has said whose prices apply. Its first list of models decides.
+    pub open_prices: bool = false
+}
+
+/// Whether `formats` are only assumed, because nobody has seen this provider answer.
+pub fn ProviderRow.is_untested(p: ProviderRow) -> bool { p.found_ms == .Some(0) }
+
+/// Living providers in the owner's order.
+pub fn providers(tx: sql.Tx) -> Vec<ProviderRow> needs { sql.Db } fails { sql.Error } { provider_rows(tx, .None)? }
+
+/// `only`: just this one.
+priv fn provider_rows(tx: sql.Tx, only: Option<str>) -> Vec<ProviderRow> needs { sql.Db } fails { sql.Error } {
+    let which = if only is .Some(id) { sql"id = $id" } else { sql"1 = 1" }
+    tx.query_as<ProviderRow>(sql"""
+        SELECT id, name, kind, address, formats, paths, billing, prices, zone, enabled, found_ms, moved_ms, native, keeps_encoding, headers, most_at_once, proxy, proxy_secret, open_prices
+        FROM provider
+        WHERE deleted_ms IS NULL AND $which ORDER BY position, id
+        """)?
+}
+
+/// The way out of one provider. `shown`: nothing for the general one, `none` for a straight way, the address of a proxy
+/// without its password, or the place where it stands. `secret`: the whole address, sealed, if it has a password.
+@derive(Eq)
+pub struct OwnProxy { pub shown: str = "", pub secret: Option<Vec<u8>> = .None }
+
+pub struct NewProvider {
+    /// First segment of its path and prefix of its models. Never changes.
+    pub id: str
+    pub name: str
+    pub kind: ix.core.Kind
+    pub address: str
+    pub formats: Vec<str>
+    /// Formats that do not stand below the address, with their own paths.
+    pub paths: Map<str, str> = Map.new()
+    pub billing: ix.core.Billing = .Billed
+    /// Whose price list applies. Empty: only the owner's own prices.
+    pub prices: str = ""
+    pub zone: str = ""
+    pub enabled: bool = true
+    /// Nobody has said what it speaks: `formats` are assumed until it answers.
+    pub untested: bool = false
+    pub native: Vec<ix.core.FormatRule> = []
+    pub keeps_encoding: bool = false
+    pub headers: Vec<ix.core.Header> = []
+    pub most_at_once: i64 = 0
+    pub proxy: OwnProxy = OwnProxy {}
+    /// [[ProviderRow.open_prices]].
+    pub open_prices: bool = false
+}
+
+/// The last in order. One that was deleted comes back under its old ID, without its old accounts.
+pub fn create_provider(mut tx: sql.Tx, by: Author, p: NewProvider) needs { sql.Db } fails { sql.Error, Refused } {
+    if !is_word(p.id) { fail invalid("\"${p.id}\" cannot be a provider's ID. It is up to 64 lowercase Latin letters, digits and single hyphens between them.") }
+    if ix.wire.is_reserved(p.id) { fail invalid("\"${p.id}\" is an address of our own. Give the provider another ID.") }
+    if (providers(tx)?).any({ x => x.id == p.id }) { fail Refused.NameTaken { why: "There is already a provider \"${p.id}\"." } }
+    let row = ProviderRow {
+        id: p.id.clone(), name: p.name.clone(), kind: p.kind.word(), address: p.address.clone(), formats: std.json.encode(p.formats),
+        paths: paths_text(p.paths), billing: p.billing.number(), prices: p.prices.clone(), zone: p.zone.clone(), enabled: p.enabled,
+        found_ms: if p.untested { .Some(0) } else { .None }, native: std.json.encode(p.native), keeps_encoding: p.keeps_encoding, open_prices: p.open_prices,
+        headers: std.json.encode(p.headers), most_at_once: p.most_at_once, proxy: p.proxy.shown.clone(), proxy_secret: p.proxy.secret.clone(),
+    }
+    row.check()?
+    let last = tx.scalar<i64>(sql"SELECT coalesce(max(position), 0) FROM provider")?
+    let _ = tx.exec(sql"""
+        INSERT INTO provider(id, name, kind, address, formats, paths, billing, prices, zone, enabled, position, created_ms, found_ms, native,
+            keeps_encoding, headers, most_at_once, proxy, proxy_secret, open_prices)
+        VALUES(${row.id}, ${row.name}, ${row.kind}, ${row.address}, ${row.formats}, ${row.paths}, ${row.billing}, ${row.prices}, ${row.zone},
+            ${row.enabled}, ${last + 1}, ${by.now_ms}, ${row.found_ms}, ${row.native}, ${row.keeps_encoding}, ${row.headers},
+            ${row.most_at_once}, ${row.proxy}, ${row.proxy_secret}, ${row.open_prices})
+        ON CONFLICT(id) DO UPDATE SET name = excluded.name, kind = excluded.kind, address = excluded.address,
+            formats = excluded.formats, paths = excluded.paths, billing = excluded.billing, prices = excluded.prices, zone = excluded.zone,
+            enabled = excluded.enabled, position = excluded.position, found_ms = excluded.found_ms, moved_ms = excluded.created_ms, deleted_ms = NULL,
+            native = excluded.native, keeps_encoding = excluded.keeps_encoding, headers = excluded.headers,
+            most_at_once = excluded.most_at_once, proxy = excluded.proxy, proxy_secret = excluded.proxy_secret, open_prices = excluded.open_prices
+        """)?
+    let d = Diff.new()
+    d.json("name", "null", std.json.encode(row.name))
+    d.json("address", "null", std.json.encode(row.address))
+    changed(mut tx, by, action: "create", kind: "provider", target: p.id.clone(), changes: d.done())?
+}
+
+/// What to change about a provider; the rest stays.
+pub struct ProviderChange {
+    pub name: Option<str> = .None
+    pub kind: Option<ix.core.Kind> = .None
+    pub address: Option<str> = .None
+    pub formats: Option<Vec<str>> = .None
+    pub paths: Option<Map<str, str>> = .None
+    pub billing: Option<ix.core.Billing> = .None
+    pub prices: Option<str> = .None
+    pub zone: Option<str> = .None
+    pub enabled: Option<bool> = .None
+    pub native: Option<Vec<ix.core.FormatRule>> = .None
+    pub keeps_encoding: Option<bool> = .None
+    pub headers: Option<Vec<ix.core.Header>> = .None
+    pub most_at_once: Option<i64> = .None
+    pub proxy: Option<OwnProxy> = .None
+    /// Lets the accounts take their keys along to another origin. Only for whoever works on the server itself.
+    pub keep_keys: bool = false
+}
+
+/// Whether both addresses lead to the same computer in the same way: scheme, host and port.
+pub fn is_same_origin(a: str, b: str) -> bool { origin_of(a) == origin_of(b) }
+
+priv fn origin_of(address: str) -> str {
+    let origin = std.text.ascii_lower_str(ix.core.split_address(address).0)
+    for (scheme, port) in [("https://", ":443"), ("http://", ":80")] {
+        if origin.starts_with(scheme) && origin.ends_with(port) { return origin[..origin.len() - port.len()].clone() }
+    }
+    origin
+}
+
+/// Whoever changes the address says where the keys are sent. A key that was typed is never shown again, and sending it
+/// to a computer of one's own would show it. So with another origin the accounts lose their keys.
+priv fn take_keys_away(mut tx: sql.Tx, by: Author, provider: str) needs { sql.Db } fails { sql.Error } {
+    for a in accounts_of(tx, provider)? {
+        if !a.has_key() { continue }
+        let _ = tx.exec(sql"UPDATE account SET secret = NULL, source = ${ix.vault.LOST}, tail = '' WHERE id = ${a.id}")?
+        let d = Diff.new()
+        d.json("secret", "true", "\"erased\"")
+        noted(mut tx, by, "account", a.id, d)?
+    }
+}
+
+pub fn change_provider(mut tx: sql.Tx, by: Author, id: str, c: ProviderChange) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = provider_now(tx, id)?
+    let now = ProviderRow {
+        id: id.clone(), name: given(c.name, was.name), kind: if c.kind is .Some(k) { k.word() } else { was.kind.clone() },
+        address: given(c.address, was.address),
+        formats: if c.formats is .Some(f) { std.json.encode(f) } else { was.formats.clone() },
+        paths: if c.paths is .Some(p) { paths_text(p) } else { was.paths.clone() },
+        billing: if c.billing is .Some(b) { b.number() } else { was.billing },
+        prices: given(c.prices, was.prices), zone: given(c.zone, was.zone), enabled: c.enabled ?? was.enabled, found_ms: was.found_ms, moved_ms: was.moved_ms,
+        native: if c.native is .Some(n) { std.json.encode(n) } else { was.native.clone() }, keeps_encoding: c.keeps_encoding ?? was.keeps_encoding,
+        headers: if c.headers is .Some(h) { std.json.encode(h) } else { was.headers.clone() }, most_at_once: c.most_at_once ?? was.most_at_once,
+        proxy: if c.proxy is .Some(p) { p.shown.clone() } else { was.proxy.clone() }, proxy_secret: if c.proxy is .Some(p) { p.secret.clone() } else { was.proxy_secret.clone() },
+        open_prices: was.open_prices && c.prices is .None,
+    }
+    let moves = !is_same_origin(was.address, now.address)
+    if moves { now.moved_ms = .Some(by.now_ms) }
+    // The console sends the formats along with a new address. Only other ones are somebody's word.
+    if now.formats != was.formats || now.paths != was.paths { now.found_ms = .None }
+    if now == was { return }
+    now.check()?
+    let _ = tx.exec(sql"""
+        UPDATE provider SET name = ${now.name}, kind = ${now.kind}, address = ${now.address}, formats = ${now.formats},
+            paths = ${now.paths}, billing = ${now.billing}, prices = ${now.prices}, zone = ${now.zone}, enabled = ${now.enabled},
+            found_ms = ${now.found_ms}, moved_ms = ${now.moved_ms}, native = ${now.native}, keeps_encoding = ${now.keeps_encoding},
+            headers = ${now.headers}, most_at_once = ${now.most_at_once}, proxy = ${now.proxy},
+            proxy_secret = ${now.proxy_secret},
+            open_prices = ${now.open_prices}
+        WHERE id = $id
+        """)?
+    let d = Diff.new()
+    d.text("name", was.name, now.name)
+    d.text("kind", was.kind, now.kind)
+    d.text("address", was.address, now.address)
+    d.json("formats", was.formats, now.formats)
+    d.json("paths", was.paths, now.paths)
+    d.text("billing", billing_word(was.billing), billing_word(now.billing))
+    d.text("prices", was.prices, now.prices)
+    d.text("zone", was.zone, now.zone)
+    d.flag("enabled", was.enabled, now.enabled)
+    d.json("native", was.native, now.native)
+    d.flag("keeps_encoding", was.keeps_encoding, now.keeps_encoding)
+    d.json("headers", was.headers, now.headers)
+    d.text("proxy", was.proxy, now.proxy)
+    // Only the password is another one.
+    if was.proxy == now.proxy && was.proxy_secret != now.proxy_secret { d.json("proxy_password", "true", "\"changed\"") }
+    d.json("most_at_once", "${was.most_at_once}", "${now.most_at_once}")
+    noted(mut tx, by, "provider", id, d)?
+    // Without TLS a proxy reads the keys.
+    let read_along = (was.proxy != now.proxy || was.proxy_secret != now.proxy_secret) && now.proxy != "" && now.proxy != ix.egress.DIRECT && std.text.ascii_lower_str(now.address.clone()).starts_with("http://")
+    if read_along && !moves && !c.keep_keys { take_keys_away(mut tx, by, id)? }
+    if !moves { return }
+    // Nobody has asked the new server yet what it has.
+    let _ = tx.exec(sql"DELETE FROM provider_model WHERE provider = $id")?
+    if !c.keep_keys { take_keys_away(mut tx, by, id)? }
+}
+
+/// Puts what a provider has turned out to speak in the place of what was assumed. `address`: where it was asked.
+/// `false`, and nothing happens, when it has another address by now or somebody has named its formats.
+pub fn put_found(mut tx: sql.Tx, by: Author, id: str, address: str, formats: Vec<str>, paths: Map<str, str>) -> bool needs { sql.Db } fails { sql.Error } {
+    let rows = providers(tx)?
+    let .Some(was) = rows.find({ p => p.id == id && p.address == address && p.is_untested() }) else { return false }
+    let (speaks, places) = (std.json.encode(formats), paths_text(paths))
+    let _ = tx.exec(sql"UPDATE provider SET formats = $speaks, paths = $places, found_ms = ${by.now_ms} WHERE id = $id")?
+    let d = Diff.new()
+    d.json("formats", was.formats, speaks)
+    d.json("paths", was.paths, places)
+    noted(mut tx, by, "provider", id, d)?
+    true
+}
+
+/// Lets the first list of a provider decide whose prices apply, when nobody else has. `maker`: whether it names models of
+/// several makers, as only a gateway to others does.
+pub fn put_open_prices(mut tx: sql.Tx, by: Author, id: str, maker: bool) needs { sql.Db } fails { sql.Error } {
+    let rows = provider_rows(tx, .Some(id.clone()))?
+    let .Some(was) = rows.find({ p => p.open_prices }) else { return }
+    let prices: str = if maker { ix.price.MAKER } else { "" }
+    let _ = tx.exec(sql"UPDATE provider SET prices = $prices, open_prices = 0 WHERE id = $id")?
+    let d = Diff.new()
+    d.text("prices", was.prices, prices)
+    if !d.is_empty() { noted(mut tx, by, "provider", id, d)? }
+}
+
+pub fn billing_word(n: i64) -> str { (ix.core.Billing.from_number(n) ?? .Billed).word() }
+
+/// Its accounts go with it and their secrets are erased; what it answered stays in the history.
+pub fn delete_provider(mut tx: sql.Tx, by: Author, id: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = provider_now(tx, id)?
+    // As `put_alias` writes it. An ID has only letters, digits and hyphens.
+    let mark = "\"provider\":\"$id\""
+    if tx.scalar_opt<str>(sql"SELECT name FROM alias WHERE instr(targets, $mark) > 0 ORDER BY name LIMIT 1")? is .Some(alias) {
+        fail Refused.InUse { why: "The alias $alias leads to ${was.name}. Change or delete it first." }
+    }
+    let _ = tx.exec(sql"UPDATE account SET deleted_ms = ${by.now_ms}, secret = NULL WHERE provider = $id AND deleted_ms IS NULL")?
+    let _ = tx.exec(sql"UPDATE provider SET deleted_ms = ${by.now_ms} WHERE id = $id")?
+    let _ = tx.exec(sql"DELETE FROM provider_model WHERE provider = $id")?
+    let d = Diff.new()
+    d.json("name", std.json.encode(was.name), "null")
+    changed(mut tx, by, action: "delete", kind: "provider", target: id.clone(), changes: d.done())?
+}
+
+/// On the shared address the first provider that serves a model wins. `ids`: every living one, each once.
+pub fn order_providers(mut tx: sql.Tx, by: Author, ids: Vec<str>) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = [p.id.clone() for p in providers(tx)?]
+    if was == ids { return }
+    if !same_words(was, ids) { fail invalid("The order must name every provider once.") }
+    for i in 0..ids.len() {
+        let (id, place) = (ids[i].clone(), i.to_i64() + 1)
+        let _ = tx.exec(sql"UPDATE provider SET position = $place WHERE id = $id")?
+    }
+    let d = Diff.new()
+    d.json("order", std.json.encode(was), std.json.encode(ids))
+    noted(mut tx, by, "provider", "", d)?
+}
+
+priv fn same_words(a: Vec<str>, b: Vec<str>) -> bool {
+    let (left, right) = (a.clone(), b.clone())
+    left.sort()
+    right.sort()
+    left == right
+}
+
+priv fn provider_now(tx: sql.Tx, id: str) -> ProviderRow needs { sql.Db } fails { sql.Error, Refused } {
+    for p in provider_rows(tx, .Some(id.clone()))? { return p.clone() }
+    fail Refused.NotFound { why: "There is no provider \"$id\"." }
+}
+
+/// The same paths are always the same text.
+priv fn paths_text(paths: Map<str, str>) -> str {
+    let all = paths.clone().into_entries()
+    all.sort_by { x, y => x.0.cmp(y.0) }
+    let sorted: Map<str, str> = Map.new()
+    for (format, path) in all { sorted.insert(format.clone(), path.clone()) }
+    std.json.encode(sorted)
+}
+
+priv const FORMATS: [str; 9] = ["messages", "responses", "chat", "embeddings", "images", "speech", "transcriptions", "rerank", "gemini"]
+
+priv fn ProviderRow.check(p: ProviderRow) fails { Refused } {
+    check_name(p.name)?
+    if !is_address(p.address) { fail invalid(not_address(p.address)) }
+    if ix.core.Kind.from_word(p.kind) is .Some(kind) && not_vertex(kind, p.address) is .Some(why) { fail invalid(why) }
+    let formats = std.json.decode<Vec<str>>(p.formats) ?? []
+    if formats.is_empty() { fail invalid("${p.name} needs at least one format: ${std.text.join(FORMATS.to_vec(), ", ")}.") }
+    for i in 0..formats.len() {
+        if !(FORMATS.to_vec()).contains(formats[i]) { fail invalid("There is no format \"${formats[i]}\". The formats are ${std.text.join(FORMATS.to_vec(), ", ")}.") }
+        for j in 0..i { if formats[j] == formats[i] { fail invalid("The format ${formats[i]} is given twice.") } }
+    }
+    for (format, path) in (std.json.decode<Map<str, str>>(p.paths) ?? Map.new()).into_entries() {
+        if !ix.wire.is_place(format, path) { fail invalid("\"$path\" cannot be the path of \"$format\". Write it like \"messages\": \"/anthropic/v1/messages\".") }
+    }
+    let native = std.json.decode<Vec<ix.core.FormatRule>>(p.native) ?? []
+    if native.len() > MOST_PATTERNS { fail invalid("${p.name} can have at most $MOST_PATTERNS formats for single models.") }
+    for r in native {
+        if !is_model(r.models) { fail invalid("\"${r.models}\" is not a model. Write a name as the provider has it, or a pattern like local-*.") }
+        if !formats.contains(r.format) { fail invalid("${p.name} does not speak \"${r.format}\", so ${r.models} cannot be asked in it. It speaks ${std.text.join(formats, ", ")}.") }
+    }
+    if p.most_at_once < 0 || p.most_at_once > 1_000_000 { fail invalid("${p.name} can answer between 1 and 1000000 requests at once, or 0 for as many as come.") }
+    check_headers(p.name, headers_in(p.headers))?
+    if p.prices != "" && !is_word(p.prices) { fail invalid("\"${p.prices}\" is not the name of a price list.") }
+    if p.zone != "" && !is_word(p.zone) { fail invalid("\"${p.zone}\" is not a region. It is a word like eu or us-east-1.") }
+}
+
+/// [[OwnProxy.shown]] of a provider, or nothing.
+pub fn proxy_now(provider: str) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT proxy FROM provider WHERE id = $provider AND deleted_ms IS NULL".scalar_opt<str>()? ?? "" }
+
+pub fn headers_in(json: str) -> Vec<ix.core.Header> { std.json.decode<Vec<ix.core.Header>>(json) ?? [] }
+
+priv const MOST_HEADERS: u64 = 20
+
+pub fn check_headers(provider: str, all: Vec<ix.core.Header>) fails { Refused } {
+    if all.len() > MOST_HEADERS { fail invalid("$provider can have at most $MOST_HEADERS headers.") }
+    for i in 0..all.len() {
+        let h: view ix.core.Header = all[i]
+        let tried = http.ClientHeaders.new()
+        if h.value == "" || h.value.len() > 1000 || (try tried.append(h.name, h.value)) is .Err(_) { fail invalid("\"${ix.words.clip(h.name, 60)}\" is not a header that can be sent. Give it a name like OpenAI-Organization and a value on one line.") }
+        if !ix.wire.is_owners_header(h.name) { fail invalid("The gateway writes the header ${h.name} itself. A key belongs to an account of the provider.") }
+        for j in 0..i { if all[j].name.eq_ignore_ascii_case(h.name) { fail invalid("The header ${h.name} is given twice.") } }
+    }
+}
+
+/// What a provider offers by its own list.
+@derive(sql.Row, Eq, Show)
+pub struct ListedRow {
+    pub provider: str
+    /// Only those that one of its accounts may be asked for.
+    pub models: i64
+    pub seen_ms: i64
+}
+
+@derive(sql.Row)
+priv struct ModelOf { model: str }
+
+pub fn listed(tx: sql.Tx) -> Vec<ListedRow> needs { sql.Db } fails { sql.Error } {
+    let out = tx.query_as<ListedRow>(sql"SELECT provider, count(*) AS models, max(seen_ms) AS seen_ms FROM provider_model GROUP BY provider")?
+    let open: Map<str, Vec<Option<str>>> = Map.new()
+    for a in accounts(tx)? { if a.enabled && a.source != ix.vault.LOST { open.push_entry(a.provider.clone(), a.models.clone()) } }
+    for r in mut out {
+        let lists = open.get_cloned(r.provider) ?? []
+        // One account for everything is enough, and there nearly always is one.
+        if lists.contains(.None) { continue }
+        let patterns: Vec<str> = []
+        for l in lists { for p in patterns_in(l) ?? [] { patterns.push(p.clone()) } }
+        let names = tx.query_as<ModelOf>(sql"SELECT model FROM provider_model WHERE provider = ${r.provider}")?
+        r.models = names.filter({ n => ix.wire.serves(patterns, n.model) }).len().to_i64()
+    }
+    out
+}
+
+// Accounts
+
+@derive(sql.Row, Eq, Show)
+pub struct AccountRow {
+    pub id: str
+    pub provider: str
+    pub name: str
+    pub source: str
+    pub tail: str
+    pub weight: i64
+    pub enabled: bool
+    /// Whether there is a secret in the database.
+    pub kept: bool
+    /// JSON list of patterns, by the provider's own names. `.None`: every model.
+    pub models: Option<str>
+}
+
+/// Whether there is a secret, here or in another place. A server that asks for none has an account without.
+pub fn AccountRow.has_key(a: AccountRow) -> bool { a.kept || (a.source != "" && a.source != ix.vault.LOST) }
+
+/// Living accounts, the oldest first.
+pub fn accounts(tx: sql.Tx) -> Vec<AccountRow> needs { sql.Db } fails { sql.Error } { account_rows(tx, .None, .None)? }
+
+pub fn accounts_of(tx: sql.Tx, provider: str) -> Vec<AccountRow> needs { sql.Db } fails { sql.Error } { account_rows(tx, .Some(provider.clone()), .None)? }
+
+priv fn account_rows(tx: sql.Tx, provider: Option<str>, only: Option<str>) -> Vec<AccountRow> needs { sql.Db } fails { sql.Error } {
+    let which = if only is .Some(id) { sql"id = $id" } else if provider is .Some(p) { sql"provider = $p" } else { sql"1 = 1" }
+    tx.query_as<AccountRow>(sql"""
+        SELECT id, provider, name, source, tail, weight, enabled, secret IS NOT NULL AS kept, models FROM account
+        WHERE deleted_ms IS NULL AND $which ORDER BY provider, created_ms, id
+        """)?
+}
+
+pub struct NewAccount {
+    /// From [[new_id]] with `acc_`: a secret is sealed for the ID it belongs to, so the ID comes first.
+    pub id: str
+    pub provider: str
+    pub name: str
+    pub credential: Credential
+    /// Its share of conversations among the accounts of one provider. 0: only when the others do not work.
+    pub weight: i64 = 1
+    pub enabled: bool = true
+    /// From [[account_models]].
+    pub models: Option<str> = .None
+}
+
+priv const MOST_PATTERNS: u64 = 500
+
+/// The models that an account may be asked for, as they are stored. `*` says the same as no list at all.
+pub fn account_models(given: Vec<str>) -> Option<str> fails { Refused } {
+    if given.is_empty() { fail invalid("With an empty list the account could serve nothing. Switch it off instead, or write [\"*\"] for every model.") }
+    if given.len() > MOST_PATTERNS { fail invalid("An account can have at most $MOST_PATTERNS model patterns.") }
+    for p in given { if !is_model(p) { fail invalid("\"$p\" is not a model. Write a name as the provider has it, or a pattern like *:free or google/*.") } }
+    if given.contains("*") { .None } else { .Some(std.json.encode(given)) }
+}
+
+pub fn add_account(mut tx: sql.Tx, by: Author, a: NewAccount) needs { sql.Db } fails { sql.Error, Refused } {
+    let p = provider_now(tx, a.provider)?
+    check_account(tx, p, a.name, a.weight, "")?
+    if a.credential is .Outside { source, .. } { check_source(source)? }
+    let _ = tx.exec(sql"""
+        INSERT INTO account(id, provider, name, secret, source, tail, weight, enabled, models, created_ms)
+        VALUES(${a.id}, ${a.provider}, ${a.name}, ${a.credential.secret()}, ${a.credential.source()}, ${a.credential.tail()},
+            ${a.weight}, ${a.enabled}, ${a.models}, ${by.now_ms})
+        """)?
+    let d = Diff.new()
+    d.json("provider", "null", std.json.encode(a.provider))
+    d.json("name", "null", std.json.encode(a.name))
+    if a.models is .Some(list) { d.json("models", "null", list) }
+    note_credential(mut d, "", "", false, a.credential)
+    changed(mut tx, by, action: "create", kind: "account", target: a.id.clone(), changes: d.done())?
+}
+
+/// What to change about an account; the rest stays.
+pub struct AccountChange {
+    pub name: Option<str> = .None
+    pub credential: Option<Credential> = .None
+    pub weight: Option<i64> = .None
+    pub enabled: Option<bool> = .None
+    /// From [[account_models]]. `.Some(.None)`: every model.
+    pub models: Option<Option<str>> = .None
+}
+
+pub fn change_account(mut tx: sql.Tx, by: Author, id: str, c: AccountChange) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = account_now(tx, id)?
+    let (name, weight, enabled, models) = (given(c.name, was.name), c.weight ?? was.weight, c.enabled ?? was.enabled, c.models.clone() ?? was.models.clone())
+    check_account(tx, provider_now(tx, was.provider)?, name, weight, id)?
+    let _ = tx.exec(sql"UPDATE account SET name = $name, weight = $weight, enabled = $enabled, models = $models WHERE id = $id")?
+    let d = Diff.new()
+    d.text("name", was.name, name)
+    d.number("weight", .Some(was.weight), .Some(weight))
+    d.flag("enabled", was.enabled, enabled)
+    d.json("models", was.models ?? "null", models ?? "null")
+    if c.credential is .Some(k) {
+        if k is .Outside { source, .. } { check_source(source)? }
+        let _ = tx.exec(sql"UPDATE account SET secret = ${k.secret()}, source = ${k.source()}, tail = ${k.tail()} WHERE id = $id")?
+        note_credential(mut d, was.source, was.tail, was.kept, k)
+    }
+    noted(mut tx, by, "account", id, d)?
+}
+
+/// Running answers go on; the secret is erased.
+pub fn delete_account(mut tx: sql.Tx, by: Author, id: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = account_now(tx, id)?
+    let _ = tx.exec(sql"UPDATE account SET deleted_ms = ${by.now_ms}, secret = NULL WHERE id = $id")?
+    let d = Diff.new()
+    d.json("name", std.json.encode(was.name), "null")
+    changed(mut tx, by, action: "delete", kind: "account", target: id.clone(), changes: d.done())?
+}
+
+priv fn account_now(tx: sql.Tx, id: str) -> AccountRow needs { sql.Db } fails { sql.Error, Refused } {
+    for a in account_rows(tx, .None, .Some(id.clone()))? { return a.clone() }
+    fail Refused.NotFound { why: "There is no account \"$id\"." }
+}
+
+/// `except`: the account being changed, which may keep its own name.
+priv fn check_account(tx: sql.Tx, p: ProviderRow, name: str, weight: i64, except: str) needs { sql.Db } fails { sql.Error, Refused } {
+    check_name(name)?
+    if weight < 0 || weight > 1000 { fail invalid("The weight of an account is between 0 and 1000. With 0 it is used only when the others do not work.") }
+    for a in accounts_of(tx, p.id)? {
+        if a.id != except && std.text.eq_fold(a.name, name) {
+            fail Refused.NameTaken { why: "${p.name} already has an account named ${a.name}." }
+        }
+    }
+}
+
+// Aliases
+
+@derive(sql.Row, Eq, Show)
+pub struct AliasRow {
+    pub name: str
+    /// JSON list of `ix.desk.AliasTarget`.
+    pub targets: str
+}
+
+pub fn aliases(tx: sql.Tx) -> Vec<AliasRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<AliasRow>(sql"SELECT name, targets FROM alias ORDER BY name")?
+}
+
+/// A list that cannot be read leads nowhere.
+pub fn alias_targets(json: str) -> Vec<ix.desk.AliasTarget> { std.json.decode<Vec<ix.desk.AliasTarget>>(json) ?? [] }
+
+priv const MOST_TARGETS: u64 = 20
+
+/// Makes the alias or leads it elsewhere. The first target is the main one, the others stand in for it in order.
+pub fn put_alias(mut tx: sql.Tx, by: Author, name: str, targets: Vec<ix.desk.AliasTarget>) needs { sql.Db } fails { sql.Error, Refused } {
+    if !is_model(name) || name.contains("/") || name.contains("*") {
+        fail invalid("\"$name\" cannot be an alias. It is up to 200 characters without spaces, slashes and asterisks.")
+    }
+    if targets.is_empty() || targets.len() > MOST_TARGETS { fail invalid("The alias $name must lead to between 1 and $MOST_TARGETS models.") }
+    for t in targets {
+        let known = tx.scalar<i64>(sql"SELECT count(*) FROM provider WHERE id = ${t.provider} AND deleted_ms IS NULL")? > 0
+        if !known { fail Refused.NotFound { why: "The alias $name leads to the provider \"${t.provider}\", which does not exist." } }
+        if !is_model(t.model) || t.model.contains("*") { fail invalid("The alias $name leads to \"${t.model}\", which is not the name of one model.") }
+        if t.share is .Some(n) && (n < 1 || n > 1000) { fail invalid("A share is between 1 and 1000. A model without one stands in for the others.") }
+    }
+    let was = tx.scalar_opt<str>(sql"SELECT targets FROM alias WHERE name = $name")?
+    let now = std.json.encode(targets)
+    let _ = tx.exec(sql"""
+        INSERT INTO alias(name, targets, created_ms) VALUES($name, $now, ${by.now_ms})
+        ON CONFLICT(name) DO UPDATE SET targets = excluded.targets
+        """)?
+    let d = Diff.new()
+    d.json("targets", was ?? "null", now)
+    noted(mut tx, by, "alias", name, d)?
+}
+
+pub fn delete_alias(mut tx: sql.Tx, by: Author, name: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = tx.scalar_opt<str>(sql"SELECT targets FROM alias WHERE name = $name")? ?? fail Refused.NotFound { why: "There is no alias \"$name\"." }
+    let _ = tx.exec(sql"DELETE FROM alias WHERE name = $name")?
+    let d = Diff.new()
+    d.json("targets", was, "null")
+    changed(mut tx, by, action: "delete", kind: "alias", target: name.clone(), changes: d.done())?
+}
+
+/// A model's name goes into addresses, headers and lists, so it has no spaces and no control characters.
+pub fn is_model(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.is_empty() || bytes.len() > 200 { return false }
+    for b in bytes { if b <= 32 || b == 127 || b == '"' || b == '\\' { return false } }
+    true
+}
+
+// Prices
+
+/// What a model costs by the owner's word.
+@derive(Eq, Show)
+pub enum OwnPrice {
+    /// As much as this `provider/model`, until the price list has the model itself.
+    SameAs { model: str }
+    /// Rows as in `prices.json`.
+    Rates { json: str }
+}
+
+/// `model` is `provider/model`.
+pub fn put_price(mut tx: sql.Tx, by: Author, model: str, p: OwnPrice) needs { sql.Db } fails { sql.Error, Refused } {
+    if p is .Rates { json } { let _ = ix.price.Custom.read(json) catch { ix.price.BadPrices { why } => fail invalid("The prices cannot be read: $why.") } }
+    let was = price_text(tx, model)?
+    let same_as: Option<str> = if p is .SameAs { model: other } { .Some(other.clone()) } else { .None }
+    let rates: Option<str> = if p is .Rates { json } { .Some(json.clone()) } else { .None }
+    let _ = tx.exec(sql"""
+        INSERT INTO price(model, same_as, rates, created_ms) VALUES($model, $same_as, $rates, ${by.now_ms})
+        ON CONFLICT(model) DO UPDATE SET same_as = excluded.same_as, rates = excluded.rates, created_ms = excluded.created_ms
+        """)?
+    let d = Diff.new()
+    d.json("price", was, price_text(tx, model)?)
+    noted(mut tx, by, "price", model, d)?
+}
+
+pub fn delete_price(mut tx: sql.Tx, by: Author, model: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = price_text(tx, model)?
+    if tx.exec(sql"DELETE FROM price WHERE model = $model")? == 0 { fail Refused.NotFound { why: "$model has no price of its own." } }
+    let d = Diff.new()
+    d.json("price", was, "null")
+    changed(mut tx, by, action: "delete", kind: "price", target: model.clone(), changes: d.done())?
+}
+
+@derive(sql.Row)
+priv struct PriceNow { same_as: Option<str>, rates: Option<str> }
+
+/// The price of a model in words for the audit log, as JSON. `null`: it has none of its own.
+priv fn price_text(tx: sql.Tx, model: str) -> str needs { sql.Db } fails { sql.Error } {
+    let now = tx.query_opt<PriceNow>(sql"SELECT same_as, rates FROM price WHERE model = $model")?
+    let .Some(p) = now else { return "null" }
+    // Rows that somebody has damaged are shown as they are.
+    std.json.encode(if p.rates is .Some(rows) { ix.price.own_words(rows) ?? rows.clone() } else { "same as ${p.same_as ?? ""}" })
+}
+
+// Signing in
+
+@derive(sql.Row, Eq, Show)
+pub struct SignInRow {
+    pub id: str
+    pub name: str
+    pub issuer: str
+    pub client_id: str
+    pub source: str
+    /// Empty: no owner has entered any.
+    pub scopes: str
+    pub groups_claim: str
+    /// JSON list. Empty: any.
+    pub domains: str
+    /// Empty: nobody without a matching group.
+    pub default_role: str
+    /// Believes addresses that the provider does not call verified.
+    pub trust_email: bool
+    pub enabled: bool
+    /// Whether there is a secret in the database.
+    pub kept: bool
+}
+
+/// In the order of their buttons.
+pub fn sign_ins(tx: sql.Tx) -> Vec<SignInRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<SignInRow>(sql"""
+        SELECT id, name, issuer, client_id, source, scopes, groups_claim, domains, default_role, trust_email, enabled, client_secret IS NOT NULL AS kept
+        FROM sign_in ORDER BY position, id
+        """)?
+}
+
+/// A group of the sign-in provider gives a role or opens a project.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct GroupRule {
+    pub group: str
+    /// Empty: this rule is about a project.
+    pub role: str = ""
+    pub project: str = ""
+}
+
+pub fn group_rules(tx: sql.Tx, sign_in: str) -> Vec<GroupRule> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<GroupRule>(sql"""
+        SELECT name AS "group", role, project FROM group_rule WHERE origin = $sign_in ORDER BY name, role, project
+        """)?
+}
+
+pub struct NewSignIn {
+    /// Part of the address people come back to. Never changes.
+    pub id: str
+    pub name: str
+    pub issuer: str
+    pub client_id: str
+    pub credential: Credential
+    pub scopes: str = ""
+    pub groups_claim: str = "groups"
+    pub domains: Vec<str> = []
+    pub default_role: Option<ix.core.Role> = .None
+    /// Microsoft Entra never says that it has verified an address, and authentik says it has not.
+    pub trust_email: bool = false
+    pub enabled: bool = true
+    pub rules: Vec<GroupRule> = []
+}
+
+pub fn create_sign_in(mut tx: sql.Tx, by: Author, s: NewSignIn) needs { sql.Db } fails { sql.Error, Refused } {
+    if !is_word(s.id) { fail invalid("\"${s.id}\" cannot be an ID. It is up to 64 lowercase Latin letters, digits and single hyphens between them.") }
+    // Its groups would pass for those of the directory, which count for every provider.
+    if s.id == ix.access.DIRECTORY { fail Refused.NameTaken { why: "The ID \"${s.id}\" belongs to the directory. Choose another name." } }
+    if (sign_ins(tx)?).any({ x => x.id == s.id }) { fail Refused.NameTaken { why: "There is already a sign-in provider \"${s.id}\"." } }
+    if s.credential is .Outside { source, .. } { check_source(source)? }
+    let row = SignInRow {
+        id: s.id.clone(), name: s.name.clone(), issuer: ix.access.issuer(s.issuer)?, client_id: s.client_id.clone(), source: s.credential.source(),
+        scopes: s.scopes.clone(), groups_claim: s.groups_claim.clone(), domains: std.json.encode(s.domains),
+        default_role: role_word(s.default_role), trust_email: s.trust_email, enabled: s.enabled, kept: s.credential is .Sealed { .. },
+    }
+    row.check()?
+    let last = tx.scalar<i64>(sql"SELECT coalesce(max(position), 0) FROM sign_in")?
+    let _ = tx.exec(sql"""
+        INSERT INTO sign_in(id, name, issuer, client_id, client_secret, source, scopes, groups_claim, domains, default_role, trust_email,
+            enabled, position, created_ms)
+        VALUES(${row.id}, ${row.name}, ${row.issuer}, ${row.client_id}, ${s.credential.secret()}, ${row.source}, ${row.scopes},
+            ${row.groups_claim}, ${row.domains}, ${row.default_role}, ${row.trust_email}, ${row.enabled},
+            ${last + 1}, ${by.now_ms})
+        """)?
+    let d = Diff.new()
+    d.json("name", "null", std.json.encode(row.name))
+    d.json("issuer", "null", std.json.encode(row.issuer))
+    put_rules(mut tx, row.id, s.rules, mut d)?
+    changed(mut tx, by, action: "create", kind: "sign_in", target: row.id.clone(), changes: d.done())?
+}
+
+/// What to change about a way to sign in; the rest stays.
+pub struct SignInChange {
+    pub name: Option<str> = .None
+    pub issuer: Option<str> = .None
+    pub client_id: Option<str> = .None
+    pub credential: Option<Credential> = .None
+    pub scopes: Option<str> = .None
+    pub groups_claim: Option<str> = .None
+    pub domains: Option<Vec<str>> = .None
+    pub default_role: std.FieldPatch<ix.core.Role> = .Unchanged
+    pub trust_email: Option<bool> = .None
+    pub enabled: Option<bool> = .None
+    /// Replaces the whole list.
+    pub rules: Option<Vec<GroupRule>> = .None
+}
+
+pub fn change_sign_in(mut tx: sql.Tx, by: Author, id: str, c: SignInChange) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = sign_in_now(tx, id)?
+    let now = SignInRow {
+        id: id.clone(), name: given(c.name, was.name), issuer: ix.access.issuer(given(c.issuer, was.issuer))?, client_id: given(c.client_id, was.client_id),
+        source: if c.credential is .Some(k) { k.source() } else { was.source.clone() },
+        scopes: given(c.scopes, was.scopes), groups_claim: given(c.groups_claim, was.groups_claim),
+        domains: if c.domains is .Some(list) { std.json.encode(list) } else { was.domains.clone() },
+        default_role: match c.default_role { .Unchanged => was.default_role.clone(), .Clear => "", .Set { value } => value.word() },
+        trust_email: c.trust_email ?? was.trust_email, enabled: c.enabled ?? was.enabled,
+        kept: if c.credential is .Some(k) { k is .Sealed { .. } } else { was.kept },
+    }
+    now.check()?
+    let _ = tx.exec(sql"""
+        UPDATE sign_in SET name = ${now.name}, issuer = ${now.issuer}, client_id = ${now.client_id}, scopes = ${now.scopes},
+            groups_claim = ${now.groups_claim}, domains = ${now.domains}, default_role = ${now.default_role},
+            trust_email = ${now.trust_email}, enabled = ${now.enabled}
+        WHERE id = $id
+        """)?
+    let d = Diff.new()
+    d.text("name", was.name, now.name)
+    d.text("issuer", was.issuer, now.issuer)
+    d.text("client_id", was.client_id, now.client_id)
+    d.text("scopes", was.scopes, now.scopes)
+    d.text("groups_claim", was.groups_claim, now.groups_claim)
+    d.json("domains", was.domains, now.domains)
+    d.text("default_role", was.default_role, now.default_role)
+    d.flag("trust_email", was.trust_email, now.trust_email)
+    d.flag("enabled", was.enabled, now.enabled)
+    // What the old issuer said about itself does not hold for the new one.
+    if now.issuer != was.issuer { let _ = tx.exec(sql"UPDATE sign_in SET endpoints = '' WHERE id = $id")? }
+    if c.credential is .Some(k) {
+        if k is .Outside { source, .. } { check_source(source)? }
+        let _ = tx.exec(sql"UPDATE sign_in SET client_secret = ${k.secret()}, source = ${k.source()} WHERE id = $id")?
+        note_credential(mut d, was.source, "", was.kept, k)
+    }
+    if c.rules is .Some(rules) { put_rules(mut tx, id, rules, mut d)? }
+    if d.is_empty() { return }
+    // Only rules decide about people who are here already: a new default role is for newcomers. And a whole company must
+    // not be gone through for a new name.
+    if c.rules is .Some(_) { ix.access.apply_rules(mut tx, by, id)? }
+    ix.access.keep_owner_in(mut tx, was.enabled && !now.enabled)?
+    noted(mut tx, by, "sign_in", id, d)?
+}
+
+/// People who came through it stay, and so do their keys; they need another way in.
+pub fn delete_sign_in(mut tx: sql.Tx, by: Author, id: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = sign_in_now(tx, id)?
+    let _ = tx.exec(sql"DELETE FROM sign_in WHERE id = $id")?
+    let _ = tx.exec(sql"DELETE FROM group_rule WHERE origin = $id")?
+    // Takes back the roles that its groups gave.
+    ix.access.apply_rules(mut tx, by, id)?
+    ix.access.keep_owner_in(mut tx, was.enabled)?
+    let d = Diff.new()
+    d.json("name", std.json.encode(was.name), "null")
+    changed(mut tx, by, action: "delete", kind: "sign_in", target: id.clone(), changes: d.done())?
+}
+
+/// The order of the buttons. `ids`: every one, each once.
+pub fn order_sign_ins(mut tx: sql.Tx, by: Author, ids: Vec<str>) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = [s.id.clone() for s in sign_ins(tx)?]
+    if was == ids { return }
+    if !same_words(was, ids) { fail invalid("The order must name every sign-in provider once.") }
+    for i in 0..ids.len() {
+        let (id, place) = (ids[i].clone(), i.to_i64() + 1)
+        let _ = tx.exec(sql"UPDATE sign_in SET position = $place WHERE id = $id")?
+    }
+    let d = Diff.new()
+    d.json("order", std.json.encode(was), std.json.encode(ids))
+    noted(mut tx, by, "sign_in", "", d)?
+}
+
+priv fn sign_in_now(tx: sql.Tx, id: str) -> SignInRow needs { sql.Db } fails { sql.Error, Refused } {
+    for s in sign_ins(tx)? { if s.id == id { return s.clone() } }
+    fail Refused.NotFound { why: "There is no sign-in provider \"$id\"." }
+}
+
+priv fn SignInRow.check(s: SignInRow) fails { Refused } {
+    check_name(s.name)?
+    if s.client_id == "" || !is_model(s.client_id) { fail invalid("${s.name} needs the client ID it gave to this installation.") }
+    if s.scopes != "" && !(std.text.split_whitespace(s.scopes)).contains("openid") { fail invalid("The scopes of ${s.name} must include openid.") }
+    if !is_model(s.groups_claim) { fail invalid("\"${s.groups_claim}\" is not the name of a field with groups.") }
+    for x in std.json.decode<Vec<str>>(s.domains) ?? [] {
+        if !is_host(x) || std.text.lower(x) != x || !x.contains(".") { fail invalid("\"$x\" is not a domain. Write it in lowercase, like example.com.") }
+    }
+}
+
+priv fn role_word(r: Option<ix.core.Role>) -> str { if r is .Some(role) { role.word() } else { "" } }
+
+priv fn put_rules(mut tx: sql.Tx, sign_in: str, rules: Vec<GroupRule>, mut d: Diff) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = group_rules(tx, sign_in)?
+    let _ = tx.exec(sql"DELETE FROM group_rule WHERE origin = $sign_in")?
+    for r in rules {
+        if r.group.trim() == "" || r.group.len() > 300 { fail invalid("A rule has no group.") }
+        if (r.role == "") == (r.project == "") { fail invalid("The rule for the group ${r.group} must give either a role or a project.") }
+        if r.role != "" && ix.core.Role.from_word(r.role) is .None { fail invalid("There is no role \"${r.role}\". The roles are owner, admin, member and viewer.") }
+        if r.project != "" && tx.scalar<i64>(sql"SELECT count(*) FROM project WHERE id = ${r.project} AND deleted_ms IS NULL")? == 0 {
+            fail Refused.NotFound { why: "The rule for the group ${r.group} opens the project \"${r.project}\", which does not exist." }
+        }
+        let _ = tx.exec(sql"""
+            INSERT INTO group_rule(origin, name, role, project) VALUES($sign_in, ${r.group}, ${r.role}, ${r.project})
+            ON CONFLICT(origin, name, role, project) DO NOTHING
+            """)?
+    }
+    d.json("rules", std.json.encode(was), std.json.encode(group_rules(tx, sign_in)?))
+}
+
+// Notification channels
+
+@derive(sql.Row, Eq, Show)
+pub struct ChannelRow {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub source: str
+    /// JSON list.
+    pub events: str
+    pub enabled: bool
+    /// Whether the address is in the database.
+    pub kept: bool
+    /// Why the last message did not arrive.
+    pub last_error: Option<str> = .None
+}
+
+pub fn channels(tx: sql.Tx) -> Vec<ChannelRow> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<ChannelRow>(sql"SELECT id, name, kind, source, events, enabled, address IS NOT NULL AS kept, last_error FROM channel ORDER BY created_ms, id")?
+}
+
+pub struct NewChannel {
+    /// From [[new_id]] with `chn_`: the address is sealed for it.
+    pub id: str
+    pub name: str
+    /// `slack` or `webhook`.
+    pub kind: str
+    /// Whoever knows the address can write there, so it is kept like a secret.
+    pub address: Credential
+    pub events: Vec<str>
+    pub enabled: bool = true
+}
+
+pub fn create_channel(mut tx: sql.Tx, by: Author, c: NewChannel) needs { sql.Db } fails { sql.Error, Refused } {
+    let row = ChannelRow {
+        id: c.id.clone(), name: c.name.clone(), kind: c.kind.clone(), source: c.address.source(), events: std.json.encode(c.events),
+        enabled: c.enabled, kept: c.address is .Sealed { .. },
+    }
+    check_channel_address(row.name, c.address)?
+    check_channel(tx, row)?
+    let _ = tx.exec(sql"""
+        INSERT INTO channel(id, name, kind, address, source, events, enabled, created_ms)
+        VALUES(${row.id}, ${row.name}, ${row.kind}, ${c.address.secret()}, ${row.source}, ${row.events}, ${row.enabled}, ${by.now_ms})
+        """)?
+    let d = Diff.new()
+    d.json("name", "null", std.json.encode(row.name))
+    d.json("events", "null", row.events)
+    changed(mut tx, by, action: "create", kind: "channel", target: row.id.clone(), changes: d.done())?
+}
+
+/// What to change about a channel; the rest stays.
+pub struct ChannelChange {
+    pub name: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub address: Option<Credential> = .None
+    pub events: Option<Vec<str>> = .None
+    pub enabled: Option<bool> = .None
+}
+
+pub fn change_channel(mut tx: sql.Tx, by: Author, id: str, c: ChannelChange) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = channel_now(tx, id)?
+    let now = ChannelRow {
+        id: id.clone(), name: given(c.name, was.name), kind: given(c.kind, was.kind),
+        source: if c.address is .Some(a) { a.source() } else { was.source.clone() },
+        events: if c.events is .Some(list) { std.json.encode(list) } else { was.events.clone() }, enabled: c.enabled ?? was.enabled,
+        kept: if c.address is .Some(a) { a is .Sealed { .. } } else { was.kept },
+    }
+    if c.address is .Some(a) { check_channel_address(now.name, a)? }
+    check_channel(tx, now)?
+    let _ = tx.exec(sql"UPDATE channel SET name = ${now.name}, kind = ${now.kind}, events = ${now.events}, enabled = ${now.enabled} WHERE id = $id")?
+    let d = Diff.new()
+    d.text("name", was.name, now.name)
+    d.text("kind", was.kind, now.kind)
+    d.json("events", was.events, now.events)
+    d.flag("enabled", was.enabled, now.enabled)
+    if c.address is .Some(a) {
+        // What was wrong was wrong with the old address.
+        let _ = tx.exec(sql"UPDATE channel SET address = ${a.secret()}, source = ${a.source()}, last_error = NULL WHERE id = $id")?
+        note_credential(mut d, was.source, "", was.kept, a)
+    }
+    noted(mut tx, by, "channel", id, d)?
+}
+
+pub fn delete_channel(mut tx: sql.Tx, by: Author, id: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let was = channel_now(tx, id)?
+    let _ = tx.exec(sql"DELETE FROM channel WHERE id = $id")?
+    let d = Diff.new()
+    d.json("name", std.json.encode(was.name), "null")
+    changed(mut tx, by, action: "delete", kind: "channel", target: id.clone(), changes: d.done())?
+}
+
+priv fn channel_now(tx: sql.Tx, id: str) -> ChannelRow needs { sql.Db } fails { sql.Error, Refused } {
+    for c in channels(tx)? { if c.id == id { return c.clone() } }
+    fail Refused.NotFound { why: "There is no channel \"$id\"." }
+}
+
+priv fn check_channel_address(name: str, a: Credential) fails { Refused } {
+    match a {
+        .Nothing => fail invalid("The channel $name has no address."),
+        .Outside { source, .. } => check_source(source)?,
+        .Sealed { .. } => (),
+    }
+}
+
+priv fn check_channel(tx: sql.Tx, c: ChannelRow) needs { sql.Db } fails { sql.Error, Refused } {
+    check_name(c.name)?
+    if c.kind != "slack" && c.kind != "webhook" { fail invalid("The channel ${c.name} must be of the kind slack or webhook, not \"${c.kind}\".") }
+    for e in std.json.decode<Vec<str>>(c.events) ?? [] {
+        if !ix.notify.KINDS.to_vec().any({ k => k.0 == e }) {
+            fail invalid("There is no event \"$e\". The events are ${std.text.join([k.0.clone() for k in ix.notify.KINDS], ", ")}.")
+        }
+    }
+    for other in channels(tx)? {
+        if other.id != c.id && std.text.eq_fold(other.name, c.name) { fail Refused.NameTaken { why: "There is already a channel named ${other.name}." } }
+    }
+}
+
+// Settings
+
+/// Makes the settings exactly `s`. A setting that has its default has no row, so a later version may choose a better one.
+pub fn put_settings(mut tx: sql.Tx, by: Author, s: ix.settings.Settings) needs { sql.Db } fails { sql.Error, Refused } {
+    check_settings(s)?
+    let was = ix.settings.load_in(tx)?
+    if s.member_access is .Some(rule) && s.member_access != was.member_access { check_access(tx, rule, was.member_access ?? ix.core.Access {}, "member_access.")? }
+    let (old, new, usual) = (was.rows(), s.rows(), ix.settings.Settings {}.rows())
+    let d = Diff.new()
+    for i in 0..new.len() {
+        let (name, value) = new[i].clone()
+        if value == usual[i].1 { let _ = tx.exec(sql"DELETE FROM setting WHERE name = $name")? }
+        else {
+            let _ = tx.exec(sql"INSERT INTO setting(name, value) VALUES($name, $value) ON CONFLICT(name) DO UPDATE SET value = excluded.value")?
+        }
+        // Sealed, but a log that is kept for ever is no place for it either.
+        if name == "otlp_headers" {
+            let none = usual[i].1
+            if value != old[i].1 { d.json(name, if old[i].1 == none { "null" } else { "\"set\"" }, if value == none { "null" } else { "\"replaced\"" }) }
+        }
+        else { d.json(name, old[i].1, value) }
+    }
+    ix.access.keep_owner_in(mut tx, false)?
+    noted(mut tx, by, "settings", "", d)?
+}
+
+priv fn check_settings(s: ix.settings.Settings) fails { Refused } {
+    if s.name != "" { check_name(s.name)? }
+    if s.public_url != "" && !is_address(s.public_url) { fail invalid(not_address(s.public_url)) }
+    if s.otlp_url != "" && !is_address(s.otlp_url) { fail invalid(not_address(s.otlp_url)) }
+    if !is_zone(s.time_zone) { fail invalid("\"${s.time_zone}\" is not a time zone. Write it like Europe/Berlin.") }
+    if s.member_limit_nusd < 0 { fail invalid("The limit for each member cannot be below zero. Zero means no limit.") }
+    if s.request_days < 1 || s.request_days > 400 { fail invalid("Requests are kept between 1 and 400 days, not ${s.request_days}.") }
+    if s.text_days < 1 || s.text_days > 30 { fail invalid("Recorded text is kept between 1 and 30 days, not ${s.text_days}.") }
+}
+
+// What a value has to look like
+
+/// Whether it can be the name of a time zone and of its file. That there is such a zone, the caller has checked
+/// with `ix.desk.Calendar.load`.
+priv fn is_zone(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.is_empty() || bytes.len() > 64 || text.contains("..") || text.starts_with("/") { return false }
+    for b in bytes { if !std.text.is_ascii_alnum(b) && !(b is '/' | '_' | '-' | '+') { return false } }
+    true
+}
+
+/// `openai`, `nvidia-nim`: what [[slug]] makes and leaves alone.
+pub fn is_word(text: str) -> bool { text != "" && text.len() <= 64 && slug(text) == text }
+
+pub fn check_name(text: str) fails { Refused } {
+    if text.trim() == "" { fail invalid("The name is empty.") }
+    if text.trim() != text { fail invalid("The name \"$text\" begins or ends with a space.") }
+    if std.text.char_count(text) > 60 { fail invalid("The name \"$text\" is longer than 60 characters.") }
+    let bytes: [u8] = text
+    for b in bytes { if b < 32 || b == 127 { fail invalid("The name must be one line without control characters.") } }
+}
+
+priv fn check_source(text: str) fails { Refused } {
+    let ok = (text.starts_with("env:") && text.len() > 4) || (text.starts_with("file:/") && text.len() > 6)
+    if !ok || text.len() > 500 { fail invalid("\"$text\" is not a place to read a secret from. Write env:NAME or file:/run/secrets/NAME.") }
+}
+
+/// Quoted as JSON does it: a line end in it must not break the message.
+/// The address of Vertex AI says whose models are asked and where.
+pub fn not_vertex(kind: ix.core.Kind, address: str) -> Option<str> {
+    if kind is .Vertex && ix.core.vertex_place(address) is .None { .Some("The address of Vertex AI names the project and the place: https://aiplatform.googleapis.com/v1/projects/PROJECT/locations/global.") } else { .None }
+}
+
+pub fn not_address(text: str) -> str { "${std.json.encode(text)} is not an address. Write it like https://api.example.com, without a slash at the end." }
+
+/// `https://api.openai.com`, `http://ollama:11434/v1`. The address becomes a part of the outgoing proxy's
+/// configuration, so only letters that mean nothing there are let through.
+pub fn is_address(text: str) -> bool {
+    let rest: str = if text.starts_with("https://") { text[8..] } else if text.starts_with("http://") { text[7..] } else { return false }
+    if rest.len() > 400 { return false }
+    let bytes: [u8] = rest
+    let slash = std.bytes.find_byte_opt(bytes, '/') ?? bytes.len()
+    for b in bytes[slash..] { if !std.text.is_ascii_alnum(b) && !(b is '/' | '.' | '_' | '~' | '-') { return false } }
+    if rest.ends_with("/") || rest.contains("//") || rest.contains("..") { return false }
+    let place = std.text.from_utf8_lossy(bytes[..slash])
+    let parts = std.text.splitn(place, ":", 2)
+    if parts.len() == 2 {
+        let port = std.num.parse_u64(parts[1]) ?? 0
+        if port < 1 || port > 65_535 { return false }
+    }
+    is_host(parts[0])
+}
+
+/// A name or an IPv4 address.
+pub fn is_host(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.is_empty() || bytes.len() > 253 { return false }
+    for b in bytes { if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' { return false } }
+    !text.starts_with(".") && !text.starts_with("-") && !text.ends_with(".") && !text.ends_with("-") && !text.contains("..")
+}

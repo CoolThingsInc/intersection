@@ -1,0 +1,438 @@
+/// Turns a request of one format into another, for a provider that does not speak the client's own. Every other request
+/// passes byte for byte and never comes here. No network, no clock, no state: the same request always gives the same
+/// bytes, or the provider's cache would never find the beginning of a conversation again.
+namespace ix.translate
+
+/// What the target can do, as far as the catalogue knows it.
+pub struct Able {
+    /// The name that the provider knows the model by.
+    pub model: str
+    /// Steps of `reasoning.effort`, weakest first. Empty: the model does not think, or nobody knows.
+    pub efforts: Vec<str> = []
+    /// The longest answer. `.None`: nobody knows.
+    pub most: Option<i64> = .None
+    /// Keeps the requests of one conversation at one cache.
+    pub conversation: str = ""
+}
+
+pub struct Turned {
+    pub body: Vec<u8>
+    /// What the other side has no word for and the answer does without: `web_search`.
+    pub dropped: Vec<str>
+    /// How the client calls its tools, for the way back.
+    pub names: Vec<Named> = []
+}
+
+/// Without this the request would mean something else. `what` ends a sentence: `stop_sequences`.
+@derive(Eq, Show)
+pub struct Untranslatable { pub what: str }
+
+/// Fields that change nothing in the answer, only what it costs, where it is made or what is told about it.
+priv const SILENT: [str; 9] = [
+    "metadata", "context_management", "cache_control", "service_tier", "inference_geo", "speed", "diagnostics", "betas", "top_k",
+]
+
+/// Stands before the number of a reasoning item inside the signature of a thinking block. OpenAI ties the encrypted
+/// thoughts to that number and takes neither without the other, and Anthropic's block has no place for a number.
+priv const MARK: str = "ix1."
+
+/// The signature that carries a reasoning item to the client and back.
+fn sealed(id: str, encrypted: str) -> str { "$MARK$id.$encrypted" }
+
+/// `.None`: somebody else has signed this.
+fn unsealed(signature: str) -> Option<(str, str)> {
+    if !signature.starts_with(MARK) { return .None }
+    let rest = signature[MARK.len()..]
+    let dot = (try rest.find(".")).ok()?
+    if dot == 0 || dot + 1 == rest.len() { return .None }
+    .Some((rest[..dot].clone(), rest[dot + 1..].clone()))
+}
+
+/// The text of a value as it stands in the body.
+priv fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_lossy(c.raw()?) }
+
+priv fn word(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) && v.kind()? is .Str { v.as_str()? } else { "" }
+}
+
+/// Messages to Responses. `words`: thoughts that anybody can read stay, because a provider of Chat may want them back.
+fn messages_to_responses(body: [u8], to: Able, words: bool) -> Turned fails { std.json.Bad, Untranslatable } {
+    let ask = std.json.Cursor.new(body)
+    let dropped: Vec<str> = []
+    let w = std.json.Writer.with_capacity(body.len() + 512)
+    w.begin_object()
+    w.key("model")
+    w.str(to.model)
+    w.key("input")
+    w.begin_array()
+    if ask.opt_field("system")? is .Some(system) { said(mut w, "developer", system)? }
+    let loaded: Vec<str> = []
+    let messages = ask.field("messages")?
+    while messages.next_elem()? is .Some(m) {
+        let role = word(m, "role")?
+        let content = m.field("content")?
+        match role {
+            "system" => said(mut w, "developer", content)?,
+            "assistant" => answered(mut w, content, words)?,
+            _ => asked(mut w, content, mut loaded)?,
+        }
+    }
+    w.end_array()
+
+    let gone = tools(mut w, ask, loaded, mut dropped)?
+    choice(mut w, ask, gone)?
+    thinking(mut w, ask, to)?
+    let own = ask
+    while own.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        match name {
+            "model" | "system" | "messages" | "tools" | "tool_choice" | "thinking" | "output_config" => (),
+            // OpenAI refuses fewer than 16.
+            "max_tokens" => { w.key("max_output_tokens"); w.i64(std.num.max(f.value.as_i64()?, 16)) },
+            "stream" => { w.key("stream"); w.bool(f.value.as_bool()?) },
+            // Models that think refuse both.
+            "temperature" | "top_p" => if to.efforts.is_empty() { w.key(name); w.raw(text_of(f.value)?)? } else { dropped.push(name) },
+            "stop_sequences" => if !is_empty_list(f.value)? { fail Untranslatable { what: name } },
+            "mcp_servers" | "container" => if !(f.value.kind()? is .Null) && !is_empty_list(f.value)? { fail Untranslatable { what: name } },
+            _ => if !SILENT.any({ s => s == name }) { dropped.push(name) },
+        }
+    }
+    // Nothing is kept at the provider, so the thoughts have to come along each time.
+    w.key("store")
+    w.bool(false)
+    w.key("include")
+    w.raw("[\"reasoning.encrypted_content\"]")?
+    if !to.conversation.is_empty() {
+        w.key("prompt_cache_key")
+        w.str(to.conversation)
+    }
+    w.end_object()
+    let out: [u8] = w.finish()
+    Turned { body: out.to_vec(), dropped }
+}
+
+priv fn is_empty_list(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(c.kind()? is .Array) { return false }
+    let at = c
+    at.next_elem()? is .None
+}
+
+/// Words of the program. OpenAI puts `developer` where Anthropic has `system`, also in the middle of a conversation.
+priv fn said(mut w: std.json.Writer, role: str, content: std.json.Cursor) fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    if content.kind()? is .Str { parts.push(content.as_str()?) } else {
+        let at = content
+        while at.next_elem()? is .Some(b) { if word(b, "type")? == "text" { parts.push(word(b, "text")?) } }
+    }
+    parts.retain({ p => !p.is_empty() })
+    if parts.is_empty() { return }
+    open_message(mut w, role)
+    for p in parts { passage(mut w, "input_text", p) }
+    close_message(mut w)
+}
+
+priv fn open_message(mut w: std.json.Writer, role: str) {
+    w.begin_object()
+    w.key("type")
+    w.str("message")
+    w.key("role")
+    w.str(role)
+    w.key("content")
+    w.begin_array()
+}
+
+priv fn close_message(mut w: std.json.Writer) {
+    w.end_array()
+    w.end_object()
+}
+
+priv fn passage(mut w: std.json.Writer, kind: str, text: str) {
+    w.begin_object()
+    w.key("type")
+    w.str(kind)
+    w.key("text")
+    w.str(text)
+    w.end_object()
+}
+
+/// What a person has said and what tools have answered. Those are items of their own, so a message ends before one and
+/// begins anew behind it. `loaded`: tools that a search among them has brought.
+priv fn asked(mut w: std.json.Writer, content: std.json.Cursor, mut loaded: Vec<str>) fails { std.json.Bad, Untranslatable } {
+    if content.kind()? is .Str { return said(mut w, "user", content)? }
+    let open = false
+    let at = content
+    while at.next_elem()? is .Some(b) {
+        if word(b, "type")? == "tool_result" {
+            if open { close_message(mut w); open = false }
+            result(mut w, b, mut loaded)?
+            continue
+        }
+        if !open { open_message(mut w, "user"); open = true }
+        part(mut w, b, mut loaded)?
+    }
+    if open { close_message(mut w) }
+}
+
+/// One piece of what the model reads.
+priv fn part(mut w: std.json.Writer, b: std.json.Cursor, mut loaded: Vec<str>) fails { std.json.Bad, Untranslatable } {
+    let kind = word(b, "type")?
+    match kind {
+        "text" => passage(mut w, "input_text", word(b, "text")?),
+        "image" => {
+            let from = b.field("source")?
+            w.begin_object()
+            w.key("type")
+            w.str("input_image")
+            w.key("image_url")
+            w.str(address(from, "image")?)
+            w.end_object()
+        },
+        "document" => {
+            let from = b.field("source")?
+            match word(from, "type")? {
+                "text" => passage(mut w, "input_text", word(from, "data")?),
+                "content" => {
+                    let inner = from.field("content")?
+                    if inner.kind()? is .Str { passage(mut w, "input_text", inner.as_str()?) } else {
+                        while inner.next_elem()? is .Some(x) { part(mut w, x, mut loaded)? }
+                    }
+                },
+                source => {
+                    let title = word(b, "title")?
+                    let where_ = address(from, "document")?
+                    w.begin_object()
+                    w.key("type")
+                    w.str("input_file")
+                    if source == "url" { w.key("file_url") } else {
+                        w.key("filename")
+                        w.str(if title.is_empty() { "document.pdf" } else { title })
+                        w.key("file_data")
+                    }
+                    w.str(where_)
+                    w.end_object()
+                },
+            }
+        },
+        "search_result" => {
+            passage(mut w, "input_text", "${word(b, "title")?}\n${word(b, "source")?}")
+            let inner = b.field("content")?
+            while inner.next_elem()? is .Some(x) { part(mut w, x, mut loaded)? }
+        },
+        // The model finds the tool itself among its tools: `tools` puts it there.
+        "tool_reference" => {
+            let name = word(b, "tool_name")?
+            passage(mut w, "input_text", "The tool $name is available now.")
+            if !loaded.contains(name) { loaded.push(name) }
+        },
+        _ => fail Untranslatable { what: "a block of the type $kind" },
+    }
+}
+
+/// A picture or a file, as OpenAI wants to be told where it is.
+priv fn address(from: std.json.Cursor, what: str) -> str fails { std.json.Bad, Untranslatable } {
+    match word(from, "type")? {
+        "base64" => "data:${word(from, "media_type")?};base64,${word(from, "data")?}",
+        "url" => word(from, "url")?,
+        _ => fail Untranslatable { what: "a $what that lies in the files of Anthropic" },
+    }
+}
+
+priv fn result(mut w: std.json.Writer, b: std.json.Cursor, mut loaded: Vec<str>) fails { std.json.Bad, Untranslatable } {
+    let failed = if b.opt_field("is_error")? is .Some(e) && e.kind()? is .Bool { e.as_bool()? } else { false }
+    w.begin_object()
+    w.key("type")
+    w.str("function_call_output")
+    w.key("call_id")
+    w.str(word(b, "tool_use_id")?)
+    w.key("output")
+    w.begin_array()
+    // OpenAI has no field for this, and not every tool says it in its words.
+    if failed { passage(mut w, "input_text", "The tool failed.") }
+    if b.opt_field("content")? is .Some(c) {
+        match c.kind()? {
+            .Str => passage(mut w, "input_text", c.as_str()?),
+            .Array => while c.next_elem()? is .Some(x) { part(mut w, x, mut loaded)? },
+            _ => (),
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// What the model has said, thought and called before, in that order.
+priv fn answered(mut w: std.json.Writer, content: std.json.Cursor, words: bool) fails { std.json.Bad, Untranslatable } {
+    if content.kind()? is .Str {
+        open_message(mut w, "assistant")
+        passage(mut w, "output_text", content.as_str()?)
+        return close_message(mut w)
+    }
+    let open = false
+    let at = content
+    while at.next_elem()? is .Some(b) {
+        let kind = word(b, "type")?
+        if kind == "text" {
+            if !open { open_message(mut w, "assistant"); open = true }
+            passage(mut w, "output_text", word(b, "text")?)
+            continue
+        }
+        if open { close_message(mut w); open = false }
+        match kind {
+            "tool_use" => {
+                w.begin_object()
+                w.key("type")
+                w.str("function_call")
+                w.key("call_id")
+                w.str(word(b, "id")?)
+                w.key("name")
+                w.str(word(b, "name")?)
+                w.key("arguments")
+                w.str(text_of(b.field("input")?)?)
+                w.end_object()
+            },
+            "thinking" => thought(mut w, word(b, "signature")?, word(b, "thinking")?, words),
+            "redacted_thinking" => thought(mut w, word(b, "data")?, "", words),
+            _ => fail Untranslatable { what: "a block of the type $kind" },
+        }
+    }
+    if open { close_message(mut w) }
+}
+
+/// Thoughts of another model are of no use here: nobody but their maker can read them.
+priv fn thought(mut w: std.json.Writer, signature: str, summary: str, words: bool) {
+    let .Some((id, encrypted)) = unsealed(signature) else { return }
+    if (field_of(signature) is .Some(_)) != words { return }
+    w.begin_object()
+    w.key("type")
+    w.str("reasoning")
+    w.key("id")
+    w.str(id)
+    w.key("summary")
+    w.begin_array()
+    if !summary.is_empty() { passage(mut w, "summary_text", summary) }
+    w.end_array()
+    w.key("encrypted_content")
+    w.str(encrypted)
+    w.end_object()
+}
+
+/// Answers the names of tools that did not come along. Anthropic runs some of its own, and nobody else has them.
+priv fn tools(mut w: std.json.Writer, ask: std.json.Cursor, loaded: Vec<str>, mut dropped: Vec<str>) -> Vec<str> fails { std.json.Bad } {
+    let gone: Vec<str> = []
+    let .Some(list) = ask.opt_field("tools")? else { return gone }
+    if !(list.kind()? is .Array) { return gone }
+    w.key("tools")
+    w.begin_array()
+    // Those that came later stand last, so that the beginning stays as it was.
+    for late in [false, true] {
+        let at = list
+        while at.next_elem()? is .Some(t) {
+            let name = word(t, "name")?
+            let kind = word(t, "type")?
+            if !kind.is_empty() && kind != "custom" {
+                if !late { gone.push(name.clone()); dropped.push(name) }
+                continue
+            }
+            let deferred = if t.opt_field("defer_loading")? is .Some(d) && d.kind()? is .Bool { d.as_bool()? } else { false }
+            if deferred != late || (deferred && !loaded.contains(name)) { continue }
+            w.begin_object()
+            w.key("type")
+            w.str("function")
+            w.key("name")
+            w.str(name)
+            if t.opt_field("description")? is .Some(d) { w.key("description"); w.raw(text_of(d)?)? }
+            w.key("parameters")
+            w.raw(text_of(t.field("input_schema")?)?)?
+            // Strict would refuse schemas that Anthropic takes.
+            w.key("strict")
+            w.bool(false)
+            w.end_object()
+        }
+    }
+    w.end_array()
+    gone
+}
+
+priv fn choice(mut w: std.json.Writer, ask: std.json.Cursor, gone: Vec<str>) fails { std.json.Bad, Untranslatable } {
+    let .Some(c) = ask.opt_field("tool_choice")? else { return }
+    if !(c.kind()? is .Object) { return }
+    let name = word(c, "name")?
+    match word(c, "type")? {
+        "any" => { w.key("tool_choice"); w.str("required") },
+        "none" => { w.key("tool_choice"); w.str("none") },
+        "tool" => {
+            // Somebody insists on it, so leaving it out would be another request.
+            if gone.contains(name) { fail Untranslatable { what: "the tool $name" } }
+            w.key("tool_choice")
+            w.begin_object()
+            w.key("type")
+            w.str("function")
+            w.key("name")
+            w.str(name)
+            w.end_object()
+        },
+        _ => (),
+    }
+    if c.opt_field("disable_parallel_tool_use")? is .Some(d) && d.kind()? is .Bool && d.as_bool()? {
+        w.key("parallel_tool_calls")
+        w.bool(false)
+    }
+}
+
+/// All steps that anybody has, weakest first.
+priv const STEPS: [str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+/// The step nearest to `want` among those that the model has; of two equally near the stronger.
+fn nearest(want: str, has: Vec<str>) -> Option<str> {
+    let at = STEPS.find_index({ s => s == want })?.to_i64()
+    let best: Option<(i64, str)> = .None
+    for h in has {
+        let .Some(i) = STEPS.find_index({ s => s == h }) else { continue }
+        let far = std.num.max(i.to_i64() - at, at - i.to_i64())
+        if best is .Some(b) && b.0 < far { continue }
+        best = .Some((far, h.clone()))
+    }
+    best.map({ move b => b.1 })
+}
+
+/// How hard to think, whether to tell of it, and the form of the answer.
+priv fn thinking(mut w: std.json.Writer, ask: std.json.Cursor, to: Able) fails { std.json.Bad } {
+    let want = ""
+    let shows = false
+    if ask.opt_field("thinking")? is .Some(t) && t.kind()? is .Object {
+        let kind = word(t, "type")?
+        if kind == "disabled" { want = "none" } else {
+            shows = word(t, "display")? != "omitted"
+            if t.opt_field("budget_tokens")? is .Some(b) && b.kind()? is .Number {
+                let n = b.as_i64()?
+                want = if n <= 4_096 { "low" } else if n <= 16_384 { "medium" } else { "high" }
+            }
+        }
+    }
+    if ask.opt_field("output_config")? is .Some(o) && o.kind()? is .Object {
+        let effort = word(o, "effort")?
+        if !effort.is_empty() && want != "none" { want = effort }
+        if o.opt_field("format")? is .Some(f) && f.kind()? is .Object && word(f, "type")? == "json_schema" {
+            w.key("text")
+            w.begin_object()
+            w.key("format")
+            w.begin_object()
+            w.key("type")
+            w.str("json_schema")
+            w.key("name")
+            w.str("answer")
+            w.key("schema")
+            w.raw(text_of(f.field("schema")?)?)?
+            w.key("strict")
+            w.bool(true)
+            w.end_object()
+            w.end_object()
+        }
+    }
+    let step = nearest(want, to.efforts)
+    if step is .None && !(shows && !to.efforts.is_empty()) { return }
+    w.key("reasoning")
+    w.begin_object()
+    if step is .Some(s) { w.key("effort"); w.str(s) }
+    if shows { w.key("summary"); w.str("auto") }
+    w.end_object()
+}

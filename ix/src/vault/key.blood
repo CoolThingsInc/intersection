@@ -1,0 +1,85 @@
+/// The file with the key: 64 hexadecimal digits, readable by nobody but us. The first start makes it.
+namespace ix.vault
+
+priv const KEY_BYTES: u64 = 32
+
+/// Reads the key, or makes one where there is none yet. Two versions of the gateway can start on an empty folder at
+/// the same time: then both get the key of the one that was first.
+pub fn key(path: str) -> Key needs { std.sys.Fs, std.sys.Random } fails { Sealed } {
+    if read_key(path)? is .Some(found) { return found }
+    make_key(path)?
+    read_key(path)? ?? fail Sealed { why: "The key file $path is gone again right after it was made." }
+}
+
+/// The key as it is there, without making one. `.None`: there is no such file.
+pub fn read_key(path: str) -> Option<Key> needs { std.sys.Fs } fails { Sealed } {
+    let file = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .None }
+            fail Sealed { why: "The key file $path cannot be read: $kind." }
+        },
+    }
+    let digits = std.text.from_utf8_lossy(file).trim()
+    let given = std.enc.hex_decode_vec(digits) ?? []
+    if given.len() != KEY_BYTES {
+        fail Sealed { why: "The key file $path must hold ${KEY_BYTES * 2} hexadecimal digits, as `openssl rand -hex $KEY_BYTES` prints them." }
+    }
+    let raw: [u8; 32] = [0; 32]
+    for i in 0..KEY_BYTES { raw[i] = given[i] }
+    .Some(Key.of(raw))
+}
+
+/// Written aside and then linked into place: whoever finds the file finds it whole, and a file that is there
+/// already stays.
+priv fn make_key(path: str) needs { std.sys.Fs, std.sys.Random } fails { Sealed } {
+    try {
+        let raw = std.sys.Random.bytes(KEY_BYTES + 8)?
+        let text: str = ""
+        std.enc.push_hex(mut text, raw, KEY_BYTES)
+        text.push("\n")
+        let aside = "$path.new-"
+        std.enc.push_hex(mut aside, raw.view_of()[KEY_BYTES..], 8)
+        write_private(aside, text)?
+        let made = try std.sys.Fs.link_os(std.path.OsPath.from_str(aside), std.path.OsPath.from_str(path))
+        // The second name is enough.
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(aside))?
+        match made {
+            .Ok(()) => std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? ""))?,
+            .Err(e) => {
+                // Some network folders have no links. There the file is written in place.
+                if !(e.kind is .Exists) { write_private(path, text)? }
+            },
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            // Somebody else was first after all.
+            if !(kind is .Exists) { fail Sealed { why: "The key file $path cannot be made: $kind." } }
+        },
+        std.os.Errno { .. } => fail Sealed { why: "The system gave no random bytes for the key." },
+    }
+}
+
+/// A new file that only we can read, on the disk when this returns.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 0600
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// What the start and `ix doctor` say when the key does not fit the database: how many secrets are lost to us.
+/// `.None`: all of them open. `path`: the key file.
+pub fn misfit(k: Key, path: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let mark = k.mark.to_vec()
+    let n = sql"""
+        SELECT count(*) FROM (
+            SELECT secret AS s FROM account WHERE deleted_ms IS NULL AND secret IS NOT NULL
+            UNION ALL SELECT client_secret FROM sign_in WHERE client_secret IS NOT NULL
+            UNION ALL SELECT address FROM channel WHERE address IS NOT NULL)
+        WHERE substr(s, 2, 4) <> $mark
+        """.scalar<i64>()?
+    if n == 0 { return .None }
+    let what = if n == 1 { "One secret in the database was" } else { "$n secrets in the database were" }
+    .Some("$what encrypted with another key than the one in $path. Put the old file back, or enter those secrets again in the console.")
+}

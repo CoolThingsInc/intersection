@@ -1,0 +1,57 @@
+/// What a start sees to before anybody signs in: the provider that the environment describes, and a way in for the
+/// first owner.
+namespace ix.access
+
+/// The provider of `IX_OIDC_ISSUER`. Its callback is `/auth/sso/callback`.
+priv const FROM_OUTSIDE: str = "sso"
+
+/// Lines for the log. A provider that is described wrongly keeps nobody's requests waiting: the gateway runs without it.
+pub fn prepare(c: ix.core.Config, now_ms: i64) -> Vec<str>
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let said: Vec<str> = []
+    if c.oidc_issuer != "" {
+        ix.store.durable()?
+        sql.tx_write(|mut tx: sql.Tx| take_from_outside(mut tx, c, now_ms)?) catch {
+            ix.store.Refused.Invalid { why } => said.push("IX_OIDC_ISSUER: $why"),
+            ix.store.Refused.NotAllowed { why } => said.push("IX_OIDC_ISSUER: $why"),
+            ix.store.Refused.NotFound { why } => said.push("IX_OIDC_ISSUER: $why"),
+            ix.store.Refused.NameTaken { why } => said.push("IX_OIDC_ISSUER: $why"),
+            ix.store.Refused.InUse { why } => said.push("IX_OIDC_ISSUER: $why"),
+            _ => ?,
+        }
+    }
+    if first_step(c, now_ms)? is .Some(line) { said.push(line.clone()) }
+    said
+}
+
+/// The variables win over what the console says, because they come with every start.
+priv fn take_from_outside(mut tx: sql.Tx, c: ix.core.Config, now_ms: i64) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let by = ix.store.Author { actor: "server", now_ms }
+    let secret = ix.store.Credential.Outside { source: ix.access.oidc.OWN_SECRET.clone(), tail: "" }
+    for p in ix.store.sign_ins(tx)? {
+        if p.id != FROM_OUTSIDE { continue }
+        return ix.store.change_sign_in(mut tx, by, p.id, ix.store.SignInChange {
+            issuer: .Some(c.oidc_issuer.clone()), client_id: .Some(c.oidc_client_id.clone()),
+            credential: if p.source == ix.access.oidc.OWN_SECRET { .None } else { .Some(secret) },
+        })?
+    }
+    ix.store.create_sign_in(mut tx, by, ix.store.NewSignIn {
+        id: FROM_OUTSIDE.clone(), name: "SSO", issuer: c.oidc_issuer.clone(), client_id: c.oidc_client_id.clone(), credential: secret,
+    })?
+}
+
+/// How the first owner comes in, as long as there is none.
+priv fn first_step(c: ix.core.Config, now_ms: i64) -> Option<str>
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let code = offer_setup(now_ms)? ?? return .None
+    let address = home(c)?
+    if owner_comes_by_themselves(c)? { return .Some("Open $address and sign in as ${c.owner_email} to finish setup.") }
+    .Some("Open ${link(address, "setup/$code")} to finish setup.")
+}
+
+/// An installation without hands names its first owner from outside, and they come through a provider.
+priv fn owner_comes_by_themselves(c: ix.core.Config) -> bool needs { sql.Db } fails { sql.Error } {
+    c.owner_email != "" && sql"SELECT count(*) FROM sign_in WHERE enabled = 1".scalar<i64>()? > 0
+}

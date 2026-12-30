@@ -1,0 +1,239 @@
+namespace ix.usage
+
+/// Puts together what the answer said.
+fn Notes.reading(n: Notes) -> Reading {
+    let model = unescape(n.model.raw())
+    let approx = n.counts.n[AUDIO] > 0 && !(n.family is .Speech | .Transcribe) || n.only_rough
+    let parts = n.parts(model, mut approx)
+    let state: ix.core.UsageState = if n.family is .CountTokens | .Models || n.counts.has(COUNTED) && !n.has_usage {
+        .Nothing
+    } else if parts.is_empty() && n.cost is .None {
+        .Absent
+    } else if n.final || !n.events && n.has_usage {
+        .Final
+    } else {
+        .Partial
+    }
+    // Perplexity and xAI count the cost up while they write.
+    let cost: Option<i64> = if state is .Final { n.cost } else { .None }
+    Reading {
+        state,
+        parts,
+        model,
+        stop_reason: n.stop_reason(),
+        tier: n.service_tier(),
+        zone: n.serving_zone(),
+        provider_cost: cost,
+        approx,
+        cache_writes: if n.has_usage { n.cache_writes() } else { .Told },
+        unpriced_tools: n.unpriced || n.counts.n[TOOL_IMAGES] > 0
+            // Anthropic runs code for free next to its web tools.
+            || n.counts.n[CODE_RUNS] > 0 && n.counts.n[SEARCHES] + n.counts.n[FETCHES] == 0,
+        complete: n.complete,
+        failed: n.failed,
+        error: if n.failed { n.error_text() } else { "" },
+        output_bytes: n.output_bytes(),
+    }
+}
+
+priv fn Notes.cache_writes(n: Notes) -> CacheWrites {
+    let c = n.counts
+    if c.n[CACHE_WRITE] > 0 { return if c.has(WRITE_SHORT) || c.has(WRITE_LONG) { .Told } else { .NoLifetime } }
+    if n.family is .Responses | .Compact && !c.has(CACHE_WRITE) { .Unsaid } else { .Told }
+}
+
+/// Who used what. Empty when the answer did not say, or said what cannot be.
+priv fn Notes.parts(n: Notes, model: str, mut approx: bool) -> Vec<Part> {
+    if !n.has_usage { return [] }
+    match n.family {
+        .Messages => n.anthropic_parts(model, mut approx),
+        .Responses | .Compact | .Chat | .Embeddings => n.openai_parts(model, mut approx),
+        .ImagesGenerate | .ImagesEdit => n.image_parts(model, mut approx),
+        .Speech | .Transcribe => n.sound_parts(model),
+        .Rerank => n.rank_parts(model),
+        .Gemini | .GeminiOther => n.gemini_parts(model),
+        .CountTokens | .Models => [],
+    }
+}
+
+priv fn Notes.anthropic_parts(n: Notes, model: str, mut approx: bool) -> Vec<Part> {
+    // The stream names the speed of the first model only.
+    if n.events && !n.declined.is_empty() && n.speed.is("fast") { approx = true }
+
+    let refused = n.stop.is("refusal") && !n.has_output && is_free_refusal(n.detail)
+    if n.rounds.is_empty() {
+        let tokens = anthropic_tokens(n.counts)
+        tokens.reasoning = reasoning_of(n.counts, tokens.output)
+        tokens.searches = n.counts.n[SEARCHES].to_i64()
+        // Behind CLIProxyAPI a stream opens with zeros: a prompt of nothing means that nothing is known yet.
+        if prompt_of(tokens) == 0 { return [] }
+        return [Part { model: model.clone(), tokens, free: refused }]
+    }
+    let parts: Vec<Part> = []
+    let rest = n.counts
+    for round in n.rounds {
+        let tokens = anthropic_tokens(round.counts)
+        let own = round.model.is_empty() || std.bytes.eq(round.model.raw(), n.model.raw())
+        if own {
+            // Thoughts and searches are only counted for the whole answer.
+            tokens.reasoning = reasoning_of(rest, tokens.output)
+            tokens.searches = rest.n[SEARCHES].to_i64()
+            rest = Counts {}
+        }
+        let free = if own { refused } else { tokens.output == 0 && n.declined_for_free(round.model) }
+        parts.push(Part { model: if own { model.clone() } else { unescape(round.model.raw()) }, tokens, free })
+    }
+    parts
+}
+
+/// Whether this model declined before it wrote anything, in a category that is not billed.
+priv fn Notes.declined_for_free(n: Notes, model: Word) -> bool {
+    for d in n.declined { if d.free && std.bytes.eq(d.model.raw(), model.raw()) { return true } }
+    false
+}
+
+/// `input_tokens` leaves the cache out.
+priv fn anthropic_tokens(c: Counts) -> ix.core.Tokens {
+    let writes = if c.has(CACHE_WRITE) { c.n[CACHE_WRITE] } else { c.n[WRITE_SHORT] + c.n[WRITE_LONG] }
+    // The final event of a stream has only the sum. What it adds to the first one are writes of the
+    // server's own tools, and those live five minutes.
+    let long = std.num.min(c.n[WRITE_LONG], writes)
+    ix.core.Tokens {
+        input: c.n[INPUT].to_i64(),
+        cache_read: c.n[CACHE_READ].to_i64(),
+        cache_write_short: (writes - long).to_i64(),
+        cache_write_long: long.to_i64(),
+        output: c.n[OUTPUT].to_i64(),
+    }
+}
+
+/// `input_tokens` and `prompt_tokens` include the cache.
+priv fn Notes.openai_parts(n: Notes, model: str, mut approx: bool) -> Vec<Part> {
+    let c = n.counts
+    let writes = c.n[CACHE_WRITE]
+    let long = std.num.min(c.n[WRITE_LONG], writes)
+    let cached = c.n[CACHE_READ] + writes
+    if cached > c.n[INPUT] { return [] }
+    // xAI leaves reasoning out of `completion_tokens`, and only the total gives it away.
+    let hidden = c.n[TOTAL].saturating_sub(c.n[INPUT] + c.n[OUTPUT])
+    if hidden > 0 && hidden != c.n[THINKING] { approx = true }
+    let output = (c.n[OUTPUT] + hidden).to_i64()
+    let tokens = ix.core.Tokens {
+        input: (c.n[INPUT] - cached).to_i64(),
+        cache_read: c.n[CACHE_READ].to_i64(),
+        cache_write_short: (writes - long).to_i64(),
+        cache_write_long: long.to_i64(),
+        output,
+        reasoning: reasoning_of(c, output),
+        searches: c.n[SEARCHES].to_i64(),
+    }
+    if ix.core.Tokens.total(tokens) == 0 { [] } else { [Part { model: model.clone(), tokens }] }
+}
+
+/// OpenAI names no price for text that comes out of an image model, so all of it counts as image.
+priv fn Notes.image_parts(n: Notes, model: str, mut approx: bool) -> Vec<Part> {
+    let c = n.counts
+    if c.has(IMAGE_OUTPUT) && c.n[IMAGE_OUTPUT] != c.n[OUTPUT] { approx = true }
+    let images = std.num.min(c.n[IMAGE_INPUT], c.n[INPUT])
+    let tokens = ix.core.Tokens {
+        input: (c.n[INPUT] - images).to_i64(),
+        image_input: images.to_i64(),
+        image_output: c.n[OUTPUT].to_i64(),
+    }
+    if ix.core.Tokens.total(tokens) == 0 { return [] }
+    let parts = [Part { model: model.clone(), tokens }]
+    if !n.svg_model.is_empty() {
+        let output = n.svg.n[OUTPUT].to_i64()
+        let author = ix.core.Tokens { input: n.svg.n[INPUT].to_i64(), output, reasoning: reasoning_of(n.svg, output) }
+        parts.push(Part { model: unescape(n.svg_model.raw()), tokens: author })
+    }
+    parts
+}
+
+/// Whoever names minutes bills minutes, also when he counts tokens beside them.
+priv fn Notes.sound_parts(n: Notes, model: str) -> Vec<Part> {
+    let c = n.counts
+    let tokens = if c.n[SOUND_MS] > 0 {
+        ix.core.Tokens { audio_ms: c.n[SOUND_MS].to_i64() }
+    } else if n.family is .Speech {
+        ix.core.Tokens { input: c.n[INPUT].to_i64(), audio_output: c.n[OUTPUT].to_i64() }
+    } else {
+        // Without the split all of it is sound: a hint in words is short.
+        let sound = if c.has(AUDIO) { std.num.min(c.n[AUDIO], c.n[INPUT]) } else { c.n[INPUT] }
+        ix.core.Tokens { input: (c.n[INPUT] - sound).to_i64(), audio_input: sound.to_i64(), output: c.n[OUTPUT].to_i64() }
+    }
+    if (tokens == ix.core.Tokens {}) { [] } else { [Part { model: model.clone(), tokens }] }
+}
+
+/// Cohere bills its older models by the search, and everybody else counts the tokens that were read.
+priv fn Notes.rank_parts(n: Notes, model: str) -> Vec<Part> {
+    let c = n.counts
+    let tokens = if c.n[SEARCHES] > 0 { ix.core.Tokens { searches: c.n[SEARCHES].to_i64() } } else { ix.core.Tokens { input: std.num.max(c.n[INPUT], c.n[TOTAL]).to_i64() } }
+    if (tokens == ix.core.Tokens {}) { [] } else { [Part { model: model.clone(), tokens }] }
+}
+
+/// The prompt includes the cache, but neither thoughts nor the prompts of server-side tools are where
+/// their names suggest.
+priv fn Notes.gemini_parts(n: Notes, model: str) -> Vec<Part> {
+    let c = n.counts
+    if c.n[CACHE_READ] > c.n[INPUT] { return [] }
+    let billed = ix.core.Tokens {
+        input: (c.n[INPUT] - c.n[CACHE_READ] + c.n[TOOL_PROMPT]).to_i64(),
+        cache_read: c.n[CACHE_READ].to_i64(),
+    }
+    gemini_output(mut billed, c)
+    if ix.core.Tokens.total(billed) == 0 { return [] }
+
+    // https://aistudio.google.com/docs/billing: a blocked prompt is free, and a stop for any other reason
+    // than these leaves only what earlier chunks delivered to pay for.
+    let usual = n.stop.is_empty() || n.stop.is("STOP") || n.stop.is("MAX_TOKENS") || n.stop.is("CONTINUATION")
+    if usual && !n.blocked { return [Part { model: model.clone(), tokens: billed }] }
+    if n.blocked || n.chunks == 0 && !n.stop.is("SAFETY") {
+        return [Part { model: model.clone(), tokens: billed, free: true }]
+    }
+    let all = billed
+    gemini_output(mut billed, n.delivered)
+    let undelivered = ix.core.Tokens {
+        output: std.num.max(all.output - billed.output, 0),
+        reasoning: std.num.max(all.reasoning - billed.reasoning, 0),
+        image_output: std.num.max(all.image_output - billed.image_output, 0),
+    }
+    [Part { model: model.clone(), tokens: billed }, Part { model: model.clone(), tokens: undelivered, free: true }]
+}
+
+priv fn gemini_output(mut t: ix.core.Tokens, c: Counts) {
+    let images = std.num.min(c.n[IMAGE_OUTPUT], c.n[OUTPUT])
+    t.output = (c.n[OUTPUT] - images + c.n[THINKING]).to_i64()
+    t.reasoning = c.n[THINKING].to_i64()
+    t.image_output = images.to_i64()
+}
+
+/// CLIProxyAPI guesses thoughts by their length, so the guess can exceed the output they are a part of.
+priv fn reasoning_of(c: Counts, output: i64) -> i64 { std.num.min(c.n[THINKING].to_i64(), output) }
+
+priv fn prompt_of(t: ix.core.Tokens) -> i64 { t.input + t.cache_read + t.cache_write_short + t.cache_write_long }
+
+priv fn Notes.stop_reason(n: Notes) -> str {
+    if n.blocked { return "blocked" }
+    // `response.created` already has a status.
+    if n.stop.is("in_progress") || n.stop.is("queued") { return "" }
+    let detailed = n.family is .Responses | .Compact && n.stop.is("incomplete") && !n.detail.is_empty()
+    unescape(if detailed { n.detail.raw() } else { n.stop.raw() })
+}
+
+/// One word for what the vendors call `service_tier` and `speed`, as the price list spells it.
+priv fn Notes.service_tier(n: Notes) -> str {
+    if n.speed.is("fast") { return "fast" }
+    let t = n.tier
+    let usual = t.is_empty() || t.is("standard") || t.is("default") || t.is("auto") || t.is("unspecified")
+        // Groq
+        || t.is("on_demand")
+    // Anthropic's priority is capacity paid for in advance.
+    if usual || n.family is .Messages && t.is("priority") { return "standard" }
+    // OpenAI renamed its priority processing, and newer models answer with the new name.
+    if t.is("fast") { "priority" } else { unescape(t.raw()) }
+}
+
+priv fn Notes.serving_zone(n: Notes) -> str {
+    if n.zone.is("global") || n.zone.is("not_available") { "" } else { unescape(n.zone.raw()) }
+}

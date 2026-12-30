@@ -1,0 +1,6 @@
+namespace ix.cli
+
+pub fn metrics() -> u8 needs { std.sys.Host } {
+    print(ix.telemetry.catalogue())
+    0
+}

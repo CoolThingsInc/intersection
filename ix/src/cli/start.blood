@@ -1,0 +1,48 @@
+namespace ix.cli
+
+/// Everything a container needs: the port, the gateway behind it and the hourly copies.
+pub fn start(program: str) -> u8 needs { std.sys.Host, std.sys.ProcSys, ix.start.Descriptors } {
+    let .Some(c) = settings("start") else { return 2 }
+    if !is_writable(c.data) { return 2 }
+    let place = ix.backup.Place { data: c.data.clone(), sqlite: beside(program, "sqlite3") }
+    ix.backup.before(place, ix.build.VERSION, wall_ms()) catch {
+        // Without this copy a failed upgrade could not be undone.
+        ix.backup.Trouble { why } => { std.sys.Stdio.eprintln("ix start: no copy before the upgrade: $why"); return 1 },
+    }
+    ix.start.run(ix.start.Setup { program: program.clone(), data: c.data.clone(), port: c.listen, any_address: c.any_address, place })
+}
+
+/// A copy of the database now, or the hourly one.
+pub fn backup(to: Option<str>, hourly: bool, program: str) -> u8 needs { std.sys.Host } {
+    let .Some(c) = settings("backup") else { return 2 }
+    let place = ix.backup.Place { data: c.data.clone(), sqlite: beside(program, "sqlite3") }
+    try {
+        if hourly { ix.backup.hourly(place, wall_ms())?; return 0 }
+        let path = if to is .Some(path) { ix.backup.copy(place, path)?; path.clone() } else { ix.backup.by_hand(place, wall_ms())? }
+        print(path)
+        0
+    } catch {
+        ix.backup.Trouble { why } => { std.sys.Stdio.eprintln("ix backup: $why"); 1 },
+    }
+}
+
+/// A volume from outside often belongs to root. Better to say so now than to fail later with a database error.
+priv fn is_writable(data: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let probe = "$data/.writable"
+    match (try std.sys.Fs.write(probe, [])) {
+        .Ok(()) => { std.sys.Fs.remove(probe) ?? (); true },
+        .Err(e) => {
+            let me = std.os.current_euid() ?? 0
+            std.sys.Stdio.eprintln("ix start: cannot write to $data: ${e.kind.message()}. This program runs as user $me, and the folder must belong to it: chown -R $me FOLDER, where FOLDER is what you mounted at $data")
+            false
+        },
+    }
+}
+
+/// A tool that comes with us lies beside us. Otherwise the system has it.
+fn beside(program: str, tool: str) -> str needs { std.sys.Fs } {
+    let path = "${std.path.parent(program) ?? "."}/$tool"
+    if std.sys.Fs.exists(path) ?? false { path } else { tool.clone() }
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }

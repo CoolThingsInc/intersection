@@ -1,0 +1,112 @@
+/// A preview, the same thing for good, and how both are told.
+namespace ix.apply
+
+/// Why nothing was applied, in a sentence with its place.
+@derive(Eq, Show)
+pub struct NotApplied { pub why: str }
+
+/// When the work is kept. Until then nobody else can write, so whoever needs no preview does it once.
+@derive(Copy)
+priv enum Keep<T> {
+    Never
+    Always
+    /// If it comes to this, which somebody has said yes to.
+    When { agreed: T }
+}
+
+/// Undoes the transaction and carries out what it had come to.
+priv struct TakenBack { came: Vec<Line> }
+
+priv const CHANGED: str = "The installation has changed in the meantime. Nothing was applied; look at the difference again."
+
+/// What a file would change. The work is done in earnest and taken back, so whatever could go wrong goes wrong now.
+pub fn preview(by: ix.store.Author, f: File, assets: str) -> Vec<Line>
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, NotApplied, std.os.Errno }
+{
+    attempt(by, f, assets, .Never) catch { TakenBack { came } => came, _ => ? }
+}
+
+/// Applies a file whole or not at all, and tells what has changed. `agreed`: the preview somebody has said yes to. If
+/// the installation has changed since, their yes was about something else. `.None`: whatever it comes to.
+/// The roles of thousands do not belong into one transaction, so `ix.access.settle_everybody` belongs after it.
+pub fn apply(by: ix.store.Author, f: File, assets: str, agreed: Option<Vec<Line>>) -> Vec<Line>
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, NotApplied, std.os.Errno }
+{
+    attempt(by, f, assets, if agreed is .Some(lines) { .When { agreed: lines.clone() } } else { .Always }) catch {
+        TakenBack { .. } => fail NotApplied { why: CHANGED.clone() },
+        _ => ?,
+    }
+}
+
+priv fn attempt(by: ix.store.Author, f: File, assets: str, keep: Keep<Vec<Line>>) -> Vec<Line>
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { sql.Error, NotApplied, TakenBack, std.os.Errno }
+{
+    let first = Story.new(Turn.endless())
+    let ready = made_ready(f, assets, mut first) catch { BadFile { why } => fail NotApplied { why: "${first.place}: $why" } }
+    let gateway = !ix.store.is_alone("", by.now_ms)?
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| -> Vec<Line> {
+        let story = Story.new(Turn.start(gateway, ix.store.MOST_HELD_MS))
+        try { bring(mut tx, by, ready, assets, mut story)? } catch {
+            BadFile { why } | ix.store.Refused.Invalid { why } | ix.store.Refused.NotAllowed { why } | ix.store.Refused.NotFound { why }
+                | ix.store.Refused.NameTaken { why } | ix.store.Refused.InUse { why } => fail NotApplied { why: "${story.place}: $why" },
+            TooLong { why } => fail NotApplied { why: "$why Split the file and leave out \"only\", which would remove what the other parts name, or stop the gateway first." },
+            _ => ?,
+        }
+        let lines = sorted(story.lines.clone())
+        if !keep.holds(lines) { fail TakenBack { came: lines } }
+        lines
+    })?
+}
+
+priv fn Keep.holds<T: std.Eq>(k: Keep<T>, came: T) -> bool {
+    match k { .Never => false, .Always => true, .When { agreed } => agreed == came }
+}
+
+priv fn sorted(move lines: Vec<Line>) -> Vec<Line> {
+    // Stable: inside a part the file's own order stays.
+    lines.sort_by({ (a: Line, b: Line) -> Ordering => a.part.cmp(b.part) })
+    lines
+}
+
+/// The difference for somebody who has ten seconds: `+` appears, `~` changes, `-` goes away.
+pub fn told(lines: Vec<Line>) -> str {
+    let out: str = ""
+    let part: Option<Part> = .None
+    let width: u64 = 0
+    for l in lines { width = std.num.max(width, std.text.char_count(l.name)) }
+    width = std.num.min(width, 28)
+    for l in lines {
+        if part != Option.Some(l.part) {
+            out.push("\n${l.part.title()}\n")
+            part = .Some(l.part)
+        }
+        let mark = match l.mark { .Add => "+", .Change => "~", .Remove => "-" }
+        if l.name == "" {
+            for w in l.words { out.push("  $mark $w\n") }
+            continue
+        }
+        let name: str = ""
+        std.text.push_pad_end(mut name, l.name, width, std.text.Char(' '))
+        let start = "  $mark $name"
+        if l.words.is_empty() {
+            out.push("${start.trim_end()}\n")
+            continue
+        }
+        for i in 0..l.words.len() {
+            if i == 0 { out.push("$start  ${l.words[0]}\n") } else {
+                let gap: str = ""
+                std.text.push_pad_end(mut gap, "", width + 6, std.text.Char(' '))
+                out.push("$gap${l.words[i]}\n")
+            }
+        }
+    }
+    let (add, change, remove) = (count(lines, .Add), count(lines, .Change), count(lines, .Remove))
+    out.push("\n$add to add, $change to change, $remove to remove. Everything else stays.\n")
+    out
+}
+
+priv fn count(lines: Vec<Line>, m: Mark) -> u64 { lines.count({ l => l.mark == m }) }

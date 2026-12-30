@@ -1,0 +1,77 @@
+/// Roles for many people at once. A changed rule or a group of the directory can concern a whole company. While one
+/// transaction writes nobody else can, and a gateway that cannot write for long ends itself. So a change only notes in
+/// `unsettled` whom it concerns, and they get their roles piece by piece.
+namespace ix.access
+
+/// People in one transaction.
+priv const PIECE: i64 = 500
+
+/// Notes that the rules have to be asked again about some people. `who`: a query whose column `person` holds their IDs.
+fn concern(mut tx: sql.Tx, by: ix.store.Author, who: sql.Query) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO unsettled(person, actor, ip) SELECT person, ${by.actor}, ${by.ip} FROM ($who) WHERE true
+        ON CONFLICT(person) DO UPDATE SET actor = excluded.actor, ip = excluded.ip
+        """)?
+}
+
+/// The first piece belongs to the change itself. For most companies it is everybody, and nobody ever sees them half
+/// done. Owners go first: [[keep_owner_in]] asks who they are.
+fn settle_first(mut tx: sql.Tx, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = settle_these(mut tx, now_ms, sql"""
+        SELECT u.person, u.actor, u.ip FROM unsettled u LEFT JOIN person p ON p.id = u.person
+        ORDER BY p.role = 'owner' DESC, u.person LIMIT $PIECE
+        """)?
+}
+
+@derive(sql.Row)
+priv struct Waiting { person: str, actor: str, ip: str }
+
+priv const ANYBODY: str = "SELECT count(*) FROM (SELECT 1 FROM unsettled LIMIT 1)"
+
+/// `who`: a piece of those who wait. `true`: others are waiting still.
+priv fn settle_these(mut tx: sql.Tx, now_ms: i64, who: sql.Query) -> bool needs { sql.Db } fails { sql.Error } {
+    let rules = all_rules(mut tx)?
+    for w in tx.query_as<Waiting>(who)? {
+        settle_by(mut tx, ix.store.Author { actor: w.actor.clone(), ip: w.ip.clone(), now_ms }, w.person, rules)?
+    }
+    tx.scalar<i64>(sql.frag(ANYBODY))? > 0
+}
+
+/// One piece of those who still wait. `true`: others are waiting still. The scribe asks for it again and again, so that
+/// a process that has died in the middle leaves nobody behind.
+pub fn settle_waiting(now_ms: i64) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    if sql.frag(ANYBODY).scalar<i64>()? == 0 { return false }
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| settle_these(mut tx, now_ms, sql"SELECT person, actor, ip FROM unsettled ORDER BY person LIMIT $PIECE")?)?
+}
+
+/// Everybody who still waits. Belongs after the transaction of the change and before the answer to whoever made it.
+pub fn settle_everybody(now_ms: i64) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock } fails { sql.Error } {
+    while settle_waiting(now_ms)? { ix.store.let_others_write() }
+}
+
+@derive(sql.Row)
+priv struct Before { origin: str, has_password: bool }
+
+/// From now on the directory answers for this person. Until then somebody else could have come in under their address,
+/// such as the admin who wrote the invitation, and would inherit every role that the directory gives. So what has opened
+/// the account stops: the password and all sessions. Whoever had the password can have made keys as well, so those are
+/// switched off, and their owner looks at them before switching them on again. Without a password nobody but the
+/// company's own sign-in has opened the account, and a whole company goes on working. Only the last owner who can sign in
+/// at all keeps everything, until they have connected a provider: there is no higher role to inherit, and nobody could
+/// let them in again. `stays`: an owner stays one. Comes before a new role is written, so whoever only becomes an owner
+/// now is not spared.
+fn take_over(mut tx: sql.Tx, by: ix.store.Author, person: str, stays: bool = true) needs { sql.Db } fails { sql.Error } {
+    let was = tx.query_opt<Before>(sql"""
+        SELECT origin, password IS NOT NULL AS has_password FROM person
+        WHERE id = $person AND origin <> $DIRECTORY AND deleted_ms IS NULL
+        """)? ?? return
+    if stays && holds_the_last_key(mut tx, person)? { return }
+    let _ = tx.exec(sql"UPDATE person SET origin = $DIRECTORY, password = NULL WHERE id = $person")?
+    let d = ix.store.Diff.new()
+    d.text("origin", was.origin, DIRECTORY)
+    d.flag("password", was.has_password, false)
+    ix.store.audit(mut tx, by, action: "change", kind: "person", target: person.clone(), changes: d.done())?
+    end_sessions(mut tx, by, person, "")?
+    if was.has_password { ix.store.switch_keys_off(mut tx, by, person)? }
+}

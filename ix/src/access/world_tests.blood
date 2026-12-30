@@ -1,0 +1,350 @@
+/// What the tests of access share: a clock that stands still, chance that repeats itself and a small company.
+namespace ix.access
+
+/// 24 December 2026, 09:02:11 UTC.
+priv const NOW: i64 = 1_798_102_931_204
+
+priv fn author_of(actor: str) -> ix.store.Author { ix.store.Author { actor: actor.clone(), ip: "10.0.0.7", now_ms: NOW } }
+
+/// Alice owns the place, Ann is an admin, Bob a member, Vic only looks; all but Vic have a password that opens
+/// nothing. Okta lets everybody in as a member.
+priv fn company() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate(ix.store.migrations())?
+    people_and_projects()?
+}
+
+priv fn people_and_projects() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO person(id, name, email, role, password, created_ms) VALUES
+            ('per_alice', 'Alice', 'alice@example.com', 'owner', 'x', 1), ('per_ann', 'Ann', 'ann@example.com', 'admin', 'x', 1),
+            ('per_bob', 'Bob', 'bob@example.com', 'member', 'x', 1), ('per_vic', 'Vic', 'vic@example.com', 'viewer', NULL, 1)
+        """.exec()?
+    let _ = sql"INSERT INTO project(id, name, open, created_ms) VALUES('support', 'Support', 0, 1), ('secret', 'Secret', 0, 1), ('own', 'Own', 0, 1)".exec()?
+    provider("okta", "https://acme.okta.com", "member")?
+}
+
+priv fn provider(id: str, issuer: str, default_role: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"""
+        INSERT INTO sign_in(id, name, issuer, client_id, client_secret, scopes, groups_claim, domains, default_role, enabled, position, created_ms)
+        VALUES($id, 'Okta', $issuer, 'client-1', ${std.bytes.of_str("secret-1")}, 'openid profile email groups', 'groups', '[]', $default_role, 1, 1, 1)
+        """.exec()?
+}
+
+priv fn rule(sign_in: str, group: str, role: str, project: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO group_rule(origin, name, role, project) VALUES($sign_in, $group, $role, $project)".exec()?
+}
+
+@derive(sql.Row)
+priv struct AuditRow { actor: str, action: str, target: str, changes: str }
+
+/// The audit log from the beginning, a line each: `per_alice change per_bob {"role":["member","admin"]}`.
+priv fn deeds() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    ["${a.actor} ${a.action} ${a.target} ${a.changes}" for a in sql"SELECT actor, action, target, changes FROM audit ORDER BY id".query_as<AuditRow>()?]
+}
+
+/// So many people more, members with a password from before, all in one group that `origin` knows them by.
+priv fn crowd(n: u64, origin: str, group: str) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        for i in 0..n {
+            let id = numbered(i)
+            let _ = tx.exec(sql"INSERT INTO person(id, name, email, role, password, created_ms) VALUES($id, $id, ${"$id@example.com"}, 'member', 'x', 1)")?
+            if group != "" { let _ = tx.exec(sql"INSERT INTO person_group(person, origin, name) VALUES($id, $origin, $group)")? }
+        }
+    })?
+}
+
+priv fn numbered(i: u64) -> str { "per_c${10_000 + i}" }
+
+priv fn crowd_with(role: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM person WHERE id >= 'per_c' AND id < 'per_d' AND role = $role".scalar<i64>()?
+}
+
+priv fn waiting() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM unsettled".scalar<i64>()? }
+
+/// Forgets what was written down so far.
+priv fn turn_page() needs { sql.Db } fails { sql.Error } { let _ = sql"DELETE FROM audit".exec()? }
+
+priv const HOME: str = "https://gw.example.com"
+
+priv fn setup_config() -> ix.core.Config { ix.core.Config { name: "Acme", public_url: HOME } }
+
+priv fn test_key() -> ix.vault.Key {
+    let raw: [u8; 32] = [7; 32]
+    ix.vault.Key.of(raw)
+}
+
+/// An empty installation, and a provider that remembers nothing.
+priv fn wipe() needs { sql.Db, Idp } fails { sql.Error } {
+    let _ = sql"DELETE FROM person".exec()?
+    let _ = sql"DELETE FROM identity".exec()?
+    let _ = sql"DELETE FROM session".exec()?
+    let _ = sql"DELETE FROM person_group".exec()?
+    let _ = sql"DELETE FROM directory_group".exec()?
+    let _ = sql"DELETE FROM project".exec()?
+    let _ = sql"DELETE FROM project_member".exec()?
+    let _ = sql"DELETE FROM sign_in".exec()?
+    let _ = sql"DELETE FROM group_rule".exec()?
+    let _ = sql"DELETE FROM invite".exec()?
+    let _ = sql"DELETE FROM one_time".exec()?
+    let _ = sql"DELETE FROM wrong_password".exec()?
+    let _ = sql"DELETE FROM token".exec()?
+    let _ = sql"DELETE FROM setting".exec()?
+    let _ = sql"DELETE FROM key".exec()?
+    let _ = sql"DELETE FROM device".exec()?
+    let _ = sql"DELETE FROM audit".exec()?
+    Idp.forget()
+}
+
+/// The company of [[company]] in an installation that was in use before, its provider's secret sealed.
+priv fn acme() needs { sql.Db, Idp, ix.vault.Vault } fails { sql.Error, ix.vault.Sealed } {
+    wipe()?
+    people_and_projects()?
+    seal_client_secret()?
+}
+
+priv fn seal_client_secret() needs { sql.Db, ix.vault.Vault } fails { sql.Error, ix.vault.Sealed } {
+    let _ = sql"UPDATE sign_in SET client_secret = ${ix.vault.Vault.seal("sign_in:okta", "secret-1")?} WHERE id = 'okta'".exec()?
+}
+
+/// What this installation was started with: `bare` has nothing set, `owned` names its first owner.
+priv fn settle_in(house: str) needs { sql.Db } fails { sql.Error } { let _ = sql"INSERT INTO setting(name, value) VALUES('test house', $house)".exec()? }
+
+priv fn house() -> ix.core.Config needs { sql.Db } {
+    let kind = sql"SELECT value FROM setting WHERE name = 'test house'".scalar<str>() ?? ""
+    let c = setup_config()
+    if kind == "bare" { c.public_url = ix.core.Config {}.public_url }
+    if kind == "owned" { c.owner_email = "alice@example.com" }
+    c
+}
+
+/// The paths of this module as a server on the calling thread. Passwords cost nothing here, and `x-later-ms` moves the
+/// clock on.
+priv layer Front: http.Exchange
+    needs {
+        Access, ix.desk.Reload, ix.vault.Vault, ix.egress.Egress, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random,
+    }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { route(mut b, 0)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let now_ms = NOW + (std.num.parse_i64(req.header("x-later-ms") ?? "0") ?? 0)
+        .Reply(ix.access.handle(house(), meta.route_id, req, now_ms, TEST_COST))
+    }
+}
+
+/// Keeps cookies as a browser does, and says like one where its page is from.
+priv struct Browser {
+    cookies: Map<str, str>
+    /// What stands in its address bar.
+    at: str = HOME
+    /// How much later than [[NOW]] it is.
+    later_ms: i64 = 0
+    /// The proxy in front tells us neither where the browser is nor that it speaks TLS.
+    hidden: bool = false
+}
+
+priv fn browser() -> Browser { Browser { cookies: Map.new() } }
+
+priv fn send(mut b: Browser, s: http.TestServer, method: http.Method, target: str, body: str) -> http.TestRes needs { http.Exchange } {
+    let secure = b.at.starts_with("https://")
+    let (host, proto) = if b.hidden { ("127.0.0.1:8080", "http") } else { (host_of(b.at), if secure { "https" } else { "http" }) }
+    let r = http.TestReq.new(method, target).header("x-forwarded-host", host).header("x-forwarded-proto", proto)
+        .header("x-ix-client-ip", "10.0.0.7").header("x-later-ms", "${b.later_ms}").header("user-agent", "Mozilla/5.0 (Macintosh) Chrome/143.0 Safari/537.36")
+    if method != .Get { r = r.header("origin", b.at) }
+    if body != "" { r = r.header("content-type", "application/json").body_text(body) }
+    let jar: Vec<str> = []
+    for (name, value) in b.cookies.entries() { jar.push("$name=$value") }
+    if !jar.is_empty() { r = r.header("cookie", std.text.join(jar, "; ")) }
+    let a = s.call(r)
+    for c in a.headers_all("set-cookie") {
+        let end = c.find("=") ?? continue
+        let name: str = c[..end].clone()
+        let stop = c.find(";") ?? c.len()
+        // A browser takes neither of these over plain HTTP.
+        if !secure && (c.contains("Secure") || name.starts_with("__Host-")) { continue }
+        if c.contains("Max-Age=0") { let _ = b.cookies.remove(name) } else { let _ = b.cookies.insert(name, c[end + 1..stop].clone()) }
+    }
+    a
+}
+
+/// Shows both when they differ.
+priv fn same(got: str, want: str) needs { std.test.Asserts } { if got != want { std.test.fail_msg("\ngot:  $got\nwant: $want") } }
+
+/// `200 {…}`: what a test compares.
+priv fn told(r: http.TestRes) -> str fails { std.Malformed } { "${r.status} ${r.body_text()?}" }
+
+/// `403 not_allowed`: the status and the code of an error.
+priv fn refused(r: http.TestRes) -> str {
+    let text = r.body_text() ?? ""
+    let from = (text.find("\"code\":\"") ?? return "${r.status}") + 8
+    let end = text.find_from("\"", from) ?? text.len()
+    "${r.status} ${text[from..end]}"
+}
+
+/// Who is signed in in this browser, by their address; empty: nobody.
+priv fn whoami(mut b: Browser, s: http.TestServer) -> str needs { http.Exchange } fails { std.Malformed } {
+    let text = send(mut b, s, .Get, "/api/session", "").body_text()?
+    let from = (text.find("\"email\":\"") ?? return "") + 9
+    text[from..text.find_from("\"", from) ?? text.len()].clone()
+}
+
+/// Gives somebody a password that works.
+priv fn give_password(person: str, password: str) needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let _ = sql"UPDATE person SET password = ${hash_password(password, TEST_COST)?} WHERE id = $person".exec()?
+}
+
+/// One call of a browser that has never been here.
+priv fn visit(s: http.TestServer, method: http.Method, target: str, body: str) -> http.TestRes needs { http.Exchange } {
+    let b = browser()
+    send(mut b, s, method, target, body)
+}
+
+/// Who somebody is after giving this password; empty: nobody.
+priv fn who_enters(s: http.TestServer, email: str, password: str) -> str needs { http.Exchange } fails { std.Malformed } {
+    let b = signed_in(s, email, password)
+    whoami(mut b, s)?
+}
+
+/// A browser in which somebody has just signed in.
+priv fn signed_in(s: http.TestServer, email: str, password: str) -> Browser needs { http.Exchange } {
+    let b = browser()
+    let _ = send(mut b, s, .Post, "/api/session", "{\"email\":\"$email\",\"password\":\"$password\"}")
+    b
+}
+
+/// The installation lives at an address without TLS from now on.
+priv fn without_tls() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO setting(name, value) VALUES('public_url', '\"http://gw.local\"')".exec()?
+}
+
+// A sign-in provider
+
+/// What the provider will say to whoever brings a code.
+priv struct Vouched { claims: str, info: str, challenge: str }
+
+/// The provider as a test sees it. Codes work once, as they do everywhere.
+priv shareable service Idp {
+    fn vouch(code: str, claims: str, info: str, challenge: str)
+    /// Status of every answer from now on. 0: nobody answers, 200: as usual.
+    fn fall_ill(status: u16)
+    /// What the document of the provider says instead of the usual.
+    fn describe(document: str)
+    fn calls() -> Vec<str>
+    fn forget()
+}
+
+priv struct IdpState { codes: Map<str, Vouched>, status: u16 = 200, document: str = "", calls: Vec<str> = [] }
+
+priv layer Okta: ix.egress.Egress, Idp {
+    let state: std.sync.Mutex<IdpState> = std.sync.Mutex.new(IdpState { codes: Map.new() })
+    fn apply(move _places: Vec<ix.egress.Destination>) {}
+    fn call(_to: str, _method: str, _target: str, _headers: Vec<(str, str)>, _body: [u8], _timeout_ms: u64) -> ix.egress.Reply fails { ix.egress.EgressError } {
+        fail ix.egress.EgressError.Refused { why: "this provider is on no list" }
+    }
+    fn ask(place: ix.egress.Destination, method: str, target: str, headers: Vec<(str, str)>, body: [u8], _timeout_ms: u64) -> ix.egress.Reply fails { ix.egress.EgressError } {
+        let (status, text) = state.with { mut s => idp_answer(mut s, place.address, method, target, headers, std.text.from_utf8_lossy(body)) }
+        if status == 0 { fail ix.egress.EgressError.NoAnswer { cause: .NoName, why: "the name was not found" } }
+        ix.egress.Reply { status, headers: [], body: std.bytes.of_str(text) }
+    }
+    fn vouch(code: str, claims: str, info: str, challenge: str) {
+        state.with { mut s => idp_learn(mut s, code, Vouched { claims: claims.clone(), info: info.clone(), challenge: challenge.clone() }) }
+    }
+    fn fall_ill(status: u16) { state.with { mut s => s.status = status } }
+    fn describe(document: str) { state.with { mut s => s.document = document.clone() } }
+    fn calls() -> Vec<str> { state.with { mut s => std.mem.take(mut s.calls) } }
+    fn forget() { state.with { mut s => s = IdpState { codes: Map.new() } } }
+}
+
+priv fn idp_learn(mut s: IdpState, code: str, move v: Vouched) { let _ = s.codes.insert(code.clone(), v) }
+
+priv fn idp_answer(mut s: IdpState, origin: str, method: str, target: str, headers: Vec<(str, str)>, body: str) -> (u16, str) {
+    s.calls.push("$method $origin$target")
+    if s.status != 200 { return (s.status, "") }
+    if target == "/.well-known/openid-configuration" { return (200, if s.document == "" { okta_document("https://acme.okta.com") } else { s.document.clone() }) }
+    if target.ends_with("/token") {
+        let secret = headers.any({ h => h.0 == "authorization" && h.1 == "Basic ${std.enc.base64_str("client-1:secret-1", .Standard)}" })
+        if !secret { return (401, "{\"error\":\"invalid_client\"}") }
+        let challenge = std.enc.base64_str(std.crypto.sha256(form_value(body, "code_verifier")), .UrlNoPad)
+        let code = form_value(body, "code")
+        let .Some(v) = s.codes.remove(code) else { return (400, "{\"error\":\"invalid_grant\",\"error_description\":\"The authorization code is invalid or has expired.\"}") }
+        if v.challenge != challenge || !form_value(body, "redirect_uri").starts_with("$HOME/auth/") { return (400, "{\"error\":\"invalid_grant\"}") }
+        let token = jwt(v.claims)
+        let _ = s.codes.insert("at-$code", v)
+        return (200, "{\"access_token\":\"at-$code\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"id_token\":\"$token\"}")
+    }
+    for h in headers {
+        if h.0 == "authorization" && h.1.starts_with("Bearer at-") {
+            if s.codes.get_cloned(h.1[7..].clone()) is .Some(v) && v.info != "" { return (200, v.info.clone()) }
+        }
+    }
+    (404, "")
+}
+
+priv fn jwt(claims: str) -> str {
+    "${std.enc.base64_str("{\"alg\":\"RS256\",\"kid\":\"1\"}", .UrlNoPad)}.${std.enc.base64_str(claims, .UrlNoPad)}.${std.enc.base64_str("signature", .UrlNoPad)}"
+}
+
+priv fn okta_document(issuer: str) -> str {
+    "{\"issuer\":\"$issuer\",\"authorization_endpoint\":\"$issuer/oauth2/v1/authorize\",\"token_endpoint\":\"$issuer/oauth2/v1/token\",\"userinfo_endpoint\":\"$issuer/oauth2/v1/userinfo\",\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"client_secret_post\"]}"
+}
+
+/// Somebody at the provider. What a test does not name is as it should be.
+priv struct Guest {
+    sub: str = "00u1"
+    name: str = "Bea"
+    email: str = "bea@example.com"
+    /// As it stands in the JSON; empty: not there.
+    verified: str = "true"
+    groups: Vec<str> = []
+    issuer: str = "https://acme.okta.com"
+    audience: str = "\"client-1\""
+    /// Empty: the one that was asked for.
+    nonce: str = ""
+    lives_s: i64 = 3600
+    /// More members, each with its comma in front.
+    more: str = ""
+    /// Of the second answer; empty: there is none.
+    info: str = ""
+}
+
+priv fn claims_for(g: Guest, nonce: str, now_ms: i64) -> str {
+    let verified = if g.verified == "" { "" } else { ",\"email_verified\":${g.verified}" }
+    "{\"iss\":\"${g.issuer}\",\"aud\":${g.audience},\"sub\":\"${g.sub}\",\"iat\":${now_ms / 1000},\"exp\":${now_ms / 1000 + g.lives_s},\"nonce\":\"${if g.nonce == "" { nonce } else { g.nonce }}\",\"name\":\"${g.name}\",\"email\":\"${g.email}\"$verified,\"groups\":${std.json.encode(g.groups)}${g.more}}"
+}
+
+/// One value out of an address: `state` of `https://…?state=x&…`.
+priv fn asked_for(url: str, name: str) -> str {
+    let from = (url.find("?") ?? return "") + 1
+    form_value(url[from..].clone(), name)
+}
+
+priv fn form_value(form: str, name: str) -> str {
+    for f in http.Form.parse(form) { if f.0 == name { return f.1.clone() } }
+    ""
+}
+
+/// Goes to the provider and comes back as this guest. Returns the page the browser ends on.
+priv fn come(mut b: Browser, s: http.TestServer, g: Guest) -> str needs { http.Exchange, Idp } {
+    let off = page_of(send(mut b, s, .Get, "/auth/okta?to=%23keys", ""))
+    // Refused before the provider was asked.
+    if off.starts_with("/#") { return off }
+    finish(mut b, s, off, g)
+}
+
+/// Where an answer sends the browser; else its status.
+priv fn page_of(r: http.TestRes) -> str { if r.header("location") is .Some(page) { page.to_owned() } else { "${r.status}" } }
+
+/// The way back alone.
+priv fn finish(mut b: Browser, s: http.TestServer, url: str, g: Guest) -> str needs { http.Exchange, Idp } {
+    let state = asked_for(url, "state")
+    let code = "code-${state[..std.num.min(state.len(), 8)]}"
+    Idp.vouch(code, claims_for(g, asked_for(url, "nonce"), NOW + b.later_ms), g.info, asked_for(url, "code_challenge"))
+    page_of(send(mut b, s, .Get, "/auth/okta/callback?code=$code&state=$state", ""))
+}
+
+/// Presses the button on one's own page that connects the provider, and comes back as this guest. Returns the page
+/// where the browser ends, or the answer that refused to begin.
+priv fn connects(mut b: Browser, s: http.TestServer, g: Guest) -> str needs { http.Exchange, Idp } {
+    let r = send(mut b, s, .Post, "/api/me/sign-in/okta", "")
+    match (try std.json.decode<Address>(r.body_text() ?? "")) { .Ok(to) => finish(mut b, s, to.url, g), .Err(_) => refused(r) }
+}

@@ -1,0 +1,31 @@
+@layer components {
+  .figures.still > * { display:grid; }
+  .usage-head { flex-wrap:wrap; margin-top:var(--gap-8); }
+  .usage-table :is(th,td):not(:first-child) { padding:0 0 0 var(--gap-3); text-align:right; }
+  .usage-table .two { justify-items:end; }
+  .usage-table tbody :is(th,td) { height:3.5rem; }
+  .usage-table tbody tr { cursor:default; }
+  .usage-table thead button { display:inline-flex; align-items:center; gap:var(--gap-1); font-weight:500; border-radius:var(--radius-inner); }
+  .usage-table thead button:hover,.usage-table [aria-sort] { color:var(--color-ink); }
+  .usage-table thead svg { width:.75rem; height:.75rem; }
+  .link.small { font-size:var(--text-caption); line-height:1rem; font-weight:500; }
+  .usage-name { display:flex; align-items:center; gap:var(--gap-2); max-width:100%; min-height:var(--gap-8); padding-right:var(--gap-2); border-radius:var(--radius-control); text-align:left; }
+  .usage-name:disabled { opacity:1; cursor:default; }
+  .usage-name strong { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+  .usage-name svg { color:var(--color-dim); transition:transform var(--quick); }
+  .usage-name:disabled svg { visibility:hidden; }
+  .usage-name[aria-expanded=true] svg { transform:rotate(90deg); }
+  .usage-table .part > * { height:var(--gap-10); border-bottom-color:transparent; }
+  .usage-table .part th { padding-left:var(--gap-6); font-weight:400; }
+  .usage-table .part th span { display:block; overflow:hidden; text-overflow:ellipsis; }
+  .usage-table .part .two { display:inline-flex; align-items:baseline; gap:var(--gap-2); flex-direction:row-reverse; }
+  .usage-table .part .two small { display:none; }
+  [data-nobody] .usage-name strong { color:var(--color-muted); }
+  @media (width >= 64rem) { .usage-table th:first-child { width:34%; } .data-table.usage-table th:last-child { width:auto; } }
+  @media (width < 44rem) {
+    .usage-list .usage-name strong { white-space:normal; overflow-wrap:anywhere; }
+    .rows.usage-list > .part { min-height:var(--gap-10); padding-left:var(--gap-6); font-size:var(--text-label); border-top:0; }
+    .usage-list .part small { display:none; }
+    .usage-list .two { justify-items:end; }
+  }
+}

@@ -1,0 +1,246 @@
+/// The database. Columns are only ever added: an older version of the gateway may still be writing. To `request` none is
+/// added any more. The engine reads the whole table for that, three seconds for a million requests, and nobody else can
+/// write meanwhile. What one end has to tell besides goes into `details`, where readers skip the names they do not know.
+/// Enums are stored as the numbers their `number()` returns, money in picodollars, times in Unix milliseconds.
+///
+/// `request` keeps its rowid, unlike the other tables: the engine walks only such tables newest first and stops
+/// at a limit. `seq` counts by itself in order of arrival, so an `INSERT` never names it. A partial index is
+/// used only when the query says `INDEXED BY` and repeats its condition word for word. An index whose neighbours belong to
+/// different requests (by key, by the provider's number) costs every request a page of its own, more than its row costs.
+/// The journal needs none: it walks back from the newest row, half a million rows in a quarter of a second.
+///
+/// Secrets of others are sealed by `ix.vault` with the table and the ID as their purpose: `account:acc_…`. Where
+/// `source` says `env:NAME` or `file:PATH`, the secret is read from there instead and its column is empty.
+/// `formats`, `targets`, `domains` and `events` are JSON lists, and so is `models` of a key and of an account: patterns for
+/// `ix.wire`, NULL for everything. `provider.found_ms` says who vouches for `formats`: empty,
+/// somebody has named them; 0, nobody, they are assumed until the provider answers; else we found them out then.
+///
+/// Who people are to others: `identity` holds the accounts they sign in with, `subject` is the unchanging name that
+/// the issuer has for them. It is kept by the issuer's address without a slash at the end, not by our own ID of the
+/// provider: two issuers may both call somebody `1`. `person.origin` says who made the person: a sign-in provider,
+/// `scim`, or nobody but us. `role_sign_in` and `role_group` say whose rule gave the role; empty, it was given by hand.
+/// `suspended_by`: who has suspended them, as the audit log knows them. A directory lifts only what it has done itself.
+/// Groups of a directory (SCIM) are rows of `directory_group`, their members are in `person_group` with origin `scim`.
+/// `unsettled`: people whom a change of groups or rules concerns and who do not have their new role yet, with who has
+/// changed it. A change of thousands gets there in pieces: `ix.access.settle_waiting`.
+namespace ix.store
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "start", up: """
+            CREATE TABLE meta(name TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            INSERT INTO meta(name, value) VALUES('revision', 1);
+            CREATE TABLE person(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, role TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1, suspended_by TEXT NOT NULL DEFAULT '', blocked INTEGER NOT NULL DEFAULT 0, password TEXT,
+                origin TEXT NOT NULL DEFAULT '', external_id TEXT, created_ms INTEGER NOT NULL,
+                role_sign_in TEXT NOT NULL DEFAULT '', role_group TEXT NOT NULL DEFAULT '',
+                user_name TEXT, given_name TEXT, family_name TEXT,
+                seen_ms INTEGER, deleted_ms INTEGER) STRICT, WITHOUT ROWID;
+            CREATE UNIQUE INDEX person_user_name ON person(user_name);
+            CREATE INDEX person_role ON person(role);
+            CREATE TABLE identity(
+                issuer TEXT NOT NULL, subject TEXT NOT NULL, person TEXT NOT NULL,
+                created_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL,
+                PRIMARY KEY(issuer, subject)) STRICT, WITHOUT ROWID;
+            CREATE INDEX identity_person ON identity(person);
+            CREATE TABLE person_group(
+                person TEXT NOT NULL, origin TEXT NOT NULL, name TEXT NOT NULL,
+                -- The group first, the person by an index. The other way round, to take one member out would read
+                -- everybody in the group: for a DELETE the engine goes by an index when its first column is named.
+                PRIMARY KEY(origin, name, person)) STRICT, WITHOUT ROWID;
+            CREATE INDEX person_group_person ON person_group(person);
+            CREATE TABLE unsettled(person TEXT PRIMARY KEY, actor TEXT NOT NULL, ip TEXT NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE directory_group(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, external_id TEXT,
+                created_ms INTEGER NOT NULL, changed_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE one_time(
+                sha256 BLOB PRIMARY KEY, purpose TEXT NOT NULL, person TEXT NOT NULL,
+                created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE wrong_password(
+                who TEXT PRIMARY KEY, tries INTEGER NOT NULL, last_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE invite(
+                id TEXT PRIMARY KEY, sha256 BLOB NOT NULL UNIQUE, role TEXT NOT NULL, email TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL, created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL,
+                used_ms INTEGER, used_by TEXT) STRICT, WITHOUT ROWID;
+            CREATE TABLE session(
+                sha256 BLOB PRIMARY KEY, id TEXT NOT NULL UNIQUE, person TEXT NOT NULL, origin TEXT NOT NULL,
+                ip TEXT NOT NULL, program TEXT NOT NULL, created_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL,
+                expires_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE INDEX session_person ON session(person);
+            CREATE TABLE token(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, sha256 BLOB UNIQUE, tail TEXT NOT NULL, role TEXT NOT NULL,
+                created_by TEXT NOT NULL, created_ms INTEGER NOT NULL, last_used_ms INTEGER, expires_ms INTEGER,
+                deleted_ms INTEGER) STRICT, WITHOUT ROWID;
+            CREATE TABLE sign_in(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, issuer TEXT NOT NULL, client_id TEXT NOT NULL,
+                client_secret BLOB, source TEXT NOT NULL DEFAULT '', scopes TEXT NOT NULL, groups_claim TEXT NOT NULL, domains TEXT NOT NULL,
+                default_role TEXT NOT NULL, enabled INTEGER NOT NULL, position INTEGER NOT NULL,
+                trust_email INTEGER NOT NULL DEFAULT 0, endpoints TEXT NOT NULL DEFAULT '', last_test TEXT NOT NULL DEFAULT '',
+                created_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE group_rule(
+                origin TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(origin, name, role, project)) STRICT, WITHOUT ROWID;
+            CREATE TABLE setting(name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE provider(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, address TEXT NOT NULL, formats TEXT NOT NULL,
+                paths TEXT NOT NULL DEFAULT '{}', billing INTEGER NOT NULL, prices TEXT NOT NULL, zone TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL,
+                position INTEGER NOT NULL, created_ms INTEGER NOT NULL, deleted_ms INTEGER, found_ms INTEGER, moved_ms INTEGER) STRICT, WITHOUT ROWID;
+            CREATE TABLE account(
+                id TEXT PRIMARY KEY, provider TEXT NOT NULL, name TEXT NOT NULL, secret BLOB, source TEXT NOT NULL DEFAULT '',
+                tail TEXT NOT NULL, weight INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL,
+                created_ms INTEGER NOT NULL, deleted_ms INTEGER) STRICT, WITHOUT ROWID;
+            CREATE TABLE provider_model(
+                provider TEXT NOT NULL, model TEXT NOT NULL, seen_ms INTEGER NOT NULL,
+                PRIMARY KEY(provider, model)) STRICT, WITHOUT ROWID;
+            CREATE TABLE alias(name TEXT PRIMARY KEY, targets TEXT NOT NULL, created_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE channel(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, address BLOB, source TEXT NOT NULL DEFAULT '', events TEXT NOT NULL,
+                enabled INTEGER NOT NULL, created_ms INTEGER NOT NULL, last_error TEXT) STRICT, WITHOUT ROWID;
+            CREATE TABLE notice(what TEXT PRIMARY KEY, told_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE project(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, blocked INTEGER NOT NULL DEFAULT 0, open INTEGER NOT NULL DEFAULT 1,
+                created_ms INTEGER NOT NULL, deleted_ms INTEGER) STRICT, WITHOUT ROWID;
+            CREATE TABLE project_member(
+                project TEXT NOT NULL, person TEXT NOT NULL, PRIMARY KEY(project, person)) STRICT, WITHOUT ROWID;
+            CREATE INDEX project_member_person ON project_member(person);
+            CREATE TABLE repository(
+                remote TEXT PRIMARY KEY, project TEXT NOT NULL, created_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE key(
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, owner_kind INTEGER NOT NULL, owner TEXT NOT NULL,
+                enabled INTEGER NOT NULL, imported INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL,
+                expires_ms INTEGER, models TEXT, recording_until_ms INTEGER, deleted_ms INTEGER) STRICT, WITHOUT ROWID;
+            CREATE INDEX key_owner ON key(owner);
+            CREATE TABLE device(
+                id TEXT PRIMARY KEY, key TEXT NOT NULL, kind INTEGER NOT NULL, name TEXT NOT NULL,
+                sha256 BLOB, tail TEXT NOT NULL, tools TEXT NOT NULL DEFAULT '[]', connect TEXT,
+                created_ms INTEGER NOT NULL, last_used_ms INTEGER, deleted_ms INTEGER) STRICT, WITHOUT ROWID;
+            CREATE UNIQUE INDEX device_sha256 ON device(sha256);
+            CREATE INDEX device_key ON device(key);
+            CREATE TABLE connect(
+                id TEXT PRIMARY KEY, key TEXT NOT NULL, sha256 BLOB NOT NULL, created_ms INTEGER NOT NULL,
+                expires_ms INTEGER NOT NULL, used_ms INTEGER) STRICT, WITHOUT ROWID;
+            CREATE UNIQUE INDEX connect_sha256 ON connect(sha256);
+            CREATE TABLE limits(
+                scope INTEGER NOT NULL, subject TEXT NOT NULL, unit INTEGER NOT NULL, amount INTEGER NOT NULL,
+                period INTEGER NOT NULL, raised_to INTEGER, raised_until_ms INTEGER,
+                -- 1: a member's limit from the settings that somebody has raised once. Only the raise counts here.
+                from_settings INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(scope, subject, unit)) STRICT, WITHOUT ROWID;
+            CREATE TABLE spend(
+                scope INTEGER NOT NULL, subject TEXT NOT NULL, hour INTEGER NOT NULL,
+                cost INTEGER NOT NULL, tokens INTEGER NOT NULL,
+                PRIMARY KEY(scope, subject, hour)) STRICT, WITHOUT ROWID;
+            CREATE INDEX spend_hour ON spend(hour);
+            CREATE TABLE request(
+                seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, started_ms INTEGER NOT NULL, instance TEXT NOT NULL,
+                key TEXT NOT NULL, device TEXT NOT NULL, person TEXT, project TEXT, project_from INTEGER NOT NULL,
+                provider TEXT NOT NULL, account TEXT NOT NULL DEFAULT '', family TEXT NOT NULL, billing INTEGER NOT NULL,
+                method TEXT NOT NULL, path TEXT NOT NULL, model TEXT NOT NULL, asked TEXT NOT NULL DEFAULT '', stream INTEGER NOT NULL,
+                client TEXT NOT NULL, ip TEXT NOT NULL, session TEXT NOT NULL,
+                -- Refusals like this one that came after it and were not written.
+                more INTEGER NOT NULL DEFAULT 0,
+                request_bytes INTEGER NOT NULL, recorded INTEGER NOT NULL,
+                state INTEGER NOT NULL, reason TEXT, details TEXT, http_status INTEGER, ended_ms INTEGER,
+                checked_us INTEGER, sent_us INTEGER, head_us INTEGER, first_token_us INTEGER, done_us INTEGER,
+                response_bytes INTEGER, attempts TEXT, served_model TEXT, provider_request_id TEXT, stop_reason TEXT,
+                provider_error TEXT, stopped_by TEXT,
+                usage_state INTEGER, input INTEGER, cache_read INTEGER, cache_write_short INTEGER,
+                cache_write_long INTEGER, output INTEGER, reasoning INTEGER, image_input INTEGER,
+                image_output INTEGER, searches INTEGER, segments TEXT,
+                cost INTEGER, saved INTEGER, charge_cost INTEGER, charge_tokens INTEGER, price_match TEXT, tier TEXT, zone TEXT,
+                estimated INTEGER, approx INTEGER, unpriced_tools INTEGER,
+                -- Counts the ends of requests in one process, see `instance.counted`. NULL: the sums got it at once.
+                nth INTEGER) STRICT;
+            CREATE INDEX request_started ON request(started_ms);
+            CREATE INDEX request_running ON request(started_ms) WHERE state = 0;
+            CREATE INDEX request_failed ON request(started_ms) WHERE state = 2;
+            CREATE TABLE day(
+                day INTEGER NOT NULL, key TEXT NOT NULL, project TEXT NOT NULL, provider TEXT NOT NULL,
+                model TEXT NOT NULL, client TEXT NOT NULL, billing INTEGER NOT NULL, requests INTEGER NOT NULL,
+                failed INTEGER NOT NULL, unpriced INTEGER NOT NULL, cost INTEGER NOT NULL, saved INTEGER NOT NULL,
+                tokens INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL,
+                output INTEGER NOT NULL, first_token TEXT NOT NULL DEFAULT '', pace TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(day, key, project, provider, model, client)) STRICT, WITHOUT ROWID;
+            CREATE INDEX day_key ON day(key, day);
+            CREATE INDEX day_project ON day(project, day);
+            CREATE TABLE price(model TEXT PRIMARY KEY, same_as TEXT, rates TEXT, created_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE stop(request TEXT PRIMARY KEY, actor TEXT NOT NULL, at_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID;
+            CREATE TABLE audit(
+                id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, actor TEXT NOT NULL, ip TEXT NOT NULL DEFAULT '', action TEXT NOT NULL,
+                target_kind TEXT NOT NULL, target TEXT NOT NULL, changes TEXT NOT NULL) STRICT;
+            CREATE TABLE instance(
+                id TEXT PRIMARY KEY, version TEXT NOT NULL, started_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL,
+                draining INTEGER NOT NULL DEFAULT 0, behind_ms INTEGER NOT NULL DEFAULT 0,
+                -- The last end of a request that `spend` and `day` hold. Those after it belong to requests that did not begin
+                -- before `open_ms`. NULL: there are none, and there will be none.
+                counted INTEGER NOT NULL DEFAULT 0, open_ms INTEGER) STRICT, WITHOUT ROWID;
+            """ },
+        sql.Migration { version: 2, name: "models of accounts", up: "ALTER TABLE account ADD COLUMN models TEXT;" },
+        // A third kind of device is gone, and what `key.imported` said. The column stays: version 0.1.0 reads it.
+        sql.Migration { version: 3, name: "two kinds of devices", up: "UPDATE device SET kind = 1, name = 'Server' WHERE kind = 2; UPDATE key SET imported = 0 WHERE imported <> 0;" },
+        // What was chosen for each program: `ix.programs.Chosen` as JSON. NULL: nothing yet, and for a device that nobody knows.
+        sql.Migration { version: 4, name: "choice of programs", up: "ALTER TABLE connect ADD COLUMN setup TEXT; ALTER TABLE device ADD COLUMN setup TEXT;" },
+        // `native`: JSON list of `ix.core.FormatRule`. `open_prices`: nobody has said whose prices apply, so the first list of
+        // models decides. `maker`: whom the provider names, where that can be believed. CLIProxyAPI was a kind of its own, and
+        // all that was special about it is a field now.
+        sql.Migration { version: 5, name: "who made a model", up: """
+            ALTER TABLE provider ADD COLUMN native TEXT NOT NULL DEFAULT '[]';
+            ALTER TABLE provider ADD COLUMN keeps_encoding INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE provider ADD COLUMN open_prices INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE provider_model ADD COLUMN maker TEXT NOT NULL DEFAULT '';
+            UPDATE provider SET kind = 'compatible', keeps_encoding = 1 WHERE kind = 'cliproxy';
+            UPDATE provider SET prices = 'maker' WHERE prices = 'cpa';
+            """ },
+        // What may be used: `providers` is a JSON list of `ix.core.OpenProvider` beside `models`, `access` is `ix.core.Access`. NULL:
+        // no rule. For members without one of their own the setting `member_access` holds.
+        sql.Migration { version: 6, name: "rules of access", up: """
+            ALTER TABLE key ADD COLUMN providers TEXT;
+            ALTER TABLE person ADD COLUMN access TEXT;
+            ALTER TABLE project ADD COLUMN access TEXT;
+            """ },
+        // What somebody has hidden on Overview: `actor` as in `audit`, `what` as `ix.manage` tells one thing from another.
+        sql.Migration { version: 7, name: "hidden warnings", up: """
+            CREATE TABLE hidden(actor TEXT NOT NULL, what TEXT NOT NULL, until_ms INTEGER NOT NULL, PRIMARY KEY(actor, what)) STRICT, WITHOUT ROWID;
+            """ },
+        // `pays_alone`: a request with a personal key counts for the limits of the project only.
+        sql.Migration { version: 8, name: "projects that end and that pay alone", up: """
+            ALTER TABLE project ADD COLUMN expires_ms INTEGER;
+            ALTER TABLE project ADD COLUMN pays_alone INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE request ADD COLUMN pays_alone INTEGER NOT NULL DEFAULT 0;
+            """ },
+        // `most_at_once`: 0 is no end.
+        sql.Migration { version: 9, name: "providers with fields and places of their own", up: """
+            ALTER TABLE provider ADD COLUMN headers TEXT NOT NULL DEFAULT '[]';
+            ALTER TABLE provider ADD COLUMN most_at_once INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE provider ADD COLUMN proxy TEXT NOT NULL DEFAULT '';
+            ALTER TABLE provider ADD COLUMN proxy_secret BLOB;
+            """ },
+        // `audio_input` and `audio_output` are tokens.
+        sql.Migration { version: 10, name: "sound and letters", up: """
+            ALTER TABLE request ADD COLUMN audio_input INTEGER;
+            ALTER TABLE request ADD COLUMN audio_output INTEGER;
+            ALTER TABLE request ADD COLUMN audio_ms INTEGER;
+            ALTER TABLE request ADD COLUMN characters INTEGER;
+            """ },
+        // `more_limit` has every limit that a version before this one would take for something else: on some models, for each
+        // person, or a second one in the same unit. It runs beside us during an upgrade, and sees only `limits`.
+        // `only_model` and `each_person`: `ix.core.Limit`. `part`: `ix.desk.Spent`.
+        sql.Migration { version: 11, name: "limits on some models and for each person", up: """
+            CREATE TABLE more_limit(
+                scope INTEGER NOT NULL, subject TEXT NOT NULL, unit INTEGER NOT NULL, period INTEGER NOT NULL,
+                only_model TEXT NOT NULL, each_person INTEGER NOT NULL, amount INTEGER NOT NULL, raised_to INTEGER, raised_until_ms INTEGER,
+                PRIMARY KEY(scope, subject, unit, period, only_model, each_person)) STRICT, WITHOUT ROWID;
+            CREATE VIEW every_limit AS
+                SELECT scope, subject, unit, period, '' AS only_model, 0 AS each_person, amount, raised_to, raised_until_ms, from_settings FROM limits
+                UNION ALL SELECT scope, subject, unit, period, only_model, each_person, amount, raised_to, raised_until_ms, 0 FROM more_limit;
+            CREATE TABLE spend_part(
+                scope INTEGER NOT NULL, subject TEXT NOT NULL, hour INTEGER NOT NULL, part TEXT NOT NULL,
+                cost INTEGER NOT NULL, tokens INTEGER NOT NULL,
+                PRIMARY KEY(scope, subject, hour, part)) STRICT, WITHOUT ROWID;
+            CREATE INDEX spend_part_hour ON spend_part(hour);
+            """ },
+        // Sealed, so that a key can be copied again. Only of devices of the kind `server`: nobody copies the secret of a computer.
+        sql.Migration { version: 12, name: "keys that can be copied again", up: "ALTER TABLE device ADD COLUMN secret BLOB;" },
+    ]
+}

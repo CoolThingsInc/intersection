@@ -1,0 +1,241 @@
+/// The answer of Responses for a client of Messages, piece by piece as it comes.
+namespace ix.translate
+
+/// What the client reads now. Messages has one block open at a time.
+@derive(Copy, Eq)
+priv enum Open {
+    Nothing
+    Text
+    Thinking
+    /// The call that stands at this place of the answer.
+    Call { at: i64 }
+}
+
+/// A stream of Responses on its way to a client of Messages.
+struct Blocks {
+    open: Open = .Nothing
+    /// The number of the next block.
+    next: i64 = 0
+    begun: bool = false
+    /// The last event has gone out, good or bad.
+    ended: bool = false
+    called: bool = false
+    refused: bool = false
+    /// The open call has had some of its arguments.
+    fed: bool = false
+}
+
+priv fn send(mut out: std.bytes.Bytes, name: str, fields: str) {
+    out.push_str("event: $name\ndata: {\"type\":\"$name\"$fields}\n\n")
+}
+
+priv fn Blocks.begin_block(mut s: Blocks, kind: Open, block: str, mut out: std.bytes.Bytes) {
+    s.close_block(mut out)
+    s.open = kind
+    s.fed = false
+    send(mut out, "content_block_start", ",\"index\":${s.next},\"content_block\":$block")
+}
+
+priv fn Blocks.close_block(mut s: Blocks, mut out: std.bytes.Bytes) {
+    if s.open is .Nothing { return }
+    send(mut out, "content_block_stop", ",\"index\":${s.next}")
+    s.open = .Nothing
+    s.next += 1
+}
+
+priv fn Blocks.delta(s: Blocks, kind: str, field: str, value: str, mut out: std.bytes.Bytes) {
+    send(mut out, "content_block_delta", ",\"index\":${s.next},\"delta\":{\"type\":\"$kind\",\"$field\":${quoted(value)}}")
+}
+
+priv fn Blocks.say(mut s: Blocks, text: str, mut out: std.bytes.Bytes) {
+    if text.is_empty() { return }
+    if !(s.open is .Text) { s.begin_block(.Text, "{\"type\":\"text\",\"text\":\"\"}", mut out) }
+    s.delta("text_delta", "text", text, mut out)
+}
+
+priv fn Blocks.think(mut s: Blocks, text: str, mut out: std.bytes.Bytes) {
+    if !(s.open is .Thinking) { s.begin_block(.Thinking, "{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}", mut out) }
+    if !text.is_empty() { s.delta("thinking_delta", "thinking", text, mut out) }
+}
+
+priv fn Blocks.call(mut s: Blocks, at: i64, item: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    s.called = true
+    s.begin_block(.Call { at }, "{\"type\":\"tool_use\",\"id\":${quoted(word(item, "call_id")?)},\"name\":${quoted(word(item, "name")?)},\"input\":{}}", mut out)
+}
+
+fn Blocks.take(mut s: Blocks, data: [u8], mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    if s.ended { return }
+    let e = std.json.Cursor.new(data)
+    let kind = word(e, "type")?
+    if !s.begun && kind.starts_with("response.") {
+        s.begun = true
+        let r = inside(e, "response")? ?? e
+        // Programs built on the AI SDK give up on an answer that begins without its usage.
+        send(mut out, "message_start", ",\"message\":{\"id\":${quoted(message_id(word(r, "id")?))},\"type\":\"message\",\"role\":\"assistant\",\"model\":${quoted(word(r, "model")?)},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":${spent(.None)?}}")
+    }
+    let at = number(e, "output_index")?
+    match kind {
+        "response.output_text.delta" => s.say(word(e, "delta")?, mut out),
+        "response.refusal.delta" => { s.refused = true; s.say(word(e, "delta")?, mut out) },
+        "response.reasoning_summary_text.delta" => s.think(word(e, "delta")?, mut out),
+        // Messages has one text for all parts of the thoughts.
+        "response.reasoning_summary_part.added" => if number(e, "summary_index")? > 0 && s.open is .Thinking { s.think("\n\n", mut out) },
+        "response.output_item.added" => {
+            // While another call is open this one waits, and goes out as a whole when it is done.
+            if inside(e, "item")? is .Some(item) && word(item, "type")? == "function_call" && !(s.open is .Call { .. }) { s.call(at, item, mut out)? }
+        },
+        "response.function_call_arguments.delta" => {
+            let piece = word(e, "delta")?
+            if s.open is .Call { at: mine } && mine == at && !piece.is_empty() {
+                s.fed = true
+                s.delta("input_json_delta", "partial_json", piece, mut out)
+            }
+        },
+        "response.output_item.done" => if inside(e, "item")? is .Some(item) { s.item_done(at, item, mut out)? },
+        "response.completed" | "response.incomplete" => {
+            s.close_block(mut out)
+            let r = inside(e, "response")? ?? e
+            send(mut out, "message_delta", ",\"delta\":{\"stop_reason\":\"${stopped(r, s.called, s.refused)?}\",\"stop_sequence\":null},\"usage\":${spent(inside(r, "usage")?)?}")
+            send(mut out, "message_stop", "")
+            s.ended = true
+        },
+        "response.failed" | "error" => {
+            let r = inside(e, "response")? ?? e
+            let why = inside(r, "error")? ?? r
+            send(mut out, "error", ",\"error\":${complaint(500, why)?}")
+            s.ended = true
+        },
+        // Nothing for the client, but its patience ends when it hears nothing at all.
+        "keepalive" => send(mut out, "ping", ""),
+        _ => (),
+    }
+}
+
+priv fn Blocks.item_done(mut s: Blocks, at: i64, item: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    match word(item, "type")? {
+        "reasoning" => {
+            let encrypted = word(item, "encrypted_content")?
+            if !encrypted.is_empty() {
+                s.think("", mut out)
+                s.delta("signature_delta", "signature", sealed(word(item, "id")?, encrypted), mut out)
+            }
+            if s.open is .Thinking { s.close_block(mut out) }
+        },
+        "message" => if s.open is .Text { s.close_block(mut out) },
+        "function_call" => {
+            if s.open is .Call { at: other } && other != at { s.close_block(mut out) }
+            if !(s.open is .Call { .. }) { s.call(at, item, mut out)? }
+            if !s.fed { s.delta("input_json_delta", "partial_json", word(item, "arguments")?, mut out) }
+            s.close_block(mut out)
+        },
+        _ => (),
+    }
+}
+
+priv fn message_id(id: str) -> str { if id.starts_with("resp_") { "msg_${id["resp_".len()..]}" } else { "msg_$id" } }
+
+/// Why the model stopped, in the words of Messages.
+priv fn stopped(r: std.json.Cursor, called: bool, refused: bool) -> str fails { std.json.Bad } {
+    if inside(r, "incomplete_details")? is .Some(d) {
+        match word(d, "reason")? {
+            "max_output_tokens" => return "max_tokens",
+            "content_filter" => return "refusal",
+            _ => (),
+        }
+    }
+    if refused { "refusal" } else if called { "tool_use" } else { "end_turn" }
+}
+
+/// OpenAI counts what came from a cache among the input, Anthropic beside it.
+priv fn spent(usage: Option<std.json.Cursor>) -> str fails { std.json.Bad } {
+    let (input, read, wrote, output): (i64, i64, i64, i64) = if usage is .Some(u) {
+        let d = inside(u, "input_tokens_details")?
+        let read = if d is .Some(x) { number(x, "cached_tokens")? } else { 0 }
+        let wrote = if d is .Some(x) { number(x, "cache_write_tokens")? } else { 0 }
+        (std.num.max(number(u, "input_tokens")? - read - wrote, 0), read, wrote, number(u, "output_tokens")?)
+    } else { (0, 0, 0, 0) }
+    "{\"input_tokens\":$input,\"cache_creation_input_tokens\":$wrote,\"cache_read_input_tokens\":$read,\"output_tokens\":$output}"
+}
+
+/// An error of the provider in the words of Messages. `why` has a message, and mostly a code or a type.
+priv fn complaint(status: u16, why: std.json.Cursor) -> str fails { std.json.Bad } {
+    let code = word(why, "code")?
+    let told = word(why, "message")?
+    let message = if told.is_empty() { "The provider gave no reason." } else { told }
+    // Claude Code shortens the conversation by itself when it reads these words, and only then.
+    if is_too_long(code, message) { return "{\"type\":\"invalid_request_error\",\"message\":${quoted("prompt is too long: $message")}}" }
+    let kind = match code {
+        "rate_limit_exceeded" => "rate_limit_error",
+        "insufficient_quota" => "billing_error",
+        "server_is_overloaded" | "slow_down" => "overloaded_error",
+        "invalid_prompt" => "invalid_request_error",
+        _ => match status {
+            400 | 422 => "invalid_request_error",
+            401 => "authentication_error",
+            402 => "billing_error",
+            403 => "permission_error",
+            404 => "not_found_error",
+            413 => "request_too_large",
+            429 => "rate_limit_error",
+            503 | 529 => "overloaded_error",
+            504 => "timeout_error",
+            _ => "api_error",
+        },
+    }
+    "{\"type\":\"$kind\",\"message\":${quoted(message)}}"
+}
+
+/// Whether the conversation does not fit the model any more. Only OpenAI and a few others have a code for that.
+fn is_too_long(code: str, message: str) -> bool {
+    let said = std.text.ascii_lower_str(message)
+    code == "context_length_exceeded" || ["maximum context length", "context window", "context length", "prompt is too long", "exceed context limit"].any({ s => said.contains(s) })
+}
+
+/// A whole error of the provider. What is no JSON, a page of a proxy for one, goes on as words.
+fn error_to_messages(status: u16, body: [u8]) -> str {
+    let error = try {
+        let e = std.json.Cursor.new(body)
+        complaint(status, inside(e, "error")? ?? e)?
+    } catch {
+        std.json.Bad { .. } => "{\"type\":\"api_error\",\"message\":${quoted(std.text.from_utf8_lossy(body[..std.num.min(body.len(), 2_000)]))}}",
+    }
+    "{\"type\":\"error\",\"error\":$error}"
+}
+
+/// A whole answer that was not asked for as a stream.
+fn response_to_messages(body: [u8]) -> str fails { std.json.Bad } {
+    let r = std.json.Cursor.new(body)
+    if word(r, "status")? == "failed" { return "{\"type\":\"error\",\"error\":${complaint(500, inside(r, "error")? ?? r)?}}" }
+    let blocks: Vec<str> = []
+    let called = false
+    let refused = false
+    let items = r.field("output")?
+    while items.next_elem()? is .Some(item) {
+        match word(item, "type")? {
+            "reasoning" => {
+                let text: Vec<str> = []
+                if item.opt_field("summary")? is .Some(parts) && parts.kind()? is .Array { while parts.next_elem()? is .Some(p) { text.push(word(p, "text")?) } }
+                let encrypted = word(item, "encrypted_content")?
+                if !encrypted.is_empty() {
+                    blocks.push("{\"type\":\"thinking\",\"thinking\":${quoted(std.text.join(text, "\n\n"))},\"signature\":${quoted(sealed(word(item, "id")?, encrypted))}}")
+                }
+            },
+            "message" => {
+                let parts = item.field("content")?
+                while parts.next_elem()? is .Some(p) {
+                    let is_refusal = word(p, "type")? == "refusal"
+                    refused = refused || is_refusal
+                    let said = word(p, if is_refusal { "refusal" } else { "text" })?
+                    if !said.is_empty() { blocks.push("{\"type\":\"text\",\"text\":${quoted(said)}}") }
+                }
+            },
+            "function_call" => {
+                called = true
+                let input = word(item, "arguments")?
+                blocks.push("{\"type\":\"tool_use\",\"id\":${quoted(word(item, "call_id")?)},\"name\":${quoted(word(item, "name")?)},\"input\":${if input.trim().is_empty() { "{}" } else { input }}}")
+            },
+            _ => (),
+        }
+    }
+    "{\"id\":${quoted(message_id(word(r, "id")?))},\"type\":\"message\",\"role\":\"assistant\",\"model\":${quoted(word(r, "model")?)},\"content\":[${std.text.join(blocks, ",")}],\"stop_reason\":\"${stopped(r, called, refused)?}\",\"stop_sequence\":null,\"usage\":${spent(inside(r, "usage")?)?}}"
+}

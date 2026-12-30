@@ -1,0 +1,134 @@
+/// The list of models on the common address. No provider has it, so here the words are ours.
+namespace ix.wire
+
+/// A path that names one model gets its entry alone, and `.None` when it is not in `all`.
+pub fn render_models(all: Vec<ix.desk.OnList>, dialect: ix.core.Dialect, route: Route) -> Option<Vec<u8>> {
+    // Codex asks at every start, for a catalogue with the settings of each model. Nobody but its maker can write
+    // one. An empty one makes it use its own, any other answer makes it print an error.
+    if dialect is .Codex { return .Some(b"{\"models\":[]}".to_vec()) }
+    let gemini = dialect is .Gemini
+    let out = std.bytes.Bytes.new()
+    if route.model is .Some(asked) {
+        // The whole name goes first: an alias may be called like somebody's model.
+        for whole in [true, false] {
+            for m in all {
+                if (if whole { id_of(m.open) } else { m.open.model.clone() }) == asked {
+                    push_entry(mut out, m, gemini)
+                    return .Some(out.into_vec())
+                }
+            }
+        }
+        return .None
+    }
+    out.push_str(if gemini { r#"{"models":["# } else { r#"{"object":"list","data":["# })
+    let (first, last): (Option<u64>, Option<u64>) = (.None, .None)
+    for i in 0..all.len() {
+        // A program that asks for this list in Anthropic's words offers everything on it as a model of Anthropic's.
+        if dialect is .Anthropic | .ClaudeCode && all[i].open.native.format != "messages" { continue }
+        if first is .None { first = .Some(i) } else { out.push_byte(',') }
+        last = .Some(i)
+        push_entry(mut out, all[i], gemini)
+    }
+    out.push_byte(']')
+    if !gemini {
+        // Everything is on one page.
+        out.push_str(r#","has_more":false,"first_id":"#)
+        push_id(mut out, if first is .Some(i) { id_of(all[i].open) } else { "" })
+        out.push_str(r#","last_id":"#)
+        push_id(mut out, if last is .Some(i) { id_of(all[i].open) } else { "" })
+    }
+    out.push_byte('}')
+    .Some(out.into_vec())
+}
+
+/// What a client writes as `model` to get this one.
+priv fn id_of(m: ix.desk.Open) -> str { if m.provider == "" { m.model.clone() } else { "${m.provider}/${m.model}" } }
+
+priv fn push_entry(mut out: std.bytes.Bytes, m: ix.desk.OnList, gemini: bool) {
+    let id = id_of(m.open)
+    if gemini {
+        out.push_str(r#"{"name":"#)
+        std.json.push_str(mut out, "models/$id")
+        out.push_str(r#","displayName":"#)
+        std.json.push_str(mut out, id)
+        out.push_byte('}')
+        return
+    }
+    // The clients of OpenAI and of Anthropic ask at the same path. Each finds its own fields here and passes over
+    // the others. When a model appeared is not known, and both write that as the year 1970. `display_name` repeats
+    // the id, because then Claude Code shows its own name for a model that it knows.
+    out.push_str(r#"{"id":"#)
+    std.json.push_str(mut out, id)
+    out.push_str(r#","object":"model","type":"model","created":0,"created_at":"1970-01-01T00:00:00Z","display_name":"#)
+    std.json.push_str(mut out, id)
+    out.push_str(r#","owned_by":"#)
+    std.json.push_str(mut out, if m.open.provider == "" { "alias" } else { m.open.provider })
+    push_facts(mut out, m)
+    out.push_byte('}')
+}
+
+/// Our formats in the words that New API began to use and other programs understand.
+priv const ENDPOINTS: [(str, str); 6] = [
+    ("messages", "anthropic"), ("responses", "openai-response"), ("chat", "openai"), ("gemini", "gemini"), ("images", "image-generation"), ("embeddings", "embeddings"),
+]
+
+/// How to talk to the model and what it can. What nobody knows is not there: a program has a better guess of its own.
+priv fn push_facts(mut out: std.bytes.Bytes, m: ix.desk.OnList) {
+    let native = m.open.native.format
+    let ways: Vec<str> = [e.1.clone() for e in ENDPOINTS if e.0 == native]
+    // omp takes Chat as soon as it is named. For these two something would be lost there.
+    if native != "messages" && native != "responses" && native != "chat" && m.open.formats.contains("chat") { ways.push("openai") }
+    push_words(mut out, ",\"supported_endpoint_types\":", ways)
+
+    let c: view ix.price.Card = m.open.card
+    if c.context_tokens is .Some(n) { out.push_str(",\"context_length\":$n") }
+    if c.output_tokens is .Some(n) { out.push_str(",\"max_output_tokens\":$n") }
+    if c.reads is .Some(_) || c.makes is .Some(_) {
+        out.push_str(",\"architecture\":{")
+        if c.reads is .Some(all) { push_words(mut out, "\"input_modalities\":", modalities(all)) }
+        if c.makes is .Some(all) { push_words(mut out, "${if c.reads is .Some(_) { "," } else { "" }}\"output_modalities\":", modalities(all)) }
+        out.push_byte('}')
+    }
+    if c.effort is .Some(levels) {
+        // The same twice: omp reads the first, OpenCode the second.
+        push_words(mut out, ",\"supported_reasoning_levels\":", levels)
+        push_words(mut out, ",\"reasoning\":{\"supported_efforts\":", levels)
+        out.push_byte('}')
+    } else if c.reasons == .Some(false) {
+        out.push_str(",\"reasoning\":false")
+    }
+    let .Some(price) = m.price else { return }
+    let is_first = true
+    for (key, pico) in [("prompt", price.input), ("completion", price.output), ("input_cache_read", price.cache_read), ("input_cache_write", price.cache_write)] {
+        let n = pico ?? continue
+        // OpenCode leaves out a model whose price is a number.
+        out.push_str("${if is_first { ",\"pricing\":{" } else { "," }}\"$key\":\"${dollars(n)}\"")
+        is_first = false
+    }
+    if !is_first { out.push_byte('}') }
+}
+
+/// OpenRouter's words for what goes in and what comes out.
+priv fn modalities(words: Vec<str>) -> Vec<str> {
+    words.map({ w => if w == "pdf" { "file" } else if w == "embedding" { "embeddings" } else { w.clone() } })
+}
+
+/// Picodollars as dollars, to the last digit: `0.0000025`.
+priv fn dollars(pico: i64) -> str {
+    let (whole, rest) = (pico / ix.core.PICO_PER_USD, pico % ix.core.PICO_PER_USD)
+    if rest <= 0 { return "$whole" }
+    let digits = ""
+    std.text.push_pad_start(mut digits, "$rest", 12, std.text.Char('0'))
+    let last = digits.len()
+    while digits.byte(last - 1) == '0' { last -= 1 }
+    "$whole.${digits[..last]}"
+}
+
+priv fn push_words(mut out: std.bytes.Bytes, key: str, words: Vec<str>) {
+    out.push_str("$key[")
+    for i in 0..words.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, words[i])
+    }
+    out.push_byte(']')
+}

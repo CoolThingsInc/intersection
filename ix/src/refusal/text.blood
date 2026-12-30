@@ -1,0 +1,121 @@
+namespace ix.refusal
+
+/// Strangers choose paths, models and names of projects, and a sentence has to stay one that is read.
+/// Together with the words around them these lengths keep every text under 200 characters without its link.
+priv const LONG: u64 = 60
+priv const SHORT: u64 = 36
+/// A provider or a pattern in what is open: there are two of them beside two longer names.
+priv const OPEN: u64 = 35
+/// An address in a list: `/openai/v1/chat/completions` fits.
+priv const ADDRESS: u64 = 30
+
+/// The sentence a person reads: what happened, with its name and number, when it works again, what to do
+/// about it, and the link last.
+pub fn Refusal.text(r: Refusal, w: Wording, id: str) -> str {
+    "${r.sentence(w)}: ${w.public_url}/#requests/$id?reason=${r.reason().code()}"
+}
+
+/// Everything before the link. Ends with the words that lead to it.
+priv fn Refusal.sentence(r: Refusal, w: Wording) -> str {
+    match r {
+        .PathNotFound { path, as_page: true, .. } => "${ix.words.clip(path, 48)} is for programs and cannot be opened in a browser. Details"
+        .PathNotFound { path, served, .. } => {
+            let known = if served.len() == 0 { "" }
+                else if served.len() == 1 { " Did you mean ${ix.words.clip(served[0], LONG)}?" }
+                else { " Addresses: ${listed(served, 3, ADDRESS)}." }
+            "Nothing is served at ${ix.words.clip(path, 48)}.$known Details"
+        }
+        .WebsocketNotSupported => "WebSocket is not supported here. Send an ordinary POST request to the same address. Details"
+        .KeyRequired => "This request has no key. Send one as Authorization: Bearer. Details"
+        .AmbiguousKey => "This request carries two different keys. Send only one. Details"
+        .KeyNotFound { tail } => {
+            let which = if tail == "" { "This key" } else { "The key ending in ${ix.words.clip(tail, 4)}" }
+            "$which does not exist or was disconnected. Connect again"
+        }
+        .KeyInactive { key } => "Key ${ix.words.clip(key, LONG)} is turned off. Turn it on"
+        .KeyExpired { key, at_ms } => "Key ${ix.words.clip(key, LONG)} expired ${ix.words.day_and_time(at_ms, w.calendar.offset_ms(at_ms))}. Extend it"
+        .OwnerSuspended { person, key } => "${ix.words.clip(person, SHORT)} is suspended, so key ${ix.words.clip(key, LONG)} does not work. Restore access"
+        .OwnerBlocked { owner } => "${ix.words.clip(owner, LONG)} is blocked with all its keys. Unblock it"
+        .ProjectExpired { project, at_ms } => "Project ${ix.words.clip(project, LONG)} ended ${ix.words.day_and_time(at_ms, w.calendar.offset_ms(at_ms))}, with all its keys. Extend it"
+        .ProjectNotFound { value, key } => match key {
+            // Which of the two it is stays unsaid: a closed project is nobody else's business.
+            .None => "Project \"${ix.words.clip(value, LONG)}\" does not exist or is closed to you (header x-ix-project). Fix the name or open it"
+            .Some(k) => "Key ${ix.words.clip(k, SHORT)} belongs to its project and cannot name \"${ix.words.clip(value, SHORT)}\" (header x-ix-project). Remove the header"
+        }
+        .ProviderBlocked { whose, provider, allowed, closed, .. } => whose.closes(provider, allowed, closed)
+        .BodyTooLarge { limit_mb } => "This request is larger than $limit_mb MB. Send a shorter history or fewer files. Details"
+        .BackgroundUnsupported { field } => "This would go on at the provider after the answer, and its result cannot be fetched through Intersection. Send it without \"$field\": true, streaming if it takes long. Details"
+        .ModelUnreadable { why } => "This request cannot be checked: ${ix.words.clip(why, 100)}. Fix it and send it again. Details"
+        .ModelNotFound { model, near } => {
+            let guess = if near.len() == 0 { "" }
+                else if near.len() == 1 { " Did you mean ${ix.words.clip(near[0], SHORT)}?" }
+                else { " Did you mean ${ix.words.clip(near[0], SHORT)} or ${ix.words.clip(near[1], SHORT)}?" }
+            "No provider here serves ${ix.words.clip(model, LONG)}.$guess Details"
+        }
+        .ModelNotOffered { provider, model } => "${ix.words.clip(provider, SHORT)} has no account here that may use ${ix.words.clip(model, LONG)}. Allow it"
+        .ModelBlocked { whose, model, allowed, closed } => whose.closes(model, allowed, closed)
+        .ModelUnpriced { model, limited } => "${ix.words.clip(model, LONG)} has no price yet, and ${ix.words.clip(limited, SHORT)} has a money limit. Set a price"
+        .LimitReached { scope, name, unit, amount, used, period, resets_ms, only, each, .. } => {
+            let spent = match unit {
+                .Money => "${ix.words.dollars(used)} of ${ix.words.dollars(amount)}"
+                .Tokens => "${ix.words.grouped(used)} of ${ix.words.grouped(amount)} tokens"
+                .Requests => "${ix.words.grouped(used)} of ${ix.words.grouped(amount)} requests"
+            }
+            let when = ix.words.window(period)
+            // The clocks of that moment, not of now: they may change before a limit starts anew.
+            let offset = w.calendar.offset_ms(resets_ms)
+            let shared = if scope is .Key { "" } else { ", all keys together" }
+            let again = if period is .Minute | .Hour { "at ${ix.words.time_of_day(resets_ms, offset)}" } else { ix.words.day_and_time(resets_ms, offset) }
+            if each { return "Your part of ${ix.words.clip(name, SHORT)} is used up: $spent $when. It works again $again. Raise the limit" }
+            let models = if only == "" { "" } else { " on ${ix.words.clip(only, SHORT)}" }
+            "${ix.words.clip(name, SHORT)} used $spent$models $when$shared. ${if only == "" { "It works" } else { "They work" }} again $again. Raise the limit"
+        }
+        .Busy => "Too many requests are running at once. Try again in a moment. Details"
+        .KeyBusy => "This key already takes up a quarter of the gateway, as much as one key may. Try again when some of its requests have ended. Details"
+        .PersonBusy => "All keys of this person together already take up a quarter of the gateway, as much as one person may. Try again when some of their requests have ended. Details"
+        .JournalBehind => "The disk cannot keep up with the journal, so nothing new begins. Try again in a moment. Details"
+        .ProviderBusy { provider, most } => "${ix.words.clip(provider, LONG)} is answering ${ix.words.grouped(most.to_i64())} ${if most == 1 { "request" } else { "requests" }} already, as many as it may at once. Try again in a moment. Details"
+        .ProviderNotConfigured { provider } => "${ix.words.clip(provider, LONG)} has no account here that is turned on and has a key. Check its accounts"
+        .FormatUnsupported { provider, what } => "${ix.words.clip(provider, SHORT)} speaks another format, which has nothing like ${ix.words.clip(what, LONG)}. Leave it out, or choose another model. Details"
+        .ProviderUnreachable { provider, why } => "${ix.words.clip(provider, SHORT)} could not be reached: ${ix.words.clip(why, LONG)}. Try again in a moment. Details"
+        .ProviderTimeout { provider, seconds } => "${ix.words.clip(provider, SHORT)} did not answer within ${ix.words.span(seconds)}. The request was not repeated. Details"
+        .ProviderFailed { provider, why } => "${ix.words.clip(provider, SHORT)} did not give a usable answer: ${ix.words.clip(why, 100)}. Details"
+    }
+}
+
+/// `Key Support bot cannot use openai. It can use anthropic. Allow it`: whose rule it is, and what that rule opens.
+priv fn Whose.closes(w: Whose, what: str, allowed: Vec<str>, closed: Vec<str>) -> str {
+    let (who, they, them) = match w {
+        .Key { name, .. } => ("Key ${ix.words.clip(name, SHORT)}", "It", "it"),
+        .Project { name, .. } => ("Project ${ix.words.clip(name, SHORT)}", "It", "it"),
+        .Person { name, .. } => (ix.words.clip(name, SHORT), "They", "them"),
+        .Settings => ("Members", "They", "them"),
+    }
+    let start = "$who cannot use ${ix.words.clip(what, SHORT)}"
+    let end = if w is .Settings { "Allow it for members" } else { "Allow it" }
+    if !closed.is_empty() {
+        let accounts = if closed.len() == 1 { "account ${ix.words.clip(closed[0], OPEN)} is" } else { "accounts ${listed(closed, 1, OPEN)} are" }
+        return "$start: the $accounts closed to $them. $end"
+    }
+    "$start. $they ${opened(allowed)}. $end"
+}
+
+/// What a rule leaves. `!*opus*` on its list closes that.
+priv fn opened(allowed: Vec<str>) -> str {
+    let shut = [a[1..].clone() for a in allowed if a.starts_with("!")]
+    let open = [a.clone() for a in allowed if !a.starts_with("!")]
+    if open.is_empty() && shut.is_empty() { return "cannot use anything yet" }
+    if shut.is_empty() { return "can use ${listed(open, 2, OPEN)}" }
+    let what = if open.is_empty() { "everything" } else { listed(open, 1, OPEN) }
+    "can use $what except ${listed(shut, if open.is_empty() { 2 } else { 1 }, OPEN)}"
+}
+
+/// `a, b and 2 more`, each of them at most `width` characters long.
+priv fn listed(items: Vec<str>, most: u64, width: u64) -> str {
+    let out = ""
+    for i in 0..std.num.min(items.len(), most) {
+        if i > 0 { out.push(", ") }
+        out.push(ix.words.clip(items[i], width))
+    }
+    if items.len() > most { "$out and ${items.len() - most} more" } else { out }
+}

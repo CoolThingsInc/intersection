@@ -1,0 +1,136 @@
+namespace ix.vault
+
+priv const DIGITS: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+priv const OTHER: str = "ff112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+priv fn key_of(digits: str) -> Key {
+    let raw: [u8; 32] = [0; 32]
+    let given = std.enc.hex_decode_vec(digits) ?? []
+    for i in 0..32 { raw[i] = given[i] }
+    Key.of(raw)
+}
+
+test "a secret opens for its own purpose and for no other" {
+    provide { std.sys.Host } {
+        let key = key_of(DIGITS)
+        provide { Vault.Live(key) } {
+            let sealed = Vault.seal("account:acc_1", "sk-live-ключ")?
+            assert Vault.open("account:acc_1", sealed)? == "sk-live-ключ"
+            assert (try Vault.open("account:acc_2", sealed)) is .Err(e) && e.why.contains("damaged")
+            // The same secret looks different every time, and none of it shows.
+            assert Vault.seal("account:acc_1", "sk-live-ключ")? != sealed
+            assert !std.text.from_utf8_lossy(sealed).contains("live")
+            assert Vault.open("account:acc_1", Vault.seal("account:acc_1", "")?)? == ""
+        }
+    }
+}
+
+test "another key is told from a damaged secret" {
+    provide { std.sys.Host } {
+        let (key, other) = (key_of(DIGITS), key_of(OTHER))
+        let sealed: Vec<u8> = []
+        provide { Vault.Live(other) } { sealed = Vault.seal("p", "secret")? }
+        provide { Vault.Live(key) } {
+            let answer = try Vault.open("p", sealed)
+            assert answer is .Err(e) && e.why == "This secret was encrypted with another key than ours. Put the old key file back, or enter the secret again."
+        }
+        sealed[0] = 2
+        provide { Vault.Live(other) } { assert (try Vault.open("p", sealed)) is .Err(e) && e.why.contains("newer version") }
+    }
+}
+
+test "whatever the disk holds, opening it answers and never opens a changed secret" {
+    provide { std.sys.Host } {
+        let key = key_of(DIGITS)
+        provide { Vault.Live(key) } {
+            let good = Vault.seal("p", "a provider's key")?
+            let (cut, bent, noise): (u64, u64, u64) = (0, 0, 0)
+            verify.property(seed: 41, trials: 3000) { mut t =>
+                let bytes = good.clone()
+                match t.pick(3) {
+                    0 => {
+                        bytes.truncate(t.pick(bytes.len()))
+                        cut += 1
+                    },
+                    1 => {
+                        bytes[t.pick(bytes.len())] ^= 1u8 << t.pick(8).to_u8()
+                        bent += 1
+                    },
+                    _ => {
+                        bytes = [t.pick(256).to_u8() for _ in 0..t.pick(80)]
+                        // Past the checks of the head, up to the cipher itself.
+                        if t.pick(2) == 0 && bytes.len() > HEAD { for i in 0..1 + MARK { bytes[i] = good[i] } }
+                        noise += 1
+                    },
+                }
+                (try Vault.open("p", bytes)).is_err()
+            }
+            assert cut > 500 && bent > 500 && noise > 500
+        }
+    }
+}
+
+test "the first start makes a key that only we can read, and the next one finds it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "secret.key")
+        let made = key(path)?
+        assert made.raw.len() == 32
+        assert std.sys.Fs.stat(path)?.mode & 511 == 384
+        let text = std.sys.Fs.read_text(path)?
+        assert text.len() == 65 && text.ends_with("\n")
+        // Nothing else is left behind.
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        assert key(path)?.raw == made.raw
+        assert std.sys.Fs.read_text(path)? == text
+    }
+}
+
+test "of two starts at once both get the same key" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "secret.key")
+        // The second has seen no file, and then the first makes one.
+        assert read_key(path)? is .None
+        let first = key(path)?
+        make_key(path)?
+        assert key(path)?.raw == first.raw
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+test "a key file that holds something else stops the start with the reason" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "secret.key")
+        for text in ["", "abc", "zz112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", "$DIGITS$DIGITS"] {
+            std.sys.write_text(path, text)?
+            assert (try key(path)) is .Err(e) && e.why == "The key file $path must hold 64 hexadecimal digits, as `openssl rand -hex 32` prints them."
+            assert std.sys.Fs.read_text(path)? == text
+        }
+        // Spaces around it and capitals are how other tools write such files.
+        std.sys.write_text(path, "  ${std.text.ascii_upper_str(DIGITS)}\r\n")?
+        assert key(path)?.raw == key_of(DIGITS).raw
+        let missing = "${dir.path()}/no/such/folder/secret.key"
+        assert (try key(missing)) is .Err(e) && e.why.contains("cannot be made")
+    }
+}
+
+test "the start tells how many secrets the key does not open" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql.migrate(ix.store.migrations())?
+        let (key, other) = (key_of(DIGITS), key_of(OTHER))
+        let (mine, foreign): (Vec<u8>, Vec<u8>) = ([], [])
+        provide { Vault.Live(key) } { mine = Vault.seal("account:a", "x")? }
+        provide { Vault.Live(other) } { foreign = Vault.seal("account:b", "x")? }
+        let _ = sql"INSERT INTO account(id, provider, name, secret, tail, enabled, created_ms) VALUES('a', 'p', 'A', $mine, '', 1, 1)".exec()?
+        assert misfit(key, "/data/secret.key")? is .None
+        let _ = sql"INSERT INTO account(id, provider, name, secret, tail, enabled, created_ms) VALUES('b', 'p', 'B', $foreign, '', 1, 1)".exec()?
+        assert misfit(key, "/data/secret.key")? is .Some(text) && text.starts_with("One secret in the database was encrypted with another key than the one in /data/secret.key.")
+        let _ = sql"INSERT INTO channel(id, name, kind, address, events, enabled, created_ms) VALUES('c', 'C', 'slack', $foreign, '[]', 1, 1)".exec()?
+        assert misfit(key, "/data/secret.key")? is .Some(text) && text.starts_with("2 secrets")
+    }
+}

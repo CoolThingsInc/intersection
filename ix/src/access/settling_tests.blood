@@ -1,0 +1,139 @@
+namespace ix.access
+
+test "a change of thousands comes piece by piece, and somebody else can finish it" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        let many = PIECE * 2 + 3
+        crowd(many.to_u64(), "okta", "staff")?
+        rule("okta", "staff", "admin", "")?
+        let by = author_of("per_alice")
+        sql.tx_write(|mut tx: sql.Tx| apply_rules(mut tx, by, "okta")?)?
+        // The change itself has done one piece. Then the process dies.
+        assert crowd_with("admin")? == PIECE && waiting()? == PIECE + 3
+        assert settle_waiting(NOW)? && crowd_with("admin")? == PIECE * 2
+        assert !settle_waiting(NOW)? && crowd_with("admin")? == many && waiting()? == 0
+        assert !settle_waiting(NOW)?
+        // Whoever finishes it, the log says who has changed the rule.
+        assert sql"SELECT count(*) FROM audit WHERE action = 'change' AND target_kind = 'person' AND actor = 'per_alice' AND ip = '10.0.0.7'".scalar<i64>()? == many
+        // Somebody who is gone by then holds nobody up.
+        let _ = sql"INSERT INTO unsettled(person, actor, ip) VALUES('per_gone', 'per_alice', '')".exec()?
+        settle_everybody(NOW)?
+        assert waiting()? == 0
+    }
+}
+
+test "whoever comes in between has their new role at once, and once" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        crowd(PIECE.to_u64() + 2, "okta", "staff")?
+        rule("okta", "staff", "admin", "")?
+        sql.tx_write(|mut tx: sql.Tx| apply_rules(mut tx, author_of("per_alice"), "okta")?)?
+        let late = numbered(PIECE.to_u64() + 1)
+        assert standing(late)? == "member / "
+        assert grouped(late, "okta", ["staff"])? == "admin okta/staff " && waiting()? == 1
+        settle_everybody(NOW)?
+        assert sql"SELECT count(*) FROM audit WHERE target = $late".scalar<i64>()? == 1
+    }
+}
+
+/// Zoe is an owner by her group and comes through another provider. Alice has no way in at all.
+test "a change that shuts the last owner out is refused, however many people it concerns" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        crowd(PIECE.to_u64() + 100, "okta", "staff")?
+        provider("entra", "https://login.microsoftonline.com/t/v2.0", "member")?
+        rule("okta", "bosses", "owner", "")?
+        rule("okta", "board", "owner", "")?
+        let _ = sql"UPDATE person SET password = NULL".exec()?
+        let _ = sql"INSERT INTO person(id, name, email, role, created_ms) VALUES('per_zoe', 'Zoe', 'zoe@example.com', 'member', 1)".exec()?
+        let _ = sql"INSERT INTO identity(issuer, subject, person, created_ms, seen_ms) VALUES('https://login.microsoftonline.com/t/v2.0', 'zoe', 'per_zoe', 1, 1)".exec()?
+        assert grouped("per_zoe", "okta", ["bosses"])? == "owner okta/bosses "
+        settle_everybody(NOW)?
+        // She would be the last one to be asked, long after the change was accepted.
+        assert !closes_okta([ix.store.GroupRule { group: "board", role: "owner", project: "" }])?
+        assert standing("per_zoe")? == "owner okta/bosses " && waiting()? == 0
+        assert closes_okta([ix.store.GroupRule { group: "bosses", role: "owner", project: "" }])?
+    }
+}
+
+/// Whomever a change concerns has to be noted. So after each one nobody is left whom the rules would give anything else.
+test "after any change of groups and rules there is nobody left to settle" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        company()?
+        provider("entra", "https://login.microsoftonline.com/t/v2.0", "viewer")?
+        crowd(8, "", "")?
+        let people: Vec<str> = ["per_alice", "per_ann", "per_bob", "per_vic"]
+        for i in 0..8 { people.push(numbered(i)) }
+        let names = ["a", "b", "c", "d"]
+        let by = author_of("sign_in:scim")
+        let (moved, quiet): (u64, u64) = (0, 0)
+        verify.property(seed: 5, trials: 600) { mut t =>
+            turn_page()?
+            let what = shuffled(mut t, people, names)?
+            settle_everybody(NOW)?
+            if deeds()?.any({ d => d.contains(" change per_") }) { moved += 1 } else { quiet += 1 }
+            turn_page()?
+            sql.tx_write(|mut tx: sql.Tx| -> () { for p in people { settle(mut tx, by, p)? } })?
+            if !deeds()?.is_empty() { std.test.fail_msg("$what\n${std.text.join(deeds()?, "\n")}") }
+            waiting()? == 0
+        }
+        assert moved > 100 && quiet > 100
+    }
+}
+
+@derive(sql.Row)
+priv struct GroupId { id: str }
+
+/// One change by the directory or by an owner, and what it was.
+priv fn shuffled(mut t: std.Tape, people: Vec<str>, names: [str; 4]) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.json.Bad, std.os.Errno, ix.store.Refused } {
+    let by = author_of("sign_in:scim")
+    let some: Vec<str> = []
+    for p in people { if t.pick(3) == 0 { some.push("{\"value\":\"$p\"}") } }
+    let members = "[${std.text.join(some, ",")}]"
+    let name = names[t.pick(4)].clone()
+    let number = ["", "1", "2"][t.pick(3)].clone()
+    let there = sql"SELECT id FROM directory_group ORDER BY id".query_as<GroupId>()?
+    let roles = ["owner", "admin", "member", "viewer", ""]
+    let act = t.pick(9)
+    if act < 3 || there.is_empty() && act > 3 {
+        let from = ["okta", "entra"][t.pick(2)].clone()
+        if act == 0 { let _ = sql"UPDATE sign_in SET default_role = ${roles[t.pick(5)]} WHERE id = $from".exec()? }
+        else {
+            let _ = sql"DELETE FROM group_rule WHERE origin = $from".exec()?
+            for g in ["a", "b", "c", "1", "2"] {
+                if t.pick(3) == 0 { rule(from, g, roles[t.pick(4)], "")? }
+                if t.pick(4) == 0 { rule(from, g, "", "support")? }
+            }
+        }
+        sql.tx_write(|mut tx: sql.Tx| apply_rules(mut tx, by, from)?)?
+        return "rules of $from"
+    }
+    let body = match act {
+        3 => "{\"displayName\":\"$name\",\"externalId\":\"$number\",\"members\":$members}",
+        4 => "{\"Operations\":[{\"op\":\"add\",\"path\":\"members\",\"value\":$members}]}",
+        5 => "{\"Operations\":[{\"op\":\"remove\",\"path\":\"members\",\"value\":$members}]}",
+        6 => "{\"Operations\":[{\"op\":\"replace\",\"path\":\"displayName\",\"value\":\"$name\"}]}",
+        7 => "{\"Operations\":[{\"op\":\"replace\",\"path\":\"externalId\",\"value\":\"$number\"},{\"op\":\"replace\",\"path\":\"members\",\"value\":$members}]}",
+        _ => "",
+    }
+    let id = if there.is_empty() { "" } else { there[t.pick(there.len())].id.clone() }
+    try {
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            if act == 3 {
+                let g = ix.access.scim.Group { }
+                g.take(ix.access.scim.body_of(std.bytes.of_str(body))?)?
+                let _ = ix.access.scim.create_group(mut tx, by, g)?
+            } else if act == 8 { ix.access.scim.delete_group(mut tx, by, id)? }
+            else { ix.access.scim.change_group(mut tx, by, id, ix.access.scim.body_of(std.bytes.of_str(body))?, false)? }
+        })?
+    } catch { ix.access.scim.Wrong { kind, .. } => return "$act $id $body: $kind", _ => ? }
+    "$act $id $body"
+}
+
+/// Switches Okta off and gives it other rules in the same call.
+priv fn closes_okta(rules: Vec<ix.store.GroupRule>) -> bool needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    try {
+        sql.tx_write(|mut tx: sql.Tx| ix.store.change_sign_in(mut tx, author_of("per_alice"), "okta", rules: .Some(rules.clone()), enabled: .Some(false))?)?
+        true
+    } catch { ix.store.Refused.InUse { .. } => false, _ => ? }
+}

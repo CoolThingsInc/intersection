@@ -1,0 +1,84 @@
+namespace ix.config
+
+test "defaults hold and known settings change them" {
+    let c = load([("PATH", "/bin"), ("IX_LISTEN", "9000"), ("IX_NAME", "Acme")])?
+    assert c.listen == 9000 && c.name == "Acme" && c.data == "/data"
+}
+
+test "the address that nobody has named follows the port" {
+    let c = load([("IX_LISTEN", "18202")])?
+    assert c.public_url == "http://127.0.0.1:18202"
+    let rows = std.json.decode<Vec<Printed>>(print(c))?
+    assert rows[0].name == "IX_PUBLIC_URL" && rows[0].value == "http://127.0.0.1:18202" && rows[0].default == rows[0].value
+    assert load([("IX_PUBLIC_URL", "https://gw.example.com"), ("IX_LISTEN", "18202")])?.public_url == "https://gw.example.com"
+}
+
+test "the key file lies with the data unless somebody says where" {
+    assert load([])?.secret_key_file == "/data/secret.key"
+    assert load([("IX_DATA", "/var/lib/intersection")])?.secret_key_file == "/var/lib/intersection/secret.key"
+    assert load([("IX_SECRET_KEY_FILE", "/run/key"), ("IX_DATA", "/srv")])?.secret_key_file == "/run/key"
+}
+
+test "a misspelled setting stops the start" {
+    for name in ["IX_LISTN", "IX_", "IX_PROVIDER", "IX_PROVIDER_", "IX_DAY_OFFSET"] {
+        let why = match (try load([(name.clone(), "1")])) { .Ok(_) => "", .Err(e) => e.why }
+        assert why == "$name is not a setting"
+    }
+}
+
+/// A row as the documentation reads it.
+@derive(std.Json)
+priv struct Printed { name: str, value: str, default: str, about: str }
+
+test "every setting is read, and a wrong value of it names it" {
+    let given: Vec<(str, str)> = [
+        ("IX_PUBLIC_URL", "https://gw.example.com"), ("IX_NAME", "Acme"), ("IX_LISTEN", "9001"), ("IX_DATA", "/tmp/ix"),
+        ("IX_SECRET_KEY_FILE", "/run/key"), ("IX_SECRETS_DIR", "/mnt/secrets"), ("IX_TRUSTED_PROXIES", "10.1.2.3, fd00::/8"), ("IX_CA_FILE", "/ca.pem"), ("IX_PROXY", "http://ann:hush@proxy:3128"), ("IX_NO_PROXY", "example.org"),
+        ("IX_OWNER_EMAIL", "alice@example.com"),
+        ("IX_OIDC_ISSUER", "https://acme.example.com/"), ("IX_OIDC_CLIENT_ID", "gw"), ("IX_OIDC_CLIENT_SECRET", "hush"),
+        ("IX_PROVIDER_OPENCODE", "hush"), ("IX_PRICES_URL", "https://mirror.example.com/prices.json"),
+        ("IX_ASSETS", "/tmp/app"), ("IX_ANY_ADDRESS", "1"),
+    ]
+    let c = load(given)?
+    assert c.oidc_client_secret == "hush" && c.provider_secrets == [("opencode", "hush")]
+    // The only one that may be empty: then no prices are fetched.
+    assert load([("IX_PRICES_URL", "")])?.prices_url.is_empty()
+    let printed = std.json.decode<Vec<Printed>>(print(c))?
+    assert printed.len() == given.len() && !print(c).contains("hush")
+    for i in 0..given.len() {
+        let (name, value) = given[i]
+        let row = printed[i]
+        assert row.default != row.value && row.about.len() > 3
+        if value.contains("hush") { assert row.value == "set, not shown" } else { assert row.name == name && row.value == value }
+    }
+    let wrong: Vec<(str, str)> = [
+        ("IX_PUBLIC_URL", "gw.example.com"), ("IX_PUBLIC_URL", "https://gw.example.com/"), ("IX_NAME", "two\nlines"), ("IX_LISTEN", "0"),
+        ("IX_LISTEN", "65536"), ("IX_LISTEN", "80a"), ("IX_DATA", ""), ("IX_SECRETS_DIR", "secrets"), ("IX_SECRETS_DIR", "/"), ("IX_SECRETS_DIR", "/data"), ("IX_SECRETS_DIR", "/data/secrets"), ("IX_OWNER_EMAIL", "alice"), ("IX_OIDC_ISSUER", "acme"), ("IX_PROXY", "proxy:3128"), ("IX_PROXY", "https://proxy"),
+        ("IX_OIDC_CLIENT_ID", "alone"), ("IX_ANY_ADDRESS", "yes"), ("IX_TRUSTED_PROXIES", "10.0.0.0/33"),
+        ("IX_TRUSTED_PROXIES", "10.0.0.0/"), ("IX_TRUSTED_PROXIES", "proxy"), ("IX_TRUSTED_PROXIES", "10.0.0.1,"), ("IX_TRUSTED_PROXIES", "::/129"), ("IX_PRICES_URL", "mirror.example.com"),
+    ]
+    for (name, value) in wrong {
+        let why = match (try load([(name.clone(), value.clone())])) { .Ok(_) => "", .Err(e) => e.why }
+        assert why.contains(name)
+    }
+    // It stands between single quotes in the scripts that people run to connect a computer.
+    for value in ["https://gw.example.com'; id; '", "https://gw.example.com/$$(id)", "https://gw.example.com/a b"] {
+        assert (try load([("IX_PUBLIC_URL", value.clone())])) is .Err(_)
+    }
+}
+
+test "what only we set is printed only when set" {
+    let usual = std.json.decode<Vec<Printed>>(print(ix.core.Config {}))?
+    assert usual.len() == 16
+    for row in usual { assert row.name != "IX_ASSETS" && row.name != "IX_ANY_ADDRESS" && row.value == row.default }
+}
+
+test "a network holds its own addresses and no others" {
+    let cases: Vec<(str, str, bool)> = [
+        ("10.0.0.0/8", "10.255.0.1", true), ("10.0.0.0/8", "11.0.0.1", false), ("172.16.0.0/12", "172.31.255.255", true),
+        ("172.16.0.0/12", "172.32.0.0", false), ("10.1.2.3", "10.1.2.3", true), ("10.1.2.3", "10.1.2.2", false), ("0.0.0.0/0", "8.8.8.8", true),
+        ("fc00::/7", "fdab::1", true), ("fc00::/7", "fe80::1", false), ("::1", "::1", true), ("0.0.0.0/0", "::1", false),
+    ]
+    for (text, ip, want) in cases { assert networks(text)?[0].holds(std.sys.IpAddr.parse(ip)?) == want }
+    assert networks(ix.core.Config {}.trusted_proxies)?.len() == 2
+}

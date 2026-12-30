@@ -1,0 +1,261 @@
+/// SCIM 2.0 under `/scim/v2`: the directory of a company tells us who works there. Checked against what Okta and
+/// Microsoft Entra send.
+namespace ix.access.scim
+
+priv const MEDIA: str = "application/scim+json"
+priv const USER: str = "urn:ietf:params:scim:schemas:core:2.0:User"
+priv const GROUP: str = "urn:ietf:params:scim:schemas:core:2.0:Group"
+/// What one page holds at most, and when nobody says how long it should be.
+priv const MOST_ROWS: i64 = 200
+priv const USUAL_ROWS: i64 = 100
+
+@derive(std.Json)
+priv struct Meta {
+    @std.Json(rename: "resourceType")
+    kind: str
+    created: str
+    @std.Json(rename: "lastModified", omit_empty: true)
+    changed: str
+    location: str
+}
+
+@derive(std.Json)
+priv struct Name {
+    formatted: str
+    @std.Json(rename: "givenName", omit_empty: true)
+    given: str
+    @std.Json(rename: "familyName", omit_empty: true)
+    family: str
+}
+
+@derive(std.Json)
+priv struct Email {
+    value: str
+    @std.Json(rename: "type")
+    kind: str
+    primary: bool
+}
+
+@derive(std.Json)
+priv struct Reference { value: str, display: str }
+
+@derive(std.Json)
+priv struct UserView {
+    schemas: Vec<str>
+    id: str
+    @std.Json(rename: "externalId", omit_empty: true)
+    external_id: str
+    @std.Json(rename: "userName")
+    user_name: str
+    name: Name
+    @std.Json(rename: "displayName")
+    display: str
+    emails: Vec<Email>
+    active: bool
+    groups: Vec<Reference>
+    meta: Meta
+}
+
+@derive(std.Json)
+priv struct GroupView {
+    schemas: Vec<str>
+    id: str
+    @std.Json(rename: "externalId", omit_empty: true)
+    external_id: str
+    @std.Json(rename: "displayName")
+    name: str
+    @std.Json(omit_empty: true)
+    members: Option<Vec<Reference>>
+    meta: Meta
+}
+
+@derive(std.Json)
+priv struct ErrorView {
+    schemas: Vec<str>
+    status: str
+    @std.Json(rename: "scimType", omit_empty: true)
+    kind: str
+    detail: str
+}
+
+/// One call to `/scim/v2/…`. `home`: the installation's address. Every error inside is answered here, in the
+/// directory's own shape: its administrators read it in Okta or Entra and never see our console.
+pub fn answer(req: http.Request, home: str, now_ms: i64) -> http.Response
+    needs { ix.desk.Reload, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random }
+{
+    try { reply(req, "$home/scim/v2", now_ms)? } catch {
+        Wrong { status, kind, why } => refusal(Wrong { status, kind, why }),
+        ix.store.Refused.NameTaken { why } => refusal(Wrong { status: 409, kind: "uniqueness", why }),
+        ix.store.Refused.NotFound { why } => refusal(Wrong { status: 404, why }),
+        ix.store.Refused.Invalid { why } => refusal(Wrong { status: 403, why }),
+        ix.store.Refused.NotAllowed { why } => refusal(Wrong { status: 403, why }),
+        ix.store.Refused.InUse { why } => refusal(Wrong { status: 409, why }),
+        std.os.Errno { .. } => refusal(Wrong { status: 503, why: "The system gave no random bytes." }),
+        e => refusal(Wrong { status: 503, why: "The database did not answer: $e. Try again in a moment." }),
+    }
+}
+
+priv fn refusal(w: Wrong) -> http.Response {
+    let body = ErrorView { schemas: ["urn:ietf:params:scim:api:messages:2.0:Error"], status: "${w.status}", kind: w.kind.clone(), detail: w.why.clone() }
+    let r = http.Response.text(w.status, std.json.encode(body)).with_content_type(MEDIA)
+    if w.status == 401 { r.with_header("www-authenticate", "Bearer") } else { r }
+}
+
+priv fn json<T: std.Json>(status: u16, value: T) -> http.Response { http.Response.text(status, std.json.encode(value)).with_content_type(MEDIA) }
+
+priv fn reply(req: http.Request, base: str, now_ms: i64) -> http.Response
+    needs { ix.desk.Reload, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.os.Errno, ix.store.Refused, Wrong }
+{
+    let t = ix.access.token_of(req.bearer() ?? "", now_ms)?
+    if !(t is .Some(found) && found.role == ix.access.FOR_SCIM) { fail Wrong { status: 401, why: "Send a SCIM token of this installation as a bearer token." } }
+    let (kind, id) = target(std.text.from_utf8_lossy(req.path()))
+    let by = ix.store.Author { actor: "sign_in:${ix.access.DIRECTORY}", ip: ix.access.address_of(req), now_ms }
+    let query = http.Form.parse(std.text.from_utf8_lossy(req.query()))
+    match (kind, req.method(), id == "") {
+        ("Users", .Get, true) => {
+            let (skip, most) = page(query)
+            let (total, rows) = people(wanted(value(query, "filter"))?, skip, most)?
+            let views: Vec<UserView> = []
+            for p in rows { views.push(user_view(p, base)?) }
+            json(200, listing(move views, total, skip))
+        },
+        ("Groups", .Get, true) => {
+            let (skip, most) = page(query)
+            let (total, rows) = groups(wanted(value(query, "filter"))?, skip, most)?
+            let views: Vec<GroupView> = []
+            for g in rows { views.push(group_view(g, base, shows_members(query))?) }
+            json(200, listing(move views, total, skip))
+        },
+        ("Users", .Get, false) => json(200, one_user(id, base)?),
+        ("Groups", .Get, false) => json(200, one_group(id, base, shows_members(query))?),
+        ("Users", .Post, true) => {
+            let u = User { }
+            u.take(body_of(req.body_bytes())?)?
+            ix.store.durable()?
+            let made = sql.tx_write(|mut tx: sql.Tx| create_user(mut tx, by, u)?)?
+            ix.desk.Reload.now()?
+            json(201, one_user(made, base)?).with_header("location", "$base/Users/$made")
+        },
+        ("Groups", .Post, true) => {
+            let g = Group { }
+            g.take(body_of(req.body_bytes())?)?
+            ix.store.durable()?
+            let made = sql.tx_write(|mut tx: sql.Tx| create_group(mut tx, by, g)?)?
+            ix.access.settle_everybody(now_ms)?
+            ix.desk.Reload.now()?
+            json(201, one_group(made, base, true)?).with_header("location", "$base/Groups/$made")
+        },
+        ("Users", .Put, false) | ("Users", .Patch, false) => {
+            let body = body_of(req.body_bytes())?
+            let whole = req.method() == .Put
+            ix.store.durable()?
+            sql.tx_write(|mut tx: sql.Tx| change_user(mut tx, by, id, body, whole)?)?
+            ix.desk.Reload.now()?
+            json(200, one_user(id, base)?)
+        },
+        ("Groups", .Put, false) | ("Groups", .Patch, false) => {
+            let body = body_of(req.body_bytes())?
+            let whole = req.method() == .Put
+            ix.store.durable()?
+            sql.tx_write(|mut tx: sql.Tx| change_group(mut tx, by, id, body, whole)?)?
+            ix.access.settle_everybody(now_ms)?
+            ix.desk.Reload.now()?
+            // Entra wants no body here: a list of thousands of members would come back for each new one.
+            if whole { json(200, one_group(id, base, true)?) } else { http.Response.no_content() }
+        },
+        ("Users", .Delete, false) => {
+            ix.store.durable()?
+            sql.tx_write(|mut tx: sql.Tx| delete_user(mut tx, by, id)?)?
+            ix.desk.Reload.now()?
+            http.Response.no_content()
+        },
+        ("Groups", .Delete, false) => {
+            ix.store.durable()?
+            sql.tx_write(|mut tx: sql.Tx| delete_group(mut tx, by, id)?)?
+            ix.access.settle_everybody(now_ms)?
+            ix.desk.Reload.now()?
+            http.Response.no_content()
+        },
+        (_, .Get, _) => {
+            let doc = about(kind, id) ?? fail Wrong { status: 404, why: "There is nothing at this address." }
+            http.Response.text(200, doc).with_content_type(MEDIA)
+        },
+        ("Users", _, _) | ("Groups", _, _) => fail Wrong { status: 405, why: "This method does not go with this address." },
+        _ => fail Wrong { status: 404, why: "There is nothing at this address." },
+    }
+}
+
+/// `/scim/v2/Users/per_1`: `Users` and `per_1`. Deeper addresses do not exist.
+priv fn target(path: str) -> (str, str) {
+    let parts = path.split("/")
+    if parts.len() < 4 || parts.len() > 6 || (parts.len() == 6 && parts[5] != "") { return ("", "") }
+    let id: str = ""
+    if parts.len() > 4 { std.url.decode_segment(parts[4], mut id) catch { std.Malformed { .. } => return ("", "") } }
+    (parts[3].clone(), id)
+}
+
+priv fn value(query: Vec<(str, str)>, name: str) -> str {
+    for q in query { if q.0.eq_ignore_ascii_case(name) { return q.1.clone() } }
+    ""
+}
+
+/// How many to pass over and how many to show. Out of range is not an error in SCIM but the nearest good number.
+priv fn page(query: Vec<(str, str)>) -> (i64, i64) {
+    let start = std.num.parse_i64(value(query, "startIndex")) ?? 1
+    let count = std.num.parse_i64(value(query, "count")) ?? USUAL_ROWS
+    (std.num.clamp<i64>(start, 1, 1_000_000_000) - 1, std.num.clamp<i64>(count, 0, MOST_ROWS))
+}
+
+/// Entra asks for groups without their members, because there can be thousands.
+priv fn shows_members(query: Vec<(str, str)>) -> bool {
+    let (only, but) = (std.text.ascii_lower_str(value(query, "attributes")), std.text.ascii_lower_str(value(query, "excludedAttributes")))
+    !but.contains("members") && (only == "" || only.contains("members"))
+}
+
+priv fn listing<T: std.Json>(move rows: Vec<T>, total: i64, skip: i64) -> List<T> {
+    List { schemas: ["urn:ietf:params:scim:api:messages:2.0:ListResponse"], total, start: skip + 1, count: rows.len().to_i64(), rows }
+}
+
+@derive(std.Json)
+priv struct List<T> {
+    schemas: Vec<str>
+    @std.Json(rename: "totalResults")
+    total: i64
+    @std.Json(rename: "startIndex")
+    start: i64
+    @std.Json(rename: "itemsPerPage")
+    count: i64
+    @std.Json(rename: "Resources")
+    rows: Vec<T>
+}
+
+priv fn one_user(id: str, base: str) -> UserView needs { sql.Db } fails { sql.Error, Wrong } {
+    let (_, rows) = people(Wanted { id: .Some(id.clone()) }, 0, 1)?
+    for p in rows { return user_view(p, base)? }
+    fail Wrong { status: 404, why: "There is no user \"$id\"." }
+}
+
+priv fn one_group(id: str, base: str, with_members: bool) -> GroupView needs { sql.Db } fails { sql.Error, Wrong } {
+    let (_, rows) = groups(Wanted { id: .Some(id.clone()) }, 0, 1)?
+    for g in rows { return group_view(g, base, with_members)? }
+    fail Wrong { status: 404, why: "There is no group \"$id\"." }
+}
+
+priv fn user_view(p: Person, base: str) -> UserView needs { sql.Db } fails { sql.Error } {
+    UserView {
+        schemas: [USER], id: p.id.clone(), external_id: p.external_id.clone(), user_name: p.user_name.clone(),
+        name: Name { formatted: p.name.clone(), given: p.given_name.clone(), family: p.family_name.clone() }, display: p.name.clone(),
+        emails: [Email { value: p.email.clone(), kind: "work", primary: true }], active: p.active,
+        groups: [Reference { value: g.id.clone(), display: g.name.clone() } for g in groups_of(p.id)?],
+        meta: Meta { kind: "User", created: ix.access.moment(p.created_ms), changed: "", location: "$base/Users/${p.id}" },
+    }
+}
+
+priv fn group_view(g: GroupRow, base: str, with_members: bool) -> GroupView needs { sql.Db } fails { sql.Error } {
+    let members: Option<Vec<Reference>> = if with_members { .Some([Reference { value: m.id.clone(), display: m.name.clone() } for m in members_of(g.name)?]) } else { .None }
+    GroupView {
+        schemas: [GROUP], id: g.id.clone(), external_id: g.external_id.clone(), name: g.name.clone(), members,
+        meta: Meta { kind: "Group", created: ix.access.moment(g.created_ms), changed: ix.access.moment(g.changed_ms), location: "$base/Groups/${g.id}" },
+    }
+}

@@ -1,0 +1,53 @@
+/// A server of one's own may be off when somebody saves it. Nobody knows then what it speaks, so we assume what most of
+/// them do, and look as soon as it answers.
+namespace ix.providers
+
+pub const ASSUMED: [str; 2] = ["chat", "embeddings"]
+
+/// So long the console says how it has turned out.
+priv const NEWS_MS: i64 = 86_400_000
+
+/// Asks a provider what it speaks, with the first account that is let in, and saves it.
+fn learn(accounts: [ix.store.CallRow], now_ms: i64)
+    needs { sql.Db, ix.vault.Vault, ix.egress.Egress, std.sys.Env, std.sys.Fs } fails { sql.Error }
+{
+    for row in accounts {
+        let a = access_of(row) catch { ix.vault.Sealed { .. } => continue }
+        let formats = find_formats(mut a) catch { Unheard.Silence { .. } | Unheard.Answer { .. } => continue }
+        if formats.is_empty() { continue }
+        let paths: Map<str, str> = Map.new()
+        for p in a.paths { paths.insert(p.0.clone(), p.1.clone()) }
+        let by = ix.store.Author { actor: "server", now_ms }
+        let _ = sql.tx_write { mut tx => ix.store.put_found(mut tx, by, row.provider, row.address, formats, paths)? }?
+        return
+    }
+}
+
+/// How a provider differs from what we had assumed, in words. `.None`: it does not, we had been told, or it is no news
+/// any more.
+pub fn news_of(p: ix.store.ProviderRow, now_ms: i64) -> Option<str> {
+    let found_ms = p.found_ms?
+    if p.is_untested() || now_ms.saturating_sub(found_ms) >= NEWS_MS { return .None }
+    let speaks = std.json.decode<Vec<str>>(p.formats) ?? []
+    let assumed = ASSUMED.to_vec()
+    let more = [f.clone() for f in speaks if !assumed.contains(f)]
+    let less = [f.clone() for f in assumed if !speaks.contains(f)]
+    match (more.is_empty(), less.is_empty()) {
+        (true, true) => .None,
+        (false, true) => .Some("Now it also speaks ${named_all(more, "and")}."),
+        (true, false) => .Some("It does not speak ${named_all(less, "or")}."),
+        (false, false) => .Some("Now it also speaks ${named_all(more, "and")}, but not ${named_all(less, "or")}."),
+    }
+}
+
+/// `Messages, Responses and Images`
+priv fn named_all(formats: Vec<str>, last: str) -> str {
+    let out: str = ""
+    for i in 0..formats.len() {
+        if i > 0 { out.push(if i + 1 == formats.len() { " $last " } else { ", " }) }
+        let word = formats[i].clone()
+        out.push(std.text.ascii_upper_str(word[..1].clone()))
+        out.push(word[1..])
+    }
+    out
+}

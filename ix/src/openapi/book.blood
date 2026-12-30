@@ -1,0 +1,209 @@
+/// What our API looks like, as OpenAPI 3.1. The types describe themselves: `@derive(ix.openapi.Described)` reads names,
+/// types and what may be missing from the declaration, and takes the comment above a field as the text for people. So
+/// the description cannot say something else than the program.
+///
+/// Two habits of comments mean something here. `One of `a`, `b` or `c`.` at the beginning lists every word that can
+/// stand there, `Any of` does so for a list. And a field of a change takes `null` only if its comment speaks of `null`.
+/// What a comment cannot say is what real data look like: [[Book.new]] takes examples.
+namespace ix.openapi
+
+/// A type that knows its JSON Schema.
+@deriver(ix.openapi.derive_described, attr_owner: std.Json, uses: [std.Option, begin, field, flatten, variant, end, words, refer])
+pub trait Described {
+    /// The schema as it stands where the type is used. A type of ours is put into `book` and referred to by its name.
+    fn schema(probe: Option<Self>, mut book: Book) -> str
+}
+
+priv struct Field {
+    name: str
+    /// JSON.
+    schema: str
+    required: bool
+    about: str
+    /// JSON. Empty: there is none.
+    like: str
+}
+
+priv struct Shape {
+    name: str
+    /// Where it is declared. Two types cannot share a name.
+    path: str
+    about: str
+    fields: Vec<Field> = []
+    /// Refuses fields that it does not know.
+    closed: bool = false
+    /// Words that it can be, or names of the shapes that it can take.
+    words: Vec<str> = []
+    variants: Vec<(str, str)> = []
+    /// The field that says which of them it is.
+    tag: str = ""
+}
+
+/// Every type that has been asked about, each once.
+pub struct Book {
+    priv shapes: Vec<Shape>
+    /// Public names of types that are called otherwise in the code: `("ix.access.ProviderView", "SignIn")`.
+    priv names: Vec<(str, str)>
+    /// What stands in a field, as JSON: by `Type.field`, or by `field` alone when it is the same everywhere.
+    priv likes: Map<str, str>
+    /// Those that are being described, the innermost last.
+    priv open: Vec<u64>
+    /// Names that two types have.
+    pub clashes: Vec<str>
+}
+
+pub fn Book.new(names: Vec<(str, str)> = [], likes: Vec<(str, str)> = []) -> Book {
+    let by_field: Map<str, str> = Map.new()
+    for (field, like) in likes { by_field.insert(field.clone(), like.clone()) }
+    Book { shapes: [], names: names.clone(), likes: by_field, open: [], clashes: [] }
+}
+
+/// `false`: it is there already. `path`: where the type is declared.
+pub fn begin(mut book: Book, name: str, path: str, about: str, closed: bool) -> bool {
+    if book.shapes.any({ s => s.path == path }) { return false }
+    let public: str = if book.names.find({ n => n.0 == path }) is .Some(n) { n.1.clone() } else { name.clone() }
+    if book.shapes.find({ s => s.name == public }) is .Some(other) { book.clashes.push("$public: ${other.path}, $path") }
+    book.open.push(book.shapes.len())
+    book.shapes.push(Shape { name: public, path: path.clone(), about: plain(about), closed })
+    true
+}
+
+pub fn end(mut book: Book) { if !book.open.is_empty() { book.open.truncate(book.open.len() - 1) } }
+
+/// The shape that is being described.
+priv fn innermost(book: Book) -> Option<u64> { if book.open.is_empty() { .None } else { .Some(book.open[book.open.len() - 1]) } }
+
+pub fn field(mut book: Book, name: str, schema: str, required: bool, about: str, patch: bool) {
+    let .Some(at) = innermost(book) else { return }
+    let text = plain(about)
+    let shape: str = if patch && text.contains("`null`") { or_null(schema) } else { schema.clone() }
+    let words = listed(text)
+    if !words.is_empty() {
+        shape = of_kind(shape, ",\"enum\":[${std.text.join([std.json.encode(w) for w in words], ",")}")
+        // The schema says it now.
+        text = text[(std.text.find(text, "`.") ?? 0) + 2..].trim()
+    }
+    // A type of ours has examples inside, and a list of words is one.
+    let speaks = shape.contains("\"$$ref\"") || !words.is_empty()
+    let like = book.likes.get_cloned("${book.shapes[at].name}.$name") ?? if speaks { "" } else { book.likes.get_cloned(name) ?? "" }
+    if is_instant(like) { shape = of_kind(shape, ",\"format\":\"date-time\"") } else if is_day(like) { shape = of_kind(shape, ",\"format\":\"date\"") }
+    book.shapes[at].fields.push(Field { name: name.clone(), schema: shape, required, about: text, like })
+}
+
+/// `schema` with `more` about the text in it. A list of words that is still open is closed, with `null` when that may stand there.
+priv fn of_kind(schema: str, more: str) -> str {
+    let list = more.starts_with(",\"enum\"")
+    schema.replace(TEXT, "{\"type\":\"string\"$more${if list { "]" } else { "" }}}")
+        .replace(TEXT_OR_NULL, "{\"type\":[\"string\",\"null\"]$more${if list { ",null]" } else { "" }}}")
+}
+
+priv const TEXT: str = "{\"type\":\"string\"}"
+priv const TEXT_OR_NULL: str = "{\"type\":[\"string\",\"null\"]}"
+
+/// `"2026-12-24T09:00:00Z"`
+priv fn is_instant(like: str) -> bool { like.len() == 22 && like.ends_with("Z\"") }
+/// `"2026-12-24"`
+priv fn is_day(like: str) -> bool { like.len() == 12 && like.starts_with("\"20") }
+
+/// The fields of the type that the reference `from` names, as if they stood here.
+pub fn flatten(mut book: Book, from: str) {
+    let .Some(at) = innermost(book) else { return }
+    let .Some(inner) = book.shapes.find_index({ s => reference(s.name) == from }) else { return }
+    let fields = book.shapes[inner].fields.clone()
+    book.shapes[at].fields.append_move(fields)
+}
+
+/// What stands in a field that the program passes on as text, or that can be of two kinds: its type says only that it is JSON.
+pub fn holds(mut book: Book, of: str, name: str, schema: str) {
+    let .Some(at) = book.shapes.find_index({ s => s.name == of }) else { return }
+    for i in 0..book.shapes[at].fields.len() { if book.shapes[at].fields[i].name == name { book.shapes[at].fields[i].schema = schema.clone() } }
+}
+
+/// One of the shapes that the innermost type can take: the one whose field `tag` says `word`.
+pub fn variant(mut book: Book, tag: str, word: str, path: str) {
+    let name: str = if book.shapes.find({ s => s.path == path }) is .Some(s) { s.name.clone() } else { "" }
+    let .Some(at) = innermost(book) else { return }
+    book.shapes[at].tag = tag.clone()
+    book.shapes[at].variants.push((word.clone(), name))
+}
+
+/// `all`: with spaces between.
+pub fn words(mut book: Book, all: str) { if innermost(book) is .Some(at) { book.shapes[at].words = all.split(" ") } }
+
+/// A reference to the type declared at `path`.
+pub fn refer(book: Book, path: str) -> str { reference(if book.shapes.find({ s => s.path == path }) is .Some(s) { s.name.clone() } else { "" }) }
+
+priv fn reference(name: str) -> str { "{\"$$ref\":\"#/components/schemas/$name\"}" }
+
+/// A simple kind takes `null` beside it. What is described elsewhere needs a choice, and what can be anything can be that too.
+pub fn or_null(schema: str) -> str {
+    if schema == "{}" { return "{}" }
+    for kind in ["string", "integer", "number", "boolean", "array", "object"] {
+        let start = "{\"type\":\"$kind\""
+        if schema.starts_with(start) { return "{\"type\":[\"$kind\",\"null\"]${schema[start.len()..]}" }
+    }
+    "{\"anyOf\":[$schema,{\"type\":\"null\"}]}"
+}
+
+/// A comment as one paragraph.
+priv fn plain(doc: str) -> str { std.text.join([l.trim() for l in doc.split("\n") if l.trim() != ""], " ") }
+
+/// The words in backticks of the first sentence, if it lists them.
+priv fn listed(about: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !about.starts_with("One of `") && !about.starts_with("Any of `") { return out }
+    let parts = about.split("`")
+    for i in 0..parts.len() {
+        if i % 2 == 1 { out.push(parts[i].clone()) } else if i > 0 && parts[i].starts_with(".") { break }
+    }
+    out
+}
+
+/// `components.schemas`, by name.
+pub fn Book.json(b: Book) -> str {
+    let order: Vec<u64> = Vec.from_fn(b.shapes.len()) { i => i }
+    order.sort_by_key(|i| b.shapes[i].name.clone())
+    "{${std.text.join(["${std.json.encode(b.shapes[i].name)}:${b.shapes[i].json()}" for i in order], ",")}}"
+}
+
+priv fn Shape.json(s: Shape) -> str {
+    let about = if s.about == "" { "" } else { ",\"description\":${std.json.encode(s.about)}" }
+    if !s.words.is_empty() { return "{\"type\":\"string\",\"enum\":${std.json.encode(s.words)}$about}" }
+    if !s.variants.is_empty() {
+        let refs = std.text.join([reference(name) for (_, name) in s.variants], ",")
+        let mapping = std.text.join(["${std.json.encode(word)}:\"#/components/schemas/$name\"" for (word, name) in s.variants], ",")
+        return "{\"oneOf\":[$refs],\"discriminator\":{\"propertyName\":${std.json.encode(s.tag)},\"mapping\":{$mapping}}$about}"
+    }
+    let properties = std.text.join(["${std.json.encode(f.name)}:${f.json()}" for f in s.fields], ",")
+    let required = std.json.encode([f.name.clone() for f in s.fields if f.required])
+    "{\"type\":\"object\",\"properties\":{$properties},\"required\":$required${if s.closed { ",\"additionalProperties\":false" } else { "" }}$about}"
+}
+
+/// Other words may stand beside a `$ref` in OpenAPI 3.1.
+priv fn Field.json(f: Field) -> str {
+    let more: Vec<str> = if f.schema == "{}" { [] } else { [f.schema[1..f.schema.len() - 1].clone()] }
+    if f.about != "" { more.push("\"description\":${std.json.encode(f.about)}") }
+    if f.like != "" { more.push("\"example\":${f.like}") }
+    "{${std.text.join(more, ",")}}"
+}
+
+impl Described for str { fn schema(_probe: Option<str>, mut _book: Book) -> str { "{\"type\":\"string\"}" } }
+impl Described for bool { fn schema(_probe: Option<bool>, mut _book: Book) -> str { "{\"type\":\"boolean\"}" } }
+impl Described for i64 { fn schema(_probe: Option<i64>, mut _book: Book) -> str { "{\"type\":\"integer\",\"format\":\"int64\"}" } }
+impl Described for u64 { fn schema(_probe: Option<u64>, mut _book: Book) -> str { "{\"type\":\"integer\",\"format\":\"int64\",\"minimum\":0}" } }
+impl Described for f64 { fn schema(_probe: Option<f64>, mut _book: Book) -> str { "{\"type\":\"number\"}" } }
+/// Anything that JSON can hold.
+impl Described for std.json.Value { fn schema(_probe: Option<std.json.Value>, mut _book: Book) -> str { "{}" } }
+
+/// The schema of `T`, for a body or an answer.
+pub fn of<T: Described>(mut book: Book) -> Option<str> { .Some(Described.schema<T>(.None, mut book)) }
+
+impl<T: Described> Described for Option<T> {
+    fn schema(_probe: Option<Option<T>>, mut book: Book) -> str { or_null(Described.schema<T>(.None, mut book)) }
+}
+impl<T: Described> Described for Vec<T> {
+    fn schema(_probe: Option<Vec<T>>, mut book: Book) -> str { "{\"type\":\"array\",\"items\":${Described.schema<T>(.None, mut book)}}" }
+}
+impl<T: Described> Described for Map<str, T> {
+    fn schema(_probe: Option<Map<str, T>>, mut book: Book) -> str { "{\"type\":\"object\",\"additionalProperties\":${Described.schema<T>(.None, mut book)}}" }
+}

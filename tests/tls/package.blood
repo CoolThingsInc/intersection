@@ -1,0 +1,12 @@
+/// The gateway's way to providers with everything real except the desk: `tests/tls/tls_test.go`.
+Package {
+    name: "way"
+    src: "src"
+    entry: "way.main"
+    ffi: Ffi { symbols: ["getpeername", "ix_tls_*"] }
+    deps: [
+        Dep { name: "ix", source: .Path { path: "../../ix" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "http", source: .Path { path: "../../vendor/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ossl", source: .Path { path: "../../vendor/ossl" }, caps: [.Fs, .Net], allow_ffi: true }
+    ]
+}

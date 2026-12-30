@@ -1,0 +1,214 @@
+/// Who may come in, and as whom: what to do about somebody that a sign-in provider has just described to us.
+namespace ix.access.oidc
+
+/// Why somebody stays outside, as the sign-in page knows it.
+@derive(Copy, Eq, Show)
+pub enum Stop { NotAllowed, EmailNotVerified, NoAnswer, Failed, Suspended, AccountExists, OtherAccount, GroupsMissing, Expired }
+
+pub fn Stop.code(s: Stop) -> str {
+    match s {
+        .NotAllowed => "not_allowed",
+        .EmailNotVerified => "email_not_verified",
+        .NoAnswer => "no_answer",
+        .Failed => "failed",
+        .Suspended => "suspended",
+        .AccountExists => "account_exists",
+        .OtherAccount => "other_account",
+        .GroupsMissing => "groups_missing",
+        .Expired => "expired",
+    }
+}
+
+/// `why`: the whole story, for the audit log and for the test of a provider.
+@derive(Eq, Show)
+pub struct Barred { pub stop: Stop, pub why: str }
+
+/// Whether the provider stands behind the address. Everything else rests on that: whoever can write any address into
+/// their profile must not become its owner here.
+pub fn check_address(p: Provider, c: Came) fails { Barred } {
+    if c.email == "" {
+        fail Barred { stop: .Failed, why: "${p.name} sent no e-mail address for \"${short(c.subject)}\". The scopes must include email, and the person must have an address there." }
+    }
+    if p.trust_email { return }
+    if c.vouch != .Yes {
+        let said = if c.vouch == .No { "says that ${c.email} is not verified" } else { "does not say whether ${c.email} is verified" }
+        fail Barred { stop: .EmailNotVerified, why: "${p.name} $said. If only your administrators can set addresses there, switch on \"Trust its addresses\"." }
+    }
+    // Anybody can open a Google account with an address of another company, and keeps it after losing the address.
+    // Only for an organisation's own account does Google go on vouching.
+    if is_google(p) && c.hosted == "" && !c.email.ends_with("@gmail.com") {
+        fail Barred { stop: .EmailNotVerified, why: "${c.email} is a personal Google account and does not belong to an organisation. If you accept that, switch on \"Trust its addresses\"." }
+    }
+}
+
+/// Issuers where strangers have accounts too. A default role alone would let the whole world in.
+priv fn is_public(p: Provider) -> bool {
+    match ix.access.issuer_key(p.issuer) {
+        "https://accounts.google.com" | "https://gitlab.com" | "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0" => true,
+        _ => false,
+    }
+}
+
+priv fn is_google(p: Provider) -> bool { ix.access.issuer_key(p.issuer) == GOOGLE }
+
+/// The domains that the provider may speak for. Empty: any.
+priv fn domains_of(p: Provider) -> Vec<str> fails { Barred } {
+    std.json.decode<Vec<str>>(p.domains) catch { _ => fail Barred { stop: .Failed, why: "The list of domains of ${p.name} cannot be read. Enter it again." } }
+}
+
+/// Whether the provider may speak for this address at all. Nobody is found, asked in or connected here by any other: a
+/// provider for one company must not open the accounts of another.
+pub fn check_domain(p: Provider, c: Came) fails { Barred } {
+    let domains = domains_of(p)?
+    if domains.is_empty() { return }
+    let domain: str = match (try c.email.find("@")) { .Ok(at) => c.email[at + 1..].clone(), .Err(_) => "" }
+    // Google asks to go by the organisation and not by the address: one organisation can have several domains.
+    let ours = domains.any({ d => d == domain || (d == c.hosted && is_google(p)) })
+    if !ours { fail Barred { stop: .NotAllowed, why: "${c.email} is not in ${std.text.join(domains, ", ")}." } }
+}
+
+/// The role of somebody whom nobody here has asked for: the domain and the groups decide.
+pub fn role_for(p: Provider, c: Came, v: ix.access.Verdict) -> ix.core.Role fails { Barred } {
+    check_domain(p, c)?
+    if v.role is .Some(role) { return role }
+    if p.usual_role() is .Some(role) {
+        if domains_of(p)?.is_empty() && !v.known && is_public(p) {
+            fail Barred { stop: .NotAllowed, why: "Anybody can open an account at ${p.issuer}. Name your domains, or let groups give the roles." }
+        }
+        return role
+    }
+    if v.known { return .Member }
+    let has = if c.groups.is_empty() { "${p.name} sent no groups for ${c.email}" } else { "No rule knows a group of ${c.email}" }
+    fail Barred { stop: .NotAllowed, why: "$has, and without one nobody gets in: ${p.name} has no default role." }
+}
+
+/// Without the groups nobody can be judged by them, and guessing would give or take rights at random.
+pub fn check_groups(p: Provider, c: Came, rules: Vec<ix.access.Rule>) fails { Barred } {
+    if !c.groups_left_out || !rules.any({ r => r.origin == p.id }) { return }
+    fail Barred {
+        stop: .GroupsMissing,
+        why: "${c.email} is in so many groups that ${p.name} left them out. In Microsoft Entra, set the groups claim to \"Groups assigned to the application\".",
+    }
+}
+
+/// What the rules of the provider say about these groups.
+pub fn verdict(p: Provider, rules: Vec<ix.access.Rule>, groups: Vec<str>) -> ix.access.Verdict {
+    let v = ix.access.Verdict { }
+    v.hear(rules, p.id, groups)
+    v
+}
+
+/// What became of a sign-in. `person` of somebody refused is empty when nobody here is meant.
+@derive(Eq, Show)
+pub enum Entry { In { person: str }, Out { why: Barred, person: str } }
+
+@derive(sql.Row)
+priv struct Known { id: str, name: str, email: str, origin: str, active: bool }
+
+/// Lets somebody in or not, and writes down what they brought. `first`: the address of whoever becomes the owner of an
+/// installation that has none.
+pub fn admit(mut tx: sql.Tx, by: ix.store.Author, p: Provider, c: Came, first: str) -> Entry
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno, ix.store.Refused }
+{
+    let rules = ix.access.all_rules(mut tx)?
+    check_address(p, c) catch { why => return .Out { why, person: "" } }
+    check_groups(p, c, rules) catch { why => return .Out { why, person: "" } }
+
+    let known = by_identity(mut tx, p, c)?
+    let by_name = known is .None
+    if by_name {
+        // Before anything that depends on who is here: strangers learn nothing about it.
+        check_domain(p, c) catch { why => return .Out { why, person: "" } }
+        known = by_address(mut tx, c)?
+    }
+    let person: str = if known is .Some(k) {
+        if !k.active { return .Out { why: Barred { stop: .Suspended, why: "${k.name} is suspended." }, person: k.id.clone() } }
+        // An account that something else opens is not handed over for an address: a second provider that is easier to
+        // deceive would open it. Whoever has no way in is waiting for exactly this, like a person that the directory has
+        // just made.
+        if by_name && ix.access.has_a_way(mut tx, k.id)? {
+            let why = "${c.email} belongs to an account here that signs in another way. Whoever it is can connect ${p.name} on their own page."
+            return .Out { why: Barred { stop: .AccountExists, why }, person: k.id.clone() }
+        }
+        // Whoever came by themselves has to be welcome every time. Others were let in by one of us or by the directory.
+        if k.origin == p.id {
+            let groups = c.groups.clone()
+            for g in ix.access.directory_groups(mut tx, k.id)? { groups.push(g.clone()) }
+            let _ = role_for(p, c, verdict(p, rules, groups)) catch { why => {
+                ix.access.end_sessions(mut tx, by, k.id, "")?
+                return .Out { why, person: k.id.clone() }
+            } }
+            follow(mut tx, by, k, c)?
+        }
+        k.id.clone()
+    } else {
+        let owner = first != "" && c.email == first && !ix.access.has_owner(mut tx)?
+        let invite = ix.access.invite_for(mut tx, c.email, by.now_ms)?
+        let asked = owner || invite is .Some(_)
+        let role: ix.core.Role = if owner { .Owner } else if invite is .Some(i) { ix.core.Role.from_word(i.role) ?? .Viewer }
+            else { role_for(p, c, verdict(p, rules, c.groups)) catch { why => return .Out { why, person: "" } } }
+        let id = ix.store.create_person(mut tx, by, name: c.name.clone(), email: c.email.clone(), role: role, origin: if asked { "" } else { p.id.clone() })?
+        if invite is .Some(i) { ix.access.spend_invite(mut tx, i.id, id, by.now_ms)? }
+        id
+    }
+    connect(mut tx, p, c, person, by.now_ms)?
+    if !c.groups_left_out { ix.access.put_groups(mut tx, person, p.id, c.groups)? }
+    ix.access.settle(mut tx, by, person)?
+    .In { person }
+}
+
+/// Connects the account at the provider to somebody who has asked for it in the console. It has to carry the address
+/// they have here: the browser can be signed in there as somebody else, who would get a key to this account.
+pub fn attach(mut tx: sql.Tx, by: ix.store.Author, p: Provider, c: Came, person: str) -> Entry needs { sql.Db } fails { sql.Error } {
+    check_address(p, c) catch { why => return .Out { why, person: person.clone() } }
+    check_domain(p, c) catch { why => return .Out { why, person: person.clone() } }
+    if !(by_address(mut tx, c)? is .Some(k) && k.id == person) {
+        return .Out { why: Barred { stop: .OtherAccount, why: "At ${p.name} they are ${c.email}, which is not their address here." }, person: person.clone() }
+    }
+    if by_identity(mut tx, p, c)? is .Some(k) && k.id != person {
+        return .Out { why: Barred { stop: .OtherAccount, why: "Their account at ${p.name} is connected to ${k.name} here." }, person: person.clone() }
+    }
+    connect(mut tx, p, c, person, by.now_ms)?
+    let who = ix.store.Author { actor: person.clone(), ip: by.ip.clone(), now_ms: by.now_ms }
+    ix.store.audit(mut tx, who, action: "connect", kind: "sign_in", target: p.id.clone())?
+    .In { person: person.clone() }
+}
+
+priv fn by_identity(mut tx: sql.Tx, p: Provider, c: Came) -> Option<Known> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<Known>(sql"""
+        SELECT p.id, p.name, p.email, p.origin, p.active FROM identity i JOIN person p ON p.id = i.person
+        WHERE i.issuer = ${ix.access.issuer_key(p.issuer)} AND i.subject = ${c.subject} AND p.deleted_ms IS NULL
+        """)?
+}
+
+priv fn by_address(mut tx: sql.Tx, c: Came) -> Option<Known> needs { sql.Db } fails { sql.Error } {
+    tx.query_opt<Known>(sql"SELECT id, name, email, origin, active FROM person WHERE email = ${c.email} AND deleted_ms IS NULL")?
+}
+
+@derive(sql.Row)
+priv struct Account { subject: str }
+
+/// Remembers the account at the provider. A person has one there: a new one takes the place of the old one.
+priv fn connect(mut tx: sql.Tx, p: Provider, c: Came, person: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let issuer = ix.access.issuer_key(p.issuer)
+    for a in tx.query_as<Account>(sql"SELECT subject FROM identity WHERE person = $person AND issuer = $issuer")? {
+        if a.subject != c.subject { let _ = tx.exec(sql"DELETE FROM identity WHERE issuer = $issuer AND subject = ${a.subject}")? }
+    }
+    let _ = tx.exec(sql"""
+        INSERT INTO identity(issuer, subject, person, created_ms, seen_ms) VALUES($issuer, ${c.subject}, $person, $now_ms, $now_ms)
+        ON CONFLICT(issuer, subject) DO UPDATE SET person = excluded.person, seen_ms = excluded.seen_ms
+        """)?
+}
+
+/// Takes over a new name or address of somebody whom this provider has made. An address that another person here
+/// has stays theirs.
+priv fn follow(mut tx: sql.Tx, by: ix.store.Author, was: Known, c: Came) needs { sql.Db } fails { sql.Error } {
+    let taken = tx.scalar<i64>(sql"SELECT count(*) FROM person WHERE email = ${c.email} AND id <> ${was.id}")? > 0
+    let email = if taken { was.email.clone() } else { c.email.clone() }
+    let d = ix.store.Diff.new()
+    d.text("name", was.name, c.name)
+    d.text("email", was.email, email)
+    if d.is_empty() { return }
+    let _ = tx.exec(sql"UPDATE person SET name = ${c.name}, email = $email WHERE id = ${was.id}")?
+    ix.store.audit(mut tx, by, action: "change", kind: "person", target: was.id.clone(), changes: d.done())?
+}

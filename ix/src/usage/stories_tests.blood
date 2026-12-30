@@ -1,0 +1,400 @@
+/// Draws what a provider might have done, tells it in that provider's format with everything that may
+/// vary, and checks that the observer hears the same story. The expected reading comes from the story and
+/// never from its text, so it shares no mistake with the scanner.
+namespace ix.usage
+
+/// Keys that mean something elsewhere, or almost do.
+priv const NOISE: [str; 12] = [
+    "usagee", "Usage", "id", "logprobs", "a_key_that_is_longer_than_the_buffer_for_torn_keys_and_then_some_more", "", "index", "obfuscation",
+    "annotations", "system_fingerprint", "x", "container",
+]
+priv const LETTERS: [str; 24] = [
+    "a", "B", " ", "7", "\"", "\\", "/", "\n", "\t", "{", "}", "[", "]", ":", ",", "é", "Ж", "日", "😀", "\u{1}", "data: ", "usage",
+    "\"usage\":{\"input_tokens\":999}", "a longer piece of plain text, so that some strings cross a few blocks of memory at once ",
+]
+
+struct Story {
+    family: ix.core.Family
+    events: bool
+    model: str
+    /// What the model wrote, piece by piece.
+    texts: Vec<str>
+    stop: str
+    input: u64
+    read: u64
+    short: u64
+    long: u64
+    output: u64
+    thinking: u64
+    searches: u64
+}
+
+priv fn Story.draw(mut t: std.Tape) -> Story {
+    let families: [ix.core.Family; 5] = [.Messages, .Responses, .Chat, .Gemini, .ImagesGenerate]
+    let family = families[t.pick(5)]
+    let output = count(mut t) + 1
+    let models = ["claude-opus-5-6", "gpt-6.2-sol", "gemini-4-neon", "openai/gpt-oss-120b"]
+    Story {
+        family,
+        events: t.bool(),
+        model: models[match family { .Messages => 0, .Gemini => 2, .Chat => 1 + t.pick(3), _ => 1 }].clone(),
+        texts: t.vec(5, text),
+        stop: ["stop", "length", "tool_calls"][t.pick(3)].clone(),
+        input: count(mut t) + 1, read: count(mut t), short: count(mut t), long: count(mut t),
+        output, thinking: t.uint_span(0, output), searches: t.pick(3),
+    }
+}
+
+priv fn count(mut t: std.Tape) -> u64 { [0u64, 1, 9, 10, 4096, 272_001, 9_999_999][t.pick(7)] }
+
+priv fn text(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(6) { out.push(LETTERS[t.pick(24)]) }
+    out
+}
+
+/// What the observer should make of it.
+priv fn Story.reading(s: Story) -> Reading {
+    let bytes: u64 = 0
+    for x in s.texts { bytes += x.len() }
+    let tokens = ix.core.Tokens {
+        input: s.input.to_i64(), cache_read: s.read.to_i64(), cache_write_short: s.short.to_i64(), cache_write_long: s.long.to_i64(),
+        output: s.output.to_i64(), reasoning: s.thinking.to_i64(), searches: s.searches.to_i64(),
+    }
+    let stop = s.stop.clone()
+    match s.family {
+        .Responses => { stop = "completed" }
+        .Gemini => {
+            stop = "STOP"
+            tokens.cache_write_short = 0
+            tokens.cache_write_long = 0
+            tokens.searches = 0
+        }
+        .Chat => { tokens.searches = 0 }
+        .ImagesGenerate => {
+            stop = ""
+            bytes = 0
+            tokens = ix.core.Tokens { input: s.input.to_i64(), image_input: s.read.to_i64(), image_output: s.output.to_i64() }
+        }
+        _ => {}
+    }
+    Reading {
+        state: .Final, parts: [Part { model: s.model.clone(), tokens }], model: s.model.clone(), stop_reason: stop,
+        complete: true, output_bytes: bytes,
+    }
+}
+
+/// The body as a provider would send it.
+priv fn Story.body(s: Story, mut t: std.Tape) -> str {
+    let model = ("model", quoted(mut t, s.model))
+    match s.family {
+        .Messages => {
+            let usage = object(mut t, [
+                ("input_tokens", "${s.input}"), ("cache_read_input_tokens", "${s.read}"), ("cache_creation_input_tokens", "${s.short + s.long}"),
+                ("cache_creation", object(mut t, [("ephemeral_5m_input_tokens", "${s.short}"), ("ephemeral_1h_input_tokens", "${s.long}")])),
+                ("output_tokens", if s.events { "1" } else { "${s.output}" }),
+                ("output_tokens_details", object(mut t, [("thinking_tokens", "${s.thinking}")])),
+                ("server_tool_use", object(mut t, [("web_search_requests", "${s.searches}")])),
+            ])
+            if !s.events {
+                let blocks = [object(mut t, [("type", "\"text\""), ("text", quoted(mut t, x))]) for x in s.texts]
+                return object(mut t, [("type", "\"message\""), model.clone(), ("content", list(mut t, blocks)), ("stop_reason", quoted(mut t, s.stop)), ("usage", usage)])
+            }
+            let events: Vec<str> = [object(mut t, [("type", "\"message_start\""), ("message", object(mut t, [model.clone(), ("content", "[]"), ("stop_reason", "null"), ("usage", usage)]))])]
+            for x in s.texts {
+                let (kind, field) = [("text_delta", "text"), ("thinking_delta", "thinking"), ("input_json_delta", "partial_json")][t.pick(3)].clone()
+                let delta = object(mut t, [("type", "\"$kind\""), (field, quoted(mut t, x))])
+                events.push(object(mut t, [("type", "\"content_block_delta\""), ("index", "0"), ("delta", delta)]))
+            }
+            let last = object(mut t, [("output_tokens", "${s.output}")])
+            let delta = object(mut t, [("stop_reason", quoted(mut t, s.stop))])
+            events.push(object(mut t, [("type", "\"message_delta\""), ("delta", delta), ("usage", last)]))
+            events.push(object(mut t, [("type", "\"message_stop\"")]))
+            stream(mut t, events)
+        }
+        .Responses => {
+            let response: Vec<(str, str)> = [
+                ("status", "\"completed\""), model.clone(), ("error", "null"), ("usage", s.openai_usage(mut t, "input_tokens", "output_tokens")),
+                ("service_tier", "\"default\""), ("tool_usage", object(mut t, [("web_search", object(mut t, [("num_requests", "${s.searches}")]))])),
+            ]
+            if !s.events {
+                let parts = [object(mut t, [("type", "\"output_text\""), ("text", quoted(mut t, x))]) for x in s.texts]
+                response.push(("output", list(mut t, [object(mut t, [("type", "\"message\""), ("content", list(mut t, parts))])])))
+                return object(mut t, response)
+            }
+            // The last event repeats the whole output. It must not count twice.
+            response.push(("output", list(mut t, [object(mut t, [("content", list(mut t, [object(mut t, [("text", "\"again\"")])]))])])))
+            let begun = object(mut t, [("status", "\"in_progress\""), model.clone(), ("usage", "null")])
+            let events: Vec<str> = [object(mut t, [("type", "\"response.created\""), ("response", begun)])]
+            for x in s.texts { events.push(object(mut t, [("type", "\"response.output_text.delta\""), ("delta", quoted(mut t, x))])) }
+            events.push(object(mut t, [("type", "\"response.completed\""), ("response", object(mut t, response))]))
+            stream(mut t, events)
+        }
+        .Chat => {
+            let usage = s.openai_usage(mut t, "prompt_tokens", "completion_tokens")
+            if !s.events {
+                let whole = ""
+                for x in s.texts { whole.push(x) }
+                let message = object(mut t, [("role", "\"assistant\""), ("content", quoted(mut t, whole))])
+                let choice = object(mut t, [("message", message), ("finish_reason", quoted(mut t, s.stop))])
+                return object(mut t, [model.clone(), ("choices", list(mut t, [choice])), ("usage", usage)])
+            }
+            let events: Vec<str> = []
+            for x in s.texts {
+                let field = ["content", "reasoning_content", "refusal"][t.pick(3)].clone()
+                let choice = object(mut t, [("delta", object(mut t, [(field, quoted(mut t, x))])), ("finish_reason", "null")])
+                events.push(object(mut t, [model.clone(), ("choices", list(mut t, [choice])), ("usage", "null")]))
+            }
+            let stop = object(mut t, [("delta", "{}"), ("finish_reason", quoted(mut t, s.stop))])
+            // Next to the last choice or after it.
+            if t.bool() {
+                events.push(object(mut t, [model.clone(), ("choices", list(mut t, [stop])), ("usage", usage)]))
+            } else {
+                events.push(object(mut t, [model.clone(), ("choices", list(mut t, [stop])), ("usage", "null")]))
+                events.push(object(mut t, [model.clone(), ("choices", "[]"), ("usage", usage)]))
+            }
+            events.push("[DONE]")
+            stream(mut t, events)
+        }
+        .Gemini => {
+            let version = ("modelVersion", quoted(mut t, s.model))
+            let usage = object(mut t, [
+                ("promptTokenCount", "${s.input + s.read}"), ("cachedContentTokenCount", "${s.read}"), ("candidatesTokenCount", "${s.output - s.thinking}"),
+                ("thoughtsTokenCount", "${s.thinking}"), ("totalTokenCount", "${s.input + s.read + s.output}"),
+            ])
+            let events: Vec<str> = []
+            for x in s.texts {
+                let content = object(mut t, [("parts", list(mut t, [object(mut t, [("text", quoted(mut t, x))])]))])
+                let counted = object(mut t, [("promptTokenCount", "${s.input + s.read}"), ("candidatesTokenCount", "1")])
+                events.push(object(mut t, [version.clone(), ("candidates", list(mut t, [object(mut t, [("content", content)])])), ("usageMetadata", counted)]))
+            }
+            events.push(object(mut t, [version.clone(), ("candidates", list(mut t, [object(mut t, [("finishReason", "\"STOP\"")])])), ("usageMetadata", usage)]))
+            if s.events { stream(mut t, events) } else { list(mut t, events) }
+        }
+        _ => {
+            let details = object(mut t, [("text_tokens", "${s.input}"), ("image_tokens", "${s.read}")])
+            let usage = object(mut t, [("input_tokens", "${s.input + s.read}"), ("output_tokens", "${s.output}"), ("input_tokens_details", details)])
+            let picture = quoted(mut t, text(mut t))
+            if !s.events { return object(mut t, [model.clone(), ("data", list(mut t, [object(mut t, [("b64_json", picture)])])), ("usage", usage)]) }
+            stream(mut t, [
+                object(mut t, [("type", "\"image_generation.partial_image\""), ("b64_json", picture)]),
+                object(mut t, [("type", "\"image_generation.completed\""), model.clone(), ("b64_json", "\"AAAA\""), ("usage", usage)]),
+            ])
+        }
+    }
+}
+
+priv fn Story.openai_usage(s: Story, mut t: std.Tape, input: str, output: str) -> str {
+    let all = s.input + s.read + s.short + s.long
+    let split = object(mut t, [("ttl_30m_tokens", "${s.short}"), ("ttl_12h_tokens", "${s.long}")])
+    object(mut t, [
+        (input.clone(), "$all"), (output.clone(), "${s.output}"), ("total_tokens", "${all + s.output}"),
+        ("${input}_details", object(mut t, [("cached_tokens", "${s.read}"), ("cache_write_tokens", "${s.short + s.long}"), ("cache_write_tokens_details", split)])),
+        ("${output}_details", object(mut t, [("reasoning_tokens", "${s.thinking}")])),
+    ])
+}
+
+/// The fields in any order, with others between them that nobody asked for.
+priv fn object(mut t: std.Tape, fields: Vec<(str, str)>) -> str {
+    let left = fields.clone()
+    let out = "{"
+    let first = true
+    while !left.is_empty() {
+        for _ in 0..t.pick(5).saturating_sub(2) {
+            if !first { out.push(",") }
+            first = false
+            out.push("${space(mut t)}${quoted(mut t, NOISE[t.pick(12)])}${space(mut t)}:${space(mut t)}${noise(mut t, 2)}")
+        }
+        // Providers keep the order mostly, so change it only now and then.
+        let at = if t.pick(4) == 0 { t.pick(left.len()) } else { 0 }
+        let (key, value) = left.remove(at) ?? ("", "0")
+        if !first { out.push(",") }
+        first = false
+        out.push("${space(mut t)}\"$key\"${space(mut t)}:${space(mut t)}$value${space(mut t)}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn list(mut t: std.Tape, items: Vec<str>) -> str {
+    let out = "[${space(mut t)}"
+    for i in 0..items.len() {
+        if i > 0 { out.push(if t.bool() { "," } else { " ,\n" }) }
+        out.push(items[i])
+    }
+    out.push("${space(mut t)}]")
+    out
+}
+
+priv fn space(mut t: std.Tape) -> str { ["", "", "", "", "", " ", "  ", "\n"][t.pick(8)].clone() }
+
+/// A value of any shape, with the names of counters inside.
+priv fn noise(mut t: std.Tape, depth: u64) -> str {
+    match t.pick(if depth == 0 { 5 } else { 8 }) {
+        0 => "null",
+        1 => "-12.5e3",
+        2 => "true",
+        3 | 4 => quoted(mut t, text(mut t)),
+        5 => "[${noise(mut t, depth - 1)},${noise(mut t, depth - 1)}]",
+        6 => "[]",
+        _ => "{\"usage\":{\"input_tokens\":77,\"output_tokens\":${noise(mut t, depth - 1)}},\"error\":${noise(mut t, depth - 1)}}",
+    }
+}
+
+/// The text as a JSON string, each letter written in one of the ways it may be.
+priv fn quoted(mut t: std.Tape, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    let plain = t.bool()
+    for code: u32 in text.chars() {
+        let must = code < 0x20 || code == 0x22 || code == 0x5c
+        if !must && (plain || t.pick(4) != 0) {
+            let _ = out.push_scalar(code)
+        } else if code < 0x10000 && (t.bool() || !must || code == 1) {
+            escape(mut out, code)
+        } else if code >= 0x10000 {
+            escape(mut out, 0xD800 + ((code - 0x10000) >> 10))
+            escape(mut out, 0xDC00 + ((code - 0x10000) & 0x3FF))
+        } else {
+            out.push_str(match code { 0x22 => "\\\"", 0x5c => "\\\\", 0x0a => "\\n", _ => "\\t" })
+        }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+priv fn escape(mut out: std.bytes.Bytes, code: u32) {
+    let digits: [u8] = b"0123456789abcdef"
+    out.push_str("\\u")
+    for shift in [12u32, 8, 4, 0] { out.push_byte(digits[((code >> shift) & 15).to_u64()]) }
+}
+
+/// The events as a stream, with every freedom the format gives.
+priv fn stream(mut t: std.Tape, events: Vec<str>) -> str {
+    let end = ["\n", "\n", "\r\n", "\r"][t.pick(4)]
+    let out = ""
+    for e in events {
+        if t.pick(6) == 0 { out.push(": keep-alive$end$end") }
+        if t.bool() { out.push("event: usage$end") }
+        out.push(if t.bool() { "data: " } else { "data:" })
+        // Data may take several lines. Strings have their line breaks escaped, so every other one will do.
+        out.push(e.replace("\n", "${end}data:"))
+        out.push("$end")
+        if t.pick(8) == 0 { out.push("id: 7$end") }
+        out.push("$end")
+    }
+    out
+}
+
+priv fn cuts(mut t: std.Tape, len: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let at: u64 = 0
+    let size = [1u64, 3, 17, 300, 100_000][t.pick(5)]
+    while true {
+        at += t.uint_span(0, size)
+        if at >= len || all.len() > 4000 { break }
+        all.push(at)
+    }
+    all
+}
+
+/// An ordinary answer, however long, takes no memory at all: the budget turns any allocation into a failure.
+@budget(max_heap_allocs: 0)
+priv fn hear(mut o: Observer, body: [u8], cuts: [u64]) { feed_all(mut o, body, cuts) }
+
+/// Damage can look like rounds, refusals or errors. Each list of [[Notes]] may be allocated once, and nothing else.
+@budget(max_heap_allocs: 4)
+priv fn hear_damaged(mut o: Observer, body: [u8], cuts: [u64]) { feed_all(mut o, body, cuts) }
+
+priv fn feed_all(mut o: Observer, body: [u8], cuts: [u64]) {
+    let from: u64 = 0
+    for to in cuts {
+        o.feed(body[from..to])
+        from = to
+    }
+    o.feed(body[from..])
+}
+
+test "the observer hears the story of any answer, at any cuts" {
+    verify.property(.{ name: "stories", seed: 41, trials: 4000 }) { mut t =>
+        let story = Story.draw(mut t)
+        let body = story.body(mut t)
+        let o = Observer.new(story.family, 200, "", "")
+        hear(mut o, body, cuts(mut t, body.len()))
+        let got = o.finish()
+        let want = story.reading()
+        t.show("body", body)
+        t.show("got", got)
+        t.show("want", want)
+        got == want
+    }
+}
+
+/// Bytes that turn one kind of place into another.
+priv const SHARP: [u8; 16] = b"\"\\{}[]:,\n\r u-9e\xff"
+
+/// The body with a few bytes changed, dropped, repeated, or its end cut off.
+priv fn damaged(mut t: std.Tape, body: str) -> Vec<u8> {
+    let bytes = std.bytes.of_str(body)
+    for _ in 0..=t.pick(6) {
+        if bytes.is_empty() { break }
+        let at = t.pick(bytes.len())
+        match t.pick(5) {
+            0 => bytes[at] = SHARP[t.pick(16)],
+            1 => { let _ = bytes.remove(at) ?? 0 }
+            2 => bytes.insert(at, SHARP[t.pick(16)]) ?? {},
+            3 => bytes.insert(at, bytes[at]) ?? {},
+            _ => bytes.truncate(at),
+        }
+    }
+    bytes
+}
+
+test "a damaged answer reads the same at any cuts, and never stops the process" {
+    verify.property(.{ name: "damage", seed: 42, trials: 6000 }) { mut t =>
+        let story = Story.draw(mut t)
+        let body = if t.pick(4) == 0 {
+            std.draw.bytes_biased(mut t, 300, "data: {}[]\"\\\n\r,:usage error message 123 input_tokens", 90)
+        } else {
+            damaged(mut t, story.body(mut t))
+        }
+        let status: u16 = if t.pick(5) == 0 { 500 } else { 200 }
+        let whole = Observer.new(story.family, status, "", "")
+        whole.feed(body)
+        let torn = Observer.new(story.family, status, "", "")
+        hear_damaged(mut torn, body, cuts(mut t, body.len()))
+        let (a, b) = (whole.finish(), torn.finish())
+        t.show("body", std.text.from_utf8_lossy(body))
+        t.show("whole", a)
+        t.show("torn", b)
+        a == b && whole.has_output() == torn.has_output() && a.error.len() <= 2048
+    }
+}
+
+test "the stories get to every place that is hard to read" {
+    let forms: Map<str, u64> = Map.new()
+    let hits: Map<str, u64> = Map.new()
+    for seed in 0..1500u64 {
+        let t = std.tape.fresh(seed)
+        let story = Story.draw(mut t)
+        let body = std.bytes.of_str(story.body(mut t))
+        count_up(mut forms, "${story.family.word()} ${story.events}")
+        for at in cuts(mut t, body.len()) {
+            if at == 0 { continue }
+            let (a, b) = (body[at - 1], body[at])
+            if a == '\r' && b == '\n' { count_up(mut hits, "line end") }
+            if a == '\\' { count_up(mut hits, "escape") }
+            if a == 'u' && at > 1 && body[at - 2] == '\\' { count_up(mut hits, "code of an escape") }
+            if a >= 0x80 && b >= 0x80 && b < 0xC0 { count_up(mut hits, "letter") }
+            if std.text.is_ascii_digit(a) && std.text.is_ascii_digit(b) { count_up(mut hits, "number") }
+            if a == 't' && b == 'a' { count_up(mut hits, "field name") }
+            if a == '_' { count_up(mut hits, "key") }
+        }
+    }
+    assert forms.len() == 10
+    for (name, n) in forms.into_entries() { std.test.assert_eq("$name is told often enough: $n", n > 50, true) }
+    assert hits.len() == 7
+    for (name, n) in hits.into_entries() { std.test.assert_eq("a cut inside a $name: $n", n > 50, true) }
+}
+
+priv fn count_up(mut m: Map<str, u64>, key: str) { m.insert(key.clone(), (m.get_cloned(key) ?? 0) + 1) }

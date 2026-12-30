@@ -1,0 +1,44 @@
+namespace ix.tape
+
+/// What came back from a request that was asked in earnest.
+pub struct Answered {
+    pub side: Side
+    /// From the question to the first and to the last byte.
+    pub head_us: u64
+    pub over_us: u64
+    pub whole: bool
+}
+
+/// The gateway gives a provider so long to begin, and this waits a little longer.
+priv const LONGEST_SILENCE_NS: u64 = 16 * 60 * 1_000_000_000
+
+/// Sends a recorded request to a gateway that is in use, and hears the answer out. `.None`: nobody answered.
+pub fn ask_again(gateway: Gateway, request: Side) -> Option<Answered> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(gateway.at, .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let begin = std.sys.Clock.now()
+    // A gateway that has heard enough may close its side and still answer.
+    std.sys.Net.send(fd, request_bytes(request, gateway.key)) ?? ()
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ear = Ear {}
+    let head_us: u64 = 0
+    let last = begin
+    while !ear.whole && !ear.closed {
+        let news: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut news, .Some(1_000_000_000))?
+        let before = ear.rx.len()
+        ear.listen(fd)
+        let now = std.sys.Clock.now()
+        if ear.rx.len() > before { last = now } else if now - last > LONGEST_SILENCE_NS { break }
+        if head_us == 0 && ear.head is .Some(_) { head_us = (now - begin) / 1000 }
+    }
+    let over_us = (std.sys.Clock.now() - begin) / 1000
+    let .Some(head) = ear.head else { return .None }
+    .Some(Answered { side: side_from(head, ear.body), head_us, over_us, whole: ear.whole })
+}
+
+/// The first byte of the body in which two answers differ, in words, or `.None`.
+pub fn first_difference(then: Side, now: Side) -> Option<str> { differs("The answer", then.body, now.body) }

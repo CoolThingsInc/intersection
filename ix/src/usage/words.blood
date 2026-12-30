@@ -1,0 +1,62 @@
+namespace ix.usage
+
+/// The longest error text we keep.
+priv const MOST_ERROR: u64 = 2048
+
+/// The text behind a raw JSON string that may have been cut anywhere, even inside an escape.
+priv fn unescape(raw: [u8]) -> str {
+    let n = std.bytes.utf8_safe_prefix_len(raw, raw.len())
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let slash = std.bytes.find_byte(raw, i, n, '\\')
+        out.push_bytes(raw[i..slash])
+        if slash == n { break }
+        if std.json.decode_escape_at(raw, slash, .Replace) is .Some(escape) {
+            let _ = out.push_scalar(escape.cp)
+            i = escape.next
+        } else {
+            // Cut in the middle, or never was an escape.
+            if n - slash <= 6 { break }
+            i = slash + 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// What an error calls itself and says: `overloaded_error: Overloaded`.
+fn Notes.error_text(n: Notes) -> str {
+    let name = unescape(n.error_name.raw())
+    let words = unescape(n.error)
+    if words.is_empty() { return name }
+    if name.is_empty() || words.starts_with(name) { shorten(words) } else { shorten("$name: $words") }
+}
+
+priv fn shorten(text: str) -> str { text[0..text.floor_char_boundary(MOST_ERROR)].clone() }
+
+/// The provider's own words in the body of an error answer, whatever its shape: an object, a list with
+/// one, an event, a page or plain text. `body` may be only the beginning.
+priv fn error_words(body: [u8]) -> str {
+    let text = std.bytes.trim_ascii(body)
+    let data = std.bytes.find(text, 0, text.len(), "data:")
+    let json = if std.bytes.starts_with(text, "event:") && data < text.len() || data == 0 && text.len() > 5 {
+        std.bytes.trim_ascii(text[data + 5..])
+    } else {
+        text
+    }
+    if std.bytes.starts_with(json, "{") || std.bytes.starts_with(json, "[") {
+        let notes = Notes.new(.Models)
+        let scan = Scan.new(.ErrorBody)
+        scan.feed(json, mut notes)
+        let found = notes.error_text()
+        if !found.is_empty() { return found }
+    }
+    // Of a page from a proxy in between only the title is worth reading.
+    let title = std.bytes.find(text, 0, text.len(), "<title>")
+    if title < text.len() {
+        let end = std.bytes.find(text, title, text.len(), "</title>")
+        if end < text.len() { return shorten(std.text.from_utf8_lossy(std.bytes.trim_ascii(text[title + 7..end]))) }
+    }
+    let end = std.bytes.utf8_safe_prefix_len(text, std.num.min(text.len(), MOST_ERROR))
+    shorten(std.text.from_utf8_lossy(text[0..end]))
+}

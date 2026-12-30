@@ -1,0 +1,450 @@
+/// STAND-IN for the wire suite until desk, scribe and management are connected: keeps keys, providers and
+/// records in memory and answers the few calls the tests make.
+/// `/api/…` is answered one port above the console, which passes it on.
+namespace ix.cli
+
+struct TestKey {
+    id: str
+    project: str
+    enabled: bool = true
+    models: Option<Vec<str>> = .None
+    recording: bool = false
+    /// One answer is all it gets.
+    limited: bool = false
+    /// And the next one half a minute later.
+    by_minute: bool = false
+    finished: u64 = 0
+}
+
+struct TestRow {
+    started: ix.core.Started
+    finished: Option<ix.core.Finished> = .None
+    text: std.bytes.Bytes
+}
+
+struct TestProvider {
+    id: str
+    kind: ix.core.Kind
+    prefix: str = ""
+    accounts: Vec<str>
+}
+
+struct Board {
+    keys: Vec<TestKey> = []
+    providers: Vec<TestProvider>
+    /// Name of an alias, provider, model: one row for each target.
+    aliases: Vec<(str, str, str)> = []
+    /// What the gate said about accounts, `acc_1 limited 7`, and about waiting for the journal.
+    troubles: Vec<str> = []
+    /// The disk is slower than the journal.
+    behind: bool = false
+    /// Where the scripted provider listens.
+    place: str = ""
+    /// Accounts that are somewhere else. Empty: without a credential.
+    places: Map<str, str> = Map.new()
+    /// The case of the request that was opened last, and the number of the request for each case.
+    opened: str = ""
+    cases: Map<str, str> = Map.new()
+    secrets: Map<ix.core.Digest, u64>
+    rows: Map<str, TestRow>
+}
+
+priv fn on_list(provider: str, model: str, format: str) -> ix.desk.OnList {
+    ix.desk.OnList {
+        open: ix.desk.Open {
+            provider: provider.clone(), model: model.clone(), target: ix.desk.AliasTarget { provider: provider.clone(), model: model.clone() },
+            formats: [format.clone()], native: ix.desk.Native { format: format.clone(), from: .Maker }, maker: .None, card: ix.price.Card {},
+        },
+        price: .None,
+    }
+}
+
+priv fn some_providers() -> Vec<TestProvider> {
+    let all: Vec<(str, ix.core.Kind, str)> = [
+        ("cliproxy", .Compatible, ""), ("anthropic", .Anthropic, ""), ("openai", .OpenAi, ""), ("openrouter", .OpenRouter, "/api"),
+        ("gemini", .Gemini, ""), ("groq", .Compatible, "/openai/v1"),
+    ]
+    all.map({ p => TestProvider { id: p.0.clone(), kind: p.1, prefix: p.2.clone(), accounts: ["acc_${p.0}"] } })
+}
+
+fn run_gate(
+    ports: std.sync.Channel<http.BoundServer>, _desks: std.sync.Channel<http.BoundServer>, _desk: http.ServerHandle, _config: ix.core.Config,
+    given: ix.gate.Setup, cuts: std.sync.Channel<ix.core.Cut>, ready: std.sync.Channel<bool>, balancer: ix.gate.Balancer,
+)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, ossl.Native, ix.gate.Peers }
+{
+    // The suite puts a neighbour of its own in the place of the console. The program itself knows no such variable.
+    let setup = ix.gate.Setup { console: std.sys.Env.var("CONSOLE_ADDRESS") ?? given.console.clone(), ..given.clone() }
+    let .Ok(server) = ports.try_recv() else { return give_up("the gateway", "its port is not open") }
+    let data = server.handle()
+    defer data.release()
+    let port = (std.text.parse_u64(setup.console.split(":").get_cloned(1) ?? "") catch { _ => 0 }) + 1
+    let board = std.sync.Shared.new_mutex<Board>(Board { secrets: Map.new(), rows: Map.new(), providers: some_providers() })
+    defer std.sync.Shared.release_mutex(move board)
+    let manage_ports: std.sync.Channel<http.BoundServer> = std.sync.Channel.new(1)
+    defer manage_ports.close_drain(|move left: http.BoundServer| { left.close() })
+    let manage = open_port(http.ServerConfig { port: port.to_u16(), drain_ms: 100 }, manage_ports) catch {
+        std.sys.IoError { path, kind } => {
+            server.close()
+            return give_up("management", "$path: $kind")
+        },
+    }
+    defer manage.release()
+    scope {
+        let side = fork { run_manage(manage_ports, board, cuts, data) }
+        let _ = ready.try_send(true)
+        serve_data(move server, setup, cuts, board, balancer)
+        manage.shutdown()
+        side.join_ok()
+    }
+}
+
+priv fn serve_data(move server: http.BoundServer, setup: ix.gate.Setup, cuts: std.sync.Channel<ix.core.Cut>, board: std.sync.Shared<std.sync.Mutex<Board>>, balancer: ix.gate.Balancer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, ossl.Native, ix.gate.Peers }
+{
+    provide { http.Ticker.None, ByBoard(board.share()), http.LiteralLookup, Paths(board.share()) } {
+        try { ix.gate.run(move server, setup, cuts, balancer)? } catch {
+            std.sys.IoError { path, kind } => give_up("the gateway", "$kind $path"),
+            _ => give_up("the gateway", "two routes conflict"),
+        }
+    }
+}
+
+priv fn run_manage(ports: std.sync.Channel<http.BoundServer>, board: std.sync.Shared<std.sync.Mutex<Board>>, cuts: std.sync.Channel<ix.core.Cut>, data: http.ServerHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process }
+{
+    let .Ok(server) = ports.try_recv() else { return }
+    provide { http.SseHub.None, http.WorkerLane.None, http.Ticker.None, http.PipeLane.None, Manage(board, cuts, data) } {
+        try { server.run()? } catch { _ => give_up("management", "it stopped") }
+    }
+}
+
+priv fn let_go(move board: std.sync.Shared<std.sync.Mutex<Board>>) { std.sync.Shared.release_mutex(move board) }
+
+/// The way to every account: the scripted provider, unless a test has put it somewhere else. What stands for
+/// the credential is the account's name, so that the provider sees who pays.
+priv layer Paths(move board: std.sync.Shared<std.sync.Mutex<Board>>): ix.egress.Ways {
+    defer let_go(move board)
+
+    fn open(to: str, method: http.Method, target: str, move headers: http.ClientHeaders, patience: http.ClientTimeout) -> Option<http.ClientRequest> {
+        let place = std.sync.Shared.with_mutex(board, { mut b =>
+            b.opened = ((target.split("case=").get_cloned(1) ?? "").split("&").get_cloned(0) ?? "").clone()
+            b.places.get_cloned(to) ?? b.place.clone()
+        })
+        if place.is_empty() { return .None }
+        headers.append("x-account", to) catch { _ => return .None }
+        let call = http.ClientRequest.new(method, "$place$target")
+        call.headers = headers
+        .Some(call.with_timeout(patience))
+    }
+}
+
+priv layer ByBoard(move board: std.sync.Shared<std.sync.Mutex<Board>>): ix.desk.Desk {
+    defer let_go(move board)
+
+    fn identify(candidates: Vec<ix.desk.Candidate>, _now_ms: i64) -> Result<ix.desk.Caller, ix.refusal.Refusal> {
+        let ours = candidates.filter { c => c.ours }
+        if ours.is_empty() { return .Err(.KeyRequired) }
+        if ours.len() > 1 { return .Err(.AmbiguousKey) }
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let at = b.secrets.get_cloned(ours[0].digest) ?? return .Err(.KeyNotFound { tail: ours[0].tail.clone() })
+            if !b.keys[at].enabled { return .Err(.KeyInactive { key: b.keys[at].id.clone() }) }
+            .Ok(caller_of(b.keys[at]))
+        })
+    }
+
+    fn recognise(candidates: Vec<ix.desk.Candidate>) -> Option<ix.desk.Caller> {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            for c in candidates { if b.secrets.get_cloned(c.digest) is .Some(at) { return .Some(caller_of(b.keys[at])) } }
+            .None
+        })
+    }
+
+    fn admit(caller: ix.desk.Caller, ask: ix.desk.Ask, now_ms: i64) -> Result<ix.desk.Admission, ix.refusal.Refusal> {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let at = key_at(b, caller.key) ?? return .Err(.KeyNotFound { tail: "" })
+            if ask.project_header is .Some(p) && p != b.keys[at].project { return .Err(.ProjectNotFound { value: p.clone(), key: .Some(caller.key.clone()) }) }
+            if !ask.trouble.is_empty() { return .Err(.ModelUnreadable { why: ask.trouble.clone() }) }
+            if ask.model is .None && !ask.costs_nothing { return .Err(.ModelUnreadable { why: "the body names no model" }) }
+            let targets = targets_for(b, ask)
+            if targets.is_empty() && ask.model is .Some(m) { return .Err(.ModelNotFound { model: m.clone(), near: [] }) }
+            for to in targets {
+                let own = to.model.clone() ?? ask.model.clone() ?? break
+                let named = ask.others.clone()
+                named.push(own)
+                for m in named {
+                    if b.keys[at].models is .Some(patterns) && !ix.wire.allows(patterns, to.provider, m) {
+                        return .Err(.ModelBlocked { whose: .Key { id: caller.key.clone(), name: caller.key.clone() }, model: m.clone(), allowed: patterns.clone() })
+                    }
+                }
+            }
+            if b.keys[at].limited && b.keys[at].finished > 0 && !ask.costs_nothing {
+                let (unit, period, resets_ms): (ix.core.Unit, ix.core.Period, i64) = if b.keys[at].by_minute { (.Requests, .Minute, now_ms + 30_000) } else { (.Tokens, .Hour, 0) }
+                return .Err(.LimitReached { scope: .Key, id: caller.key.clone(), name: caller.key.clone(), unit, amount: 1, used: 1, period, resets_ms })
+            }
+            .Ok(ix.desk.Admission { project: .Some(b.keys[at].project.clone()), project_from: .Key, targets })
+        })
+    }
+
+    fn account_failed(account: str, _model: str, _family: ix.core.Family, trouble: ix.desk.Trouble, _now_ms: i64) {
+        let word = match trouble { .Refused => "refused", .Limited { retry_after_s } => "limited $retry_after_s", .Away => "away", .Unpaid => "unpaid", .Missing => "missing", .Overloaded { retry_after_s } => "overloaded $retry_after_s" }
+        std.sync.Shared.with_mutex(board, { mut b => b.troubles.push("$account $word") })
+    }
+
+    fn is_behind() -> bool { std.sync.Shared.with_mutex(board, { mut b => b.behind }) }
+
+    fn had_to_wait(refused: bool, _now_ms: i64) {
+        std.sync.Shared.with_mutex(board, { mut b => b.troubles.push(if refused { "journal refused" } else { "journal waited" }) })
+    }
+
+    fn has_provider(id: str) -> bool { std.sync.Shared.with_mutex(board, { mut b => b.providers.any({ p => p.id == id }) }) }
+
+    fn list_for(key: str, _now_ms: i64) -> Vec<ix.desk.OnList> {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let at = key_at(b, key) ?? return []
+            let all = [("anthropic", "claude-opus-5-6", "messages"), ("openai", "gpt-5.5", "responses")]
+            let out: Vec<ix.desk.OnList> = []
+            for a in b.aliases { if !out.any({ m => m.open.model == a.0 }) { out.push(on_list("", a.0, "messages")) } }
+            for m in all { if b.keys[at].models is .None || ix.wire.allows(b.keys[at].models.clone() ?? [], m.0, m.1) { out.push(on_list(m.0, m.1, m.2)) } }
+            out
+        })
+    }
+
+    fn wording() -> ix.refusal.Wording { ix.refusal.Wording { public_url: "https://gw.example.com", calendar: ix.desk.Calendar.utc() } }
+
+    fn may_continue(caller: ix.desk.Caller, _project: Option<str>) -> bool {
+        std.sync.Shared.with_mutex(board, { mut b => key_at(b, caller.key) is .Some(at) && b.keys[at].enabled })
+    }
+
+    fn sieve(key: str, _provider: str) -> Option<ix.wire.Sieve> {
+        let models: Option<Vec<str>> = std.sync.Shared.with_mutex(board, { mut b => if key_at(b, key) is .Some(at) { b.keys[at].models.clone() } else { .Some([]) } })
+        if models is .Some(list) { .Some(ix.wire.Sieve { rules: [list.clone()] }) } else { .None }
+    }
+
+
+    fn start(move s: ix.core.Started) {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let id = s.id.clone()
+            // Another try begins nothing.
+            if b.cases.get_cloned(b.opened) is .None { b.cases.insert(b.opened.clone(), id.clone()) }
+            b.opened = ""
+            b.rows.insert(id, TestRow { started: move s, text: std.bytes.Bytes.new() })
+        })
+    }
+
+    fn finish(s: ix.core.Started, move f: ix.core.Finished) {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            if key_at(b, s.key) is .Some(at) { b.keys[at].finished += 1 }
+            let text = std.bytes.Bytes.new()
+            if b.rows.remove(s.id) is .Some(old) { text.push_bytes(old.text.view_of()) }
+            b.rows.insert(s.id.clone(), TestRow { started: s.clone(), finished: .Some(move f), text })
+        })
+    }
+
+    fn answer(move s: ix.core.Started, move f: ix.core.Finished) {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            let id = s.id.clone()
+            b.rows.insert(id, TestRow { started: move s, finished: .Some(move f), text: std.bytes.Bytes.new() })
+        })
+    }
+
+    fn tape(move t: ix.scribe.TapeOp) {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            if move t is .Chunk { id, bytes, .. } && b.rows.index_of_opt(id) is .Some(i) {
+                b.rows.with_value_mut(i) { mut r => r.text.push_bytes(bytes) }
+            }
+        })
+    }
+}
+
+priv fn caller_of(k: TestKey) -> ix.desk.Caller {
+    ix.desk.Caller { key: k.id.clone(), device: "dev_${k.id}", owner: ix.core.OwnerRef { kind: .Project, id: k.project.clone() }, recording: k.recording }
+}
+
+priv fn key_at(b: Board, id: str) -> Option<u64> {
+    for i in 0..b.keys.len() { if b.keys[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The accounts behind what was asked for, as the desk finds them: alias, provider in front of the model's
+/// name, provider in the path.
+priv fn targets_for(b: Board, ask: ix.desk.Ask) -> Vec<ix.core.Target> {
+    let wanted: Vec<(str, Option<str>)> = []
+    let model = ask.model.clone() ?? ""
+    if !ask.provider.is_empty() {
+        wanted.push((ask.provider.clone(), .None))
+    } else {
+        for a in b.aliases { if a.0 == model { wanted.push((a.1.clone(), .Some(a.2.clone()))) } }
+        if wanted.is_empty() && (try std.text.find(model, "/")) is .Ok(cut) {
+            let id = model[..cut].clone()
+            wanted.push((id, .Some(model[cut + 1..].clone())))
+        }
+    }
+    let out: Vec<ix.core.Target> = []
+    for w in wanted {
+        for p in b.providers {
+            if p.id != w.0 { continue }
+            for a in p.accounts {
+                out.push(ix.core.Target {
+                    provider: p.id.clone(), account: a.clone(), kind: p.kind, prefix: p.prefix.clone(), model: w.1.clone(), // One of them gets the client's own words about compressions, like a gateway to subscriptions.
+                    keeps_encoding: p.id == "cliproxy",
+                })
+            }
+        }
+    }
+    out
+}
+
+/// What `ix.gate.Streams.Live` does with its own end of the queue.
+priv fn cut(cuts: std.sync.Channel<ix.core.Cut>, data: http.ServerHandle, move what: ix.core.Cut) {
+    let _ = cuts.try_send(move what)
+    data.wake()
+}
+
+priv layer Manage(board: view std.sync.Shared<std.sync.Mutex<Board>>, cuts: view std.sync.Channel<ix.core.Cut>, data: view http.ServerHandle): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/api/projects", 1)?
+        b.add(.Post, "/api/keys", 2)?
+        b.add(.Post, "/api/keys/{id}/devices", 3)?
+        b.add(.Patch, "/api/keys/{id}", 4)?
+        b.add(.Get, "/api/requests/{id}", 5)?
+        b.add(.Post, "/api/requests/{id}/stop", 6)?
+        b.add(.Get, "/api/requests/{id}/text/answer", 7)?
+        b.add(.Post, "/api/providers", 8)?
+        b.add(.Post, "/api/providers/{id}/accounts", 9)?
+        b.add(.Put, "/api/aliases/{name}", 10)?
+        b.add(.Get, "/api/troubles", 11)?
+        b.add(.Put, "/api/accounts/{id}/place", 12)?
+        b.add(.Get, "/api/cases/{case}", 13)?
+        b.add(.Put, "/api/place", 14)?
+        b.add(.Get, "/api/keys/{id}/requests", 15)?
+        b.add(.Put, "/api/journal", 16)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let arg = req.param(0) ?? ""
+        let told = field_of(req.body_bytes(), "id") ?? "wire"
+        match meta.route_id {
+            1 => .Reply(json(201, "{\"id\":\"$told\"}")),
+            2 => {
+                let limited = field_of(req.body_bytes(), "unit") is .Some(_)
+                let by_minute = field_of(req.body_bytes(), "period") == .Some("minute")
+                let id = std.sync.Shared.with_mutex(board, { mut b =>
+                    let id = "key_${b.keys.len()}"
+                    b.keys.push(TestKey { id: id.clone(), project: told.clone(), limited, by_minute })
+                    id
+                })
+                .Reply(json(201, "{\"id\":\"$id\"}"))
+            },
+            3 => {
+                let secret = "sk-ix-wire-$arg"
+                std.sync.Shared.with_mutex(board, { mut b => if key_at(b, arg) is .Some(at) { b.secrets.insert(ix.core.Digest.of(secret), at) } })
+                .Reply(json(201, "{\"device\":{\"id\":\"dev_$arg\"},\"secret\":\"$secret\"}"))
+            },
+            4 => {
+                std.sync.Shared.with_mutex(board, { mut b => if key_at(b, arg) is .Some(at) { change(mut b.keys[at], req.body_bytes()) } })
+                cut(cuts, data, .Recheck)
+                .Reply(json(200, "{\"id\":\"$arg\"}"))
+            },
+            5 => .Reply(std.sync.Shared.with_mutex(board, { mut b => if b.rows.get_view(arg) is .Some(r) { json(200, shown(r)) } else { json(404, "{}") } })),
+            6 => {
+                cut(cuts, data, .Request { id: arg, by: "tester" })
+                .Reply(http.Response.status(204))
+            },
+            8 => {
+                let prefix = field_of(req.body_bytes(), "address") ?? ""
+                let kind = ix.core.Kind.from_word(field_of(req.body_bytes(), "kind") ?? "") ?? .Compatible
+                std.sync.Shared.with_mutex(board, { mut b => b.providers.push(TestProvider { id: told.clone(), kind, prefix, accounts: [] }) })
+                .Reply(json(201, "{\"id\":\"$told\"}"))
+            },
+            9 => {
+                let id = std.sync.Shared.with_mutex(board, { mut b =>
+                    let id = ""
+                    for i in 0..b.providers.len() {
+                        if b.providers[i].id != arg { continue }
+                        id = "acc_${arg}_${b.providers[i].accounts.len()}"
+                        b.providers[i].accounts.push(id.clone())
+                    }
+                    id
+                })
+                .Reply(json(201, "{\"id\":\"$id\"}"))
+            },
+            10 => {
+                std.sync.Shared.with_mutex(board, { mut b => for t in targets_in(req.body_bytes()) { b.aliases.push((arg.clone(), t.0.clone(), t.1.clone())) } })
+                .Reply(json(200, "{}"))
+            },
+            11 => .Reply(http.Response.text(200, std.sync.Shared.with_mutex(board, { mut b => std.text.join(b.troubles, "\n") }))),
+            12 => {
+                let place = field_of(req.body_bytes(), "address") ?? ""
+                std.sync.Shared.with_mutex(board, { mut b => b.places.insert(arg.clone(), place) })
+                .Reply(json(200, "{}"))
+            },
+            14 => {
+                let place = field_of(req.body_bytes(), "address") ?? ""
+                std.sync.Shared.with_mutex(board, { mut b => b.place = place })
+                .Reply(json(200, "{}"))
+            },
+            16 => {
+                std.sync.Shared.with_mutex(board, { mut b => b.behind = told == "behind" })
+                .Reply(json(200, "{}"))
+            },
+            15 => .Reply(json(200, "[${std.sync.Shared.with_mutex(board, { mut b => std.text.join([shown(r) for r in b.rows.values_view() if r.started.key == arg], ",") })}]")),
+            13 => .Reply(json(200, "{\"id\":\"${std.sync.Shared.with_mutex(board, { mut b => b.cases.get_cloned(arg) ?? "" })}\"}")),
+            _ => .Reply(http.Response.text(200, std.sync.Shared.with_mutex(board, { mut b => if b.rows.get_view(arg) is .Some(r) { std.text.from_utf8_lossy(r.text.view_of()) } else { "" } }))),
+        }
+    }
+}
+
+priv fn json(status: u16, body: str) -> http.Response {
+    let r = http.Response.text(status, body.clone())
+    r.content_type = "application/json"
+    r
+}
+
+/// The value of the last text field called `name`, at any depth.
+priv fn field_of(body: [u8], name: str) -> Option<str> {
+    let mark = "\"$name\":\""
+    let at = std.bytes.find(body, 0, body.len(), mark)
+    if at == body.len() { return .None }
+    let raw: [u8] = mark
+    let from = at + raw.len()
+    .Some(std.text.from_utf8_lossy(body[from..std.bytes.find_byte(body, from, body.len(), '"')]))
+}
+
+/// `{"targets":[{"provider":"a","model":"m"}]}`
+priv fn targets_in(body: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for piece in std.text.from_utf8_lossy(body).split("{") {
+        if field_of(piece, "provider") is .Some(p) && field_of(piece, "model") is .Some(m) { out.push((p, m)) }
+    }
+    out
+}
+
+priv fn change(mut k: TestKey, body: [u8]) {
+    let at = std.json.Cursor.new(body)
+    try {
+        while at.next_field()? is .Some(field) {
+            if field.key_eq("enabled") { k.enabled = field.value.as_bool()? }
+            else if field.key_eq("recording_until") { k.recording = field.value.kind()? is .Str }
+            else if field.key_eq("models") {
+                if field.value.kind()? is .Null { k.models = .None } else {
+                    let text = std.text.from_utf8_lossy(body)
+                    let list = (text.split("[").get_cloned(1) ?? "").split("]").get_cloned(0) ?? ""
+                    k.models = .Some([p.trim().replace("\"", "") for p in list.split(",") if !p.trim().is_empty()])
+                }
+            }
+        }
+    } catch { _ => () }
+}
+
+priv fn shown(r: TestRow) -> str {
+    let s = r.started
+    let head = "\"id\":\"${s.id}\",\"method\":\"${s.method}\",\"path\":\"${s.path}\",\"provider\":\"${s.provider}\",\"model\":\"${s.model}\",\"asked\":\"${s.asked}\",\"account\":\"${s.account}\",\"ip\":\"${s.ip}\",\"client\":\"${s.client}\",\"key\":{\"id\":\"${s.key}\"},\"project\":{\"id\":\"${s.project ?? ""}\"}"
+    let .Some(f) = r.finished else { return "{$head,\"status\":\"running\"}" }
+    let reason = if f.reason is .Some(why) { "\"${why.code()}\"" } else { "null" }
+    let m = f.marks
+    let details = std.bytes.Bytes.new()
+    std.json.push_str(mut details, f.details)
+    let trace = "{\"checked\":${m.checked},\"sent\":${m.sent},\"head\":${m.head},\"first_token\":${m.first_token},\"done\":${m.done}}"
+    "{$head,\"status\":\"${f.state.word()}\",\"reason\":$reason,\"http_status\":${f.http_status},\"provider_request_id\":\"${f.provider_request_id}\",\"stopped_by\":\"${f.stopped_by}\",\"details\":${details.into_str_lossy()},\"attempts\":${if f.attempts.is_empty() { "[]" } else { f.attempts }},\"answered_by\":\"${f.account}\",\"answered_model\":\"${f.model}\",\"response_bytes\":${f.response_bytes},\"trace_us\":$trace}"
+}

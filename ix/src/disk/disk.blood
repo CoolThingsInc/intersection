@@ -1,0 +1,79 @@
+/// The disk that the data lives on.
+namespace ix.disk
+
+/// statfs(2). It reads one path and shares nothing.
+pub shareable extern service DiskCalls {
+    fn statfs(path: std.ffi.CStr, mut into: DiskNumbers) -> i32 fails { std.os.Errno } = "statfs";
+}
+
+/// `struct statfs` as the system fills it in. Larger than either system's.
+@repr(C)
+pub struct DiskNumbers { words: [u64; 288] }
+
+/// The disk behind a folder.
+@derive(Eq, Show)
+pub struct Volume {
+    /// `ext4`, `nfs4`, `overlay`, `apfs`. Empty: nobody could say.
+    pub kind: str
+    pub free: u64
+    pub size: u64
+}
+
+/// `false`: the system does not say. The path as C wants it lives no longer than the call.
+priv fn ask(folder: str, mut into: DiskNumbers) -> bool needs { DiskCalls } {
+    provide { std.mem.Arena } {
+        try { DiskCalls.statfs(std.ffi.CStr.from_str(folder)?, mut into)? == 0 } catch { std.os.Errno { .. } | std.Malformed { .. } => false }
+    }
+}
+
+/// So little is left that whatever can be spared is no longer written: less than 500 MB, on a small disk less than
+/// five percent.
+pub fn Volume.is_low(v: Volume) -> bool { v.size > 0 && v.free < std.num.min(500 << 20, v.size / 20) }
+
+/// How full the disk behind a folder is, for whoever asks again and again.
+pub shareable service Disk { fn volume_of(folder: str) -> Option<Volume> }
+
+pub layer Disk.Live: Disk needs { DiskCalls, std.sys.Fs } { fn volume_of(folder: str) -> Option<Volume> { volume_of(folder) } }
+
+/// For tests: nobody can say.
+pub layer Disk.Unknown: Disk { fn volume_of(_folder: str) -> Option<Volume> { .None } }
+
+pub fn volume_of(folder: str) -> Option<Volume> needs { DiskCalls, std.sys.Fs } {
+    let numbers = DiskNumbers { words: [0; 288] }
+    if !ask(folder, mut numbers) { return .None }
+    let w = numbers.words
+    if std.os.linux() {
+        // type, block size, blocks, free, free for us
+        let mounts = std.sys.Fs.read_text("/proc/self/mountinfo") ?? ""
+        return .Some(Volume { kind: mounted_kind(mounts, folder), free: w[4].saturating_mul(w[1]), size: w[2].saturating_mul(w[1]) })
+    }
+    // macOS: a block size of four bytes, then blocks, free, free for us; the name of the kind begins at byte 72.
+    let block = w[0] & 0xffff_ffff
+    let name = ""
+    for i in 0..16u64 {
+        let c = (w[9 + i / 8] >> ((i % 8) * 8)) & 0xff
+        if c == 0 { break }
+        name.push_byte((c & 127).to_u8())
+    }
+    .Some(Volume { kind: name, free: w[3].saturating_mul(block), size: w[1].saturating_mul(block) })
+}
+
+/// What kind of disk stands at `folder`, by the list of mounts that Linux keeps: the longest path wins, and of two
+/// at the same place the later one.
+pub fn mounted_kind(mounts: str, folder: str) -> str {
+    let (best, kind) = (0u64, "")
+    for line in mounts.split("\n") {
+        // `36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw`
+        let halves = std.text.splitn(line, " - ", 2)
+        if halves.len() != 2 { continue }
+        let (before, after) = (halves[0].split(" "), halves[1].split(" "))
+        if before.len() < 5 { continue }
+        let place = before[4].replace("\\040", " ")
+        let inside = place == "/" || folder == place || folder.starts_with("$place/")
+        if inside && place.len() >= best {
+            best = place.len()
+            kind = after[0].clone()
+        }
+    }
+    kind
+}

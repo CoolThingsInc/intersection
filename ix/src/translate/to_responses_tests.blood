@@ -1,0 +1,100 @@
+namespace ix.translate
+
+priv fn thinker() -> Able { Able { model: "gpt-6.3", efforts: ["low", "medium", "high"], conversation: "s1" } }
+
+priv fn turned(body: str, to: Able) -> std.json.Value fails { std.json.Bad, Untranslatable } {
+    std.json.Value.parse_bytes(messages_to_responses(body, to, false)?.body)?
+}
+
+/// One field of the translation as text.
+priv fn field(body: str, key: str) -> str fails { std.json.Bad, Untranslatable } {
+    let out = messages_to_responses(body, thinker(), false)?
+    let at = std.json.Cursor.new(out.body)
+    if at.opt_field(key)? is .Some(v) { std.text.from_utf8_lossy(v.raw()?) } else { "" }
+}
+
+priv fn talk(messages: str) -> str { "{\"model\":\"m\",\"max_tokens\":100,\"messages\":[$messages]}" }
+
+/// Why a body cannot be translated. Empty: it can.
+priv fn refused(body: str) -> str {
+    try {
+        let _ = messages_to_responses(body, thinker(), false)?
+        ""
+    } catch {
+        Untranslatable { what } => what,
+        std.json.Bad { .. } => "broken",
+    }
+}
+
+test "words keep their order and their role, also those of the program in the middle" {
+    let body = """
+        {"model":"m","max_tokens":5,"stream":true,"system":[{"type":"text","text":"Be brief.","cache_control":{"type":"ephemeral"}},{"type":"text","text":""}],"messages":[{"role":"user","content":"Hi"},{"role":"system","content":"Now it is night."},{"role":"assistant","content":[{"type":"text","text":"Yes?"}]}]}
+        """
+    assert field(body, "input")? == """
+        [{"type":"message","role":"developer","content":[{"type":"input_text","text":"Be brief."}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Hi"}]},{"type":"message","role":"developer","content":[{"type":"input_text","text":"Now it is night."}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Yes?"}]}]
+        """
+    assert field(body, "model")? == "\"gpt-6.3\"" && field(body, "max_output_tokens")? == "16" && field(body, "stream")? == "true"
+    assert field(body, "store")? == "false" && field(body, "prompt_cache_key")? == "\"s1\""
+}
+
+test "a call and its result stand between the words, and arguments stay byte for byte" {
+    let body = talk("""
+        {"role":"assistant","content":[{"type":"text","text":"I look."},{"type":"tool_use","id":"t1","name":"Read","input":{"b": 1.50,"a":"\\u00e9"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"gone"},{"type":"tool_result","tool_use_id":"t2","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]},{"type":"text","text":"And?"}]}
+        """)
+    assert field(body, "input")? == """
+        [{"type":"message","role":"assistant","content":[{"type":"output_text","text":"I look."}]},{"type":"function_call","call_id":"t1","name":"Read","arguments":"{\\"b\\": 1.50,\\"a\\":\\"\\\\u00e9\\"}"},{"type":"function_call_output","call_id":"t1","output":[{"type":"input_text","text":"The tool failed."},{"type":"input_text","text":"gone"}]},{"type":"function_call_output","call_id":"t2","output":[{"type":"input_image","image_url":"data:image/png;base64,QUJD"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"And?"}]}]
+        """
+}
+
+test "thoughts come back with their number, and those of another maker stay away" {
+    let seal = sealed("rs_1", "gAAA.b+/=")
+    assert unsealed(seal) == .Some(("rs_1", "gAAA.b+/="))
+    for other in ["", "ix1.", "ix1.rs_1", "ix1..x", "ix1.rs_1.", "EqQBCkYIBxgC"] { assert unsealed(other) is .None }
+    let body = talk("""
+        {"role":"assistant","content":[{"type":"thinking","thinking":"Hm","signature":"$seal"},{"type":"thinking","thinking":"Claude thought","signature":"EqQBCkYIBxgC"},{"type":"redacted_thinking","data":"$seal"},{"type":"text","text":"Done"}]}
+        """)
+    assert field(body, "input")? == """
+        [{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Hm"}],"encrypted_content":"gAAA.b+/="},{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAA.b+/="},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}]
+        """
+}
+
+test "a tool that nobody else has is left out and named, unless somebody insists on it" {
+    let tools = """
+        "tools":[{"type":"web_search_20260209","name":"web_search","max_uses":5},{"name":"Later","defer_loading":true,"input_schema":{"type":"object"}},{"name":"Found","defer_loading":true,"input_schema":{"type":"object"}},{"name":"Read","description":"Reads","input_schema":{"type":"object","properties":{}}}]
+        """
+    let search = """
+        "messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"tool_reference","tool_name":"Found"}]}]}]
+        """
+    let out = messages_to_responses("{\"max_tokens\":100,$search,$tools}", thinker(), false)?
+    assert out.dropped == ["web_search"]
+    assert field("{\"max_tokens\":100,$search,$tools}", "tools")? == """
+        [{"type":"function","name":"Read","description":"Reads","parameters":{"type":"object","properties":{}},"strict":false},{"type":"function","name":"Found","parameters":{"type":"object"},"strict":false}]
+        """
+    assert refused("{\"max_tokens\":100,$search,$tools,\"tool_choice\":{\"type\":\"tool\",\"name\":\"web_search\"}}") == "the tool web_search"
+    let any = "{\"max_tokens\":100,$search,$tools,\"tool_choice\":{\"type\":\"any\",\"disable_parallel_tool_use\":true}}"
+    assert field(any, "tool_choice")? == "\"required\"" && field(any, "parallel_tool_calls")? == "false"
+}
+
+test "what would change the answer without a word is refused" {
+    let hi = "\"max_tokens\":100,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]"
+    assert refused("{$hi,\"stop_sequences\":[]}") == "" && refused("{$hi,\"stop_sequences\":[\"END\"]}") == "stop_sequences"
+    assert refused("{$hi,\"mcp_servers\":[{\"type\":\"url\"}]}") == "mcp_servers"
+    assert refused(talk("{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"file\",\"file_id\":\"f\"}}]}")) == "a image that lies in the files of Anthropic"
+    assert refused(talk("{\"role\":\"user\",\"content\":[{\"type\":\"hologram\"}]}")) == "a block of the type hologram"
+    assert refused("{\"messages\":7}") == "broken"
+    let odd = messages_to_responses("{$hi,\"temperature\":0.5,\"metadata\":{\"user_id\":\"u\"},\"tomorrow\":1}", thinker(), false)?
+    assert odd.dropped == ["temperature", "tomorrow"]
+    assert turned("{$hi,\"temperature\":0.5}", Able { model: "gpt-4o" })?.get("temperature")? is .Number { .. }
+}
+
+test "the effort is the nearest that the model has" {
+    let has: Vec<str> = ["low", "medium", "high"]
+    let wants: Vec<str> = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "", "odd"]
+    let gets: Vec<str> = ["low", "low", "low", "medium", "high", "high", "high", "", ""]
+    assert [nearest(w, has) ?? "" for w in wants] == gets
+    assert nearest("medium", ["low", "high"]) == .Some("high") && nearest("high", []) is .None
+    let hi = "\"max_tokens\":100,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]"
+    assert field("{$hi,\"thinking\":{\"type\":\"adaptive\",\"display\":\"omitted\"},\"output_config\":{\"effort\":\"max\"}}", "reasoning")? == "{\"effort\":\"high\"}"
+    assert field("{$hi,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2000}}", "reasoning")? == "{\"effort\":\"low\",\"summary\":\"auto\"}"
+    assert field("{$hi}", "reasoning")? == ""
+}

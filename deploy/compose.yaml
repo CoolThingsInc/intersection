@@ -1,0 +1,28 @@
+# docker compose up -d
+# docker compose logs intersection      shows the link for the first sign-in
+#
+# To upgrade: docker compose pull && docker compose up -d
+# Running answers finish first, and new requests fail until then. compose.traefik.yaml avoids that.
+services:
+  intersection:
+    image: ghcr.io/coolthingsinc/intersection:latest
+    restart: unless-stopped
+    # Only this computer reaches it, for example a proxy here (deploy/proxy) with a certificate. Without
+    # "127.0.0.1:" the whole network does, unencrypted.
+    ports: ['127.0.0.1:8080:8080']
+    environment:
+      # Docker passes requests on from this address, and the port lets in nobody but this computer.
+      IX_TRUSTED_PROXIES: 172.30.80.1
+    volumes: ['data:/data']
+    # Docker would cut running answers after 10 seconds.
+    stop_grace_period: 1h
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+networks:
+  default:
+    ipam:
+      # Any free range does. If this one is taken, change it here and in IX_TRUSTED_PROXIES.
+      config: [{subnet: 172.30.80.0/24}]
+volumes:
+  data:

@@ -1,0 +1,215 @@
+namespace ix.tape
+
+/// 2026-12-24, one minute before midnight.
+priv const EVE: i64 = 1_798_156_740_000
+priv const ID: str = "ixr_01JFX4T8Q2M7W9ABCDEFGHJKMN"
+
+priv const HEAD: [u8] = b"POST /anthropic/v1/messages HTTP/1.1\r\nuser-agent: claude-cli/2.1.357\r\ncontent-type: application/json\r\n"
+priv const ANSWER_HEAD: [u8] = b"HTTP/1.1 200\r\ncontent-type: text/event-stream\r\nx-ix-request-id: ixr_01JFX4T8Q2M7W9ABCDEFGHJKMN\r\n"
+priv const BODY: [u8] = b"{\"model\":\"claude-opus-5-6\"}"
+priv const PIECES: [[u8]; 3] = [b"event: message_start\ndata: {}\n\n", b"event: ping\r\n\r\nda", b"ta: {}\n\n"]
+
+/// A whole exchange as the data plane tells of it, the answer `later_ms` after the request.
+priv fn record(limits: Limits, later_ms: i64 = 0) needs { std.sys.Fs } {
+    let ops: Vec<ix.scribe.TapeOp> = [
+        .Head { id: ID.clone(), at_us: 1_200, head: ANSWER_HEAD.to_vec() },
+        .Chunk { id: ID.clone(), at_us: 1_350, bytes: PIECES[0].to_vec() },
+        .Chunk { id: ID.clone(), at_us: 1_350, bytes: PIECES[1].to_vec() },
+        .Chunk { id: ID.clone(), at_us: 9_000_000, bytes: PIECES[2].to_vec() },
+        .Close { id: ID.clone(), at_us: 9_000_040, whole: true },
+    ]
+    write_within("/d", .Open { id: ID.clone(), head: HEAD.to_vec(), body: BODY.to_vec() }, EVE, limits)
+    for op in ops { write_within("/d", op, EVE + later_ms, limits) }
+}
+
+priv fn answer_of() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in PIECES { out.push_bytes(p) }
+    out.into_vec()
+}
+
+test "an exchange comes back as it was, over midnight too" {
+    for later in [0i64, 120_000, 2 * DAY_MS] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/d")?
+            record(LIMITS, later)
+            let r = read(find("/d", ID, EVE) ?? "")?
+            assert r.request.first == "POST /anthropic/v1/messages HTTP/1.1" && r.request.body == BODY.to_vec()
+            assert r.request.field("User-Agent") == .Some("claude-cli/2.1.357")
+            assert r.answer.first == "HTTP/1.1 200" && r.answer.body == answer_of()
+            assert r.pieces == [Piece { at_us: 1_350, len: 31 }, Piece { at_us: 1_350, len: 17 }, Piece { at_us: 9_000_000, len: 8 }]
+            assert r.ending == .Whole
+        }
+    }
+}
+
+test "both sides can be read, also of a stream still running" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        assert read_request("/d", ID, EVE) == .None && state("/d", ID, EVE, true, 3, EVE) == .Expired && state("/d", ID, EVE, false, 3, EVE) == .Nothing
+        // The scribe hears of a request a moment after it began.
+        write("/d", .Open { id: ID.clone(), head: HEAD.to_vec(), body: BODY.to_vec() }, EVE + 60_000)
+        assert read_request("/d", ID, EVE) == .Some(Text { content_type: "application/json", bytes: BODY.to_vec() })
+        assert read_answer("/d", ID, EVE) == .None
+        write("/d", .Head { id: ID.clone(), at_us: 5, head: b"HTTP/1.1 200\r\nContent-Type: text/plain\r\ncontent-encoding: gzip\r\n".to_vec() }, EVE + 60_001)
+        write("/d", .Chunk { id: ID.clone(), at_us: 9, bytes: PIECES[0].to_vec() }, EVE + 60_002)
+        assert read_answer("/d", ID, EVE) == .Some(Text { content_type: "text/plain", content_encoding: "gzip", bytes: PIECES[0].to_vec() })
+        assert state("/d", ID, EVE, true, 3, EVE + 3 * DAY_MS - 1) == .Recorded { expires_ms: EVE + 3 * DAY_MS }
+        assert state("/d", ID, EVE, true, 3, EVE + 3 * DAY_MS) == .Expired
+    }
+}
+
+test "no secret reaches the disk" {
+    let head = b"POST /gemini/v1beta/models/m:generateContent?alt=sse&key=sk-ix-SECRET&x=1&auth_token=SECRET HTTP/1.1\r\nAuthorization: Bearer SECRET\r\nX-API-Key:SECRET\r\nx-goog-api-key : SECRET\r\napi-key: SECRET\r\nproxy-authorization: SECRET\r\ncookie: SECRET\r\nset-cookie: SECRET\r\nx-kept: \xff\r\n\r\n"
+    let clean = without_secrets(head)
+    assert clean.view_of().to_vec() == b"POST /gemini/v1beta/models/m:generateContent?alt=sse&x=1 HTTP/1.1\r\nx-kept: \xff\r\n\r\n".to_vec()
+    assert without_secrets(b"GET /x?key=SECRET HTTP/1.1").view_of().to_vec() == b"GET /x HTTP/1.1\r\n\r\n".to_vec()
+    assert without_secrets(b"GET /x? HTTP/1.1").view_of().to_vec() == b"GET /x HTTP/1.1\r\n\r\n".to_vec()
+}
+
+test "a full disk cuts the recording wherever it fills up, and what is left still reads" {
+    let whole = answer_of()
+    let (none, cut, full) = (0u64, 0u64, 0u64)
+    for space in 1..600u64 {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/d")?
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space })
+            record(LIMITS)
+            let folder = find("/d", ID, EVE) ?? { none += 1; continue }
+            // What was begun can be read, however little it is.
+            let request = read_request("/d", ID, EVE)
+            if !folder.ends_with(".cut") {
+                assert read(folder)?.ending == .Whole && read(folder)?.answer.body == whole && request.map({ move r => r.bytes }) == .Some(BODY.to_vec())
+                full += 1
+                continue
+            }
+            cut += 1
+            let Some(r) = (try read(folder)).ok() else { continue }
+            assert r.ending == .Unknown && std.bytes.starts_with(whole, r.answer.body)
+        }
+    }
+    assert cut > 300 && full > 100
+}
+
+test "a recording stops at its limit and says so" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        // Room for the request, the head and half of the first piece.
+        record(Limits { one: 260, all: 1 << 20 })
+        let folder = find("/d", ID, EVE) ?? ""
+        assert folder.ends_with(".cut")
+        let r = read(folder)?
+        assert r.ending == .Unknown && r.pieces.is_empty() && r.request.body == BODY.to_vec()
+        assert weigh(folder) == 260
+        assert state("/d", ID, EVE, true, 3, EVE) is .Recorded { .. }
+    }
+}
+
+/// Begins a recording that takes 400 bytes.
+priv fn begin_small(id: str, now_ms: i64) needs { std.sys.Fs } {
+    let op: ix.scribe.TapeOp = .Open { id: id.clone(), head: b"GET / HTTP/1.1".to_vec(), body: [120u8; 382].to_vec() }
+    write_within("/d", op, now_ms, Limits { one: 1 << 20, all: 1_000 })
+}
+
+/// Sets the moment a recording was begun.
+priv fn date(name: str, ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times("/d/captures/2026-12-24/$name/request", .Omit, .At { value: std.time.Timestamp { ns: ms * 1_000_000 } })?
+}
+
+test "all recordings share one limit, and the ones that expire make room" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        begin_small("a", EVE)
+        begin_small("b", EVE)
+        begin_small("c", EVE)
+        assert find("/d", "b", EVE) == .Some("/d/captures/2026-12-24/b") && find("/d", "c", EVE) == .Some("/d/captures/2026-12-24/c.cut")
+        assert weigh_all("/d") == 1_000
+        date("a", EVE)?
+        date("b", EVE + 5_000)?
+        date("c.cut", EVE + 5_000)?
+        sweep("/d", 3, EVE + 3 * DAY_MS - 1)
+        assert find("/d", "a", EVE) is .Some(_)
+        sweep("/d", 3, EVE + 3 * DAY_MS)
+        assert find("/d", "a", EVE) is .None && find("/d", "b", EVE) is .Some(_)
+        begin_small("d", EVE + 3 * DAY_MS)
+        assert find("/d", "d", EVE + 3 * DAY_MS) == .Some("/d/captures/2026-12-27/d") && weigh_all("/d") == 1_000
+        // A day later the whole folder is too old, whatever is in it.
+        sweep("/d", 3, EVE + 3 * DAY_MS + 60_000)
+        assert folders("/d/captures") == ["2026-12-27"] && weigh_all("/d") == 400
+    }
+}
+
+test "the settings say how many days text is kept" {
+    // What the database says, and what is made of it.
+    let days: [(i64, i64); 6] = [(1, 1), (7, 7), (30, 30), (0, 1), (i64.MIN, 1), (i64.MAX, 30)]
+    for (said, kept) in days {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/d")?
+            begin_small("a", EVE)
+            date("a", EVE)?
+            let end = EVE + kept * DAY_MS
+            sweep("/d", said, end - 1)
+            assert state("/d", "a", EVE, true, said, end - 1) == .Recorded { expires_ms: end }
+            sweep("/d", said, end)
+            assert folders("/d/captures/2026-12-24").is_empty() && state("/d", "a", EVE, true, said, end) == .Expired
+        }
+    }
+}
+
+test "the count of bytes is made again when it is lost" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        record(LIMITS)
+        let all = weigh_all("/d")
+        assert std.sys.Fs.read_text("/d/captures/used")? == used_text(all)
+        let broken: [[u8]; 3] = [b"", b"x", b"99999999999999999999999"]
+        for text in broken {
+            std.sys.Fs.write("/d/captures/used", text.to_vec())?
+            assert take("/d", 7, LIMITS.all)? == 7
+            assert std.sys.Fs.read_text("/d/captures/used")?.starts_with(used_text(all + 7))
+        }
+    }
+}
+
+test "a number that is not one is never a path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/captures/2026-12-24/x")?
+        for id in ["", ".", "..", "../2026-12-24/x", "x/", "/etc", "a b", "é"] {
+            assert find("/d", id, EVE) == .None
+            write("/d", .Open { id: id.clone(), head: HEAD.to_vec(), body: BODY.to_vec() }, EVE)
+        }
+        assert folders("/d/captures/2026-12-24") == ["x"]
+        assert find("/d", "x", std.i64.MAX) == .None && find("/d", "x", std.i64.MIN) == .None
+    }
+}
+
+test "only this user can open the files" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        write(dir.path(), .Open { id: ID.clone(), head: HEAD.to_vec(), body: BODY.to_vec() }, EVE)
+        let folder = find(dir.path(), ID, EVE) ?? ""
+        assert std.sys.Fs.stat("$folder/request")?.mode & 0o777 == 0o600 && std.sys.Fs.stat(folder)?.mode & 0o777 == 0o700
+        assert std.sys.Fs.stat("${dir.path()}/captures")?.mode & 0o777 == 0o700
+    }
+}
+
+test "whatever the files say, reading them ends well" {
+    let words = ["1200 head\n", "1 4\n", "1 0\n", "1 99999999999999999999\n", "-1 4\n", "1  4\n", "1 end whole\n", "1 end broken\n", "1 end\n", "\n", "x", "1 18446744073709551615\n", "\r\n\r\n", "HTTP/1.1 200\r\n", "a: b\r\n", ":\r\n", "a\r\n", "é", "\r\n"]
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        verify.property(.{ name: "garbage", seed: 5, trials: 2_000 }) { mut t =>
+            for file in ["request", "answer", "cuts"] {
+                let bytes = std.bytes.Bytes.new()
+                for _ in 0..t.pick(8) {
+                    if t.pick(6) == 0 { bytes.push_byte(t.pick(256).to_u8()) } else { bytes.push_str(words[t.pick(words.len())]) }
+                }
+                std.sys.Fs.write("/r/$file", bytes.into_vec()) ?? ()
+            }
+            let r = (try read("/r")).ok()
+            let sum = 0
+            if r is .Some(ok) { for p in ok.pieces { sum += p.len } }
+            r is .Some(ok) && sum == ok.answer.body.len()
+        }
+    }
+}

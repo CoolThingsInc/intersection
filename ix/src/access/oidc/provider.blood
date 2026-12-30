@@ -1,0 +1,239 @@
+/// A sign-in provider: what an owner has entered, what the provider says about itself, and our calls to it. They go
+/// the way of everything that leaves this computer, `ix.egress`, which checks certificates.
+namespace ix.access.oidc
+
+@derive(sql.Row, Eq, Show)
+pub struct Provider {
+    pub id: str
+    pub name: str
+    pub issuer: str
+    pub client_id: str
+    pub client_secret: Option<Vec<u8>>
+    /// Where the secret is kept instead: `env:NAME`, `file:/PATH`.
+    pub source: str
+    /// Empty: no owner has entered any. `asks_for` says what that means.
+    pub scopes: str
+    pub groups_claim: str
+    /// JSON list. Empty: any.
+    pub domains: str
+    /// Empty: nobody without a matching group.
+    pub default_role: str
+    pub trust_email: bool
+    pub enabled: bool
+    priv endpoints: str
+}
+
+pub fn provider(id: str) -> Option<Provider> needs { sql.Db } fails { sql.Error } {
+    sql"""
+        SELECT id, name, issuer, client_id, client_secret, source, scopes, groups_claim, domains, default_role, trust_email, enabled, endpoints
+        FROM sign_in WHERE id = $id
+        """.query_opt<Provider>()?
+}
+
+pub fn Provider.usual_role(p: Provider) -> Option<ix.core.Role> { ix.core.Role.from_word(p.default_role) }
+
+/// Where a provider wants to be asked for what, from its own document.
+@derive(Eq, Show, std.Json)
+pub struct Endpoints {
+    pub issuer: str
+    pub authorize: str
+    pub token: str
+    /// Empty: it has none.
+    pub userinfo: str
+    /// How it takes the secret: in the header, in the body.
+    pub in_header: bool
+    pub in_body: bool
+    /// The scopes it offers, as far as it tells.
+    pub scopes: Vec<str>
+    pub read_ms: i64
+}
+
+/// The provider did not answer, or not as it should. `why` is for whoever set it up.
+@derive(Eq, Show)
+pub struct Silent { pub why: str }
+
+/// How often the document is read again.
+priv const FRESH_MS: i64 = 86_400_000
+/// One call to a provider. A sign-in makes up to three.
+priv const PATIENCE_MS: u64 = 10_000
+
+/// Where the provider lives now. An old answer is better than none: providers move seldom and fail often.
+pub fn Provider.look_up(p: Provider, now_ms: i64) -> Endpoints
+    needs { sql.Db, sql.sqlite.Sqlite, ix.egress.Egress } fails { sql.Error, Unfit, Silent }
+{
+    let known = (try std.json.decode<Endpoints>(p.endpoints)).ok()
+    if known is .Some(e) && e.read_ms <= now_ms && now_ms - e.read_ms < FRESH_MS { return e.clone() }
+    let found = p.read_document(now_ms) catch { Silent { why } => if known is .Some(e) { return e.clone() } else { fail Silent { why } }, _ => ? }
+    ix.store.durable()?
+    let row = std.json.encode(found)
+    sql.tx_write(|mut tx: sql.Tx| -> () { let _ = tx.exec(sql"UPDATE sign_in SET endpoints = $row WHERE id = ${p.id}")? })?
+    found
+}
+
+fn Provider.read_document(p: Provider, now_ms: i64) -> Endpoints needs { ix.egress.Egress } fails { Unfit, Silent } {
+    let base = ix.access.issuer_key(p.issuer)
+    let reply = p.call("GET", "$base/.well-known/openid-configuration", [], b"")?
+    if reply.status != 200 { fail Silent { why: "$base/.well-known/openid-configuration answered with ${reply.status}. Is the issuer right?" } }
+    let doc = std.json.Value.parse_bytes(reply.body) catch { _ => fail Silent { why: "$base/.well-known/openid-configuration is not JSON. Is the issuer right?" } }
+    let issuer = text(doc, "issuer")
+    // The slash at the end is where people and providers differ, and it changes nothing.
+    if ix.access.issuer_key(issuer) != base {
+        fail Unfit { why: "${p.issuer} calls itself \"${short(issuer)}\". Enter exactly that as the issuer, if it is yours." }
+    }
+    let e = Endpoints {
+        issuer, authorize: text(doc, "authorization_endpoint"), token: text(doc, "token_endpoint"), userinfo: text(doc, "userinfo_endpoint"),
+        in_header: takes(doc, "client_secret_basic"), in_body: takes(doc, "client_secret_post"), scopes: offered(doc), read_ms: now_ms,
+    }
+    for (url, what) in [(e.authorize.clone(), "authorization_endpoint"), (e.token.clone(), "token_endpoint"), (e.userinfo.clone(), "userinfo_endpoint")] {
+        if url == "" && what == "userinfo_endpoint" { continue }
+        // Plain HTTP is for a provider on this computer, and only that one may send us to another place on it.
+        if !ix.access.is_guarded(url) || (url.starts_with("http://") && !p.issuer.starts_with("http://")) || has_control(url) {
+            fail Unfit { why: "The $what of ${p.issuer} is \"${short(url)}\". It must begin with https://." }
+        }
+    }
+    e
+}
+
+/// The header is what every provider has to take when it names nothing: OpenID Connect Discovery, chapter 3.
+priv fn takes(doc: std.json.Value, method: str) -> bool {
+    match doc.get_view("token_endpoint_auth_methods_supported") {
+        .Some(.List { items }) => items.view_of().any({ i => (i.as_str() ?? "") == method }),
+        _ => method == "client_secret_basic",
+    }
+}
+
+/// Whatever is not a word is no scope.
+priv fn offered(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.get_view("scopes_supported") is .Some(.List { items }) {
+        for i in items.view_of() { if i.as_str() is .Some(word) { out.push(word.clone()) } }
+    }
+    out
+}
+
+priv const USUAL_SCOPES: str = "openid profile email"
+
+/// What people are sent there to ask for. Okta and Dex tell the groups only to whoever asks for the scope of that name.
+/// It cannot be asked for blindly: others refuse a scope that they do not know.
+fn Provider.asks_for(p: Provider, e: Endpoints) -> str {
+    if p.scopes != "" { return p.scopes.clone() }
+    if e.scopes.contains(p.groups_claim) { "$USUAL_SCOPES ${p.groups_claim}" } else { USUAL_SCOPES.clone() }
+}
+
+/// Whether we ask for the scope of the groups. `.None`: the provider offers none.
+fn Provider.asks_for_groups(p: Provider, e: Endpoints) -> Option<bool> {
+    if !e.scopes.contains(p.groups_claim) { return .None }
+    .Some((std.text.split_whitespace(p.asks_for(e))).contains(p.groups_claim))
+}
+
+priv fn has_control(url: str) -> bool { std.bytes.of_str(url).any({ b => b <= 32 || b >= 127 }) }
+
+/// `https://login.example.com` of an address.
+fn origin(url: str) -> str {
+    let from = (url.find("://") ?? return url.clone()) + 3
+    let end = url.find_from("/", from) ?? url.len()
+    url[..end].clone()
+}
+
+/// The rest of it: what goes into the first line of the request.
+priv fn target(url: str) -> str {
+    let rest = url[origin(url).len()..].clone()
+    if rest == "" { "/" } else { rest }
+}
+
+/// Not through the list of places: a sign-in is rare, and a provider that has just been entered or has moved is
+/// reachable at once.
+priv fn Provider.call(p: Provider, method: str, url: str, headers: Vec<(str, str)>, body: [u8]) -> ix.egress.Reply
+    needs { ix.egress.Egress } fails { Silent }
+{
+    let all: Vec<(str, str)> = [("accept", "application/json"), ("user-agent", "intersection/${ix.build.VERSION}")]
+    for h in headers { all.push(h.clone()) }
+    let place = ix.egress.Destination { id: purpose(p.id), address: origin(url) }
+    ix.egress.Egress.ask(place, method, target(url), all, body, PATIENCE_MS) catch {
+        ix.egress.EgressError.Refused { why } => fail Silent { why: "${p.name} cannot be reached: $why" },
+        ix.egress.EgressError.NoAnswer { why, .. } => fail Silent { why: "${p.name} does not answer: $why" },
+    }
+}
+
+// The exchange
+
+/// What a provider gives for a code.
+pub struct Answer {
+    pub token: std.json.Value
+    /// `.None`: there is no such address, or it did not answer.
+    pub info: Option<std.json.Value>
+}
+
+/// What the client secret of a provider is sealed for.
+pub fn purpose(id: str) -> str { "sign_in:$id" }
+
+/// The secret of the provider that our own variables describe. Nobody else can name this place: `ix.vault.read_source`.
+pub const OWN_SECRET: str = "env:IX_OIDC_CLIENT_SECRET"
+
+/// The secret, from wherever it is kept. Empty: this application has none and proves itself with PKCE alone.
+fn Provider.secret(p: Provider) -> str needs { ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { Unfit } {
+    if p.source == OWN_SECRET { return std.sys.Env.var("IX_OIDC_CLIENT_SECRET") ?? "" }
+    ix.vault.open_secret(purpose(p.id), p.client_secret, p.source) catch { ix.vault.Sealed { why } => fail Unfit { why: "The client secret of ${p.name}: $why" } }
+}
+
+/// Trades the code for the person's claims.
+pub fn Provider.redeem(p: Provider, e: Endpoints, code: str, verifier: str, back: str) -> Answer
+    needs { ix.egress.Egress, ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { Unfit, Silent }
+{
+    let secret = p.secret()?
+    let reply = p.ask_token(e, secret, e.in_header, code, verifier, back)?
+    // Which way a provider takes the secret is set for each application, and the document only lists what there is.
+    // It looks at the secret before the code, so the code is still good.
+    if secret != "" && e.in_header && e.in_body && refuses_client(reply) { reply = p.ask_token(e, secret, false, code, verifier, back)? }
+    let said = (try std.json.Value.parse_bytes(reply.body)).ok() ?? std.json.Value.Null
+    if reply.status != 200 {
+        if refuses_client(reply) { fail Unfit { why: "${p.name} does not accept the client ID or the client secret." } }
+        let word = first(text(said, "error"), "status ${reply.status}")
+        let more = text(said, "error_description")
+        fail Unfit { why: "${p.name} refused the sign-in: ${short(word)}${if more == "" { "" } else { ", ${short(more)}" }}." }
+    }
+    let id_token = text(said, "id_token")
+    if id_token == "" { fail Unfit { why: "${p.name} sent no ID token. The scopes must include openid." } }
+    Answer { token: claims_of(id_token)?, info: p.ask_info(e, text(said, "access_token")) }
+}
+
+priv fn refuses_client(r: ix.egress.Reply) -> bool {
+    if r.status != 400 && r.status != 401 { return false }
+    text((try std.json.Value.parse_bytes(r.body)).ok() ?? std.json.Value.Null, "error") == "invalid_client"
+}
+
+priv fn Provider.ask_token(p: Provider, e: Endpoints, secret: str, in_header: bool, code: str, verifier: str, back: str) -> ix.egress.Reply
+    needs { ix.egress.Egress } fails { Silent }
+{
+    let body = form([("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", back.clone()), ("code_verifier", verifier.clone())])
+    let headers: Vec<(str, str)> = [("content-type", "application/x-www-form-urlencoded")]
+    if in_header && secret != "" {
+        // Both halves are encoded before they are joined: RFC 6749, 2.3.1.
+        let pair = "${encoded(p.client_id)}:${encoded(secret)}"
+        headers.push(("authorization", "Basic ${std.enc.base64_str(pair, .Standard)}"))
+    } else {
+        body.push("&")
+        body.push(form([("client_id", p.client_id.clone())]))
+        if secret != "" { body.push("&client_secret=${encoded(secret)}") }
+    }
+    p.call("POST", e.token, headers, body)?
+}
+
+/// `.None` when nothing useful comes: what is missing then shows by itself, as a missing address or group.
+priv fn Provider.ask_info(p: Provider, e: Endpoints, access_token: str) -> Option<std.json.Value> needs { ix.egress.Egress } {
+    if e.userinfo == "" || access_token == "" || has_control(access_token) { return .None }
+    let reply = p.call("GET", e.userinfo, [("authorization", "Bearer $access_token")], b"") ?? return .None
+    if reply.status != 200 { return .None }
+    // Some applications are set to get a signed answer here.
+    let claims = (try std.json.Value.parse_bytes(reply.body)).ok() ?? (try claims_of(std.text.from_utf8_lossy(reply.body))).ok() ?? return .None
+    if claims.is_object() { .Some(claims) } else { .None }
+}
+
+fn encoded(value: str) -> str {
+    let out: str = ""
+    std.url.encode_form(mut out, value)
+    out
+}
+
+/// Fields as a form or a query.
+fn form(fields: Vec<(str, str)>) -> str { std.text.join([ "${f.0}=${encoded(f.1)}" for f in fields ], "&") }

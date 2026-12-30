@@ -1,0 +1,120 @@
+{
+  "$schema": "https://www.getbifrost.ai/schema",
+  "client": {
+    "enforce_auth_on_inference": true,
+    "enable_logging": true,
+    "disable_content_logging": true,
+    "drop_excess_requests": false
+  },
+  "providers": {
+    "openai": {
+      "keys": [
+        {
+          "name": "fake-openai",
+          "value": "env.FAKE_UPSTREAM_KEY",
+          "models": [
+            "gpt-4.1",
+            "gpt-5.5",
+            "text-embedding-3-small"
+          ],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "http://127.0.0.1:18160",
+        "allow_private_network": true,
+        "max_retries": 0
+      }
+    },
+    "anthropic": {
+      "keys": [
+        {
+          "name": "fake-anthropic",
+          "value": "env.FAKE_UPSTREAM_KEY",
+          "models": [
+            "claude-opus-5-6"
+          ],
+          "weight": 1
+        }
+      ],
+      "network_config": {
+        "base_url": "http://127.0.0.1:18160",
+        "allow_private_network": true,
+        "max_retries": 0
+      }
+    }
+  },
+  "config_store": {
+    "enabled": true,
+    "type": "sqlite",
+    "config": {
+      "path": "./config.db"
+    }
+  },
+  "logs_store": {
+    "enabled": true,
+    "type": "sqlite",
+    "config": {
+      "path": "./logs.db"
+    }
+  },
+  "governance": {
+    "budgets": [
+      {
+        "id": "budget-bench",
+        "max_limit": 1000000,
+        "reset_duration": "1M",
+        "virtual_key_id": "vk-bench"
+      }
+    ],
+    "rate_limits": [
+      {
+        "id": "rl-bench",
+        "token_max_limit": 1000000000000,
+        "token_reset_duration": "1h",
+        "request_max_limit": 1000000000,
+        "request_reset_duration": "1h"
+      }
+    ],
+    "virtual_keys": [
+      {
+        "id": "vk-bench",
+        "name": "bench",
+        "value": "sk-bf-bench-0123456789",
+        "is_active": true,
+        "rate_limit_id": "rl-bench",
+        "provider_configs": [
+          {
+            "provider": "openai",
+            "weight": 1,
+            "allowed_models": [
+              "gpt-4.1",
+              "gpt-5.5",
+              "text-embedding-3-small"
+            ],
+            "key_ids": [
+              "*"
+            ]
+          },
+          {
+            "provider": "anthropic",
+            "weight": 1,
+            "allowed_models": [
+              "claude-opus-5-6"
+            ],
+            "key_ids": [
+              "*"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "framework": {
+    "pricing": {
+      "pricing_url": "http://127.0.0.1:18160/datasheet/pricing.json",
+      "model_parameters_url": "http://127.0.0.1:18160/datasheet/model-parameters.json",
+      "mcp_library_url": "http://127.0.0.1:18160/datasheet/mcp-library.json"
+    }
+  }
+}

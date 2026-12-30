@@ -1,0 +1,184 @@
+namespace ix.gate
+
+/// Where one header field lies in a block of header lines.
+@derive(Copy)
+struct FieldAt {
+    name_to: u64
+    value_from: u64
+    value_to: u64
+    next: u64
+}
+
+/// The field that starts at `at`. The HTTP parser has let the block in, so every line has a name, a
+/// colon and a line end; a block that breaks this ends the walk instead of the process.
+fn field_at(block: [u8], at: u64) -> FieldAt {
+    let end = std.bytes.find(block, at, block.len(), b"\r\n")
+    let colon = std.bytes.find_byte(block, at, end, ':')
+    let from = std.num.min(colon + 1, end)
+    while from < end && is_blank(block[from]) { from += 1 }
+    let to = end
+    while to > from && is_blank(block[to - 1]) { to -= 1 }
+    FieldAt { name_to: colon, value_from: from, value_to: to, next: std.num.min(end + 2, block.len()) }
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+fn is_name(name: [u8], lower: str) -> bool { std.bytes.eq_ignore_ascii_case(name, 0, name.len(), lower) }
+
+/// Path and query, byte for byte.
+fn raw_target(req: http.Request) -> [u8] from { req } {
+    let from = req.head.target.off.to_u64()
+    let to = from + req.head.target.len.to_u64()
+    if to <= req.rx.len() { req.rx.view_range(from, to) } else { b"" }
+}
+
+/// The header lines of a request, without the request line and the blank line.
+fn header_block(req: http.Request) -> [u8] from { req } {
+    let from = req.head.headers.off.to_u64()
+    let to = from + req.head.headers.len.to_u64()
+    if to <= req.rx.len() { req.rx.view_range(from, to) } else { b"" }
+}
+
+/// The client's header fields as the provider gets them: same order, spelling and bytes.
+/// No provider is to compress its answer, because usage cannot be read from it then. `keeps_encoding`: this one still
+/// sees which compressions the client offered.
+fn forward_request_headers(block: [u8], keeps_encoding: bool) -> http.ClientHeaders
+    fails { http.InvalidHeader, std.Malformed }
+{
+    let out = http.ClientHeaders.new()
+    let named = named_by_connection(block)
+    let at: u64 = 0
+    while at < block.len() {
+        let f = field_at(block, at)
+        let name: [u8] = block[at..f.name_to]
+        let ends_here = !ix.wire.keeps_request_header(name)
+            || (!keeps_encoding && is_name(name, "accept-encoding"))
+            // The type belongs to the body and never to a connection. Without it a provider would have to guess.
+            || (named.any({ n => is_name(name, n) }) && !is_name(name, "content-type"))
+        if !ends_here {
+            let value: [u8] = block[f.value_from..f.value_to]
+            // The HTTP library sends text only. Better a clear refusal here than its error later.
+            std.bytes.validate_utf8(value)?
+            out.append_bytes(std.bytes.to_str(name)?, value)?
+        }
+        at = f.next
+    }
+    if !keeps_encoding {
+        out.append("accept-encoding", "identity")?
+    } else if out.contains("accept-encoding") {
+        // CLIProxyAPI knows the small helper requests of Claude Code by the exact words of this field, and compresses
+        // whatever it may. For the first it reads the client's line alone. For the second it reads all of them, and the
+        // last word about a compression counts. So ours takes back what the client's has offered.
+        out.append("accept-encoding", "gzip;q=0, deflate;q=0, br;q=0, zstd;q=0")?
+    }
+    out
+}
+
+priv const OPENCODE_SESSION: str = "x-opencode-session"
+
+/// The client's header fields as `to` gets them, still without its credential. `plain`: the answer must not be
+/// compressed. `about`: the request.
+fn headers_for(lines: [u8], to: ix.core.Target, plain: bool, about: ix.core.Started) -> http.ClientHeaders
+    fails { http.InvalidHeader, std.Malformed }
+{
+    let out = forward_request_headers(lines, to.keeps_encoding && !plain && to.through is .None)?
+    if to.through is .Some(_) {
+        // They speak of a format that this provider never sees.
+        let foreign = ["anthropic-", "openai-", "x-codex-"]
+        for name in [e.name.clone() for e in out.entries() if foreign.any({ f => std.text.ascii_lower_str(e.name).starts_with(f) })] { out.remove(name) }
+        if to.through is .Some(.Messages) { out.append("anthropic-version", "2023-06-01")? }
+    }
+    // It stands in the body there.
+    if to.kind is .Vertex { out.remove("anthropic-version") }
+    for h in to.headers {
+        out.remove(h.name)
+        out.append(h.name, h.value)?
+    }
+    // OpenCode Go answers nothing without the number of a conversation.
+    if to.kind is .OpenCodeGo && !out.contains(OPENCODE_SESSION) { out.append(OPENCODE_SESSION, talk_of(about))? }
+    out
+}
+
+/// The number of the conversation: the client's own, or one for everything that its key asks.
+fn talk_of(s: ix.core.Started) -> str {
+    if !s.session.is_empty() { return s.session.clone() }
+    let word: u64 = 0
+    for b in ix.core.Digest.of(s.key).to_bytes().view_of()[..8] { word = (word << 8) | b.to_u64() }
+    let out = "ses_"
+    ix.core.push_base32(mut out, word, 12)
+    out
+}
+
+/// Names a `Connection` field lists: they belong to this one connection and end here.
+/// Empty for the usual `keep-alive` and `close`.
+fn named_by_connection(block: [u8]) -> Vec<str> {
+    let out = words_of(block, "connection")
+    out.retain({ w => !w.eq_ignore_ascii_case("keep-alive") && !w.eq_ignore_ascii_case("close") })
+    out
+}
+
+/// The words between the commas of every field called `name`, in order: several such fields mean one list.
+fn words_of(block: [u8], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < block.len() {
+        let f = field_at(block, at)
+        if is_name(block[at..f.name_to], name) {
+            let from = f.value_from
+            while from < f.value_to {
+                let to = std.bytes.find_byte(block, from, f.value_to, ',')
+                let word = std.text.from_utf8_lossy(block[from..to]).trim()
+                if !word.is_empty() { out.push(word.clone()) }
+                if to == f.value_to { break }
+                from = to + 1
+            }
+        }
+        at = f.next
+    }
+    out
+}
+
+/// Removes what the client must not see of a provider's answer, and takes the power from one that a browser would
+/// run: the console lives at the same address. Programs look at neither field.
+fn forward_response_headers(mut h: http.ClientHeaders) {
+    loop {
+        let unwanted = first_unwanted(h) ?? break
+        h.remove(unwanted)
+    }
+    if !may_be_page(h) { return }
+    h.set("x-content-type-options", "nosniff") ?? ()
+    // A policy of the provider's own stays: a browser keeps to all of them.
+    h.append("content-security-policy", "sandbox") ?? ()
+}
+
+priv fn may_be_page(h: http.ClientHeaders) -> bool {
+    let named = false
+    for e in h.entries() {
+        if is_name(e.name, "content-type") {
+            if ix.wire.may_be_page(e.value.view_of()) { return true }
+            named = true
+        }
+    }
+    !named
+}
+
+priv fn first_unwanted(h: http.ClientHeaders) -> Option<str> {
+    for e in h.entries() {
+        if !ix.wire.keeps_response_header(e.name) { return .Some(e.name.clone()) }
+    }
+    .None
+}
+
+/// A request or status line and header fields as text, for a recording.
+fn head_text(first_line: str, h: http.ClientHeaders) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(first_line)
+    out.push_str("\r\n")
+    for e in h.entries() {
+        out.push_str(e.name)
+        out.push_str(": ")
+        out.push_bytes(e.value.view_of())
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}

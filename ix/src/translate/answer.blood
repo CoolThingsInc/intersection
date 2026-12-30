@@ -1,0 +1,132 @@
+/// Turns the answer of a provider into the format of the client, piece by piece as it comes. What was spent is read
+/// from the provider's own bytes, before they get here.
+namespace ix.translate
+
+/// An answer on its way from the provider's format to the client's.
+pub struct Answer {
+    /// The client's format.
+    priv to: ix.core.Family
+    /// The provider's.
+    priv from: ix.core.Family
+    /// A stream goes on event by event. An error, or an answer in one piece, waits in `rest` for its last byte.
+    priv in_events: bool
+    /// What came of an event whose end is still missing.
+    priv rest: std.bytes.Bytes
+    priv blocks: Blocks
+    priv pieces: Pieces
+    priv items: Items
+}
+
+/// `names`: as [[Turned]] had them. `at_s`: when the client has asked.
+pub fn Answer.new(to: ix.core.Family, from: ix.core.Family, in_events: bool, move names: Vec<Named>, at_s: i64) -> Answer {
+    Answer { to, from, in_events, rest: std.bytes.Bytes.new(), blocks: Blocks {}, pieces: Pieces {}, items: Items.new(move names, at_s) }
+}
+
+/// An event larger than this is not one. The last one repeats the whole answer.
+priv const MOST: u64 = 64 << 20
+
+pub struct TooLong {}
+
+/// Takes in the next piece and writes what the client gets for it, often nothing. `false`: the answer broke off, and must
+/// not look like one that is over.
+pub fn Answer.feed(mut a: Answer, status: u16, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> bool fails { std.json.Bad, TooLong } {
+    a.rest.push_bytes(chunk)
+    if !a.in_events {
+        if done { out.push_str(a.whole(status, a.rest.view_of())?) }
+        return true
+    }
+    let from: u64 = 0
+    loop {
+        let all = a.rest.view_of()
+        let (end, next) = event_end(all, from) ?? break
+        let data = data_of(all[from..end])
+        from = next
+        if data.len() == 0 { continue }
+        a.event(data, mut out)?
+    }
+    if from > 0 { a.rest.consume(from) }
+    if a.rest.len() > MOST { fail TooLong {} }
+    // Not everybody says that this was all.
+    if done && a.from is .Chat { a.event("[DONE]", mut out)? }
+    !done || (if a.to is .Responses { a.items.ended } else if a.from is .Chat { a.pieces.ended } else { a.blocks.ended })
+}
+
+priv fn Answer.event(mut a: Answer, data: [u8], mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let is_end = std.bytes.eq(data, "[DONE]")
+    if !(a.from is .Chat) {
+        if is_end { return }
+        if a.to is .Messages { a.blocks.take(data, mut out)? } else { a.items.take(data, mut out)? }
+        return
+    }
+    if a.to is .Messages { return a.piece(data, is_end, mut out)? }
+    let half = std.bytes.Bytes.new()
+    a.piece(data, is_end, mut half)?
+    let from: u64 = 0
+    loop {
+        let (end, next) = event_end(half.view_of(), from) ?? break
+        a.items.take(data_of(half.view_of()[from..end]), mut out)?
+        from = next
+    }
+}
+
+priv fn Answer.piece(mut a: Answer, data: [u8], is_end: bool, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    if is_end { a.pieces.end(mut out) } else { a.pieces.take(data, mut out)? }
+}
+
+priv fn Answer.whole(a: Answer, status: u16, body: [u8]) -> str fails { std.json.Bad } {
+    let failed = status >= 400
+    if a.from is .Chat {
+        if failed { return if a.to is .Messages { error_to_messages(status, body) } else { error_of_chat(status, body) } }
+        let message = chat_to_message(body)?
+        return if a.to is .Messages { message } else { message_to_response(message, a.items.names, a.items.at_s)? }
+    }
+    if a.to is .Messages {
+        if failed { error_to_messages(status, body) } else { response_to_messages(body)? }
+    } else if failed { error_to_responses(status, body) } else { message_to_response(body, a.items.names, a.items.at_s)? }
+}
+
+/// Where the event that begins at `from` ends, and where the next one begins.
+priv fn event_end(all: [u8], from: u64) -> Option<(u64, u64)> {
+    let at = from
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), '\n')
+        if end == all.len() { return .None }
+        let next = end + 1
+        if next < all.len() && all[next] == '\n' { return .Some((end, next + 1)) }
+        if next + 1 < all.len() && all[next] == '\r' && all[next + 1] == '\n' { return .Some((end, next + 2)) }
+        at = next
+    }
+    .None
+}
+
+/// The data of an event: its lines without their names.
+priv fn data_of(event: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < event.len() {
+        let end = std.bytes.find_byte(event, at, event.len(), '\n')
+        let line = event[at..end]
+        if std.bytes.starts_with(line, "data:") {
+            if out.len() > 0 { out.push_byte('\n') }
+            out.push_bytes(std.bytes.trim_ascii(line["data:".len()..]))
+        }
+        at = end + 1
+    }
+    out.into_vec()
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) && v.kind()? is .Number { v.as_i64()? } else { 0 }
+}
+
+/// A field that is an object. `null` is none.
+priv fn inside(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) && v.kind()? is .Object { .Some(v) } else { .None }
+}
+
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    out.into_str_lossy()
+}
+

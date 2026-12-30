@@ -1,0 +1,293 @@
+/// What somebody should look at now. The overview shows it, and `/state` counts it for the number in the menu.
+namespace ix.manage
+
+/// Something that needs somebody.
+@derive(std.Json, ix.openapi.Described)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum Attention {
+    /// Nobody has added a provider yet.
+    NoProvider
+    /// No request has come yet.
+    NoRequest
+    /// More than half of its requests of the last ten minutes failed.
+    ProviderInTrouble {
+        provider: Named
+        failed: i64
+        requests: i64
+        /// The most frequent `code` of `GET /api/reasons`.
+        reason: str
+        since: str
+        /// Other names of models whose requests now go to the next target.
+        aliases: Vec<str>
+    }
+    /// The provider does not accept the secret of an account.
+    AccountRefused { provider: Named, account: Named, since: str }
+    /// Its key was erased when the address of its provider changed.
+    AccountNeedsKey { provider: Named, account: Named }
+    /// No money is left in an account at the provider.
+    AccountUnpaid { provider: Named, account: Named, since: str }
+    /// An owner has made a token for a directory and is none any more. It goes on working, and they still know it. Only owners are told.
+    TokenOrphaned {
+        token: Named
+        maker: Named
+        /// One of `left`, `suspended` or `demoted`.
+        why: str
+    }
+    /// A limit is used up.
+    LimitReached { owner: Holder, limit: Limit, runs_out_at: Option<str> }
+    /// Four fifths of a limit are used.
+    LimitNear {
+        owner: Holder
+        limit: Limit
+        /// At the pace of the last seven days. `null`: not before it is counted from zero again.
+        runs_out_at: Option<str>
+    }
+    /// A key expires within three days.
+    KeyExpires {
+        key: Named
+        at: str
+        /// How many it has made in the last seven days.
+        requests: i64
+    }
+    /// A project ends within three days, with all its keys.
+    ProjectExpires {
+        project: Named
+        at: str
+        /// How many it has made in the last seven days.
+        requests: i64
+    }
+    /// Somebody uses a model that still has no price.
+    ModelUnpriced {
+        model: str
+        /// In the last seven days.
+        requests: i64
+    }
+    /// There is no fresh copy of the database.
+    BackupLate {
+        /// When the last one was made. `null`: there is none.
+        at: Option<str>
+    }
+    /// The disk is nearly full. While it is, refusals are counted and not kept. When it is full, the gateway stops.
+    DiskLow { free_bytes: i64, size_bytes: i64 }
+    /// In the last hour the disk was slower than the journal.
+    JournalBehind {
+        /// The last time.
+        at: str
+        /// How many requests had to wait for it.
+        waited: i64
+        /// How many of these waited too long and were refused.
+        refused: i64
+    }
+}
+
+/// What it is, apart from its numbers, and how long it can stay hidden. Whatever has another word here is news and is shown,
+/// however similar. `.None`: it is not hidden.
+priv fn Attention.mark(a: Attention) -> Option<(str, i64)> {
+    match a {
+        .NoProvider | .NoRequest => .None,
+        // What fails now may be well in an hour and fail again. Its beginning moves on with the last ten minutes, so the
+        // reason tells one trouble from another, and after a day it is worth another look.
+        .ProviderInTrouble { provider, reason, .. } => .Some(("provider_in_trouble ${provider.id} $reason", DAY_MS)),
+        .BackupLate { .. } => .Some(("backup_late", DAY_MS)),
+        .DiskLow { .. } => .Some(("disk_low", DAY_MS)),
+        .JournalBehind { .. } => .Some(("journal_behind", DAY_MS)),
+        .AccountRefused { account, since, .. } => .Some(("account_refused ${account.id} $since", LONG_MS)),
+        .AccountUnpaid { account, since, .. } => .Some(("account_unpaid ${account.id} $since", LONG_MS)),
+        .AccountNeedsKey { account, .. } => .Some(("account_needs_key ${account.id}", LONG_MS)),
+        .TokenOrphaned { token, why, .. } => .Some(("token_orphaned ${token.id} $why", LONG_MS)),
+        .LimitReached { owner, limit, .. } => .Some(("limit_reached ${mark_of(owner, limit)}", LONG_MS)),
+        .LimitNear { owner, limit, .. } => .Some(("limit_near ${mark_of(owner, limit)}", LONG_MS)),
+        .KeyExpires { key, at, .. } => .Some(("key_expires ${key.id} $at", LONG_MS)),
+        .ProjectExpires { project, at, .. } => .Some(("project_expires ${project.id} $at", LONG_MS)),
+        .ModelUnpriced { model, .. } => .Some(("model_unpriced $model", LONG_MS)),
+    }
+}
+
+/// One limit in one of its periods. Raised or changed, it is another one.
+priv fn mark_of(o: Holder, l: Limit) -> str { "${o.kind} ${o.id} ${l.unit} ${l.amount} ${l.raised_to ?? 0} ${l.resets_at}${if l.only is .Some(m) { " $m" } else { "" }}" }
+
+priv fn Attention.is_one_of(a: Attention, marks: Set<str>) -> bool { a.mark() is .Some((what, _)) && marks.contains(what) }
+
+/// Things to hide or to show again, as they came in `attention` or `hidden` of `GET /api/overview`.
+@derive(std.Json, ix.openapi.Described)
+priv struct AttentionInput { attention: Vec<Attention> }
+
+@derive(std.Json, ix.openapi.Described)
+priv struct HiddenUntil {
+    /// When the first of them is shown again, if it still stands. `null`: none of them stands any more.
+    until: Option<str>
+}
+
+/// Whoever asks sees one half, and the other half they have hidden.
+pub struct Halves { pub shown: Vec<Attention>, pub hidden: Vec<Attention> }
+
+pub fn halves(a: About, h: Here, actor: ix.access.Actor, sight: ix.store.Sight) -> Halves needs { ix.desk.Rest, sql.Db, std.sys.Fs } fails { sql.Error } {
+    let (all, gone) = (attention(a, h, actor, sight)?, ix.store.hidden(actor.label(), h.now_ms)?)
+    Halves { shown: [x.clone() for x in all if !x.is_one_of(gone)], hidden: [x.clone() for x in all if x.is_one_of(gone)] }
+}
+
+/// Only what stands now can be hidden, so nobody fills the table with words of their own.
+pub fn hide(a: About, h: Here, actor: ix.access.Actor, asked: AttentionInput) -> HiddenUntil
+    needs { ix.desk.Rest, sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error }
+{
+    let marks: Set<str> = Set.new()
+    for x in asked.attention { if x.mark() is .Some((what, _)) { let _ = marks.insert(what) } }
+    let who = actor.label()
+    let first: Option<i64> = .None
+    let now = [x.clone() for x in attention(a, h, actor, sight_of(actor, .SeeAll))? if x.is_one_of(marks)]
+    sql.tx_write { mut tx =>
+        for x in now {
+            let .Some((what, long)) = x.mark() else { continue }
+            ix.store.hide(mut tx, who, what, h.now_ms + long)?
+        }
+    }?
+    for x in now { if x.mark() is .Some((_, long)) { first = .Some(std.num.min(first ?? i64.MAX, h.now_ms + long)) } }
+    HiddenUntil { until: when(first) }
+}
+
+pub fn show_again(actor: ix.access.Actor, asked: AttentionInput) needs { sql.Db } fails { sql.Error } {
+    let who = actor.label()
+    sql.tx_write { mut tx =>
+        for x in asked.attention { if x.mark() is .Some((what, _)) { ix.store.show_again(mut tx, who, what)? } }
+    }?
+}
+
+priv const DAY_MS: i64 = 86_400_000
+/// For what does not pass by itself. When it changes, it is shown at once.
+priv const LONG_MS: i64 = 30 * DAY_MS
+/// A copy is made every hour. One that takes long is not late yet.
+priv const COPY_LATE_MS: i64 = 7_200_000
+
+/// The most important first. A member hears about themselves, their keys and their projects only.
+priv fn attention(a: About, h: Here, actor: ix.access.Actor, sight: ix.store.Sight) -> Vec<Attention>
+    needs { ix.desk.Rest, sql.Db, std.sys.Fs } fails { sql.Error }
+{
+    let out: Vec<Attention> = []
+    if sight is .All {
+        if ix.desk.Rest.low_disk() is .Some(v) { out.push(.DiskLow { free_bytes: v.free.to_i64(), size_bytes: v.size.to_i64() }) }
+        let slow = ix.desk.Rest.behind()
+        if slow.last_ms > 0 && h.now_ms - slow.last_ms < ix.desk.FORGIVEN_MS {
+            out.push(.JournalBehind { at: instant_text(slow.last_ms), waited: slow.waited.to_i64(), refused: slow.refused.to_i64() })
+        }
+        // Until these two are done, everything else is empty.
+        let providers = ix.store.provider_names()?
+        if providers.is_empty() { out.push(.NoProvider); return out }
+        if !ix.store.is_used()? { out.push(.NoRequest); return out }
+        sick(h, providers, mut out)?
+        if actor.may(.ManageSettings) {
+            for t in ix.access.orphans(h.now_ms)? {
+                out.push(.TokenOrphaned { token: Named { id: t.id.clone(), name: t.name.clone() }, maker: Named { id: t.maker_id.clone(), name: t.maker.clone() }, why: t.orphaned.clone() })
+            }
+        }
+    }
+    strained(h, sight, mut out)?
+    let today = h.calendar.day_number(h.now_ms)
+    for k in ix.store.keys(sight)? {
+        if k.enabled && k.expires_ms is .Some(at) && at > h.now_ms && at <= h.now_ms + 3 * DAY_MS {
+            let used = Tally {}
+            for r in ix.store.key_total(k.id, today - 6)? { used.add(r.billing, r.cost, r.requests, 0, r.unpriced) }
+            out.push(.KeyExpires { key: Named { id: k.id.clone(), name: k.name.clone() }, at: instant_text(at), requests: used.requests })
+        }
+    }
+    // Its members cannot extend it.
+    if sight is .All {
+        for p in ix.store.projects(sight)? {
+            if !p.blocked && p.expires_ms is .Some(at) && at > h.now_ms && at <= h.now_ms + 3 * DAY_MS {
+                let used = Tally {}
+                add_rows(mut used, ix.store.project_total(p.id, today - 6, sight)?)
+                out.push(.ProjectExpires { project: Named { id: p.id.clone(), name: p.name.clone() }, at: instant_text(at), requests: used.requests })
+            }
+        }
+        priceless(a, h, ix.store.unpriced_models(today - 6)?, mut out)?
+        let last = ix.backup.newest(a.config.data)
+        // The first one is due an hour after the gateway has moved in.
+        if h.now_ms - (last ?? ix.store.founded_ms()? ?? h.now_ms) > COPY_LATE_MS { out.push(.BackupLate { at: when(last) }) }
+    }
+    out
+}
+
+/// Of the models with requests of unknown cost, those that lack a price now. The others only had answers that broke off
+/// before the provider had told what they used, and no price helps there.
+priv fn priceless(a: About, h: Here, used: Vec<ix.store.UnpricedRow>, mut out: Vec<Attention>) needs { sql.Db } fails { sql.Error } {
+    if used.is_empty() { return }
+    let d = ix.store.load_providers()?
+    for m in used {
+        let .Some(at) = d.provider_at(m.provider) else { continue }
+        let id = "${m.provider}/${m.model}"
+        if a.prices.shown(d.providers[at].provider, m.model, d.prices.get_cloned(id), h.now_ms) is .None { out.push(.ModelUnpriced { model: id, requests: m.requests }) }
+    }
+}
+
+/// Providers that fail and accounts that wait for a person.
+priv fn sick(h: Here, providers: Vec<ix.store.NameRow>, mut out: Vec<Attention>) needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    for p in ix.store.provider_health(h.now_ms)? {
+        if !p.is_trouble() { continue }
+        let .Some(reason) = p.reason else { continue }
+        out.push(.ProviderInTrouble {
+            provider: named(p.provider, providers), failed: p.failed, requests: p.requests, reason: reason.code(), since: instant_text(p.since_ms),
+            aliases: ix.store.aliases_led_by(p.provider)?,
+        })
+    }
+    for r in ix.desk.Rest.now() {
+        let (provider, account, since) = (named(r.provider, providers), Named { id: r.account.clone(), name: r.name.clone() }, instant_text(r.since_ms))
+        match r.trouble {
+            .Refused => out.push(.AccountRefused { provider, account, since }),
+            .Unpaid => out.push(.AccountUnpaid { provider, account, since }),
+            .Limited { .. } | .Overloaded { .. } | .Away | .Missing => (),
+        }
+    }
+    let (on, accounts) = sql.tx { mut tx => ([p.id.clone() for p in ix.store.providers(tx)? if p.enabled], ix.store.accounts(tx)?) }?
+    for a in accounts {
+        if a.enabled && a.source == ix.vault.LOST && on.contains(a.provider) {
+            out.push(.AccountNeedsKey { provider: named(a.provider, providers), account: Named { id: a.id.clone(), name: a.name.clone() } })
+        }
+    }
+}
+
+priv fn named(id: str, all: Vec<ix.store.NameRow>) -> Named {
+    for p in all { if p.id == id { return Named { id: id.clone(), name: p.name.clone() } } }
+    Named { id: id.clone(), name: id.clone() }
+}
+
+/// Limits that are used up, then those that soon will be. One that is used up does not come twice, and those of a minute never.
+priv fn strained(h: Here, sight: ix.store.Sight, mut out: Vec<Attention>) needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let near: Vec<Attention> = []
+    let names = ix.store.names()?
+    let own = seen_holders(sight)?
+    for l in ix.store.all_limits(h.settings, h.now_ms)? {
+        if own is .Some(ids) && !ids.contains("${l.scope} ${l.subject}") { continue }
+        if l.period == ix.core.Period.Minute.number() { continue }
+        let .Some(g) = gauge(h, l)? else { continue }
+        if g.used < g.ceiling / 10 * 8 { continue }
+        let .Some(scope) = ix.core.Scope.from_number(l.scope) else { continue }
+        let holder = match scope {
+            .Key => Holder { kind: "key", id: l.subject.clone(), name: names.key_name(l.subject) },
+            .Person => Holder { kind: "person", id: l.subject.clone(), name: names.owner_name(l.scope, l.subject) },
+            .Project => Holder { kind: "project", id: l.subject.clone(), name: names.owner_name(l.scope, l.subject) },
+        }
+        if g.used >= g.ceiling { out.push(.LimitReached { owner: holder, limit: g.shown.clone(), runs_out_at: .None }) }
+        else { near.push(.LimitNear { owner: holder, limit: g.shown.clone(), runs_out_at: runs_out(h, l, g)? }) }
+    }
+    out.append_move(near)
+}
+
+/// `.None`: everybody's. Else scope and ID of the person, their keys and the projects open to them.
+priv fn seen_holders(sight: ix.store.Sight) -> Option<Set<str>> needs { sql.Db } fails { sql.Error } {
+    let .Own { person } = sight else { return .None }
+    let ids: Set<str> = Set.new()
+    let _ = ids.insert("${ix.core.Scope.Person.number()} $person")
+    for k in ix.store.keys(sight)? { let _ = ids.insert("${ix.core.Scope.Key.number()} ${k.id}") }
+    for p in ix.store.projects(sight)? { let _ = ids.insert("${ix.core.Scope.Project.number()} ${p.id}") }
+    .Some(ids)
+}
+
+/// When the limit ends at the pace of the last seven days. `.None`: it lasts until it starts anew.
+priv fn runs_out(h: Here, l: ix.store.LimitRow, g: Gauge) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if l.only_model != "" { return .None }
+    let week = ix.store.spent(l.scope, l.subject, h.now_ms - 7 * DAY_MS, h.now_ms)?
+    let used = if l.unit == ix.core.Unit.Money.number() { week.cost } else { week.tokens }
+    if used <= 0 { return .None }
+    let left_ms = (g.ceiling.saturating_sub(g.used)).to_f64() / used.to_f64() * (7 * DAY_MS).to_f64()
+    let until = (g.window.end_ms - h.now_ms).to_f64()
+    if left_ms >= until { .None } else { .Some(instant_text(h.now_ms + left_ms.to_i64())) }
+}

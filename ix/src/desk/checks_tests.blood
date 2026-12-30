@@ -1,0 +1,451 @@
+namespace ix.desk
+
+// One small company. Secrets are the names of their devices.
+
+priv const NOW: i64 = 1_800_000_000_000
+
+priv fn person(id: str, name: str) -> OwnerEntry { OwnerEntry { id: id.clone(), name: name.clone() } }
+
+priv fn key(id: str, owner: ix.core.OwnerRef) -> KeyEntry { KeyEntry { id: id.clone(), name: "Key $id", owner: owner.clone(), enabled: true } }
+
+/// A rule with a list of models and nothing else.
+priv fn only(models: Vec<str>) -> ix.core.Access { ix.core.Access { models: .Some(models.clone()) } }
+
+priv fn of_person(id: str) -> ix.core.OwnerRef { ix.core.OwnerRef { kind: .Person, id: id.clone() } }
+priv fn of_project(id: str) -> ix.core.OwnerRef { ix.core.OwnerRef { kind: .Project, id: id.clone() } }
+
+fn Directory.add_key(mut d: Directory, move k: KeyEntry) {
+    d.devices.insert(ix.core.Digest.of("secret ${k.id}"), DeviceEntry { id: "dev ${k.id}", key: k.id.clone() })
+    d.keys.insert(k.id.clone(), move k)
+}
+
+/// A provider with one account that is called like it.
+priv fn provider(id: str, formats: Vec<str>, models: Vec<str>) -> ProviderEntry {
+    ProviderEntry {
+        provider: ix.core.Provider { id: id.clone(), name: id.clone(), billing: .Billed, prices: id.clone(), formats: formats.clone() },
+        accounts: [account("acc_$id")], models: models.clone(),
+    }
+}
+
+priv fn account(id: str) -> AccountEntry { AccountEntry { id: id.clone(), name: id.clone(), credential: ix.core.Digest.of(id) } }
+
+/// Two models have a price.
+priv fn book() -> ix.price.Book fails { ix.price.BadPrices } {
+    let lists = r#"{"fetched":"2026-12-23","lists":{"openai":[{"model":"gpt-4o","in":2,"out":8}],"gemini":[{"model":"m","in":1,"out":4}]}}"#
+    ix.price.Book.read(lists, r#"{"lists":{}}"#)?
+}
+
+priv fn company() -> Directory {
+    let d = Directory.empty()
+    d.revision = 1
+    d.providers = [
+        provider("openai", ["responses", "chat"], ["gpt-4o", "gpt-4o-mini"]), provider("anthropic", ["messages", "chat"], ["claude-opus-4-5-20251101"]),
+        provider("gemini", ["gemini", "chat"], ["m"]),
+    ]
+    d.people.insert("alice", person("alice", "Alice"))
+    d.people.insert("gone", OwnerEntry { suspended: true, blocked: true, ..person("gone", "Gone") })
+    d.people.insert("bad", OwnerEntry { blocked: true, ..person("bad", "Bad") })
+    d.projects.insert("support-bot", person("support-bot", "Support bot"))
+    d.projects.insert("website", person("website", "Website"))
+    d.projects.insert("frozen", OwnerEntry { blocked: true, ..person("frozen", "Frozen") })
+    d.projects.insert("secret", OwnerEntry { blocked: true, members: .Some(["bad"]), ..person("secret", "Secret") })
+    d.repositories.insert("github.com/x/support", "support-bot")
+    d.repositories.insert("github.com/x/frozen", "frozen")
+    d.repositories.insert("github.com/x/deleted", "deleted")
+    d.repositories.insert("github.com/x/secret", "secret")
+    d.add_key(key("mine", of_person("alice")))
+    d.add_key(key("prod", of_project("support-bot")))
+    d.add_key(KeyEntry { access: only(["openai/gpt-4o", "anthropic/claude-*"]), ..key("few", of_person("alice")) })
+    d.add_key(KeyEntry { access: only([]), ..key("none", of_person("alice")) })
+    d.add_key(KeyEntry { enabled: false, expires_ms: .Some(NOW - 1), ..key("off", of_person("gone")) })
+    d.add_key(KeyEntry { expires_ms: .Some(NOW), ..key("old", of_person("gone")) })
+    d.add_key(key("left", of_person("gone")))
+    d.add_key(key("bad", of_person("bad")))
+    d.add_key(key("stranger", of_person("nobody")))
+    d.add_key(key("ice", of_project("frozen")))
+    d
+}
+
+/// Rules with these limits on top: scope, owner, limit and what has been spent.
+priv fn rules_with(limits: Vec<(ix.core.Scope, str, ix.core.Limit, i64)>) -> Rules {
+    let d = company()
+    let rows: Vec<Gauge> = []
+    for l in limits {
+        let limit = l.2.clone()
+        match l.0 {
+            .Key => { let _ = d.keys.modify(l.1) { mut k => k.limits.push(limit.clone()) } },
+            .Person => { let _ = d.people.modify(l.1) { mut p => p.limits.push(limit.clone()) } },
+            .Project => { let _ = d.projects.modify(l.1) { mut p => p.limits.push(limit.clone()) } },
+        }
+        rows.push(Gauge { scope: l.0, subject: l.1.clone(), window: plus_5().window(limit.period, NOW), limit, stored: l.3 })
+    }
+    let r = Rules.new()
+    for x in d.devices.values_view() { let _ = r.seats.insert(x.id.clone()) }
+    r.directory = move d
+    let fresh = Gauges.of(rows)
+    r.ledger.renew(Sums.new(), mut fresh)
+    r
+}
+
+priv fn rules() -> Rules { rules_with([]) }
+
+priv fn secret(id: str) -> Candidate { Candidate { digest: ix.core.Digest.of("secret $id"), tail: "tail", ours: true } }
+priv fn foreign(id: str) -> Candidate { Candidate { ours: false, ..secret(id) } }
+
+priv fn turned_away(r: Rules, shown: Vec<Candidate>) -> Option<ix.refusal.Refusal> { r.identify(shown, NOW).err() }
+
+test "who is calling" {
+    let r = rules()
+    let alice = Caller { key: "mine", device: "dev mine", owner: of_person("alice"), recording: false }
+    assert r.identify([secret("mine")], NOW) == .Ok(alice.clone())
+    // The same key in two headers, and next to somebody else's token.
+    assert r.identify([secret("mine"), secret("mine")], NOW) == .Ok(alice.clone())
+    assert r.identify([foreign("claude.ai"), secret("mine")], NOW) == .Ok(alice.clone())
+    // What a secret looks like does not matter once its digest is known.
+    assert r.identify([foreign("mine")], NOW) == .Ok(alice)
+
+    assert turned_away(r, []) == .Some(.KeyRequired)
+    assert turned_away(r, [foreign("claude.ai")]) == .Some(.KeyRequired)
+    assert turned_away(r, [secret("mine"), secret("prod")]) == .Some(.AmbiguousKey)
+    assert turned_away(r, [secret("mine"), secret("unknown")]) == .Some(.AmbiguousKey)
+    assert turned_away(r, [secret("unknown")]) == .Some(.KeyNotFound { tail: "tail" })
+}
+
+test "a dead key hears the first thing that is wrong with it" {
+    // Every one of them has spent its limit, and none of them hears about that.
+    let spent = limit(.Money, 1, .Month)
+    let r = rules_with([(.Person, "gone", spent.clone(), 5), (.Person, "bad", spent.clone(), 5), (.Project, "frozen", spent, 5)])
+    assert turned_away(r, [secret("off")]) == .Some(.KeyInactive { key: "Key off" })
+    assert turned_away(r, [secret("old")]) == .Some(.KeyExpired { key: "Key old", at_ms: NOW })
+    assert r.identify([secret("old")], NOW - 1).err() == .Some(.OwnerSuspended { person: "Gone", key: "Key old" })
+    assert turned_away(r, [secret("left")]) == .Some(.OwnerSuspended { person: "Gone", key: "Key left" })
+    assert turned_away(r, [secret("bad")]) == .Some(.OwnerBlocked { owner: "Bad" })
+    assert turned_away(r, [secret("ice")]) == .Some(.OwnerBlocked { owner: "Frozen" })
+    assert turned_away(r, [secret("stranger")]) == .Some(.OwnerSuspended { person: "nobody", key: "Key stranger" })
+}
+
+test "the journal learns whom a refusal concerned" {
+    let r = rules()
+    assert r.recognise([foreign("x"), secret("off")]) == .Some(Caller { key: "off", device: "dev off", owner: of_person("gone"), recording: false })
+    assert r.recognise([secret("unknown")]) is .None
+    assert r.recognise([secret("mine"), secret("prod")]) is .None
+}
+
+test "recording lasts until its time" {
+    let r = rules()
+    let _ = r.directory.keys.modify("mine") { mut k => k.recording_until_ms = NOW }
+    assert r.identify([secret("mine")], NOW - 1) is .Ok(c) && c.recording
+    assert r.identify([secret("mine")], NOW) is .Ok(c) && !c.recording
+}
+
+priv fn caller(r: Rules, id: str) -> Caller {
+    match r.identify([secret(id)], NOW) {
+        .Ok(c) => c,
+        .Err(_) => Caller { key: "", device: "", owner: of_person(""), recording: false },
+    }
+}
+
+priv fn ask(provider: str, model: str) -> Ask { Ask { provider: provider.clone(), model: .Some(model.clone()) } }
+
+priv fn answer(r: Rules, id: str, a: Ask) -> Result<Admission, ix.refusal.Refusal> {
+    let copy = r.clone()
+    copy.admit(book() ?? return .Err(.Busy), caller(r, id), a, NOW)
+}
+
+priv fn refused(r: Rules, id: str, a: Ask) -> Option<ix.refusal.Refusal> { answer(r, id, a).err() }
+
+/// The project and where it came from. `.None`: refused.
+priv fn project(r: Rules, id: str, a: Ask) -> Option<(str, ix.core.ProjectFrom)> {
+    let admission = answer(r, id, a).ok()?
+    .Some((admission.project.clone() ?? "", admission.project_from))
+}
+
+priv fn naming(id: str) -> Ask { Ask { project_header: .Some(id.clone()), ..ask("gemini", "m") } }
+priv fn inside(remote: str) -> Ask { Ask { repository: .Some(remote.clone()), ..ask("gemini", "m") } }
+priv fn counts_for(id: str, from: ix.core.ProjectFrom) -> Option<(str, ix.core.ProjectFrom)> { .Some((id.clone(), from)) }
+
+test "which project a request counts for" {
+    let r = rules()
+    let nowhere = counts_for("", .Nowhere)
+    assert project(r, "mine", ask("gemini", "m")) == nowhere
+    assert project(r, "mine", naming("website")) == counts_for("website", .Header)
+    assert project(r, "mine", inside("github.com/x/support")) == counts_for("support-bot", .Repository)
+    assert project(r, "mine", Ask { repository: .Some("github.com/x/support"), ..naming("website") }) == counts_for("website", .Header)
+    assert project(r, "mine", inside("github.com/x/other")) == nowhere
+    assert project(r, "mine", inside("github.com/x/deleted")) == nowhere
+    for a in [ask("gemini", "m"), naming("support-bot"), inside("github.com/x/frozen")] { assert project(r, "prod", a) == counts_for("support-bot", .Key) }
+
+    for wrong in ["nope", "", "Support bot"] {
+        assert refused(r, "mine", naming(wrong)) == .Some(.ProjectNotFound { value: wrong.clone(), key: .None })
+    }
+    assert refused(r, "prod", naming("website")) == .Some(.ProjectNotFound { value: "website", key: .Some("Key prod") })
+    // Closed to her: she hears the same as for a project that does not exist, and a folder of it says nothing.
+    assert refused(r, "mine", naming("secret")) == .Some(.ProjectNotFound { value: "secret", key: .None })
+    assert project(r, "mine", inside("github.com/x/secret")) == nowhere
+    for a in [naming("frozen"), inside("github.com/x/frozen")] { assert refused(r, "mine", a) == .Some(.OwnerBlocked { owner: "Frozen" }) }
+}
+
+test "a project that has ended stops its keys and whoever names it, and works again once it is extended" {
+    let r = rules()
+    for id in ["support-bot", "website"] { let _ = r.directory.projects.modify(id) { mut p => p.expires_ms = .Some(NOW) } }
+    let over = Option<ix.refusal.Refusal>.Some(.ProjectExpired { project: "Support bot", at_ms: NOW })
+    assert turned_away(r, [secret("prod")]) == over && r.identify([secret("prod")], NOW - 1) is .Ok(_)
+    for a in [naming("support-bot"), inside("github.com/x/support")] { assert refused(r, "mine", a) == over }
+    assert refused(r, "mine", ask("gemini", "m")) is .None
+    // Blocked is said first: extending it would not help.
+    let _ = r.directory.projects.modify("support-bot") { mut p => p.blocked = true }
+    assert turned_away(r, [secret("prod")]) == .Some(.OwnerBlocked { owner: "Support bot" })
+    let _ = r.directory.projects.modify("support-bot") { mut p => { p.blocked = false; p.expires_ms = .Some(NOW + 1) } }
+    assert turned_away(r, [secret("prod")]) is .None && refused(r, "mine", naming("support-bot")) is .None
+}
+
+test "when a project pays alone, only its own limit is asked, and only for what counts for it" {
+    let (spent, minute) = (limit(.Money, USD, .Month), limit(.Requests, 1, .Minute))
+    let r = rules_with([(.Key, "mine", spent.clone(), USD), (.Person, "alice", minute.clone(), 0), (.Project, "website", limit(.Money, 9 * USD, .Month), 0), (.Project, "website", minute, 0)])
+    let _ = r.directory.projects.modify("website") { mut p => p.pays_alone = true }
+    let c = caller(r, "mine")
+    assert refused(r, "mine", ask("gemini", "m")) is .Some(.LimitReached { scope: .Key, .. }) && refused(r, "mine", naming("support-bot")) is .Some(.LimitReached { scope: .Key, .. })
+    let let_in = r.admit(book()?, c, Ask { project_header: .Some("website"), ..ask("openai", "gpt-4o") }, NOW)?
+    assert let_in.pays_alone
+    // It has counted for the project, and nothing has been counted for the person.
+    assert r.admit(book()?, c, Ask { project_header: .Some("website"), ..ask("openai", "gpt-4o") }, NOW).err() is .Some(.LimitReached { scope: .Project, unit: .Requests, .. })
+    let _ = r.directory.keys.modify("mine") { mut k => k.limits = [] }
+    assert r.admit(book()?, c, Ask { project_header: .Some("support-bot"), ..ask("openai", "gpt-4o") }, NOW) is .Ok(x) && !x.pays_alone
+    // The key of a project has a limit of its own for a reason.
+    let own = rules_with([(.Key, "prod", spent, USD), (.Project, "support-bot", limit(.Money, 9 * USD, .Month), 0)])
+    let _ = own.directory.projects.modify("support-bot") { mut p => p.pays_alone = true }
+    assert refused(own, "prod", ask("gemini", "m")) is .Some(.LimitReached { scope: .Key, .. })
+}
+
+test "a limit on some models lets the others through, and an alias goes on to the next one" {
+    let some = ix.core.Limit { only: "openai/gpt-4o", ..limit(.Money, USD, .Day) }
+    let r = rules_with([(.Key, "mine", some.clone(), USD)])
+    assert refused(r, "mine", ask("openai", "gpt-4o")) is .Some(.LimitReached { scope: .Key, only: "openai/gpt-4o", each: false, .. })
+    assert refused(r, "mine", ask("", "openai/gpt-4o")) is .Some(.LimitReached { .. }) && refused(r, "mine", ask("gemini", "m")) is .None
+    // A model without a price stands only in the way of the limits that count it.
+    assert refused(r, "mine", ask("openai", "gpt-4o-mini")) is .None
+    // The provider may turn to any model that the request names.
+    assert refused(r, "mine", Ask { others: ["gpt-4o"], ..ask("openai", "gpt-4o-mini") }) is .Some(.ModelUnpriced { .. } | .LimitReached { .. })
+    // Whoever hides the model does not get around the limit.
+    assert refused(r, "mine", Ask { model: .None, ..ask("openai", "") }) is .Some(.ModelUnreadable { .. })
+
+    r.directory.aliases.insert("fast", [AliasTarget { provider: "openai", model: "gpt-4o" }, AliasTarget { provider: "gemini", model: "m" }])
+    assert answer(r, "mine", Ask { format: "chat", family: .Chat, ..ask("", "fast") }) is .Ok(went) && went.targets.len() == 1 && went.targets[0].provider == "gemini"
+    r.directory.aliases.insert("fast", [AliasTarget { provider: "openai", model: "gpt-4o" }])
+    assert refused(r, "mine", Ask { format: "chat", family: .Chat, ..ask("", "fast") }) is .Some(.LimitReached { .. })
+    // Counting tokens and lists cost nothing.
+    assert refused(r, "mine", Ask { costs_nothing: true, ..ask("openai", "gpt-4o") }) is .None
+}
+
+test "each person has a part of a project, and its own key has none" {
+    let part = ix.core.Limit { each: .Amount, ..limit(.Money, USD, .Month) }
+    let r = rules_with([(.Project, "support-bot", limit(.Money, 9 * USD, .Month), 2 * USD), (.Project, "support-bot", part, 0)])
+    assert refused(r, "mine", naming("support-bot")) is .None
+    let hour_ms = plus_5().hour_start(NOW)
+    r.ledger.charge(Spent { scope: .Project, subject: "support-bot", hour_ms, amount: Amount { cost: USD }, part: "@alice" })
+    assert refused(r, "mine", naming("support-bot")) is .Some(.LimitReached { scope: .Project, each: true, .. })
+    // Her other work goes on, and so does the project's.
+    assert refused(r, "mine", naming("website")) is .None && refused(r, "prod", ask("gemini", "m")) is .None
+    // That she pays nothing herself changes nothing here.
+    let _ = r.directory.projects.modify("support-bot") { mut p => p.pays_alone = true }
+    assert refused(r, "mine", naming("support-bot")) is .Some(.LimitReached { each: true, .. })
+}
+
+test "equal parts follow the limit of the project and the number of its people" {
+    let (whole, equal) = (ix.core.Limit { raised_to: .Some(30), raised_until_ms: 5, ..limit(.Money, 10, .Month) }, ix.core.Limit { each: .Equal, ..limit(.Money, 0, .Month) })
+    assert ix.core.parted([whole.clone(), equal.clone()], 3) == [whole.clone(), ix.core.Limit { amount: 3, raised_to: .Some(10), raised_until_ms: 5, ..equal.clone() }]
+    assert ix.core.parted([whole.clone(), equal.clone()], 0) == [whole.clone()] && ix.core.parted([equal.clone()], 3).is_empty()
+    assert ix.core.trouble_with([whole.clone(), equal.clone()], true) is .None
+    let wrongs: Vec<Vec<ix.core.Limit>> = [[equal.clone()], [whole.clone(), whole.clone()], [limit(.Money, 10, .Day), equal.clone()], [ix.core.Limit { only: "a", ..equal.clone() }], [ix.core.Limit { only: "a", ..limit(.Tokens, 1, .Minute) }], [limit(.Money, 1, .Minute)]]
+    for wrong in wrongs { assert ix.core.trouble_with(wrong, true) is .Some(_) }
+    assert ix.core.trouble_with([ix.core.Limit { each: .Amount, ..whole.clone() }], false) is .Some(_)
+    assert ix.core.trouble_with([whole.clone(), limit(.Money, 1, .Day), ix.core.Limit { only: "a", ..whole.clone() }, ix.core.Limit { only: "b", ..whole }], false) is .None
+}
+
+/// One request after another of one conversation, on the same rules. The project and where it came from.
+priv fn said(mut r: Rules, id: str, session: str, a: Ask) -> Option<(str, ix.core.ProjectFrom)> {
+    let who = caller(r, id)
+    let admission = r.admit(book() ?? return .None, who, Ask { session: session.clone(), ..a.clone() }, NOW).ok()?
+    .Some((admission.project.clone() ?? "", admission.project_from))
+}
+
+test "a conversation that has named its project keeps it" {
+    let r = rules()
+    let (silent, nowhere) = (ask("gemini", "m"), counts_for("", .Nowhere))
+    // Codex finds its repository after it has begun to ask.
+    assert said(mut r, "mine", "s1", silent) == nowhere
+    assert said(mut r, "mine", "s1", inside("github.com/x/support")) == counts_for("support-bot", .Repository)
+    for _ in 0..3 { assert said(mut r, "mine", "s1", silent) == counts_for("support-bot", .Session) }
+    // Another conversation, the same one with another key, and requests without one have said nothing yet.
+    assert said(mut r, "mine", "s2", silent) == nowhere && said(mut r, "few", "s1", ask("openai", "gpt-4o")) == nowhere
+    assert said(mut r, "mine", "", naming("website")) == counts_for("website", .Header) && said(mut r, "mine", "", silent) == nowhere
+    // What a request says itself comes first, and from then on that counts.
+    assert said(mut r, "mine", "s1", naming("website")) == counts_for("website", .Header)
+    assert said(mut r, "mine", "s1", silent) == counts_for("website", .Session)
+    // Nobody's repository is an answer too.
+    assert said(mut r, "mine", "s1", inside("github.com/x/other")) == nowhere && said(mut r, "mine", "s1", silent) == nowhere
+    // A project's key works for its own.
+    assert said(mut r, "prod", "s1", silent) == counts_for("support-bot", .Key)
+}
+
+test "a remembered project still has its limit, its lock and its members" {
+    let r = rules_with([(.Project, "support-bot", limit(.Money, USD, .Month), USD)])
+    let silent = ask("gemini", "m")
+    // Refused, because nothing is left. Keeping silent about the project does not help the next request.
+    for a in [inside("github.com/x/support"), silent.clone()] { assert said(mut r, "mine", "s1", a) is .None }
+    assert said(mut r, "mine", "s2", silent) == counts_for("", .Nowhere)
+
+    for a in [inside("github.com/x/frozen"), silent.clone()] { assert said(mut r, "mine", "s3", a) is .None }
+    let _ = r.directory.projects.modify("frozen") { mut p => p.blocked = false }
+    assert said(mut r, "mine", "s3", silent) == counts_for("frozen", .Session)
+    let _ = r.directory.projects.modify("frozen") { mut p => p.members = .Some(["bad"]) }
+    assert said(mut r, "mine", "s3", silent) == counts_for("", .Nowhere)
+}
+
+/// A body whose model cannot be read.
+priv fn nameless(trouble: str) -> Ask { Ask { model: .None, trouble: trouble.clone(), ..ask("openai", "") } }
+
+priv fn of_key(id: str) -> ix.refusal.Whose { .Key { id: id.clone(), name: "Key $id" } }
+
+test "which models a key may use" {
+    let r = rules()
+    let allowed: Vec<str> = ["openai/gpt-4o", "anthropic/claude-*"]
+    assert refused(r, "few", ask("openai", "gpt-4o")) is .None
+    assert refused(r, "few", ask("anthropic", "Claude-Sonnet-X")) is .None
+    assert refused(r, "few", ask("gemini", "gpt-4o")) == .Some(.ProviderBlocked { whose: of_key("few"), provider: "gemini", allowed: allowed.clone(), by_models: true })
+    assert refused(r, "few", ask("openai", "gpt-4o-mini")) == .Some(.ModelBlocked { whose: of_key("few"), model: "openai/gpt-4o-mini", allowed: allowed.clone() })
+    let adviser = Ask { others: ["claude-haiku", "gpt-4o"], ..ask("anthropic", "claude-opus") }
+    assert refused(r, "few", adviser) == .Some(.ModelBlocked { whose: of_key("few"), model: "anthropic/gpt-4o", allowed })
+    assert refused(r, "none", ask("openai", "gpt-4o")) == .Some(.ProviderBlocked { whose: of_key("none"), provider: "openai", allowed: [], by_models: true })
+    assert refused(r, "mine", Ask { others: ["another"], ..ask("openai", "released-today") }) is .None
+
+    assert refused(r, "few", nameless("the body names a model twice")) == .Some(.ModelUnreadable { why: "the body names a model twice" })
+    assert refused(r, "few", nameless("")) == .Some(.ModelUnreadable { why: "the request names no model" })
+    assert refused(r, "mine", nameless("the body names a model twice")) is .None
+    // A list of models names none.
+    assert refused(r, "few", Ask { costs_nothing: true, ..nameless("") }) is .None
+    assert refused(r, "few", Ask { costs_nothing: true, ..nameless("the body is compressed") }) == .Some(.ModelUnreadable { why: "the body is compressed" })
+    assert refused(r, "none", Ask { costs_nothing: true, ..nameless("") }) is .Some(.ProviderBlocked { .. })
+}
+
+test "a money limit needs to know the price" {
+    let r = rules_with([(.Project, "support-bot", limit(.Money, 100, .Day), 0), (.Key, "mine", limit(.Tokens, 100, .Day), 0)])
+    let unpriced = ask("openai", "new")
+    let why = Option<ix.refusal.Refusal>.Some(.ModelUnpriced { model: "openai/new", limited: "Support bot" })
+    assert refused(r, "prod", unpriced) == why
+    assert refused(r, "mine", Ask { project_header: .Some("support-bot"), ..unpriced.clone() }) == why
+    assert refused(r, "mine", unpriced) is .None
+    assert refused(r, "prod", Ask { costs_nothing: true, ..unpriced.clone() }) is .None
+    // The provider may run any model that the request names, and what nobody can price would be free.
+    let beside = Ask { others: ["gpt-4o", "newer"], ..ask("openai", "gpt-4o") }
+    assert refused(r, "prod", beside) == .Some(.ModelUnpriced { model: "openai/newer", limited: "Support bot" })
+    assert refused(r, "mine", beside) is .None
+    assert refused(r, "prod", Ask { others: ["gpt-4o"], ..ask("openai", "gpt-4o") }) is .None
+    // Without a model there is no price either.
+    assert refused(r, "prod", nameless("the body is compressed")) == .Some(.ModelUnreadable { why: "the body is compressed" })
+    assert refused(r, "mine", nameless("the body is compressed")) is .None
+}
+
+test "of several limits that are reached the same one is named every time" {
+    let on_support = Ask { project_header: .Some("support-bot"), ..ask("gemini", "m") }
+    let limits: Vec<(ix.core.Scope, str, ix.core.Limit, i64)> = [
+        (.Project, "support-bot", limit(.Money, 300, .Month), 300), (.Person, "alice", limit(.Tokens, 7, .Hour), 9),
+        (.Person, "alice", limit(.Money, 50, .Day), 60), (.Key, "mine", limit(.Tokens, 5, .Week), 5),
+    ]
+    let expected: Vec<(ix.core.Scope, str, str, ix.core.Unit, i64, i64, ix.core.Period)> = [
+        (.Key, "mine", "Key mine", .Tokens, 5, 5, .Week), (.Person, "alice", "Alice", .Money, 50, 60, .Day),
+        (.Person, "alice", "Alice", .Tokens, 7, 9, .Hour), (.Project, "support-bot", "Support bot", .Money, 300, 300, .Month),
+    ]
+    // Take away the limit that was named, and the next in line is named.
+    for e in expected {
+        let r = rules_with(limits)
+        let why = Option<ix.refusal.Refusal>.Some(.LimitReached {
+            scope: e.0, id: e.1.clone(), name: e.2.clone(), unit: e.3, amount: e.4, used: e.5, period: e.6,
+            resets_ms: plus_5().window(e.6, NOW).end_ms,
+        })
+        for _ in 0..20 { assert refused(r, "mine", on_support) == why }
+        limits.retain { l => !(l.0 == e.0 && l.2.unit == e.3) }
+    }
+    let r = rules_with(limits)
+    assert refused(r, "mine", on_support) is .None
+}
+
+test "access comes before money, and lists stay open when it runs out" {
+    let r = rules_with([(.Key, "few", limit(.Money, 1, .Day), 1)])
+    assert refused(r, "few", ask("openai", "gpt-5")) is .Some(.ModelBlocked { .. })
+    assert refused(r, "few", ask("openai", "gpt-4o")) is .Some(.LimitReached { .. })
+    assert refused(r, "few", Ask { costs_nothing: true, ..ask("openai", "gpt-4o") }) is .None
+    assert refused(r, "few", Ask { costs_nothing: true, ..nameless("") }) is .None
+}
+
+test "a key that is switched off while the body arrives is refused" {
+    let r = rules()
+    let c = caller(r, "mine")
+    let a = ask("gemini", "m")
+    let _ = r.directory.keys.modify("mine") { mut k => k.enabled = false }
+    assert r.admit(book()?, c, a, NOW).err() == .Some(.KeyInactive { key: "Key mine" })
+    let _ = r.directory.keys.modify("mine") { mut k => k.enabled = true }
+    let _ = r.seats.remove("dev mine")
+    assert r.admit(book()?, c, a, NOW).err() == .Some(.KeyNotFound { tail: "" })
+    let _ = r.seats.insert("dev mine")
+    assert r.admit(book()?, c, a, NOW) is .Ok(_)
+    let _ = r.directory.keys.remove("mine")
+    assert r.admit(book()?, c, a, NOW).err() == .Some(.KeyNotFound { tail: "" })
+}
+
+test "a running answer ends when something it depends on is switched off, and only then" {
+    let support: Option<str> = .Some("support-bot")
+    let r = rules_with([(.Key, "mine", limit(.Money, 1, .Day), 9)])
+    let c = Caller { key: "mine", device: "dev mine", owner: of_person("alice"), recording: false }
+    // Neither its limit nor its time stops it.
+    let _ = r.directory.keys.modify("mine") { mut k => k.expires_ms = .Some(1) }
+    assert r.may_continue(c, support) && r.may_continue(c, .None)
+
+    let _ = r.directory.projects.modify("support-bot") { mut p => p.blocked = true }
+    assert !r.may_continue(c, support) && r.may_continue(c, .None)
+    let _ = r.directory.projects.remove("support-bot")
+    assert !r.may_continue(c, support)
+    let _ = r.directory.people.modify("alice") { mut p => p.suspended = true }
+    assert !r.may_continue(c, .None)
+    let _ = r.directory.people.modify("alice") { mut p => p.suspended = false }
+    let _ = r.directory.keys.modify("mine") { mut k => k.enabled = false }
+    assert !r.may_continue(c, .None)
+    let _ = r.directory.keys.modify("mine") { mut k => k.enabled = true }
+    assert r.may_continue(c, .None)
+    let _ = r.seats.remove("dev mine")
+    assert !r.may_continue(c, .None)
+    let _ = r.seats.insert("dev mine")
+    let _ = r.directory.keys.remove("mine")
+    assert !r.may_continue(c, .None)
+}
+
+priv fn begun(r: Rules, scope: ix.core.Scope, id: str) -> i64 {
+    if r.ledger.state_of(plus_5(), scope, id, ix.core.Limit { unit: .Requests, amount: 0, period: .Minute }, NOW) is .Some(s) { s.used } else { -1 }
+}
+
+test "a request counts for its key, its person and its project, and what is refused or free does not" {
+    let r = rules_with([
+        (.Key, "mine", limit(.Requests, 9, .Minute), 0), (.Person, "alice", limit(.Requests, 9, .Minute), 0), (.Project, "support-bot", limit(.Requests, 2, .Minute), 0),
+    ])
+    let c = caller(r, "mine")
+    let on_support = Ask { project_header: .Some("support-bot"), ..ask("gemini", "m") }
+    assert r.admit(book()?, c, ask("gemini", "m"), NOW) is .Ok(_)
+    for _ in 0..2 { assert r.admit(book()?, c, on_support, NOW) is .Ok(_) }
+    assert r.admit(book()?, c, on_support, NOW).err() is .Some(.LimitReached { scope: .Project, unit: .Requests, amount: 2, used: 2, period: .Minute, .. })
+    assert r.admit(book()?, c, Ask { costs_nothing: true, ..on_support.clone() }, NOW) is .Ok(_)
+    assert begun(r, .Key, "mine") == 3 && begun(r, .Person, "alice") == 3 && begun(r, .Project, "support-bot") == 2
+    // The next minute has room again.
+    assert r.admit(book()?, c, on_support, NOW + 60_000) is .Ok(_)
+    assert r.strained(NOW).is_empty()
+}
+
+test "tokens of a minute belong to the one in which the answer ends" {
+    let r = rules_with([(.Key, "mine", limit(.Tokens, 100, .Minute), 0)])
+    let c = caller(r, "mine")
+    let started = ix.core.Started { id: "r", at_ms: NOW - 600_000, method: "POST", path: "/", key: "mine" }
+    r.close(started, ix.core.Finished { id: "r", at_ms: NOW, state: .Ok, marks: ix.core.Marks {}, bill: .Some(ix.core.Bill {
+        usage: .Final, tokens: ix.core.Tokens {}, cost: .Some(0), charge_cost: 0, charge_tokens: 150, price_match: .Exact,
+    }) })
+    assert r.admit(book()?, c, ask("gemini", "m"), NOW).err() is .Some(.LimitReached { unit: .Tokens, used: 150, period: .Minute, .. })
+    assert r.admit(book()?, c, ask("gemini", "m"), NOW + 60_000) is .Ok(_)
+}

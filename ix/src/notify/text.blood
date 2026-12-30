@@ -1,0 +1,116 @@
+namespace ix.notify
+
+/// What a message needs to know about this installation.
+struct Home {
+    name: str
+    public_url: str
+    calendar: ix.desk.Calendar
+}
+
+/// Why a channel cannot be used, in a sentence for a person.
+@derive(Eq, Show)
+pub struct BadAddress { pub why: str }
+
+/// Splits the address of a webhook into what the egress must reach and what stays with us: the path is where
+/// Slack and others keep the secret.
+pub fn place(url: str) -> (str, str) fails { BadAddress } {
+    let scheme: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 }
+    if scheme == 0 { fail BadAddress { why: "A webhook address begins with https://." } }
+    let bytes: [u8] = url
+    for b in bytes { if b <= ' ' || b == 127 { fail BadAddress { why: "A webhook address has no spaces in it." } } }
+    let end = std.bytes.find_byte(bytes, scheme, bytes.len(), '/')
+    if end == scheme { fail BadAddress { why: "This address names no host." } }
+    if end == bytes.len() { return (url.clone(), "/") }
+    // `/` is one byte, so both cuts fall between letters.
+    (url[..end].clone(), url[end..].clone())
+}
+
+/// The sentence a person reads, and the place in the console where the trouble is fixed.
+fn Event.message(e: Event, h: Home, now_ms: i64) -> (str, str) {
+    match e {
+        .LimitNear { who, limit, used, resets_ms } => (
+            "${name_of(who.name)} has used ${amounts(limit, used, now_ms)}${on_models(limit)} ${ix.words.window(limit.period)}. ${h.next(limit.period, resets_ms)}",
+            who.link(),
+        ),
+        .LimitReached { who, limit, used, resets_ms } => {
+            let whose = if limit.only != "" { "more requests to them" } else if who.scope is .Key { "its requests" } else { "the requests of all its keys" }
+            (
+                "${name_of(who.name)} has used ${amounts(limit, used, now_ms)}${on_models(limit)} ${ix.words.window(limit.period)}, so $whose are refused. ${h.next(limit.period, resets_ms)}",
+                who.link(),
+            )
+        },
+        .ProviderInTrouble { provider, failed, requests, reason } =>
+            ("${name_of(provider)} is in trouble: $failed of the last $requests requests failed, ${blame(reason)}.", "#providers/$provider"),
+        .ProviderRecovered { provider } => ("${name_of(provider)} works again.", "#providers/$provider"),
+        .AccountRefused { provider, name, .. } => ("${name_of(provider)} does not accept the key of account ${name_of(name)}. Replace it.", "#providers/$provider"),
+        .AccountUnpaid { provider, name, .. } => ("No money left at ${name_of(provider)}, account ${name_of(name)}. Top it up there.", "#providers/$provider"),
+        .KeyExpires { key, name, at_ms } => ("Key ${name_of(name)} expires ${ix.words.day_and_time(at_ms, h.calendar.offset_ms(at_ms))}. Extend it if it is still needed.", "#keys/$key"),
+        .ProjectExpires { project, name, at_ms } => ("Project ${name_of(name)} ends ${ix.words.day_and_time(at_ms, h.calendar.offset_ms(at_ms))}, with all its keys. Extend it if the work goes on.", "#projects/$project"),
+        .BackupFailed { why } => ("The last backup was not made: ${ix.words.clip(why, 200)}.", "#settings/backups"),
+        .DiskLow { free, size } => (
+            "Only ${ix.words.size(free)} of ${ix.words.size(size)} are free on the gateway's disk. When it is full, the gateway stops. Make room, for example by deleting old copies in the folder backups, or take a larger disk.",
+            "#settings/backups",
+        ),
+    }
+}
+
+/// `$160 of $200`, `800,000 of 1,000,000 tokens`.
+priv fn amounts(limit: ix.core.Limit, used: i64, now_ms: i64) -> str {
+    let most = ceiling(limit, now_ms)
+    match limit.unit {
+        .Money => "${ix.words.dollars(used)} of ${ix.words.dollars(most)}",
+        .Tokens | .Requests => "${ix.words.grouped(used)} of ${ix.words.grouped(most)} ${limit.unit.word()}",
+    }
+}
+
+priv fn on_models(limit: ix.core.Limit) -> str { if limit.only == "" { "" } else { " on ${ix.words.clip(limit.only, 60)}" } }
+
+fn ceiling(limit: ix.core.Limit, now_ms: i64) -> i64 {
+    if limit.raised_to is .Some(raised) && now_ms < limit.raised_until_ms { raised } else { limit.amount }
+}
+
+priv fn Home.next(h: Home, period: ix.core.Period, at_ms: i64) -> str {
+    let offset_ms = h.calendar.offset_ms(at_ms)
+    match period {
+        .Minute | .Hour => "A new ${period.word()} begins at ${ix.words.time_of_day(at_ms, offset_ms)}.",
+        .Day | .Week | .Month => "A new ${period.word()} begins ${ix.words.day_and_time(at_ms, offset_ms)}.",
+    }
+}
+
+priv fn blame(r: ix.core.Reason) -> str {
+    match r {
+        .ProviderUnreachable => "it cannot be reached",
+        .ProviderTimeout => "it does not answer in time",
+        .ProviderLimit => "it limits how much we may ask",
+        .ProviderAuth => "it does not accept our key",
+        .ProviderFailed => "it answers with errors",
+        .StreamBroken => "its answers break off",
+        _ => r.code(),
+    }
+}
+
+/// Owners choose names, and one of them could fill the whole channel.
+priv fn name_of(text: str) -> str { ix.words.clip(text, 60) }
+
+priv fn Subject.link(s: Subject) -> str {
+    match s.scope { .Key => "#keys/${s.id}", .Person => "#people/${s.id}", .Project => "#projects/${s.id}" }
+}
+
+/// The body of the `POST`, in JSON. Slack gets a text with a link in it, everybody else the parts by name.
+fn body_of(is_slack: bool, kind: str, text: str, link: str, h: Home, at_ms: i64) -> str {
+    let url = "${h.public_url}/$link"
+    if is_slack { return std.json.encode(Slack { text: "*${escaped(h.name)}*: ${escaped(text)} <$url|Open>" }) }
+    std.json.encode(Plain {
+        event: kind.clone(), installation: h.name.clone(), text: text.clone(), link: url,
+        at: std.time.format_rfc3339(std.time.Timestamp { ns: at_ms.saturating_mul(1_000_000) }),
+    })
+}
+
+@derive(std.Json)
+priv struct Slack { text: str }
+
+@derive(std.Json)
+priv struct Plain { event: str, installation: str, text: str, link: str, at: str }
+
+/// Three characters have a meaning in Slack: with them a name could call everybody in the channel.
+priv fn escaped(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }

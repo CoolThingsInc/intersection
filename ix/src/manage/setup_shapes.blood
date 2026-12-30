@@ -1,0 +1,231 @@
+/// Providers, aliases, channels and copies the way the API shows them.
+namespace ix.manage
+
+@derive(std.Json, ix.openapi.Described)
+priv struct Provider {
+    /// The first word of its paths, and the word before the slash in `openai/gpt-6.3-astra`.
+    id: str
+    name: str
+    /// One of `anthropic`, `openai`, `azure`, `gemini`, `openrouter`, `opencode-go`, `vertex` or `compatible`. How it wants to be
+    /// spoken to.
+    kind: str
+    address: str
+    /// Any of `messages`, `responses`, `chat`, `embeddings`, `images`, `speech`, `transcriptions`, `rerank` or `gemini`.
+    formats: Vec<str>
+    /// Formats that do not stand below the address, each with its own path: `{"messages":"/anthropic/v1/messages"}`.
+    paths: Map<str, str>
+    /// Nobody has seen it answer since its address leads to this server, so its formats are only assumed.
+    untested: bool
+    /// What it speaks otherwise than we had assumed, in words, for a day after it has first answered.
+    news: Option<str>
+    /// One of `billed`, `subscription` or `free`.
+    billing: str
+    /// Whose price list applies: the name of one, or `maker` for that of whoever made each model. `null`: none, only prices
+    /// that were set here.
+    prices: Option<str>
+    /// Where it serves from, when that changes the price: `us`, `eu`.
+    zone: Option<str>
+    /// In which format single models are asked for, whatever is known of them. The first that fits decides.
+    native: Vec<ix.core.FormatRule>
+    /// Pass on the client's own `accept-encoding`. Some gateways know programs by the exact words of their header fields.
+    keeps_encoding: bool
+    /// Sent with every request to it, in the place of the program's of the same name: `OpenAI-Organization`. Everybody who sees the
+    /// provider sees them, so a key does not belong here.
+    headers: Vec<ix.core.Header>
+    /// So many requests are there at the same time at most. One more goes to the next provider with the model, or is refused.
+    /// 0: as many as come.
+    most_at_once: i64
+    /// The proxy on the way to it, without its password, or the place where it stands. `none`: a way without the one that the
+    /// whole gateway has. `null`: as the gateway.
+    proxy: Option<str>
+    enabled: bool
+    /// From 1. The first provider that has a model answers for it when nobody names a provider.
+    position: i64
+    /// How many of those on its list its accounts may be asked for.
+    models: i64
+    /// When it last listed them. `null`: this server has not been asked yet, or it has no list.
+    models_at: Option<str>
+    accounts: Vec<Account>
+    /// `null`: it does well enough.
+    trouble: Option<Trouble>
+    health: Health
+    /// Today.
+    day: Sums
+    /// This month.
+    month: Sums
+}
+
+/// A provider that we know. It fills in the fields of a new one.
+@derive(std.Json, ix.openapi.Described)
+priv struct PresetShown {
+    id: str
+    name: str
+    /// One of `anthropic`, `openai`, `azure`, `gemini`, `openrouter`, `opencode-go`, `vertex` or `compatible`.
+    kind: str
+    address: str
+    /// Any of `messages`, `responses`, `chat`, `embeddings`, `images`, `speech`, `transcriptions`, `rerank` or `gemini`.
+    formats: Vec<str>
+    /// Formats that do not stand below the address, each with its own path: `{"messages":"/anthropic/v1/messages"}`.
+    paths: Map<str, str>
+    /// One of `billed`, `subscription` or `free`.
+    billing: str
+    /// Whose price list applies: the name of one, or `maker` for that of whoever made each model. `null`: none, only prices
+    /// that were set here.
+    prices: Option<str>
+    /// Pass on the client's own `accept-encoding`. Some gateways know programs by the exact words of their header fields.
+    keeps_encoding: bool
+    /// One of `required` or `optional`.
+    secret: str
+    /// How a secret begins: `sk-…`.
+    secret_hint: Option<str>
+    /// Where to get one.
+    keys_url: Option<str>
+    /// What an address looks like where everybody has their own: `https://NAME.openai.azure.com`.
+    address_hint: Option<str>
+}
+
+priv fn preset_view(p: ix.providers.Preset) -> PresetShown {
+    PresetShown {
+        id: p.id.clone(), name: p.name.clone(), kind: p.kind.clone(), address: p.address.clone(), formats: p.formats.clone(), paths: p.paths.clone(),
+        billing: p.billing.clone(), prices: p.prices.clone(), keeps_encoding: p.keeps_encoding, secret: p.secret.clone(), secret_hint: p.secret_hint.clone(),
+        keys_url: p.keys_url.clone(), address_hint: p.address_hint.clone(),
+    }
+}
+
+/// Its secret goes in and never comes out.
+@derive(std.Json, ix.openapi.Described)
+priv struct Account {
+    id: str
+    name: str
+    /// The last four characters of its secret, or `machine`: it has none of its own and uses the role of the machine.
+    tail: Option<str>
+    /// Where the secret is when it is not kept here: `env:NAME` or `file:/PATH`.
+    source: Option<str>
+    /// Share of conversations among the accounts of one provider. 0: only when the others do not work.
+    weight: i64
+    enabled: bool
+    /// The only models that it may be asked for, by the provider's own names: `*:free`, `google/*`. `null`: all.
+    models: Option<Vec<str>>
+    /// One of `ok`, `off`, `needs_key`, `refused`, `unpaid` or `resting`. With `needs_key`,
+    /// `refused` and `unpaid` it waits for a person. `needs_key`: its secret was erased because the address of the
+    /// provider leads elsewhere now.
+    state: str
+    /// When a resting account is asked again.
+    until: Option<str>
+    /// Single models that this account does not answer for at the moment. The others go on.
+    resting: Vec<RestingModel>
+    /// How often it was asked in the last 24 hours. A request that went from one account to the next counts at each of them.
+    requests: i64
+    /// How often it did not work, so that the gateway went on to the next account, or would have if one had been left. A
+    /// mistake in the request does not count. Nor does an internal error of the provider or an answer that broke off: after
+    /// those the gateway asks nobody else.
+    failed: i64
+}
+
+@derive(std.Json, ix.openapi.Described)
+priv struct RestingModel {
+    model: str
+    /// When it is asked for again.
+    until: str
+    /// One of `limited`, `overloaded` or `missing`. The last one: the provider has it on its list and says that it is not there.
+    why: str
+}
+
+/// In the owner's order. `only`: just this one, or nothing when there is no such provider.
+priv fn providers_shown(h: Here, only: Option<str>) -> Vec<Provider> needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let (rows, accounts, lists) = sql.tx { mut tx => (ix.store.providers(tx)?, ix.store.accounts(tx)?, ix.store.listed(tx)?) }?
+    let (lately, resting, spent) = (conditions(h.now_ms)?, ix.desk.Rest.now(), provider_sums(h)?)
+    let out: Vec<Provider> = []
+    let position: i64 = 0
+    for p in rows {
+        position += 1
+        if only is .Some(id) && id != p.id { continue }
+        let list = lists.find({ x => x.provider == p.id })
+        let sums = spent.get_cloned(p.id) ?? ProviderSums.nothing()
+        out.push(Provider {
+            id: p.id.clone(), name: p.name.clone(), kind: p.kind.clone(), address: p.address.clone(),
+            formats: std.json.decode<Vec<str>>(p.formats) ?? [], paths: std.json.decode<Map<str, str>>(p.paths) ?? Map.new(),
+            untested: p.is_untested() || p.moved_ms is .Some(_) && list is .None, news: ix.providers.news_of(p, h.now_ms),
+            billing: ix.store.billing_word(p.billing), prices: filled(p.prices), zone: filled(p.zone), enabled: p.enabled, position,
+            native: std.json.decode<Vec<ix.core.FormatRule>>(p.native) ?? [], keeps_encoding: p.keeps_encoding,
+            headers: ix.store.headers_in(p.headers), most_at_once: p.most_at_once, proxy: filled(p.proxy),
+            models: if list is .Some(x) { x.models } else { 0 }, models_at: if list is .Some(x) { .Some(instant_text(x.seen_ms)) } else { .None },
+            accounts: [account_view(x, resting, lately) for x in accounts if x.provider == p.id],
+            trouble: lately.trouble(p.id), health: lately.health(p.id), day: sums.day, month: sums.month,
+        })
+    }
+    out
+}
+
+priv fn account_view(x: ix.store.AccountRow, tired: Vec<ix.desk.Resting>, lately: Conditions) -> Account {
+    let tries = lately.account(x.id)
+    let nap = tired.find({ r => r.account == x.id && r.model is .None })
+    // A key that was refused, or has no money, waits for a person and not for an hour.
+    let (state, until): (str, Option<str>) = if !x.enabled { ("off", .None) } else if x.source == ix.vault.LOST { ("needs_key", .None) } else if nap is .Some(r) {
+        match r.trouble {
+            .Refused => ("refused", .None),
+            .Unpaid => ("unpaid", .None),
+            .Limited { .. } | .Overloaded { .. } | .Away | .Missing => ("resting", .Some(instant_text(r.until_ms))),
+        }
+    } else { ("ok", .None) }
+    let resting: Vec<RestingModel> = []
+    for r in tired {
+        if !x.enabled || r.account != x.id { continue }
+        if r.model is .Some(model) && why_of(r.trouble) is .Some(why) { resting.push(RestingModel { model: model.clone(), until: instant_text(r.until_ms), why }) }
+    }
+    Account {
+        id: x.id.clone(), name: x.name.clone(), tail: filled(x.tail), source: if x.source == ix.vault.LOST { .None } else { filled(x.source) }, weight: x.weight, enabled: x.enabled,
+        models: if x.models is .Some(json) { .Some(words(json)) } else { .None }, state, until, resting, requests: tries.asked, failed: tries.failed,
+    }
+}
+
+/// Why a single model rests. The other troubles are the whole account's.
+priv fn why_of(t: ix.desk.Trouble) -> Option<str> {
+    match t {
+        .Limited { .. } => .Some("limited"),
+        .Overloaded { .. } => .Some("overloaded"),
+        .Missing => .Some("missing"),
+        .Refused | .Unpaid | .Away => .None,
+    }
+}
+
+/// Another name for models.
+@derive(std.Json, ix.openapi.Described)
+priv struct Alias {
+    name: str
+    /// The first that works answers. With shares: whoever the conversation has drawn, and after that the others.
+    targets: Vec<ix.desk.AliasTarget>
+}
+
+/// A place for alerts. Its address goes in and never comes out.
+@derive(std.Json, ix.openapi.Described)
+priv struct Channel {
+    id: str
+    name: str
+    /// One of `slack` or `webhook`.
+    kind: str
+    /// Any of `limit_near`, `limit_reached`, `provider_in_trouble`, `account_refused`, `key_expires`, `project_expires`, `backup_late` or `disk_low`.
+    events: Vec<str>
+    enabled: bool
+    /// What went wrong the last time. `null`: nothing.
+    last_error: Option<str>
+}
+
+priv fn channel_view(c: ix.store.ChannelRow) -> Channel {
+    Channel {
+        id: c.id.clone(), name: c.name.clone(), kind: c.kind.clone(), events: std.json.decode<Vec<str>>(c.events) ?? [], enabled: c.enabled,
+        last_error: c.last_error.clone(),
+    }
+}
+
+/// A copy of the database.
+@derive(std.Json, ix.openapi.Described)
+priv struct Backup {
+    name: str
+    at: str
+    bytes: i64
+    /// `false`: the file is shorter than the database in it.
+    ok: bool
+}
+
+priv fn backup_view(c: ix.backup.Copy) -> Backup { Backup { name: c.name.clone(), at: instant_text(c.at_ms), bytes: c.bytes, ok: c.whole } }

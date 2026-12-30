@@ -1,0 +1,186 @@
+/// Requests as they come. The database is asked and nobody else: rows behind the last one seen are found by
+/// their number, and those that were still running by the small index of running ones. So looking costs the
+/// gateway nothing, and it need not even be up.
+namespace ix.look
+
+/// Which requests to show. Everything given has to match.
+@derive(Eq, Show)
+pub struct Wanted {
+    /// Numbers of keys: more than one may have the same name.
+    pub keys: Option<Vec<str>> = .None
+    pub project: Option<str> = .None
+    /// A part of `provider/model`, in any case.
+    pub model: str = ""
+    pub failed: bool = false
+}
+
+pub fn Wanted.holds(w: Wanted, r: ix.store.RequestRow) -> bool {
+    if w.keys is .Some(keys) && !keys.contains(r.key) { return false }
+    if w.project is .Some(_) && r.project != w.project { return false }
+    if w.model != "" && !std.text.lower("${r.provider}/${r.model}").contains(std.text.lower(w.model)) { return false }
+    !w.failed || state_of(r) is .Failed | .Interrupted
+}
+
+fn state_of(r: ix.store.RequestRow) -> ix.core.State { ix.core.State.from_number(r.state) ?? .Interrupted }
+
+/// Rows at one question.
+priv const PIECE: i64 = 500
+/// More running requests than one gateway takes.
+priv const MOST_RUNNING: i64 = 20_000
+
+/// Knows which requests have been seen and which of them are not over yet.
+pub struct Follower {
+    priv seq: i64 = 0
+    pub running: Vec<ix.store.RequestRow> = []
+}
+
+/// Follows from this moment on. What runs now will be told when it ends.
+pub fn Follower.start() -> Follower needs { sql.Db } fails { sql.Error } {
+    Follower { seq: ix.store.last_seq()?, running: ix.store.requests_running(MOST_RUNNING)? }
+}
+
+/// Requests that have ended since the last look, in the order in which they ended.
+pub fn Follower.look(mut f: Follower) -> Vec<ix.store.RequestRow> needs { sql.Db } fails { sql.Error } {
+    let ended = f.settle()?
+    loop {
+        let news = ix.store.requests_after(f.seq, PIECE)?
+        for r in news {
+            f.seq = r.seq
+            if state_of(r) is .Running { f.running.push(r.clone()) } else { ended.push(r.clone()) }
+        }
+        if news.len().to_i64() < PIECE { break }
+    }
+    ended.sort_by_key({ r => ended_ms(r) })
+    ended
+}
+
+/// Takes out of `running` what is over by now.
+priv fn Follower.settle(mut f: Follower) -> Vec<ix.store.RequestRow> needs { sql.Db } fails { sql.Error } {
+    if f.running.is_empty() { return [] }
+    let still: Set<i64> = Set.new()
+    for r in ix.store.requests_running(MOST_RUNNING)? { let _ = still.insert(r.seq) }
+    let left: Vec<ix.store.RequestRow> = []
+    let ended: Vec<ix.store.RequestRow> = []
+    for r in f.running {
+        if still.contains(r.seq) { left.push(r.clone()); continue }
+        // Gone altogether: it was deleted for its age.
+        let .Some(now) = ix.store.request_at(r.seq)? else { continue }
+        if state_of(now) is .Running { left.push(now) } else { ended.push(now) }
+    }
+    f.running = left
+    ended
+}
+
+fn ended_ms(r: ix.store.RequestRow) -> i64 { r.ended_ms ?? r.started_ms }
+
+/// The last `most` requests that hold, the oldest first.
+pub fn past(w: Wanted, most: u64) -> Vec<ix.store.RequestRow> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<ix.store.RequestRow> = []
+    let f = ix.store.JournalFilter { project: w.project.clone(), limit: PIECE }
+    if w.failed { f.state = .Some(.Failed) }
+    if w.keys is .Some(keys) && keys.len() == 1 { f.key = .Some(keys[0].clone()) }
+    // Somebody who asks for a rare thing should not wait for a month of requests.
+    for _ in 0..40 {
+        if out.len() >= most { break }
+        let page = ix.store.journal(f, .All)?
+        for r in page { if out.len() < most && !(state_of(r) is .Running) && w.holds(r) { out.push(r.clone()) } }
+        if page.len().to_i64() < PIECE { break }
+        f.after = .Some((0i64, page[page.len() - 1].seq))
+    }
+    out.sort_by_key({ r => ended_ms(r) })
+    out
+}
+
+/// How the columns share a line.
+@derive(Copy, Eq, Show)
+struct Columns {
+    gap: u64
+    /// 0: there is no room for it.
+    key: u64
+    /// 0 as well.
+    model: u64
+    /// Without the provider in front.
+    short_model: bool
+    outcome: u64
+    number: u64
+}
+
+priv const TIME: u64 = 8
+priv const CODE: u64 = 3
+/// Enough of a number to find the request with `ix show`: `ixr_` and the time to a millisecond.
+priv const SHORT_NUMBER: u64 = 14
+priv const WHOLE_NUMBER: u64 = 30
+
+fn Columns.for_width(width: u64) -> Columns {
+    let gap: u64 = if width >= 100 { 2 } else { 1 }
+    let number = if width >= 120 { WHOLE_NUMBER } else { SHORT_NUMBER }
+    // The longest reason has 23 letters.
+    let outcome: u64 = if width >= 80 { 23 } else { 20 }
+    // A telephone: when, how it ended and the number to ask about.
+    if width < 56 { return Columns { gap, key: 0, model: 0, short_model: true, outcome: width.saturating_sub(TIME + CODE + number + 3 * gap), number } }
+    let left = width - TIME - CODE - outcome - number - 5 * gap
+    let key = std.num.min(left * 3 / 8, 24)
+    let model = std.num.min(left - key, 36)
+    if model < 12 { return Columns { gap, key: left + gap, model: 0, short_model: true, outcome, number } }
+    Columns { gap, key, model, short_model: model < 24, outcome, number }
+}
+
+fn Columns.join(c: Columns, cells: Vec<str>) -> str {
+    let space = if c.gap == 1 { " " } else { "  " }
+    std.text.join(cells, space).trim_end()
+}
+
+pub fn heading(p: Paper) -> str {
+    let c = Columns.for_width(p.width)
+    let cells: Vec<str> = [fit("ended", TIME), fit("", CODE)]
+    if c.key > 0 { cells.push(fit("key", c.key)) }
+    if c.model > 0 { cells.push(fit("model", c.model)) }
+    cells.push(fit(if c.outcome < 20 { "cost or reason" } else { "took, cost or reason" }, c.outcome))
+    cells.push("number")
+    p.tint(c.join(cells), .Quiet)
+}
+
+/// One request that is over. `key` is its name.
+pub fn told_in_line(r: ix.store.RequestRow, key: str, calendar: ix.desk.Calendar, p: Paper) -> str {
+    let c = Columns.for_width(p.width)
+    let state = state_of(r)
+    let at = ended_ms(r)
+    let status = if r.http_status is .Some(n) { "$n" } else { "-" }
+    let tone: Tone = match state { .Ok => .Plain, .Running => .Quiet, .Cancelled => .Uneasy, .Failed | .Interrupted => .Bad }
+    let cells: Vec<str> = [
+        p.tint(ix.words.clock_to_second(at, calendar.offset_ms(at)), .Quiet),
+        p.tint(fit(status, CODE), if state is .Ok { .Good } else { tone }),
+    ]
+    if c.key > 0 { cells.push(fit(if r.key == "" { "unknown key" } else { key }, c.key)) }
+    if c.model > 0 {
+        let whole = r.provider != "" && !c.short_model
+        cells.push(fit(if whole { "${r.provider}/${r.model}" } else { r.model }, c.model))
+    }
+    cells.push(p.tint(if state is .Ok { took_and_cost(r, c.outcome) } else { fit(r.reason ?? state.word(), c.outcome) }, tone))
+    cells.push(p.tint(r.id[..r.id.floor_char_boundary(c.number)].clone(), .Quiet))
+    c.join(cells)
+}
+
+/// The line under a refusal after which others of the same key were not kept. Empty: there were none.
+pub fn told_more(r: ix.store.RequestRow, p: Paper) -> str {
+    if r.more <= 0 { "" } else { p.tint("          and ${ix.words.grouped(r.more)} more like this", .Quiet) }
+}
+
+priv fn took_and_cost(r: ix.store.RequestRow, width: u64) -> str {
+    let time = ix.words.took(std.num.max(r.done_us ?? 0, 0).to_u64())
+    let cost = if r.cost is .Some(pico) { ix.words.dollars(pico) } else { "no price" }
+    if width < 20 { return fit(cost, width) }
+    "${fit_right(time, width / 2 - 1)} ${fit_right(cost, width - width / 2)}"
+}
+
+/// What runs at the moment, for the last line of a terminal.
+pub fn running_line(f: Follower, w: Wanted, names: ix.store.Names, now_ms: i64, p: Paper) -> str {
+    let mine = [r.clone() for r in f.running if w.holds(ix.store.RequestRow { state: ix.core.State.Failed.number(), ..r.clone() })]
+    if mine.is_empty() { return "" }
+    // They stand in the order in which they began.
+    let oldest = mine[0]
+    let time = ix.words.took(std.num.max(now_ms.saturating_sub(oldest.started_ms), 0).to_u64().saturating_mul(1000))
+    let who = "${names.key_name(oldest.key)}, ${oldest.model}"
+    let text = if mine.len() == 1 { "1 running for $time: $who" } else { "${mine.len()} running, the longest for $time: $who" }
+    p.tint(ix.words.clip(text, p.width - 1), .Quiet)
+}

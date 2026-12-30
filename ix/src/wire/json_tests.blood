@@ -1,0 +1,352 @@
+namespace ix.wire
+
+priv const TOP_KEYS: [str; 21] = [
+    "model", "model", "model", "models", "tools", "tools", "plugins", "fallbacks", "background", "stream", "moderation", "compound_custom", "safety_model",
+    "messages", "system", "metadata", "input", "deferred", "mode", "models2", "",
+]
+priv const DEEP_KEYS: [str; 18] = [
+    "model", "models", "tools", "stream", "type", "text", "content", "parameters", "svg", "judge_model", "analysis_models", "model_name", "allowed_models",
+    "fallbacks", "input_schema", "properties", "examples", "metadata",
+]
+/// Keys that some parser takes for one of ours, and keys that only look like it.
+priv const NEAR_KEYS: [str; 12] = [
+    "Model", "MODELS", "Tools", "context_window_Fallbacks", "toolſ", "model\u{7f}", " model", "Judge_Model", "remodel", "excluded_models", "Messages", "supermodels",
+]
+priv const WORDS: [str; 16] = [
+    "", "claude-opus-5-6", "gpt-6.3", "openai/gpt-6.3", "a \\\"quoted\\\" word", "\\\\", "\\\\\\\"", "}]{[,:", "\\u0041\\n", "привет",
+    "a line of text that is longer than one block of sixty four bytes, with } and { and : in it", "\\\"model\\\":\\\"dear\\\"",
+    "model", "\\/", "[1,2,3]", "tool",
+]
+priv const NUMBERS: [str; 10] = ["0", "-0", "7", "42", "-1.5", "2e3", "1E-7", "0.25", "123456789012345678", "3.0e+1"]
+priv const BASE64: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+priv fn draw_blank(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    let blanks: [u8] = " \n\t\r"
+    for _ in 0..t.pick(9).saturating_sub(6) { out.push_byte(blanks[t.pick(4)]) }
+}
+
+priv fn draw_string(mut t: std.Tape, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    if t.pick(12) == 0 {
+        // An image, or something that is just too short to be one.
+        for _ in 0..t.pick(9) + 3 { out.push_str(BASE64) }
+    } else {
+        for _ in 0..t.pick(3) + 1 { out.push_str(WORDS[t.pick(16)]) }
+    }
+    out.push_byte('"')
+}
+
+priv fn draw_any(mut t: std.Tape, mut out: std.bytes.Bytes, depth: u64) {
+    match t.pick(if depth == 0 { 5 } else { 8 }) {
+        0 => out.push_str(NUMBERS[t.pick(10)])
+        1 => out.push_str("null")
+        2 => out.push_str(if t.bool() { "true" } else { "false" })
+        3 | 4 => draw_string(mut t, mut out)
+        5 => draw_list(mut t, mut out, depth - 1)
+        _ => draw_members(mut t, mut out, depth - 1, false)
+    }
+}
+
+priv fn draw_list(mut t: std.Tape, mut out: std.bytes.Bytes, depth: u64) {
+    out.push_byte('[')
+    for i in 0..t.pick(4) {
+        if i > 0 { out.push_byte(',') }
+        draw_blank(mut t, mut out)
+        draw_any(mut t, mut out, depth)
+        draw_blank(mut t, mut out)
+    }
+    out.push_byte(']')
+}
+
+/// `model` with an escape in it, and the same length without.
+priv const ODD_KEY: str = "mod\\u0065l"
+priv const ODD_MARK: str = "mod_u0065l"
+
+priv fn draw_members(mut t: std.Tape, mut out: std.bytes.Bytes, depth: u64, top: bool) {
+    out.push_byte('{')
+    draw_blank(mut t, mut out)
+    for i in 0..t.pick(if top { 8 } else { 4 }) {
+        if i > 0 { out.push_byte(',') }
+        draw_blank(mut t, mut out)
+        let key: str = if t.pick(60) == 0 { NEAR_KEYS[t.pick(12)].clone() } else if top { TOP_KEYS[t.pick(21)].clone() } else { DEEP_KEYS[t.pick(18)].clone() }
+        out.push_byte('"')
+        out.push_str(if t.pick(80) == 0 { ODD_KEY } else { key })
+        out.push_byte('"')
+        draw_blank(mut t, mut out)
+        out.push_byte(':')
+        draw_blank(mut t, mut out)
+        draw_below(mut t, mut out, depth, std.text.ascii_lower_str(key))
+        draw_blank(mut t, mut out)
+    }
+    out.push_byte('}')
+}
+
+/// Mostly what real requests have behind such a key, and sometimes anything.
+priv fn draw_below(mut t: std.Tape, mut out: std.bytes.Bytes, depth: u64, key: str) {
+    if t.pick(5) == 0 || depth < 2 { draw_any(mut t, mut out, depth); return }
+    let plain = t.bool()
+    match key {
+        "fallbacks" if plain => out.push_str("\"default\""),
+        "stream" | "background" | "deferred" if plain => out.push_str("true"),
+        "tools" | "plugins" | "fallbacks" | "requests" | "messages" | "examples" => {
+            out.push_byte('[')
+            for i in 0..t.pick(4) {
+                if i > 0 { out.push_byte(',') }
+                if t.pick(4) == 0 { draw_any(mut t, mut out, depth - 2) } else { draw_members(mut t, mut out, depth - 2, false) }
+            }
+            out.push_byte(']')
+        }
+        "parameters" | "svg" | "moderation" | "compound_custom" | "metadata" | "input_schema" | "properties" => draw_members(mut t, mut out, depth - 1, false),
+        _ => if !key.contains("model") { draw_any(mut t, mut out, depth) }
+            else if key.ends_with("s") && plain { if t.bool() { draw_list(mut t, mut out, 1) } else { draw_members(mut t, mut out, depth - 1, false) } }
+            else { draw_string(mut t, mut out) },
+    }
+}
+
+priv fn draw_body(mut t: std.Tape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // Every place inside a block has to be tried.
+    for _ in 0..t.pick(64) { out.push_byte(' ') }
+    // Deep enough for a tool in the settings of a tool.
+    draw_members(mut t, mut out, 7, true)
+    draw_blank(mut t, mut out)
+    out.into_vec()
+}
+
+/// Bytes of the strings below `v` that are files.
+priv fn count_files(v: std.json.Value) -> u64 {
+    let sum: u64 = 0
+    match v {
+        .Str(s) => if is_file(s) { sum = s.len() },
+        .List(items) => for i in 0..items.len() { sum += count_files(items[i]) },
+        .Object { values, .. } => for i in 0..values.len() { sum += count_files(values[i]) },
+        _ => {},
+    }
+    sum
+}
+
+/// The slow way: a tree of the whole body.
+/// `.None` when it is not a JSON object.
+priv fn slow_read(body: [u8]) -> Option<Found> {
+    let marked = std.text.from_utf8_lossy(body).replace(ODD_KEY, ODD_MARK)
+    let tree = (try std.json.Value.parse_bytes(marked)).ok()?
+    if !(tree is .Object { .. }) { return .None }
+    let out = Found { whole: true, stopped_at: body.len(), file_bytes: count_files(tree) }
+    look_into(mut out, tree, true, false)
+    .Some(out)
+}
+
+/// `top`: this is the body itself. `named`: a text in this list is a name, and so is one in a list of an object in it.
+priv fn look_into(mut f: Found, v: std.json.Value, top: bool, named: bool) {
+    match v {
+        .List { items } => for i in 0..items.len() {
+            match items[i] {
+                .Str(s) => if named { note_other(mut f, plain_name(s), 0, 0) },
+                .Object { .. } => look_into(mut f, items[i], false, named),
+                _ => look_into(mut f, items[i], false, false),
+            }
+        },
+        .Object { keys, values } => for i in 0..keys.len() { look_at(mut f, keys[i], values[i], top, named) },
+        _ => {},
+    }
+}
+
+priv fn look_at(mut f: Found, key: str, v: std.json.Value, top: bool, in_entry: bool) {
+    // The marked key is `model`, written with an escape.
+    if key == ODD_MARK { f.odd_key = true; look_at(mut f, "model", v, top, in_entry); return }
+    let raw: [u8] = key
+    if raw.any({ c => c <= ' ' || c > '~' }) { f.odd_key = true }
+    if top && key == "model" {
+        match v { .Null => {}, .Str(s) => note_model(mut f, plain_name(s), 0, 0), _ => note_model(mut f, .None, 0, 0) }
+        return
+    }
+    let low = std.text.ascii_lower_str(key)
+    if top && low == "model" { f.other_case = true }
+    if top && (low == "background" || low == "deferred") {
+        match v { .Bool(false) | .Null => {}, .Str(_) => f.later_in_words = low.clone(), _ => f.later = low.clone() }
+    }
+    if match low { "messages" | "system" | "metadata" | "input" | "input_schema" | "properties" | "examples" => true, _ => false } { return }
+    let steps_in = low.ends_with("fallbacks")
+    let calls = steps_in || match low { "model" | "models" | "model_name" | "judge_model" | "analysis_models" | "safety_model" => true, _ => false }
+    match v {
+        .Str(s) => if calls && !(steps_in && s == "default") { note_other(mut f, plain_name(s), 0, 0) },
+        .List { .. } => look_into(mut f, v, false, calls || in_entry),
+        .Object { .. } => look_into(mut f, v, false, false),
+        .Bool(true) => if top && low == "stream" { f.stream = true },
+        _ => {},
+    }
+}
+
+test "the reader agrees with a tree on drawn bodies" {
+    let (named, twice, odd, others, files, streams, escaped, cased) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    for seed in 0..16_000u64 {
+        let t = std.tape.fresh(seed)
+        let body = draw_body(mut t)
+        let got = read_json(body)
+        let want = slow_read(body) ?? { assert false; return }
+        // A tree does not know where things stand, so the place is held against what stands there.
+        want.from = got.from
+        want.to = got.to
+        for i in 0..std.num.min(want.others.len(), got.others.len()) {
+            let m = got.others[i].clone()
+            assert std.json.Value.parse_bytes(body[m.from..m.to])? == .Str(m.name.clone())
+            want.others[i] = Mention { name: want.others[i].name.clone(), from: m.from, to: m.to }
+        }
+        if want != got { let _ = dbg("seed $seed: ${std.text.from_utf8_lossy(body)}\ngot  $got\nwant $want") }
+        assert want == got
+        if got.model is .Some(name) {
+            assert std.json.Value.parse_bytes(body[got.from..got.to])? == .Str(name.clone())
+            assert_renamed(body, Places { list: [Named { from: got.from, to: got.to }] }, ["x", "openai/gpt-6.3 \"quoted\" \\ é", name.clone(), "$name-and-more"])
+        }
+        if got.models == 1 && got.model is .Some(_) { named += 1 }
+        if got.models > 1 { twice += 1 }
+        if got.odd_name { odd += 1 }
+        if got.others.len() > 1 { others += 1 }
+        if got.file_bytes > 0 { files += 1 }
+        if got.stream { streams += 1 }
+        if got.odd_key { escaped += 1 }
+        if got.other_case { cased += 1 }
+    }
+    // The drawing reaches every case often enough to mean something.
+    assert named > 1_000 && twice > 500 && odd > 500 && others > 500 && files > 500 && streams > 500 && escaped > 500 && cased > 50
+}
+
+/// The same structure with harmless strings: what stands inside them is not ours to judge.
+priv fn with_plain_strings(body: [u8]) -> Vec<u8> {
+    let out = body.to_vec()
+    let inside = false
+    let i: u64 = 0
+    while i < out.len() {
+        let c = out[i]
+        if !inside {
+            inside = c == '"'
+        } else if c == '"' {
+            inside = false
+        } else if c == '\\' {
+            std.bytes.set_byte(mut out, i, 'x')
+            i += 1
+            if i < out.len() { std.bytes.set_byte(mut out, i, 'x') }
+        } else if c < ' ' || c >= 0x80 {
+            std.bytes.set_byte(mut out, i, 'x')
+        }
+        i += 1
+    }
+    out
+}
+
+test "the reader refuses exactly the bodies that a tree refuses" {
+    let (whole, broken) = (0u64, 0u64)
+    for seed in 0..30_000u64 {
+        let t = std.tape.fresh(seed)
+        let body = draw_body(mut t)
+        let at = t.pick(body.len())
+        let noise = "{}[]:,\"\\ \n01tfn-.eE\u{7f}é"
+        let raw: [u8] = noise
+        match t.pick(4) {
+            0 => body.truncate(at)
+            1 => std.bytes.set_byte(mut body, at, raw[t.pick(raw.len())])
+            2 => { let _ = body.remove(at)? }
+            _ => body.insert(at, raw[t.pick(raw.len())])?
+        }
+        let want = slow_read(with_plain_strings(body)) is .Some(_)
+        let got = read_json(body)
+        if got.whole != want { let _ = dbg("seed $seed: ${std.text.from_utf8_lossy(body)}") }
+        assert got.whole == want
+        assert got.stopped_at <= body.len()
+        if want { whole += 1 } else { broken += 1 }
+    }
+    assert whole > 3_000 && broken > 10_000
+}
+
+/// Reads the first `n` bytes twice: as they stand in `whole`, and alone. What lies behind the end may change nothing.
+priv fn read_start(whole: [u8], n: u64) -> Found {
+    let alone = read_json(whole[..n].to_vec())
+    assert read_json(whole[..n]) == alone
+    alone
+}
+
+test "a body may break off anywhere in a long string" {
+    // Behind every cut stands what would end the string and the body. The string begins at every place of a block and
+    // ends at every place of the blocks that are read in larger steps.
+    for pad in 0..66u64 {
+        let whole = "${" ".repeat(pad)}{\"a\":\"${"x".repeat(420)}\"}"
+        for n in pad + 7..whole.len() {
+            let found = read_start(whole, n)
+            assert !found.whole && found.stopped_at == n && found.file_bytes == 0
+        }
+        assert read_start(whole, whole.len()).whole
+    }
+    for seed in 0..6_000u64 {
+        let t = std.tape.fresh(seed)
+        let whole = std.bytes.Bytes.new()
+        whole.push_str("${" ".repeat(t.pick(70))}{\"model\":\"m\",\"a\":\"")
+        for _ in 0..t.pick(5) {
+            match t.pick(4) {
+                0 => whole.push_str("x".repeat(t.pick(700)))
+                1 => whole.push_str(BASE64.repeat(t.pick(12)))
+                2 => whole.push_str("\\\\".repeat(t.pick(70)))
+                _ => whole.push_str(["\\\"", "\\n", "\u{1}", "é", "\\u0022"][t.pick(5)])
+            }
+        }
+        whole.push_str("\",\"b\":[1,\"z\"]}")
+        for _ in 0..6 {
+            let n = t.pick(whole.len())
+            assert !read_start(whole, n).whole
+        }
+        assert read_start(whole, whole.len()).whole
+    }
+}
+
+test "bytes without any sense do no harm" {
+    for seed in 0..20_000u64 {
+        let t = std.tape.fresh(seed)
+        let body: Vec<u8> = []
+        let dense = t.bool()
+        let signs: [u8] = "{{[[}}]]::,,\"\"\\\\ 1tn"
+        for _ in 0..t.pick(400) { body.push(if dense { signs[t.pick(signs.len())] } else { t.pick(256).to_u8() }) }
+        let want = slow_read(with_plain_strings(body)) is .Some(_)
+        assert read_json(body).whole == want
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_flat(body: [u8]) -> Found { read_json(body) }
+
+test "reading allocates nothing" {
+    let found = read_flat(r#"{"messages":[{"role":"user","content":"a \"b\" c"}],"stream":true,"model":"claude-opus-5-6","tools":[{"name":"Read"}]}"#)
+    assert found.whole && found.stream && found.model == .Some("claude-opus-5-6")
+}
+
+test "damage inside a string is left to the provider" {
+    // A raw line break, a bad escape, half of an emoji, and bytes that are not UTF-8.
+    for text in ["a\nb", "C:\\dir", "\\ud83d", "\\u12", "\t"] {
+        let found = read_json("{\"model\":\"m\",\"input\":\"$text\"}")
+        assert found.whole && found.model == .Some("m")
+    }
+    assert read_json(b"{\"model\":\"m\",\"input\":\"\xff\xc0\x22}").whole
+}
+
+priv fn deep(n: u64) -> str { "{\"model\":\"m\",\"a\":${"[".repeat(n)}${"]".repeat(n)}}" }
+
+test "nesting has an end" {
+    assert read_json(deep(MAX_NESTING - 1)).whole
+    assert !read_json(deep(MAX_NESTING)).whole
+    assert !read_json("[".repeat(100_000)).whole
+}
+
+test "every string is measured wherever it begins" {
+    let picture = BASE64.repeat(8)
+    let files = 0u64
+    for pad in 0..130u64 {
+        let body = "{\"p\":\"${"x".repeat(pad)}\",\"model\":\"m\",\"source\":\"$picture\",\"url\":\"data:image/png;base64,$picture\",\"text\":\"${"word ".repeat(200)}\"}"
+        let found = read_json(body)
+        assert found.whole && found.model == .Some("m")
+        files = found.file_bytes
+        assert files == picture.len() * 2 + "data:image/png;base64,".len()
+    }
+    // PHP writes `\/`, and some encoders break base64 into lines.
+    assert read_json("{\"a\":\"${"iVBOR\\/w0K\\n".repeat(60)}\"}").file_bytes == 60 * 12
+    // An SVG is text, and so is a short key.
+    assert read_json("{\"a\":\"data:image/svg+xml;utf8,<svg ${"width=1 ".repeat(100)}>\"}").file_bytes == 0
+    assert read_json("{\"a\":\"$BASE64\"}").file_bytes == 0
+}

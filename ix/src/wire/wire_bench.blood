@@ -1,0 +1,128 @@
+namespace ix.wire
+
+/// The body of a coding agent, about `size` bytes: prose, code full of escapes, calls of tools and their results.
+priv fn agent_body(size: u64, model_first: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(size + 4_096)
+    b.push_byte('{')
+    if model_first { b.push_str(r#""model":"anthropic/claude-opus-5-6","#) }
+    b.push_str(r#""messages":[{"role":"user","content":[{"type":"text","text":"Please look at the gateway and tell me why the second stream stops."}]}"#)
+    let turn: u64 = 0
+    while b.len() < size {
+        b.push_str(r#",{"role":"assistant","content":[{"type":"text","text":"I'll read the file first, then run the tests."},{"type":"tool_use","id":"toolu_01"#)
+        b.push_u64(turn)
+        b.push_str(r#"","name":"Read","input":{"file_path":"/home/alice/project/src/server/stream.ts","offset":120,"limit":80}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01"#)
+        b.push_u64(turn)
+        b.push_str(r#"","content":"   120\texport async function pipe(req: Request, res: Response) {\n   121\t  const upstream = await fetch(url, { method: \"POST\", headers, body });\n   122\t  if (!upstream.ok) {\n   123\t    throw new Error(`upstream said ${upstream.status}`);\n   124\t  }\n   125\t  for await (const chunk of upstream.body) {\n   126\t    res.write(chunk);\n   127\t  }\n   128\t  res.end();\n   129\t}\n   130\t\n   131\t/** Everything that is not a stream goes through here. Комментарий бывает и на русском. */\n","is_error":false,"cache_control":{"type":"ephemeral"}}]}"#)
+        turn += 1
+    }
+    b.push_str(r#"],"tools":[{"name":"Read","description":"Reads a file","input_schema":{"type":"object","properties":{"file_path":{"type":"string"}}}}],"max_tokens":32000,"stream":true"#)
+    if !model_first { b.push_str(r#","model":"anthropic/claude-opus-5-6""#) }
+    b.push_byte('}')
+    b.into_vec()
+}
+
+priv fn run_read(mut b: std.perf.Bencher, body: Vec<u8>) -> u64 {
+    b.set_bytes_per_iter(body.len())
+    let last: u64 = 0
+    while b.step() {
+        let got = read_body(.Messages, .None, "application/json", "", body)
+        last = got.places.list.len() + got.others.len()
+    }
+    last.black_box()
+}
+
+pub fn bench_wire_body_100k_model_first(mut b: std.perf.Bencher) -> u64 { run_read(mut b, agent_body(100_000, true)) }
+pub fn bench_wire_body_100k_model_last(mut b: std.perf.Bencher) -> u64 { run_read(mut b, agent_body(100_000, false)) }
+pub fn bench_wire_body_2m_model_first(mut b: std.perf.Bencher) -> u64 { run_read(mut b, agent_body(2_000_000, true)) }
+pub fn bench_wire_body_2m_model_last(mut b: std.perf.Bencher) -> u64 { run_read(mut b, agent_body(2_000_000, false)) }
+pub fn bench_wire_body_32m_model_first(mut b: std.perf.Bencher) -> u64 { run_read(mut b, agent_body(32_000_000, true)) }
+pub fn bench_wire_body_32m_model_last(mut b: std.perf.Bencher) -> u64 { run_read(mut b, agent_body(32_000_000, false)) }
+
+/// `piece` over and over between `head` and `tail`, 2 MB in all.
+priv fn repeated(head: str, piece: str, tail: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(2_000_000 + head.len() + piece.len() + tail.len())
+    body.push_str(head)
+    while body.len() < 2_000_000 { body.push_str(piece) }
+    body.push_str(tail)
+    body.into_vec()
+}
+
+/// The worst that a client can send: a token in every byte, or keys that all have to be looked at. The reader runs on
+/// the thread that serves everybody.
+pub fn bench_wire_body_2m_of_numbers(mut b: std.perf.Bencher) -> u64 { run_read(mut b, repeated(r#"{"model":"m","input":[1"#, ",1", "]}")) }
+pub fn bench_wire_body_2m_of_keys(mut b: std.perf.Bencher) -> u64 { run_read(mut b, repeated(r#"{"model":"m","tools":[{"a":1"#, r#","a":1"#, "}]}")) }
+
+/// Two hundred tools with their schemas, 100 KB: the most keys that an honest request has us look at.
+pub fn bench_wire_body_200_tools(mut b: std.perf.Bencher) -> u64 {
+    let body = std.bytes.Bytes.new()
+    body.push_str(r#"{"model":"gpt-6.3","input":"hi","tools":[{"type":"web_search"}"#)
+    for i in 0..200u64 {
+        body.push_str(r#",{"type":"function","name":"tool_"#)
+        body.push_u64(i)
+        body.push_str(r#"","description":"Reads a file from the project. Lines are numbered from 1, and a long file comes in pieces.","strict":true,"parameters":{"type":"object","properties":{"file_path":{"type":"string","description":"The absolute path of the file"},"offset":{"type":"integer","description":"The line to begin with"},"limit":{"type":"integer","minimum":1}},"required":["file_path","offset","limit"],"additionalProperties":false}}"#)
+    }
+    body.push_str("]}")
+    run_read(mut b, body.into_vec())
+}
+
+/// The name loses its provider in place, then gets it back, which takes a copy: both ways of [[rename]].
+pub fn bench_wire_splice_2m_there_and_back(mut b: std.perf.Bencher) -> u64 {
+    let body = agent_body(2_000_000, true)
+    let places = read_body(.Messages, .None, "application/json", "", body).places
+    b.set_bytes_per_iter(2 * body.len())
+    while b.step() {
+        body = rename(mut places, move body, "claude-opus-5-6")
+        body = rename(mut places, move body, "anthropic/claude-opus-5-6")
+    }
+    body.len().black_box()
+}
+
+// The tests read these two as well. They stand here because a build loads benches and leaves tests out.
+
+/// A request with exactly these header lines, as the HTTP parser hands it over.
+priv fn asked(target: str, lines: [u8]) -> http.Request { asked_by("POST", target, lines) }
+
+priv fn asked_by(method: str, target: str, lines: [u8]) -> http.Request { whole(method, target, lines, "") }
+
+priv fn asked_with(target: str, lines: [u8], body: [u8]) -> http.Request { whole("POST", target, lines, body) }
+
+priv fn whole(method: str, target: str, lines: [u8], body: [u8]) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("$method $target HTTP/1.1\r\n")
+    let from = rx.len()
+    rx.push_bytes(lines)
+    let to = rx.len()
+    rx.push_str("\r\n")
+    let head = http.RequestHead {
+        method: if method == "GET" { .Get } else { .Post },
+        target: std.bytes.Span { off: (method.len() + 1).to_u32(), len: target.len().to_u32() },
+        path_len: std.bytes.find_byte(target, 0, target.len(), '?').to_u32(), minor: 1,
+        headers: std.bytes.Span { off: from.to_u32(), len: (to - from).to_u32() }, header_count: 0, content_length: 0,
+        chunked: false, keep_alive: true,
+    }
+    let at = std.bytes.Span { off: rx.len().to_u32(), len: body.len().to_u32() }
+    rx.push_bytes(body)
+    http.Request.from_wire(http.WireRequest { head, body: at }, move rx)
+}
+
+/// Header lines that Claude Code 2.1.357 sent with both of its key variables set. Captured, keys and identifiers replaced.
+priv const CLAUDE_CODE: str = "Accept: application/json\r\nAuthorization: Bearer sk-ix-0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\nContent-Type: application/json\r\nUser-Agent: claude-cli/2.1.357 (external, sdk-cli)\r\nX-Claude-Code-Session-Id: 1761537b-4088-42c7-96f9-b86c4aa880ed\r\nX-Stainless-Arch: arm64\r\nX-Stainless-Lang: js\r\nX-Stainless-OS: MacOS\r\nX-Stainless-Package-Version: 0.128.0\r\nX-Stainless-Retry-Count: 0\r\nX-Stainless-Runtime: node\r\nX-Stainless-Runtime-Version: v26.12.1\r\nX-Stainless-Timeout: 600\r\nanthropic-beta: claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,effort-2025-11-24\r\nanthropic-dangerous-direct-browser-access: true\r\nanthropic-version: 2023-06-01\r\nx-api-key: sk-ix-0123456789abcdefghijklmnopqrstuvwxyzABCDEFG\r\nx-app: cli\r\nx-claude-1p-request-class: main\r\nx-claude-code-prompt-id: e0edf1ba-567d-408d-a4c9-ab6207411907\r\nx-claude-code-request-class: main\r\nx-ix-project: demo\r\nConnection: keep-alive\r\nHost: gateway.example.com\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nContent-Length: 50107\r\n"
+
+/// Everything about a request but its body: where it goes, whose it is, which fields go on.
+pub fn bench_wire_claude_code_request(mut b: std.perf.Bencher) -> u64 {
+    let lines: [u8] = CLAUDE_CODE
+    let req = asked("/v1/messages?beta=true", lines)
+    let last: u64 = 0
+    while b.step() {
+        let way = (try route("POST", "/v1/messages?beta=true")).ok() ?? break
+        let kept: u64 = 0
+        let at: u64 = 0
+        while at < lines.len() {
+            let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+            if keeps_request_header(lines[at..std.bytes.find_byte(lines, at, end, ':')]) { kept += 1 }
+            at = end + 1
+        }
+        last = way.target.len() + candidates(req).len() + kept + session_of(req).len() + client_of(req.header("user-agent") ?? "").len()
+    }
+    last.black_box()
+}

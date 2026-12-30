@@ -1,0 +1,236 @@
+/// Connecting a computer with one line in a terminal. What the scripts do: `connect/connect.sh` and `connect/connect.ps1`.
+namespace ix.site
+
+@derive(Copy)
+priv enum Call { Plain, Undo, Script, Project, Peek, Claim, Mine, Report, Leave, Repository }
+
+priv const CALLS: [(http.Method, str, Call); 12] = [
+    (.Get, "/connect", .Plain),
+    (.Get, "/connect.ps1", .Plain),
+    (.Get, "/connect/undo", .Undo),
+    (.Get, "/connect/undo.ps1", .Undo),
+    (.Get, "/connect/self", .Mine),
+    (.Put, "/connect/self", .Report),
+    (.Delete, "/connect/self", .Leave),
+    (.Get, "/connect/project/{id}", .Project),
+    (.Put, "/connect/project/{id}/repository", .Repository),
+    (.Get, "/connect/{code}", .Script),
+    (.Get, "/connect/{code}/key", .Peek),
+    (.Post, "/connect/{code}/claim", .Claim),
+]
+
+/// How many route numbers this module takes.
+pub const ROUTES: u32 = 12
+
+pub fn route(mut b: http.RouterBuilder, first: u32) fails { http.RouteConflict } {
+    for i in 0..CALLS.len() { b.add_with_plan(CALLS[i].0, CALLS[i].1, first + i.to_u32(), ix.manage.plan(.Worker))? }
+}
+
+/// `route`: counted from `first`.
+pub fn handle(a: ix.manage.About, route: u32, req: http.Request, now_ms: i64) -> http.Response
+    needs { ix.desk.Rest, ix.desk.Reload, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random }
+{
+    if route >= ROUTES { return http.Response.status(404) }
+    let reply = perform(a, CALLS[route.to_u64()].2, req, now_ms) catch { e => ix.manage.no_database(e) }
+    reply.with_header("cache-control", "no-store")
+}
+
+priv fn perform(a: ix.manage.About, call: Call, req: http.Request, now_ms: i64) -> http.Response
+    needs { ix.desk.Rest, ix.desk.Reload, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random } fails { sql.Error }
+{
+    let h = ix.manage.here(a, now_ms)?
+    let word = ix.manage.segment(req, 0)
+    let ip = ix.access.address_of(req)
+    // The end of the address names the script, so a line does the same wherever it is typed: nobody guesses the system from
+    // what the client calls itself.
+    let shell: Shell = if req.path().ends_with(".ps1") { .PowerShell } else { .Sh }
+    let bare = if word.ends_with(".ps1") { word[..word.len() - 4].clone() } else { word.clone() }
+    try {
+        match call {
+            .Plain => a.site.script(shell, .Connect, h, ""),
+            .Undo => a.site.script(shell, .Undo, h, ""),
+            // Any other word is told that the line has expired, and never gets into the script.
+            .Script => a.site.script(shell, .Connect, h, if is_code(bare) { bare } else { "expired" }),
+            .Project => if is_project(bare) { a.site.script(shell, .Project, h, bare) } else { only_says(shell, "There is no such project.") },
+            .Peek => {
+                let line = ix.store.open_line(ix.core.Digest.of(word), now_ms)? ?? return gone()
+                let key = key_of(line.key)? ?? return gone()
+                if idle(h, key)? is .Some(refusal) { return refusal }
+                let kit = ix.manage.kit(a, h, key.id)? ?? return gone()
+                if kit.nothing_yet() is .Some(why) { return ix.manage.problem(409, "no_models", why) }
+                http.Response.json(200, Peek { access: kit.access(ix.programs.Chosen.read(line.setup)), seconds_left: (line.expires_ms - now_ms) / 1000 })
+            },
+            .Claim => claim(a, h, word, req.body_bytes(), ip)?,
+            .Mine => {
+                let m = machine(req)? ?? return no_key()
+                let kit = ix.manage.kit(a, h, m.key)? ?? return no_key()
+                if kit.nothing_yet() is .Some(why) { return ix.manage.problem(409, "no_models", why) }
+                let failure = ix.look.last_failure(m, ix.look.Here {
+                    data: a.config.data.clone(), public_url: h.public_url.clone(), calendar: h.calendar.clone(), text_days: h.settings.text_days, now_ms,
+                })?
+                let access = kit.access(ix.programs.Chosen.of_device(m.setup, ix.manage.words(m.tools)))
+                http.Response.json(200, Myself { device: m.id.clone(), last_request_ms: ix.store.last_sent_ms(m, now_ms)? ?? 0, failure, access })
+            },
+            .Report => {
+                let m = machine(req)? ?? return no_key()
+                let tools = ix.manage.read<Report>(req.body_bytes())?.tools
+                for t in tools { if !ix.programs.is_known(t, a.site.programs) { fail ix.store.Refused.Invalid { why: "There is no program \"$t\" here." } } }
+                let given = ix.manage.part(req.body_bytes(), "setup")
+                let setup: Option<str> = if given is .Some(g) { .Some(ix.programs.told(ix.programs.Chosen.read(m.setup), g, a.site.programs)?.text()) } else { .None }
+                ix.store.report_setup(m.id, .Some(std.json.encode(tools)), setup)?
+                http.Response.no_content()
+            },
+            .Leave => {
+                let m = machine(req)? ?? return no_key()
+                ix.store.durable()?
+                let by = ix.store.Author { actor: m.id.clone(), ip, now_ms }
+                sql.tx_write(|mut tx: sql.Tx| ix.store.remove_device(mut tx, by, m.key, .All, m.id)?)?
+                ix.manage.put_in_force()?
+                http.Response.no_content()
+            },
+            .Repository => repository(h, word, req, ip)?,
+        }
+    } catch {
+        ix.store.Refused.Invalid { why } | ix.store.Refused.NameTaken { why } => ix.manage.problem(400, "invalid", why),
+        ix.store.Refused.InUse { why } => ix.manage.problem(409, "in_use", why),
+        ix.store.Refused.NotAllowed { why } => ix.manage.problem(403, "not_allowed", why),
+        ix.store.Refused.NotFound { why } => ix.manage.problem(404, "not_found", why),
+        ix.manage.NotInForce { why } => ix.manage.problem(503, "storage_unavailable", "The change is saved, but the gateway could not take it over yet: $why."),
+        std.os.Errno { code } => ix.manage.problem(503, "storage_unavailable", "The system gave no random bytes: error $code."),
+        _ => ?,
+    }
+}
+
+@derive(std.Json)
+priv struct Peek {
+    @std.Json(flatten: true)
+    access: ix.programs.Access
+    seconds_left: i64
+}
+
+@derive(std.Json)
+priv struct Myself {
+    device: str
+    /// A program can answer without ever coming to us, so the script looks whether this moment moves. 0: no request within
+    /// an hour.
+    last_request_ms: i64
+    /// Why the last of them went wrong, ready to be shown: a program may repeat it in silence or tell it badly.
+    failure: Option<str>
+    @std.Json(flatten: true)
+    access: ix.programs.Access
+}
+
+@derive(std.Json)
+priv struct Claim {
+    secret: str
+    device: str
+    @std.Json(flatten: true)
+    access: ix.programs.Access
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Report {
+    tools: Vec<str>
+    setup: ix.programs.SetupPatch = ix.programs.SetupPatch {}
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Remote { remote: str }
+
+/// The computer says how it is called. Unknown fields are left alone: the script may be older or newer than we are.
+@derive(std.Json)
+priv struct Computer { name: str = "", system: str = "" }
+
+priv fn gone() -> http.Response { ix.manage.problem(410, "gone", "This line has expired or was already used.") }
+
+priv fn no_key() -> http.Response { ix.manage.problem(401, "unauthorized", "This key opens nothing here. Connect the computer again.") }
+
+/// 16 characters of the alphabet that codes are written in.
+priv fn is_code(word: str) -> bool {
+    if word.len() != 16 { return false }
+    for b in std.bytes.of_str(word) {
+        let ok = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z' && b != 'I' && b != 'L' && b != 'O' && b != 'U')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_project(word: str) -> bool { word != "" && word.len() <= 64 && ix.store.slug(word) == word }
+
+priv fn key_of(id: str) -> Option<ix.store.KeyRow> needs { sql.Db } fails { sql.Error } {
+    for k in ix.store.keys(.All)? { if k.id == id { return .Some(k.clone()) } }
+    .None
+}
+
+priv fn machine(req: http.Request) -> Option<ix.store.MachineRow> needs { sql.Db } fails { sql.Error } {
+    let secret = req.bearer() ?? return .None
+    ix.store.machine(ix.core.Digest.of(secret))?
+}
+
+/// A key that would be refused at its first request connects nothing: the computer stays as it is, and the line can still
+/// be used when the key works again. A limit that is used up does not count, it ends by itself.
+priv fn idle(h: ix.manage.Here, k: ix.store.KeyRow) -> Option<http.Response> needs { ix.desk.Rest, sql.Db } fails { sql.Error } {
+    let owner = ix.manage.standing(h, k.owner_kind, k.owner)? ?? ix.manage.Standing.gone(k)
+    let where = "${h.public_url}/#keys/${k.id}"
+    let (code, why): (str, str) = match ix.manage.key_state(h, k, owner)? {
+        "off" => ("key_inactive", "Key \"${k.name}\" is turned off. Turn it on at $where and run the line again."),
+        "expired" => ("key_expired", "Key \"${k.name}\" has expired. Extend it at $where and run the line again."),
+        "owner_suspended" => ("owner_suspended", "${owner.owner.name} is suspended, so key \"${k.name}\" does not work."),
+        "owner_blocked" => ("owner_blocked", "${owner.owner.name} is blocked, so key \"${k.name}\" does not work."),
+        "project_expired" => ("project_expired", "${owner.owner.name} has ended, so key \"${k.name}\" does not work. Extend it at ${h.public_url}/#projects/${k.owner} and run the line again."),
+        _ => return .None,
+    }
+    .Some(ix.manage.problem(403, code, why))
+}
+
+priv fn claim(a: ix.manage.About, h: ix.manage.Here, code: str, body: [u8], ip: str) -> http.Response
+    needs { ix.desk.Rest, ix.desk.Reload, sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Random } fails { sql.Error, std.os.Errno, ix.manage.NotInForce }
+{
+    if !is_code(code) { return gone() }
+    let digest = ix.core.Digest.of(code)
+    let line = ix.store.open_line(digest, h.now_ms)? ?? return gone()
+    if idle(h, key_of(line.key)? ?? return gone())? is .Some(refusal) { return refusal }
+    let told = (try std.json.decode_bytes<Computer>(body)).ok() ?? Computer {}
+    let secret = ix.store.new_secret()?
+    ix.store.durable()?
+    let name = machine_name(told.name)
+    let made = sql.tx_write(|mut tx: sql.Tx| ix.store.claim(mut tx, digest, name, secret, ip, h.now_ms)?)? ?? return gone()
+    ix.manage.put_in_force()?
+    let kit = ix.manage.kit(a, h, made.key)? ?? return gone()
+    let chosen = ix.programs.Chosen.read(made.setup)
+    // From here on it is that computer's own. What the line left open is decided now and does not change with the models.
+    ix.store.report_setup(made.device, .None, .Some(std.json.encode(kit.setup(chosen))))?
+    http.Response.json(200, Claim { secret: secret.text.clone(), device: made.device.clone(), access: kit.access(chosen) })
+}
+
+/// Whatever a computer calls itself, cut to 60 characters: a strange name must not stop anybody.
+priv fn machine_name(told: str) -> str {
+    let name: str = ""
+    for c in std.text.chars(one_line(told).trim()) { if std.text.char_count(name) < 60 { name.push_char(c) } }
+    if name.is_empty() { "Computer" } else { name }
+}
+
+priv fn repository(h: ix.manage.Here, project: str, req: http.Request, ip: str) -> http.Response
+    needs { ix.desk.Rest, ix.desk.Reload, sql.Db, sql.sqlite.Sqlite } fails { sql.Error, ix.store.Refused, ix.manage.NotInForce }
+{
+    let m = machine(req)? ?? return no_key()
+    let k = key_of(m.key)? ?? return no_key()
+    let owner = ix.manage.standing(h, k.owner_kind, k.owner)? ?? ix.manage.Standing.gone(k)
+    if k.owner_kind != ix.core.OwnerKind.Person.number() {
+        return ix.manage.problem(403, "project_key", "Key ${k.name} always counts as ${owner.owner.name}.")
+    }
+    let state = ix.manage.key_state(h, k, owner)?
+    if state != "ok" && state != "limited" { return ix.manage.problem(403, "not_allowed", "Key ${k.name} does not work now, so it cannot change anything.") }
+    let given = ix.manage.read<Remote>(req.body_bytes())?.remote
+    let remote = ix.wire.remote(given) ?? fail ix.store.Refused.Invalid { why: "\"$given\" is not the address of a repository." }
+    // A project that is closed to this person does not exist for them.
+    let open = ix.store.projects(.Own { person: k.owner.clone() })?
+    if !(open.any { p => p.id == project }) { fail ix.store.Refused.NotFound { why: "There is no project \"$project\"." } }
+    ix.store.durable()?
+    let by = ix.store.Author { actor: m.id.clone(), ip: ip.clone(), now_ms: h.now_ms }
+    sql.tx_write(|mut tx: sql.Tx| ix.store.put_repository(mut tx, by, k.owner, project, remote)?)?
+    ix.manage.put_in_force()?
+    http.Response.no_content()
+}

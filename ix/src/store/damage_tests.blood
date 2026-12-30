@@ -1,0 +1,57 @@
+namespace ix.store
+
+/// What a gateway does with the file, each step for itself, so that an error in one does not spare the next.
+priv fn use_all(n: u64) -> u64 needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } {
+    let failed: u64 = 0
+    if (try migrate()) is .Err(_) { failed += 1 }
+    if (try load_directory(1_000)) is .Err(_) { failed += 1 }
+    if (try write([start("n$n"), finish("n$n", bill(1, 2)), .More { id: "r7", more: 3 }], "two", plus_5())) is .Err(_) { failed += 1 }
+    if (try journal(JournalFilter { limit: 50 }, .All)) is .Err(_) { failed += 1 }
+    let t = Totals.new("three")
+    if (try record(mut t, [start("s$n"), finish("s$n", bill(1, 2))], plus_5())) is .Err(_) { failed += 1 }
+    if (try settle(mut t, Sign { instance: "three", started_ms: NOON }, NOON, plus_5())) is .Err(_) { failed += 1 }
+    if (try settle_others("two", NOON + SILENT_MS + 1, plus_5())) is .Err(_) { failed += 1 }
+    if (try bury(NOON + SILENT_MS + 1)) is .Err(_) { failed += 1 }
+    if (try sweep(1, NOON + 500 * DAY_MS)) is .Err(_) { failed += 1 }
+    if (try spending()) is .Err(_) { failed += 1 }
+    failed
+}
+
+/// We open the file as our own, so nobody reads all of it first. Whatever the disk hands back instead of what it was
+/// given has to come out as an error where it is read: a trap would end every running answer.
+test "a damaged file gives errors and never ends the process" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "ix.db")
+        provide { sql.sqlite.Open(path, options()) } {
+            migrate()?
+            fill()?
+            for i in 0..80u64 { let _ = write([start("r$i"), finish("r$i", bill(1, 2))], "one", plus_5())? }
+            let _ = write([start("runs")], "one", plus_5())?
+            sql.sqlite.Sqlite.pragma_exec("wal_checkpoint(TRUNCATE)")?
+        }
+        let sound = std.sys.Fs.read(path)?
+        let r = std.rand.seeded(seed)
+        let (noticed, unnoticed) = (0u64, 0u64)
+        for n in 0..40u64 {
+            let bytes = sound.clone()
+            // A few bytes anywhere, a sector of something else, or a file that ends too early.
+            match r.below(4) {
+                0 | 1 => for _ in 0..1 + r.below(20) { bytes[r.below(bytes.len())] = r.below(256).to_u8() },
+                2 => {
+                    let from = r.below(bytes.len() / 512) * 512
+                    let other = r.below(bytes.len() / 512) * 512
+                    for i in 0..512u64 { bytes[from + i] = sound[other + i] }
+                },
+                _ => bytes.truncate(r.below(bytes.len())),
+            }
+            for tail in ["-wal", "-shm"] { std.sys.Fs.remove("$path$tail") ?? () }
+            std.sys.Fs.write(path, bytes)?
+            let failed: Option<u64> = try { provide { sql.sqlite.Open(path, options()) } { use_all(n) } }
+            if (failed ?? 1) > 0 { noticed += 1 } else { unnoticed += 1 }
+        }
+        // The damage reached what is read, and some of it fell where nobody looks.
+        assert noticed > 0 && unnoticed > 0
+    }
+}

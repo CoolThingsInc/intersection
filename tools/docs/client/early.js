@@ -1,0 +1,2 @@
+// Runs before the first paint: the language, the theme and the chosen tabs must not flash.
+(page=>{page.className='js';try{for(const[key,value]of Object.entries(localStorage))if(key=='ix-theme')page.dataset.theme=value;else if(key=='ix.language'&&value!=page.lang){const other=document.querySelector(`link[hreflang="${value}"]`);if(other)location.replace(new URL(other.href).pathname+location.hash)}else if(key.startsWith('ix.tab.'))page.dataset[key.slice(7)]=value}catch{}})(document.documentElement)

@@ -1,0 +1,58 @@
+namespace ix.wire
+
+/// The body with `name` at every place, put together by hand.
+priv fn by_hand(body: [u8], places: Places, name: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let read: u64 = 0
+    for p in places.list {
+        out.push_bytes(body[read..p.from])
+        let whole = "${if p.in_models { "models/" } else { "" }}$name"
+        if body[p.from] == '"' { std.json.push_str(mut out, whole) } else { out.push_str(whole) }
+        read = p.to
+    }
+    out.push_bytes(body[read..])
+    out.into_vec()
+}
+
+/// Gives a body one name after the other, as when one provider after the other is tried. Nothing else may change, and
+/// nothing may be left of the name before.
+fn assert_renamed(body: Vec<u8>, places: Places, names: Vec<str>) {
+    let now = body.clone()
+    let at = places.clone()
+    for name in names {
+        now = rename(mut at, move now, name)
+        assert now == by_hand(body, places, name)
+    }
+}
+
+priv fn renamed(body: str, read: Body, name: str) -> str {
+    let raw: [u8] = body
+    let places = read.places.clone()
+    std.text.from_utf8_lossy(rename(mut places, raw.to_vec(), name))
+}
+
+test "only the name of the model changes" {
+    let sent = r#"{ "model" : "openai/gpt-6.3" , "input": "say \"openai/gpt-6.3\"", "x": 1e400 }"#
+    let read = read_body(.Responses, .None, "application/json", "", sent)
+    assert read.model == .Some("openai/gpt-6.3") && !read.places.is_empty()
+    assert renamed(sent, read, "gpt-6.3") == r#"{ "model" : "gpt-6.3" , "input": "say \"openai/gpt-6.3\"", "x": 1e400 }"#
+    assert renamed(sent, read, "a much longer name than before") == r#"{ "model" : "a much longer name than before" , "input": "say \"openai/gpt-6.3\"", "x": 1e400 }"#
+    assert renamed(sent, read, "a\"b") == r#"{ "model" : "a\"b" , "input": "say \"openai/gpt-6.3\"", "x": 1e400 }"#
+    assert renamed(sent, read, "openai/gpt-6.3") == sent
+    // Without a place there is nothing to do, and places of another body are none.
+    let none = Places {}
+    assert rename(mut none, b"{}".to_vec(), "x") == b"{}".to_vec()
+    for strange in [Named { from: 1, to: 9 }, Named { from: 1, to: 1 }] {
+        let places = Places { list: [strange] }
+        assert rename(mut places, b"{}".to_vec(), "x") == b"{}".to_vec()
+    }
+}
+
+test "a batch gets the name in every entry, whatever the order of the tries" {
+    let sent = r#"{"requests":[{"model":"models/gemini/embed-1","content":{"parts":[{"text":"models/gemini/embed-1"}]}}, {"content":{},"model" : "models/gemini/embed-1"}]}"#
+    let read = read_body(.GeminiOther, .Some("gemini/embed-1"), "", "", sent)
+    assert read.places.list.len() == 2 && read.others.is_empty() && read.trouble == ""
+    assert renamed(sent, read, "embed-1") == r#"{"requests":[{"model":"models/embed-1","content":{"parts":[{"text":"models/gemini/embed-1"}]}}, {"content":{},"model" : "models/embed-1"}]}"#
+    let raw: [u8] = sent
+    assert_renamed(raw.to_vec(), read.places, ["embed-1", "a-much-longer-name-than-before", "e", "gemini/embed-1", "é \"x\"", "embed-1"])
+}

@@ -1,0 +1,142 @@
+namespace ix.cli
+
+/// Everything for trying the gateway and for working on it, in one command: a made-up company with a gateway, a
+/// provider and an hour of requests. Prints what to type and then every request as it comes. Ctrl-C ends it and
+/// deletes everything, unless `keep` is said. Status 0: ended as asked. 1: something did not start, or the gateway crashed.
+pub fn dev(port: u16, keep: bool, program: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+    std.sys.Process.ignore_sigpipe()
+    try { live(port, keep, std.sys.Process.self_path() ?? program)? } catch {
+        ix.dev.Trouble { why } => refuse("dev", why),
+        std.sys.IoError { path, kind } => refuse("dev", "$path: ${kind.message()}"),
+        e => refuse("dev", "its database: ${std.text.show(e)}"),
+    }
+}
+
+priv fn live(port: u16, keep: bool, program: str) -> u8 needs { std.sys.Host, std.os.Libc } fails { ix.dev.Trouble, std.sys.IoError, sql.Error } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer signals.close() ?? ()
+    // Before anything is made: a home on a taken port belongs to somebody.
+    if port != 0 { ix.dev.claim(port)? }
+    let at = if port == 0 { ix.dev.free_port()? } else { port }
+    // Kept ones have a name of their own, so that a later try without --keep does not delete them.
+    let folder = std.path.join(std.sys.temp_dir(), "ix-dev-$at${if keep { "-kept" } else { "" }}")
+    // What cannot be deleted may belong to somebody else, and then `prepare` refuses it.
+    if !keep { std.sys.Fs.remove_tree(folder) ?? () }
+    let provider = open_provider(at)?
+    defer ix.fake.Server.close(move provider)
+    let home = ix.dev.Home { folder: folder.clone(), assets: "", port: at, provider: provider.port }
+    let crashed = false
+    defer { if !keep && !crashed { home.remove() } }
+    home.prepare()?
+    home.assets = ix.dev.find_assets(program, folder)?
+    let company = make_company(home)?
+    let tenant = home.start(program)?
+    defer tenant.leave()
+    let file = home.write_env(program, [
+        ("IX", home.address()), ("KEY", company.fine.secret.clone()), ("USED_UP_KEY", company.empty.secret.clone()),
+    ])?
+    print(welcome(home, company, file, door(home)?, keep))
+    let ending = watch(home, company, mut provider, mut tenant, signals)?
+    if ending is .Some(why) {
+        crashed = true
+        std.sys.Stdio.eprintln("ix dev: $why\nWhat it has left is in $folder. Delete it when you are done.")
+        return 1
+    }
+    std.sys.Stdio.eprintln(if keep { "Kept in $folder. The next ix dev --keep on this port goes on with it." } else { "Everything is deleted." })
+    0
+}
+
+/// The port beside ours, or any other when that one is taken.
+priv fn open_provider(port: u16) -> ix.fake.Server needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let beside = if port < 65_535 { port + 1 } else { 0 }
+    match (try ix.fake.Server.open(beside)) {
+        .Ok(server) => move server,
+        .Err(_) => ix.fake.Server.open(0)?,
+    }
+}
+
+priv fn make_company(home: ix.dev.Home) -> ix.dev.Company
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { ix.dev.Trouble, sql.Error }
+{
+    let book = ix.providers.price_book(ix.core.Config { data: home.data(), assets: home.assets.clone() }, now_ms()) catch {
+        ix.price.BadPrices { why } => fail ix.dev.Trouble { why },
+    }
+    provide { sql.sqlite.Open(home.database(), ix.store.options()), std.sys.Env.Fixed(home.environment()) } {
+        let c = ix.dev.found(home, now_ms())?
+        ix.dev.write_hour(c, book, now_ms())?
+        c
+    }
+}
+
+/// Plays the provider and prints requests until somebody ends it. `.Some`: the gateway ended by itself, and why.
+priv fn watch(
+    home: ix.dev.Home, company: ix.dev.Company, mut provider: ix.fake.Server, mut tenant: ix.dev.Tenant, signals: std.sys.SignalWatcher,
+) -> Option<str> needs { std.sys.Host } fails { std.sys.IoError, sql.Error } {
+    provide { ix.dev.FakeProvider, ix.store.Look(home.database()) } {
+        let t = Teller { paper: ix.look.paper(), json: false, here: Option.None, names: Option.None }
+        t.begin(ix.core.Config { data: home.data(), assets: home.assets.clone(), public_url: home.address() })?
+        let follower = ix.look.Follower.start()?
+        let next = std.sys.Clock.now()
+        loop {
+            provider.turn(50)?
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { return .None }
+            if std.sys.Clock.now() < next { continue }
+            next = std.sys.Clock.now() + LOOK_NS
+            if tenant.ended() is .Some(why) { return .Some(why) }
+            for r in follower.look()? { let _ = t.tell(r)? }
+        }
+    }
+}
+
+/// The way into the console, or why there is none.
+priv fn door(home: ix.dev.Home) -> str needs { std.sys.Host } fails { ix.dev.Trouble, sql.Error } {
+    if !(std.sys.Fs.exists("${home.assets}/console/index.html") ?? false) {
+        return "The console is not built here. Build it once, and it opens with the next ix dev\n  cd console && bun install && bun run build"
+    }
+    let page = try ix.local.get(std.sys.SocketAddr.localhost(home.port), "/")
+    if !(page is .Ok(reply) && reply.status == 200) { return "The console does not open. ${home.log()} may say why" }
+    let (code, _) = try {
+        provide { sql.sqlite.Open(home.database(), ix.store.options()) } {
+            ix.access.offer_link(ix.store.Author { actor: "ix dev", now_ms: now_ms() }, ix.dev.OWNER)?
+        }
+    } catch {
+        ix.store.Refused.Invalid { why } | ix.store.Refused.NotAllowed { why } | ix.store.Refused.NotFound { why }
+            | ix.store.Refused.NameTaken { why } | ix.store.Refused.InUse { why } => fail ix.dev.Trouble { why },
+        std.os.Errno { .. } => fail ix.dev.Trouble { why: "the system gives no random numbers" },
+        _ => ?,
+    }
+    "The console, signed in as Alice, who owns it. The link opens once, within ten minutes\n  ${ix.access.link(home.address(), "login/$code")}\n  ix login ${ix.dev.OWNER} prints another"
+}
+
+priv fn welcome(home: ix.dev.Home, c: ix.dev.Company, file: str, console: str, keep: bool) -> str {
+    let hello = r#""max_tokens":99,"messages":[{"role":"user","content":"Hello"}]"#
+    """
+    Intersection runs on ${home.address()}, for a company that is made up, with a provider that is fake.
+    Ctrl-C ends it${if keep { " and keeps" } else { " and deletes" }} everything in ${home.folder}
+
+    $console
+
+    In another terminal, first:
+      . $file
+
+    An answer. The key is Alice's, ${c.fine.secret}
+      curl $$IX/v1/messages -H "x-api-key: $$KEY" -H content-type:application/json -d '{"model":"claude-haiku-5-5",$hello}'
+
+    A refusal: the key "${c.empty.name}" has used up its limit
+      curl $$IX/v1/messages -H "x-api-key: $$USED_UP_KEY" -H content-type:application/json -d '{"model":"claude-haiku-5-5",$hello}'
+
+    A failover: "fast" is ${ix.dev.OVERLOADED} at OpenAI, which is overloaded, so Anthropic answers
+      curl $$IX/v1/chat/completions -H "authorization: Bearer $$KEY" -H content-type:application/json -d '{"model":"fast",$hello}'
+
+    A stream that breaks after three events
+      curl -N $$IX/v1/messages -H "x-api-key: $$KEY" -H content-type:application/json -d '{"model":"fake-cut-after-3","stream":true,$hello}'
+
+    What became of them, and of the hour before
+      ix show NUMBER       ix tail -n 20       ix doctor
+
+    Everything that Alice's key asks is recorded and can be played again
+      ix replay NUMBER
+
+    Requests as they come:
+    """
+}

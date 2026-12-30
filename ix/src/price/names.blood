@@ -1,0 +1,33 @@
+namespace ix.price
+
+/// The one list whose provider names the price of each answer itself.
+const OPENROUTER: str = "openrouter"
+
+/// Some gateways let a caller write the effort after the name: `claude-fable-5-2(high)`, `gemini-3.8-flash-high`. Both
+/// parts. The second is `.None` in parentheses: those are never a part of a name.
+fn split_effort(name: str) -> Option<(str, Option<str>)> {
+    if name.ends_with(")") { return .Some((name[..std.text.find(name, "(") ?? return .None].clone(), .None)) }
+    let at = std.bytes.rfind_byte(name, '-')?
+    .Some((name[..at].clone(), .Some(name[at + 1..].clone())))
+}
+
+/// `gpt-6.2-sol-2026-11-17`, `claude-opus-4-5-20251101` or `claude-opus-4-5@20251101` without the date.
+pub fn without_date(name: str) -> Option<str> {
+    let at = dateless(name)
+    if at < name.len() { .Some(name[0..at].clone()) } else { .None }
+}
+
+/// How much of a name stands before the date at its end: all of it when there is none.
+pub fn dateless(name: [u8]) -> u64 {
+    for shape in ["-dddd-dd-dd", "-dddddddd", "@dddddddd"] {
+        if name.len() <= shape.len() { continue }
+        let at = name.len() - shape.len()
+        let fits = true
+        for i in 0..shape.len() {
+            let c = name[at + i]
+            fits = fits && if shape.byte(i) == 'd' { std.text.is_ascii_digit(c) } else { c == shape.byte(i) }
+        }
+        if fits { return at }
+    }
+    name.len()
+}

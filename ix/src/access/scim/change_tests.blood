@@ -1,0 +1,187 @@
+/// The dialects of Okta and Microsoft Entra, from their own documentation:
+/// https://developer.okta.com/docs/api/openapi/okta-scim/guides/scim-20
+/// https://learn.microsoft.com/en-us/entra/identity/app-provisioning/use-scim-to-provision-users-and-groups
+/// https://learn.microsoft.com/en-us/entra/identity/app-provisioning/application-provisioning-config-problem-scim-compatibility
+namespace ix.access.scim
+
+/// `emails.value[type=work]=a@b.c; active=true`: a filter as we have understood it.
+priv fn understood(filter: str) -> str {
+    let list = conditions(filter) catch { Wrong { kind, .. } => return kind }
+    let out: Vec<str> = []
+    for c in list {
+        let only = if c.place.only is .Some(t) { "[${t.attr}=${t.value}]" } else { "" }
+        out.push("${c.place.attr}$only=${c.value}")
+    }
+    std.text.join(out, "; ")
+}
+
+test "filters are read as directories write them, and what we cannot answer is refused" {
+    for (filter, meaning) in [
+        ("userName eq \"test.user@okta.local\"", "username=test.user@okta.local"),
+        ("displayName eq \"Test SCIMv2\"", "displayname=Test SCIMv2"),
+        ("emails[type eq \"work\"].value eq \"user@contoso.com\"", "emails.value[type=work]=user@contoso.com"),
+        ("externalId eq jyoung", "externalid=jyoung"),
+        ("id eq \"a0a0\" and members eq \"b1b1\"", "id=a0a0; members=b1b1"),
+        ("USERNAME EQ \"a\" AND active eq true", "username=a; active=true"),
+        ("urn:ietf:params:scim:schemas:core:2.0:User:userName eq \"a\"", "username=a"),
+        ("userName eq \"say \\\"hi\\\" and go\"", "username=say \"hi\" and go"),
+        ("userName eq \"\"", "username="),
+        ("userName eq \"\\u0436\"", "username=ж"),
+        ("  userName   eq   \"a\"  ", "username=a"),
+        ("userName sw \"a\"", "invalidFilter"),
+        ("userName eq \"a\" or userName eq \"b\"", "invalidFilter"),
+        ("not (userName eq \"a\")", "invalidFilter"),
+        ("userName pr", "invalidFilter"),
+        ("userName eq", "invalidFilter"),
+        ("userName eq \"a", "invalidFilter"),
+        ("userName eq \"a\\", "invalidFilter"),
+        ("userName eq \"a\" and", "invalidFilter"),
+        ("emails[type eq \"work\" eq \"a\"", "invalidFilter"),
+        ("emails[type eq \"work\"]x eq \"a\"", "invalidFilter"),
+        ("[", "invalidFilter"),
+        ("ж eq \"a\"", "ж=a"),
+    ] { assert understood(filter) == meaning }
+}
+
+priv fn babs() -> User {
+    User { user_name: "babs@example.com", external_id: "701984", display: "Barbara Jensen", given: "Barbara", family: "Jensen", email: "babs@example.com" }
+}
+
+/// Applies the operations of a PATCH and tells what became of Babs.
+priv fn patched(operations: str) -> str {
+    let u = babs()
+    try { u.patch(std.json.Value.parse("{\"schemas\":[\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"],\"Operations\":$operations}")?)? } catch {
+        Wrong { kind, .. } => return kind,
+        std.json.Bad { .. } => return "not JSON",
+    }
+    "${u.user_name} ${u.external_id} ${u.display}|${u.given}|${u.family} ${u.email} ${u.active}"
+}
+
+test "one change of a person in every way it is written" {
+    let same = "babs@example.com 701984 Barbara Jensen|Barbara|Jensen babs@example.com"
+    for (operations, now) in [
+        // Okta
+        ("[{\"op\":\"replace\",\"value\":{\"active\":false}}]", "$same false"),
+        // Entra as it is, and with its flag for the standard
+        ("[{\"op\":\"Replace\",\"path\":\"active\",\"value\":\"False\"}]", "$same false"),
+        ("[{\"op\":\"Replace\",\"path\":\"active\",\"value\":false}]", "$same false"),
+        ("[{\"op\":\"replace\",\"path\":\"active\",\"value\":[{\"value\":\"False\"}]}]", "$same false"),
+        ("[{\"op\":\"Replace\",\"path\":\"active\",\"value\":\"True\"}]", "$same true"),
+        ("[{\"op\":\"Replace\",\"path\":\"emails[type eq \\\"work\\\"].value\",\"value\":\"updatedEmail@microsoft.com\"},{\"op\":\"Replace\",\"path\":\"name.familyName\",\"value\":\"Updated\"}]",
+            "babs@example.com 701984 Barbara Updated|Barbara|Updated updatedemail@microsoft.com true"),
+        ("[{\"op\":\"Replace\",\"path\":\"displayName\",\"value\":\"Pvlo\"},{\"op\":\"Replace\",\"path\":\"name.givenName\",\"value\":\"Gtfd\"},{\"op\":\"Replace\",\"path\":\"externalId\",\"value\":\"Eqpj\"},{\"op\":\"Replace\",\"path\":\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber\",\"value\":\"Eqpj\"}]",
+            "babs@example.com Eqpj Pvlo|Gtfd|Jensen babs@example.com true"),
+        ("[{\"op\":\"replace\",\"value\":{\"displayName\":\"Bjfe\",\"name.givenName\":\"Kkom\",\"name.familyName\":\"Unua\",\"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber\":\"Aklq\"}}]",
+            "babs@example.com 701984 Bjfe|Kkom|Unua babs@example.com true"),
+        ("[{\"op\":\"Replace\",\"path\":\"userName\",\"value\":\"new@example.com\"}]", "new@example.com 701984 Barbara Jensen|Barbara|Jensen babs@example.com true"),
+        ("[{\"op\":\"Add\",\"path\":\"nickName\",\"value\":\"Babs\"}]", "$same true"),
+        ("[{\"op\":\"add\",\"value\":{\"emails\":[{\"value\":\"home@example.org\",\"type\":\"home\"},{\"value\":\"work@example.org\",\"type\":\"work\"}],\"name\":{\"formatted\":\"X\"}}}]",
+            "babs@example.com 701984 Barbara Jensen|Barbara|Jensen work@example.org true"),
+        ("[{\"op\":\"replace\",\"path\":\"emails\",\"value\":[{\"value\":\"a@example.org\",\"type\":\"work\"},{\"value\":\"b@example.org\",\"primary\":true}]}]",
+            "babs@example.com 701984 Barbara Jensen|Barbara|Jensen b@example.org true"),
+        ("[{\"op\":\"remove\",\"path\":\"externalId\"},{\"op\":\"remove\",\"path\":\"displayName\"},{\"op\":\"remove\",\"path\":\"title\"}]", "babs@example.com  Barbara Jensen|Barbara|Jensen babs@example.com true"),
+        ("[]", "$same true"),
+        ("[{\"op\":\"Replace\",\"path\":\"active\",\"value\":\"maybe\"}]", "invalidValue"),
+        ("[{\"op\":\"Replace\",\"path\":\"active\",\"value\":null}]", "invalidValue"),
+        ("[{\"op\":\"Replace\",\"path\":\"userName\",\"value\":\"\"}]", "invalidValue"),
+        ("[{\"op\":\"remove\",\"path\":\"userName\"}]", "invalidValue"),
+        ("[{\"op\":\"replace\",\"path\":\"emails[type eq \\\"work\\\"].value\",\"value\":\"nonsense\"}]", "invalidValue"),
+        ("[{\"op\":\"remove\"}]", "noTarget"),
+        ("[{\"op\":\"move\",\"path\":\"active\"}]", "invalidSyntax"),
+        ("[{\"op\":\"replace\",\"path\":\"emails[type\",\"value\":1}]", "invalidPath"),
+        ("{}", "invalidSyntax"),
+        ("[7]", "invalidSyntax"),
+    ] { assert patched(operations) == now }
+}
+
+/// Applies the operations to a group and tells which steps they became: `=a,b +c -d`.
+priv fn steps(operations: str) -> str {
+    let g = Group { name: "Old", external_id: "1" }
+    try { g.patch(std.json.Value.parse("{\"Operations\":$operations}")?)? } catch { Wrong { kind, .. } => return kind, std.json.Bad { .. } => return "not JSON" }
+    let out: Vec<str> = ["${g.name}/${g.external_id}"]
+    for m in g.members {
+        out.push(match m {
+            .Exactly { people } => "=${std.text.join(people, ",")}",
+            .Add { people } => "+${std.text.join(people, ",")}",
+            .Remove { people } => "-${std.text.join(people, ",")}",
+        })
+    }
+    std.text.join(out, " ")
+}
+
+test "members come and go in every way it is written" {
+    for (operations, now) in [
+        // Okta
+        ("[{\"op\":\"remove\",\"path\":\"members[value eq \\\"89bb\\\"]\"},{\"op\":\"add\",\"path\":\"members\",\"value\":[{\"value\":\"23a3\",\"display\":\"test.user@okta.local\"}]}]", "Old/1 -89bb +23a3"),
+        ("[{\"op\":\"replace\",\"path\":\"members\",\"value\":[{\"value\":\"a\"},{\"value\":\"b\"}]}]", "Old/1 =a,b"),
+        ("[{\"op\":\"replace\",\"value\":{\"id\":\"abf4\",\"displayName\":\"Test SCIMv2\"}}]", "Test SCIMv2/1"),
+        // Entra
+        ("[{\"op\":\"Add\",\"path\":\"members\",\"value\":[{\"$$ref\":null,\"value\":\"f648\"}]}]", "Old/1 +f648"),
+        ("[{\"op\":\"Remove\",\"path\":\"members\",\"value\":[{\"$$ref\":null,\"value\":\"f648\"}]}]", "Old/1 -f648"),
+        ("[{\"op\":\"remove\",\"path\":\"members[value eq \\\"7f4b\\\"]\"}]", "Old/1 -7f4b"),
+        ("[{\"op\":\"Replace\",\"path\":\"displayName\",\"value\":\"New\"}]", "New/1"),
+        // The standard: without a filter everybody goes
+        ("[{\"op\":\"remove\",\"path\":\"members\"}]", "Old/1 ="),
+        ("[{\"op\":\"Remove\",\"path\":\"members\",\"value\":[]}]", "Old/1 -"),
+        ("[{\"op\":\"add\",\"path\":\"members\",\"value\":{\"value\":\"a\"}}]", "Old/1 +a"),
+        ("[{\"op\":\"add\",\"value\":{\"members\":[{\"value\":\"a\"}],\"externalId\":\"2\"}}]", "Old/2 +a"),
+        ("[{\"op\":\"remove\",\"path\":\"members[display eq \\\"a\\\"]\"}]", "invalidPath"),
+        ("[{\"op\":\"remove\",\"path\":\"displayName\"}]", "invalidValue"),
+    ] { assert steps(operations) == now }
+}
+
+test "a whole description replaces what it names and leaves the rest" {
+    let u = babs()
+    u.active = false
+    u.take(std.json.Value.parse("{\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:User\"],\"id\":\"23a3\",\"userName\":\"babs@example.com\",\"name\":{\"givenName\":\"Another\",\"middleName\":\"Excited\",\"familyName\":\"User\"},\"emails\":[{\"primary\":true,\"value\":\"test.user@okta.local\",\"type\":\"work\"}],\"active\":true,\"groups\":[],\"password\":\"1mz050nq\",\"addresses\":null,\"meta\":{\"resourceType\":\"User\"}}")?)?
+    // The shown name was made of the two, so it follows them.
+    assert u == User { user_name: "babs@example.com", external_id: "701984", display: "Another User", given: "Another", family: "User", email: "test.user@okta.local", active: true }
+    // One that somebody chose stays.
+    let chosen = babs()
+    chosen.display = "Babs"
+    chosen.take(std.json.Value.parse("{\"name\":{\"givenName\":\"Another\"}}")?)?
+    assert chosen.display == "Babs" && chosen.given == "Another" && chosen.family == "Jensen"
+}
+
+test "no filter, path or body breaks anything" {
+    let texts = [
+        "emails[type eq \"work\"].value eq \"user@contoso.com\" and userName eq \"a\\\"b\"", "members[value eq \"7f4b\"]",
+        "{\"Operations\":[{\"op\":\"Replace\",\"path\":\"emails[type eq \\\"work\\\"].value\",\"value\":\"a@example.com\"},{\"op\":\"add\",\"value\":{\"name\":{\"givenName\":\"A\"},\"active\":\"False\",\"emails\":[{\"value\":\"b@example.com\",\"primary\":true}],\"members\":[{\"value\":\"x\"},7,null,[\"y\"]]}}]}",
+        "{\"userName\":\"a\",\"displayName\":[\"x\",{\"value\":\"y\"}],\"active\":[true],\"emails\":\"c@example.com\",\"members\":{\"value\":\"x\"}}",
+    ]
+    let (fine, refused): (u64, u64) = (0, 0)
+    verify.property(seed: 23, trials: 6000) { mut t =>
+        let which = t.pick(texts.len())
+        let bytes = std.bytes.of_str(texts[which])
+        for _ in 0..t.pick(4) {
+            if bytes.is_empty() { break }
+            let at = t.pick(bytes.len())
+            match t.pick(4) {
+                0 => bytes[at] = b"\"\\[]{} .:,eq0\x00\xff"[t.pick(15)],
+                1 => { let _: Option<u8> = try bytes.remove(at) },
+                2 => { let _: Option<()> = try bytes.insert(at, bytes[at]) },
+                _ => bytes.truncate(at),
+            }
+        }
+        let text = std.text.from_utf8_lossy(bytes)
+        let ok = true
+        try {
+            if which == 0 { let _ = conditions(text)? }
+            else if which == 1 { let _ = place_of(text)? }
+            else {
+                let body = body_of(bytes)?
+                let (u, g) = (babs(), Group { name: "G" })
+                if which == 2 {
+                    u.patch(body)?
+                    g.patch(body)?
+                } else {
+                    u.take(body)?
+                    g.take(body)?
+                }
+            }
+        } catch { Wrong { status, .. } => ok = status != 400 }
+        if ok { fine += 1 } else { refused += 1 }
+        true
+    }
+    assert fine > 1000 && refused > 1500
+}

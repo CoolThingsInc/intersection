@@ -1,0 +1,265 @@
+/// From groups to rights: a rule of a sign-in provider gives a role to a group, or opens a project to it.
+namespace ix.access
+
+/// Where groups of a directory are from, in `person_group.origin`. Not a sign-in provider: every provider's rules
+/// count for them, because the directory and the provider belong to the same company.
+pub const DIRECTORY: str = "scim"
+
+@derive(sql.Row, Eq, Show)
+pub struct Rule {
+    /// The sign-in provider whose rule it is.
+    pub origin: str
+    /// The group, as the provider writes it: a name, or a number at Microsoft.
+    pub name: str
+    /// Empty when the rule opens a project.
+    pub role: str
+    pub project: str
+}
+
+/// What rules say about somebody in certain groups.
+@derive(Eq, Show)
+pub struct Verdict {
+    /// The strongest of the roles, and the rule that gave it.
+    pub role: Option<ix.core.Role> = .None
+    pub sign_in: str = ""
+    pub group: str = ""
+    pub projects: Vec<str> = []
+    /// At least one rule knows one of the groups.
+    pub known: bool = false
+}
+
+/// Owner, admin, member, viewer: the first of them wins.
+fn rank(r: ix.core.Role) -> u64 { match r { .Owner => 0, .Admin => 1, .Member => 2, .Viewer => 3 } }
+
+/// Adds what the rules of `sign_in` say about `groups`. A role that only a newer version knows counts for nothing.
+fn Verdict.hear(mut v: Verdict, rules: Vec<Rule>, sign_in: str, groups: Vec<str>) {
+    for r in rules {
+        if r.origin != sign_in || !groups.contains(r.name) { continue }
+        v.known = true
+        if r.project != "" && !v.projects.contains(r.project) { v.projects.push(r.project.clone()) }
+        let .Some(role) = ix.core.Role.from_word(r.role) else { continue }
+        if v.role is .Some(best) && rank(best) <= rank(role) { continue }
+        v.role = .Some(role)
+        v.sign_in = sign_in.clone()
+        v.group = r.name.clone()
+    }
+}
+
+@derive(sql.Row)
+priv struct Member { origin: str, name: str }
+
+@derive(sql.Row, Eq)
+priv struct Standing {
+    role: str
+    role_sign_in: str = ""
+    role_group: str = ""
+    origin: str
+}
+
+@derive(sql.Row)
+priv struct Word { text: str }
+
+fn words(rows: Vec<Word>) -> Vec<str> { [w.text.clone() for w in rows] }
+
+fn all_rules(mut tx: sql.Tx) -> Vec<Rule> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<Rule>(sql"SELECT origin, name, role, project FROM group_rule ORDER BY origin, name, role, project")?
+}
+
+/// Groups of a directory go by their name and by the directory's own number: Microsoft names a group in one place
+/// and numbers it in the other, and one rule should do for both.
+fn directory_groups(mut tx: sql.Tx, person: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    words(tx.query_as<Word>(sql"""
+        SELECT name AS text FROM person_group WHERE person = $person AND origin = $DIRECTORY
+        UNION SELECT g.external_id FROM person_group m JOIN directory_group g ON g.name = m.name
+            WHERE m.person = $person AND m.origin = $DIRECTORY AND g.external_id IS NOT NULL
+        """)?)
+}
+
+/// Every group that somebody is known by.
+priv fn groups_of(mut tx: sql.Tx, person: str) -> Vec<Member> needs { sql.Db } fails { sql.Error } {
+    tx.query_as<Member>(sql"SELECT origin, name FROM person_group WHERE person = $person ORDER BY origin, name")?
+}
+
+/// What every provider's rules say about somebody, from the groups that are written down. `directory`: those of the
+/// directory.
+fn verdict_on(mut tx: sql.Tx, person: str, rules: Vec<Rule>, directory: Vec<str>) -> Verdict needs { sql.Db } fails { sql.Error } {
+    let own = groups_of(mut tx, person)?
+    let v = Verdict { }
+    let done: Vec<str> = []
+    for r in rules {
+        if done.contains(r.origin) { continue }
+        done.push(r.origin.clone())
+        let groups = directory.clone()
+        for m in own { if m.origin == r.origin { groups.push(m.name.clone()) } }
+        v.hear(rules, r.origin, groups)
+    }
+    v
+}
+
+/// Gives a person the role and the projects that the rules say, and writes down what changed.
+///
+/// - A role from a group follows the group: it comes with it and goes with it, back to the provider's default role.
+/// - A role given by hand stays until a group gives one.
+/// - An owner stays one unless some rule is about owners. The last owner stays one whatever the rules say.
+/// - A project that some rule names is open to those the rules let in; others are left alone.
+pub fn settle(mut tx: sql.Tx, by: ix.store.Author, person: str) needs { sql.Db } fails { sql.Error } {
+    let rules = all_rules(mut tx)?
+    settle_by(mut tx, by, person, rules)?
+}
+
+fn settle_by(mut tx: sql.Tx, by: ix.store.Author, person: str, rules: Vec<Rule>) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM unsettled WHERE person = $person")?
+    let found = tx.query_opt<Standing>(sql"SELECT role, role_sign_in, role_group, origin FROM person WHERE id = $person AND deleted_ms IS NULL")?
+    let .Some(was) = found else { return }
+    let directory = directory_groups(mut tx, person)?
+    let v = verdict_on(mut tx, person, rules, directory)?
+    let now = Standing { role: was.role.clone(), origin: was.origin.clone() }
+    if v.role is .Some(role) {
+        now = Standing { role: role.word(), role_sign_in: v.sign_in.clone(), role_group: v.group.clone(), origin: was.origin.clone() }
+    } else if was.role_group != "" {
+        now.role = usual_role(mut tx, was.role_sign_in)?
+    }
+    let owner = ix.core.Role.Owner.word()
+    if was.role == owner && now.role != owner {
+        let about_owners = rules.any({ r => r.role == owner })
+        if !about_owners || is_last_owner(mut tx, person)? { now = Standing { role: owner.clone(), origin: was.origin.clone() } }
+    }
+    // A group can be the first thing that the directory says about somebody.
+    if !directory.is_empty() && was.origin != DIRECTORY { take_over(mut tx, by, person, now.role == owner)? }
+    if now != was {
+        let _ = tx.exec(sql"UPDATE person SET role = ${now.role}, role_sign_in = ${now.role_sign_in}, role_group = ${now.role_group} WHERE id = $person")?
+        if now.role == owner && was.role != owner { ask_owners_again(mut tx, by, person)? }
+    }
+    let d = ix.store.Diff.new()
+    d.text("role", was.role, now.role)
+    settle_projects(mut tx, person, rules, v, mut d)?
+    if !d.is_empty() { ix.store.changed(mut tx, by, action: "change", kind: "person", target: person.clone(), changes: d.done())? }
+}
+
+/// The role of somebody whom no group gives one. Without a default the provider lets nobody in who has no group;
+/// whoever is in already keeps what every member may.
+priv fn usual_role(mut tx: sql.Tx, sign_in: str) -> str needs { sql.Db } fails { sql.Error } {
+    let usual = tx.scalar_opt<str>(sql"SELECT default_role FROM sign_in WHERE id = $sign_in")? ?? ""
+    if ix.core.Role.from_word(usual) is .Some(_) { usual } else { ix.core.Role.Member.word() }
+}
+
+/// Whether nobody else who could act is an owner.
+fn is_last_owner(mut tx: sql.Tx, person: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM (SELECT 1 FROM person WHERE role = 'owner' AND active = 1 AND deleted_ms IS NULL AND id <> $person LIMIT 1)
+        """)? == 0
+}
+
+/// Somebody can be an owner against the rules, only because there was no other one. Now there is `newcomer`. Where two
+/// could act before, nobody was kept like that.
+priv fn ask_owners_again(mut tx: sql.Tx, by: ix.store.Author, newcomer: str) needs { sql.Db } fails { sql.Error } {
+    concern(mut tx, by, sql"""
+        SELECT id AS person FROM person WHERE role = 'owner' AND id <> $newcomer AND 2 > (
+            SELECT count(*) FROM (SELECT 1 FROM person WHERE role = 'owner' AND active = 1 AND deleted_ms IS NULL AND id <> $newcomer LIMIT 2))
+        """)?
+}
+
+priv fn settle_projects(mut tx: sql.Tx, person: str, rules: Vec<Rule>, v: Verdict, mut d: ix.store.Diff) needs { sql.Db } fails { sql.Error } {
+    let named: Vec<str> = []
+    for r in rules { if r.project != "" && !named.contains(r.project) { named.push(r.project.clone()) } }
+    if named.is_empty() { return }
+    let was = projects_of(mut tx, person)?
+    let wrong = [p.clone() for p in named if was.contains(p) != v.projects.contains(p)]
+    if wrong.is_empty() { return }
+    for project in wrong {
+        if was.contains(project) {
+            let _ = tx.exec(sql"DELETE FROM project_member WHERE project = $project AND person = $person")?
+        } else {
+            let _ = tx.exec(sql"INSERT INTO project_member(project, person) SELECT id, $person FROM project WHERE id = $project AND deleted_ms IS NULL")?
+        }
+    }
+    d.json("projects", std.json.encode(was), std.json.encode(projects_of(mut tx, person)?))
+}
+
+priv fn projects_of(mut tx: sql.Tx, person: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    words(tx.query_as<Word>(sql"SELECT project AS text FROM project_member WHERE person = $person ORDER BY project")?)
+}
+
+/// Replaces the groups that `origin` knows somebody by.
+fn put_groups(mut tx: sql.Tx, person: str, origin: str, groups: Vec<str>) needs { sql.Db } fails { sql.Error } {
+    for m in groups_of(mut tx, person)? {
+        if m.origin != origin || groups.contains(m.name) { continue }
+        let _ = tx.exec(sql"DELETE FROM person_group WHERE person = $person AND origin = $origin AND name = ${m.name}")?
+    }
+    for g in groups {
+        let _ = tx.exec(sql"INSERT INTO person_group(person, origin, name) VALUES($person, $origin, $g) ON CONFLICT(person, origin, name) DO NOTHING")?
+    }
+}
+
+/// The rules of a sign-in provider have changed, or it is gone: roles and members of projects follow at once, from the
+/// groups people had when they last came. Whoever has a role from a group is also written down as a member of it. For
+/// more than one piece the caller goes on with [[settle_everybody]].
+pub fn apply_rules(mut tx: sql.Tx, by: ix.store.Author, sign_in: str) needs { sql.Db } fails { sql.Error } {
+    concern(mut tx, by, sql"""
+        SELECT person FROM person_group WHERE origin = $sign_in OR origin = $DIRECTORY
+        UNION SELECT person FROM project_member WHERE project IN (SELECT project FROM group_rule WHERE origin = $sign_in)
+        """)?
+    if tx.scalar<i64>(sql"SELECT count(*) FROM sign_in WHERE id = $sign_in")? == 0 {
+        // Whoever adds it again starts anew: people are known by their addresses until they have come once.
+        let _ = tx.exec(sql"DELETE FROM person_group WHERE origin = $sign_in")?
+        let _ = tx.exec(sql"DELETE FROM identity WHERE issuer NOT IN (SELECT rtrim(issuer, '/') FROM sign_in)")?
+    }
+    settle_first(mut tx, by.now_ms)?
+}
+
+/// For a query on `person`: somebody else decides about them, the provider they came from or the directory. A password
+/// here would outlive their place there, so they have none. A provider that is gone decides nothing any more.
+const ELSEWHERE: str = "(origin = 'scim' OR origin IN (SELECT id FROM sign_in))"
+
+/// How many people could still sign in with a password, and whether it may be switched off.
+@derive(Eq, Show, Copy)
+pub struct Passwords {
+    pub left: i64
+    /// No owner has come through a sign-in provider yet, so without passwords nobody could be sure to get in.
+    pub locked: bool
+}
+
+pub fn passwords() -> Passwords needs { sql.Db } fails { sql.Error } {
+    sql.tx { mut tx =>
+        Passwords {
+            left: tx.scalar<i64>(sql"""
+                SELECT count(*) FROM person WHERE password IS NOT NULL AND active = 1 AND deleted_ms IS NULL AND NOT ${sql.frag(ELSEWHERE)}
+                """)?,
+            locked: !owner_came(mut tx)?,
+        }
+    }?
+}
+
+/// Whether an owner has signed in through a provider that is still switched on.
+priv fn owner_came(mut tx: sql.Tx) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM person p JOIN identity i ON i.person = p.id
+        WHERE p.role = 'owner' AND p.active = 1 AND p.deleted_ms IS NULL
+            AND i.issuer IN (SELECT rtrim(issuer, '/') FROM sign_in WHERE enabled = 1)
+        """)? > 0
+}
+
+/// Whether an owner other than `but` can sign in with a password.
+priv fn owner_has_password(mut tx: sql.Tx, but: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if !ix.settings.load_in(tx)?.passwords { return false }
+    tx.scalar<i64>(sql"""
+        SELECT count(*) FROM person WHERE role = 'owner' AND active = 1 AND deleted_ms IS NULL AND password IS NOT NULL AND id <> $but
+            AND NOT ${sql.frag(ELSEWHERE)}
+        """)? > 0
+}
+
+/// Whether no owner could sign in any more without the password of this person.
+fn holds_the_last_key(mut tx: sql.Tx, person: str) -> bool needs { sql.Db } fails { sql.Error } {
+    !owner_came(mut tx)? && !owner_has_password(mut tx, person)? && owner_has_password(mut tx, "")?
+}
+
+/// Last step of a change that switches passwords off, or that closes a sign-in provider: refuses it when no owner could
+/// sign in any more. `closes`: a provider that was on is now off or gone. With passwords on, only that can shut an
+/// owner out, and only when none of them has a password.
+pub fn keep_owner_in(mut tx: sql.Tx, closes: bool) needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    if owner_came(mut tx)? { return }
+    if ix.settings.load_in(tx)?.passwords && (!closes || owner_has_password(mut tx, "")? || !has_owner(mut tx)?) { return }
+    fail ix.store.Refused.InUse {
+        why: "No owner could sign in any more. Let an owner connect a sign-in provider that stays on, on their own page, and try again.",
+    }
+}

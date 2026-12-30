@@ -1,0 +1,4 @@
+Workspace {
+    members: ["ix", "vendor/http", "vendor/ossl", "tests/crash", "tests/tls", "tools/prices"]
+    toolchain: "0.0.20"
+}

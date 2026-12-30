@@ -1,0 +1,30 @@
+<svg class="ixd" xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 360 248" role="img" aria-labelledby="three-limits-t">
+<title id="three-limits-t">Три лимита одного запроса, исчерпан лимит проекта</title>
+<style>
+.ixd{--d-ink:var(--color-ink,#1f1e1b);--d-muted:var(--color-muted,#69665f);--d-line:var(--color-outline,#dcd8d0);--d-wash:var(--color-wash,#f5f3ef);--d-canvas:var(--color-canvas,#fff);--d-accent:var(--color-road,#0e6a80);--d-soft:var(--color-road-soft,#e5f1f4);--d-danger:var(--color-danger,#b52b2b);--d-ds:var(--color-danger-soft,#fdf1ef);--d-pos:var(--color-positive,#1d7f55);font:400 13px 'Onest Variable',system-ui,sans-serif}
+@media (prefers-color-scheme:dark){.ixd{--d-ink:var(--color-ink,#f2f0ec);--d-muted:var(--color-muted,#aeaaa2);--d-line:var(--color-outline,#403d38);--d-wash:var(--color-wash,#252320);--d-canvas:var(--color-canvas,#1b1a18);--d-accent:var(--color-road,#84cbdb);--d-soft:var(--color-road-soft,#1c3036);--d-danger:var(--color-danger,#ff9a92);--d-ds:var(--color-danger-soft,#35201e);--d-pos:var(--color-positive,#6fcf9f)}}
+.ixd text{fill:var(--d-ink)} .ixd .m{fill:var(--d-muted)} .ixd .s{font-size:12px} .ixd .b{font-weight:610}
+.ixd .dt{fill:var(--d-danger)} .ixd .at{fill:var(--d-accent)}
+.ixd .box{fill:var(--d-canvas);stroke:var(--d-line)} .ixd .wash{fill:var(--d-wash)} .ixd .soft{fill:var(--d-soft)} .ixd .bad{fill:var(--d-ds);stroke:var(--d-danger)}
+.ixd .l{fill:none;stroke:var(--d-muted);stroke-width:1.5} .ixd .a{fill:none;stroke:var(--d-accent);stroke-width:1.5} .ixd .d{fill:none;stroke:var(--d-danger);stroke-width:1.5}
+.ixd .fa{fill:var(--d-accent)} .ixd .fd{fill:var(--d-danger)} .ixd .fm{fill:var(--d-muted)} .ixd .track{fill:var(--d-line)}
+</style>
+<rect x="8" y="8" width="344" height="56" rx="8" class="box"/>
+<text x="24" y="32" class="b">Alice laptop</text>
+<text x="336" y="32" class="s m" text-anchor="end">$47 из $50 за день</text>
+<rect x="24" y="44" width="312" height="8" rx="4" class="track"/>
+<rect x="24" y="44" width="293" height="8" rx="4" class="fa"/>
+<rect x="8" y="72" width="344" height="56" rx="8" class="box"/>
+<text x="24" y="96" class="b">Алиса</text>
+<text x="336" y="96" class="s m" text-anchor="end">$410 из $600 за месяц</text>
+<rect x="24" y="108" width="312" height="8" rx="4" class="track"/>
+<rect x="24" y="108" width="213" height="8" rx="4" class="fa"/>
+<rect x="8" y="136" width="344" height="56" rx="8" class="bad"/>
+<text x="24" y="160" class="b">Support</text>
+<text x="336" y="160" class="s dt" text-anchor="end">$300 из $300 за месяц</text>
+<rect x="24" y="172" width="312" height="8" rx="4" class="track"/>
+<rect x="24" y="172" width="312" height="8" rx="4" class="fd"/>
+<path d="M180 192V212" class="d"/>
+<polygon points="176,209 184,209 180,216" class="fd"/>
+<text x="180" y="236" class="b dt" text-anchor="middle">Отказ. В нём назван Support</text>
+</svg>

@@ -1,0 +1,185 @@
+/// The gate, the places, the names and OpenSSL as in the product. The desk lets everybody through: the word in
+/// the path is the account, `/first--second/…` two of them, one after the other. A second port tells the places
+/// (`POST /apply`), makes calls of our own (`POST /ask`) and shows how requests ended (`GET /journal`).
+namespace way
+
+@derive(std.Json)
+struct Place {
+    id: str
+    address: str
+    header: str = ""
+    value: str = ""
+    kind: Option<str> = .None
+    proxy: str = ""
+}
+
+@derive(std.Json)
+struct Question {
+    place: Place
+    method: str = "GET"
+    target: str = "/"
+    body: str = ""
+    timeout_ms: u64 = 5_000
+}
+
+@derive(std.Json)
+struct Answer {
+    status: u16 = 0
+    body: str = ""
+    cause: str = ""
+    why: str = ""
+    ms: u64 = 0
+}
+
+@derive(std.Json)
+struct Ended {
+    path: str
+    status: u16
+    reason: str
+    details: str
+    attempts: str
+}
+
+fn Place.destination(p: Place) -> ix.egress.Destination {
+    let kind: Option<ix.core.Kind> = if p.kind is .Some(word) { ix.core.Kind.from_word(word) } else { .None }
+    ix.egress.Destination { id: p.id.clone(), address: p.address.clone(), header: p.header.clone(), value: p.value.clone(), kind, proxy: p.proxy.clone() }
+}
+
+/// What ended since the last question.
+struct Journal { rows: std.sync.Shared<std.sync.Mutex<Vec<Ended>>> }
+
+fn Journal.share(j: Journal) -> Journal { Journal { rows: j.rows.share() } }
+fn Journal.release(move j: Journal) { std.sync.Shared.release_mutex(j.rows) }
+fn Journal.take(j: Journal) -> Vec<Ended> { std.sync.Shared.with_mutex(j.rows, { mut all => std.mem.replace<Vec<Ended>>(mut all, []) }) }
+fn Journal.add(j: Journal, row: Ended) { std.sync.Shared.with_mutex(j.rows, { mut all => all.push(row.clone()) }) }
+
+priv fn let_go(move j: Journal) { j.release() }
+
+layer Everybody(move journal: Journal): ix.desk.Desk {
+    defer let_go(move journal)
+    fn identify(_candidates: Vec<ix.desk.Candidate>, _now_ms: i64) -> Result<ix.desk.Caller, ix.refusal.Refusal> {
+        .Ok(ix.desk.Caller { key: "key", device: "dev", owner: ix.core.OwnerRef { kind: .Project, id: "p" }, recording: false })
+    }
+    fn admit(_caller: ix.desk.Caller, ask: ix.desk.Ask, _now_ms: i64) -> Result<ix.desk.Admission, ix.refusal.Refusal> {
+        .Ok(ix.desk.Admission {
+            project: .Some("p"), project_from: .Key,
+            targets: [ix.core.Target { provider: ask.provider.clone(), account: word.clone(), kind: .Anthropic } for word in ask.provider.split("--")],
+        })
+    }
+    fn has_provider(_id: str) -> bool { true }
+    fn may_continue(_caller: ix.desk.Caller, _project: Option<str>) -> bool { true }
+    fn sieve(_key: str, _provider: str) -> Option<ix.wire.Sieve> { .None }
+    fn start(move _s: ix.core.Started) {}
+    fn finish(s: ix.core.Started, move f: ix.core.Finished) {
+        let row = Ended {
+            path: s.path.clone(), status: f.http_status, reason: if f.reason is .Some(why) { why.code() } else { "" },
+            details: f.details.clone(), attempts: f.attempts.clone(),
+        }
+        journal.add(row)
+    }
+    fn answer(move _s: ix.core.Started, move _f: ix.core.Finished) {}
+    fn tape(move _t: ix.scribe.TapeOp) {}
+}
+
+layer Control(journal: view Journal): http.Exchange needs { ix.egress.Egress, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/apply", 1)?
+        b.add(.Post, "/ask", 2)?
+        b.add(.Get, "/journal", 3)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let said = match meta.route_id {
+            1 => std.json.encode(applied(std.json.decode_bytes<Vec<Place>>(req.body_bytes()) ?? [])),
+            2 => match (try std.json.decode_bytes<Question>(req.body_bytes())) {
+                .Ok(q) => std.json.encode(asked(q)),
+                .Err(e) => "$e",
+            },
+            _ => std.json.encode(journal.take()),
+        }
+        .Reply(http.Response.text(200, said))
+    }
+}
+
+priv fn applied(places: Vec<Place>) -> Answer needs { ix.egress.Egress, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let out = Answer {}
+    ix.egress.Egress.apply([p.destination() for p in places]) catch { e => out.why = "$e" }
+    out.ms = (std.sys.Clock.now() - began) / 1_000_000
+    out
+}
+
+priv fn asked(q: Question) -> Answer needs { ix.egress.Egress, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let out = try {
+        let r = ix.egress.Egress.ask(q.place.destination(), q.method, q.target, [("accept", "*/*")], q.body, q.timeout_ms)?
+        Answer { status: r.status, body: std.text.from_utf8_lossy(r.body) }
+    } catch {
+        ix.egress.EgressError.Refused { why } => Answer { cause: "Refused", why: why.clone() },
+        ix.egress.EgressError.NoAnswer { cause, why } => Answer { cause: "$cause", why: why.clone() },
+    }
+    out.ms = (std.sys.Clock.now() - began) / 1_000_000
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    std.sys.Process.ignore_sigpipe()
+    provide { std.tasks.PoolTasks, ix.gate.Peers.Live, ossl.Native } { run() }
+}
+
+priv fn port(name: str) -> u16 needs { std.sys.Env } { (std.text.parse_u64(std.sys.Env.var(name) ?? "") catch { _ => 0 }).to_u16() }
+
+priv fn run() -> u8 needs { std.sys.Host, std.tasks.Tasks, ix.gate.Peers, ossl.Native } {
+    try {
+        let config = ix.config.from_env()?
+        ix.egress.trust(config)?
+        let outside = ix.egress.Outside.new(ix.egress.Proxies.of(config.proxy, config.no_proxy)?, ix.egress.Machine.of_env())
+        defer outside.release()
+        let journal = Journal { rows: std.sync.Shared.new_mutex<Vec<Ended>>([]) }
+        defer journal.release()
+        let cuts: std.sync.Channel<ix.core.Cut> = std.sync.Channel.unbounded()
+        defer cuts.release()
+        let (server, data) = http.BoundServer.bind(ix.gate.listener(config, ix.gate.Size.of(.None, .None), 1_000))?
+        defer data.release()
+        let at = port("CONTROL")
+        // Whoever started us kills us: nobody waits for the two threads.
+        scope {
+            let names = fork { outside.keep_names() }
+            let control = fork { listen(at, outside, journal) }
+            serve(move server, outside, journal, cuts)
+            control.join_ok()
+            outside.close()
+            names.join_ok()
+        }
+        0
+    } catch {
+        ix.config.BadConfig { why } => given_up(why),
+        std.sys.IoError { path, kind } => given_up("$kind $path"),
+        ix.egress.BadProxy { why } => given_up(why),
+    }
+}
+
+priv fn given_up(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+priv fn listen(at: u16, outside: ix.egress.Outside, journal: Journal)
+    needs { ossl.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+{
+    try {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { port: at })?
+        defer handle.release()
+        provide { ix.egress.Egress.Live(outside.share()), http.SseHub.None, http.WorkerLane.None, http.Ticker.None, http.PipeLane.None } {
+            provide { Control(journal) } { server.run()? }
+        }
+    } catch { _ => std.sys.Stdio.eprintln("no control port") }
+}
+
+priv fn serve(move server: http.BoundServer, outside: ix.egress.Outside, journal: Journal, cuts: std.sync.Channel<ix.core.Cut>)
+    needs { ossl.Native, ix.gate.Peers, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let setup = ix.gate.Setup { console: "127.0.0.1:1", proxies: [], size: ix.gate.Size.of(.None, .None) }
+    provide {
+        http.Ticker.None, Everybody(journal.share()), ix.egress.Ways.Live(outside.share()), ix.egress.Lookup(outside.share()),
+    } { ix.gate.run(move server, setup, cuts, ix.gate.Balancer.new()) catch { _ => std.sys.Stdio.eprintln("the gate is gone") } }
+}

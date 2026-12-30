@@ -1,0 +1,295 @@
+/// What providers offer and what it costs: a trial of an account, models, prices. And how providers have been doing.
+namespace ix.manage
+
+@derive(Copy)
+pub enum Supply { Test, Models, Prices, SetPrice, DropPrice }
+
+priv const SUPPLY: [Rule; 5] = [
+    Rule { method: .Post, path: "/api/providers/test", call: .Supply(.Test), needs: .Some(.ManageProviders), work: .Slow },
+    Rule { method: .Get, path: "/api/models", call: .Supply(.Models), query: "provider" },
+    Rule { method: .Get, path: "/api/prices", call: .Supply(.Prices), needs: .Some(.SeeAll) },
+    // The name of a model may have slashes in it: `openrouter/anthropic/claude-…`.
+    Rule { method: .Put, path: "/api/prices/{provider}/*model", call: .Supply(.SetPrice), needs: .Some(.ManageProviders) },
+    Rule { method: .Delete, path: "/api/prices/{provider}/*model", call: .Supply(.DropPrice), needs: .Some(.ManageProviders) },
+]
+
+pub fn supply(a: About, h: Here, actor: ix.access.Actor, what: Supply, req: http.Request) -> http.Response
+    needs { ix.desk.Reload, ix.vault.Vault, ix.egress.Egress, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { sql.Error, ix.store.Refused, NotInForce }
+{
+    match what {
+        .Test => http.Response.json(200, tried(a, author(actor, req, h), actor.role is .Owner, read<TestInput>(req.body_bytes())?)?),
+        .Models => {
+            let only = value(http.Form.parse(std.text.from_utf8_lossy(req.query())), "provider")
+            let person: Option<str> = if actor.may(.SeeAll) { .None } else { .Some(actor.person.clone()) }
+            http.Response.json(200, ix.providers.catalogue(a.prices, only, person, h.now_ms)?)
+        },
+        .Prices => http.Response.json(200, ix.providers.prices_shown(a.prices, a.config.data, h.now_ms)),
+        .SetPrice => {
+            let model = priced_model(req)?
+            let price = own_price(a, model, read<PriceInput>(req.body_bytes())?, h.now_ms)?
+            ix.store.durable()?
+            sql.tx_write(|mut tx: sql.Tx| ix.store.put_price(mut tx, author(actor, req, h), model, price)?)?
+            put_in_force()?
+            http.Response.no_content()
+        },
+        .DropPrice => {
+            let model = priced_model(req)?
+            ix.store.durable()?
+            sql.tx_write(|mut tx: sql.Tx| ix.store.delete_price(mut tx, author(actor, req, h), model)?)?
+            put_in_force()?
+            http.Response.no_content()
+        },
+    }
+}
+
+priv fn author(actor: ix.access.Actor, req: http.Request, h: Here) -> ix.store.Author {
+    ix.store.Author { actor: actor.label(), ip: ix.access.address_of(req), now_ms: h.now_ms }
+}
+
+priv fn wrong(why: str) -> ix.store.Refused { ix.store.Refused.Invalid { why: why.clone() } }
+
+// Trying an account
+
+/// What `POST /api/providers` takes, or `id` of a provider that is saved.
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct TestInput {
+    id: Option<str> = .None
+    /// `id` of a saved account, or a new one: `{"secret":"sk-…","models":["*:free"]}`.
+    account: Option<std.json.Value> = .None
+    /// Ask a model for a few tokens too.
+    answer: bool = false
+    preset: Option<str> = .None
+    name: str = ""
+    /// One of `anthropic`, `openai`, `azure`, `gemini`, `openrouter`, `opencode-go`, `vertex` or `compatible`.
+    kind: Option<str> = .None
+    address: Option<str> = .None
+    /// Any of `messages`, `responses`, `chat`, `embeddings`, `images`, `speech`, `transcriptions`, `rerank` or `gemini`.
+    formats: Option<Vec<str>> = .None
+    paths: Option<Map<str, str>> = .None
+    /// One of `billed`, `subscription` or `free`.
+    billing: Option<str> = .None
+    /// Whose price list applies: the name of one, or `maker` for that of whoever made each model.
+    prices: Option<str> = .None
+    zone: Option<str> = .None
+    headers: Vec<ix.core.Header> = []
+    /// The proxy on the way to it, `http://proxy.example.com:3128` or `socks5://name:password@10.0.0.5:1080`, or `none` for a way
+    /// without the one that the whole gateway has. An owner can also name its place, `env:NAME` or `file:/PATH`.
+    proxy: Option<str> = .None
+}
+
+/// What a trial needs of an account that is not saved.
+@derive(std.Json)
+priv struct Typed {
+    secret: str = ""
+    models: Option<Vec<str>> = .None
+}
+
+/// `.None`: a saved one, or none is named.
+priv fn typed_in(account: Option<std.json.Value>) -> Option<Typed> fails { ix.store.Refused } {
+    let .Some(v) = account else { return .None }
+    if v.as_str() is .Some(_) { return .None }
+    let t = read<Typed>(std.json.encode(v))?
+    // As it would be saved.
+    if t.models is .Some(list) { t.models = ix.store.patterns_in(ix.store.account_models(list)?) }
+    .Some(t)
+}
+
+priv fn tried(a: About, by: ix.store.Author, owner: bool, t: TestInput) -> ix.providers.Outcome
+    needs { ix.desk.Reload, ix.vault.Vault, ix.egress.Egress, sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { sql.Error, ix.store.Refused, NotInForce }
+{
+    let now_ms = by.now_ms
+    let known = ix.providers.presets(a.config.assets) ?? []
+    let typed = typed_in(t.account)?
+    if typed is .Some(x) { check_place(x.secret, owner)? }
+    if t.id is .Some(id) {
+        let asked = untested_address(id)?
+        let outcome = if typed is .Some(x) {
+            ix.providers.try_new_key(id, x.secret, x.models, t.answer, known, a.prices, now_ms)? ?? fail ix.store.Refused.NotFound { why: "There is no provider \"$id\"." }
+        } else {
+            let account: Option<str> = if t.account is .Some(v) { v.as_str() } else { .None }
+            ix.providers.try_saved(id, account, t.answer, known, a.prices, now_ms)? ?? fail ix.store.Refused.NotFound { why: "There is no such account." }
+        }
+        // What it speaks is known now, even if no model wanted to answer.
+        if asked is .Some(address) && !outcome.formats.is_empty() {
+            ix.store.durable()?
+            let is_new = sql.tx_write { mut tx => ix.store.put_found(mut tx, by, id, address, outcome.formats, outcome.paths)? }?
+            if is_new { put_in_force()? }
+        }
+        return outcome
+    }
+
+    let named = t.preset.clone() ?? ""
+    // A provider of one's own has none, and nothing is wrong with that.
+    let preset = known.find({ p => p.id == named })
+    let address = t.address.clone() ?? (if preset is .Some(p) { p.address.clone() } else { "" })
+    if !ix.store.is_address(address) { fail wrong(ix.store.not_address(address)) }
+    let kind = t.kind.clone() ?? (if preset is .Some(p) { p.kind.clone() } else { "compatible" })
+    if ix.core.Kind.from_word(kind) is .Some(k) && ix.store.not_vertex(k, address) is .Some(why) { fail wrong(why) }
+    let billing = t.billing.clone() ?? (if preset is .Some(p) { p.billing.clone() } else { "billed" })
+    if t.prices is .Some(list) { check_list(a, list)? }
+    let paths = t.paths.clone() ?? (if preset is .Some(p) { p.paths.clone() } else { Map.new() })
+    for (format, path) in paths.clone().into_entries() {
+        if !ix.wire.is_place(format, path) { fail wrong("\"$path\" cannot be the path of \"$format\".") }
+    }
+    ix.store.check_headers("The provider", t.headers)?
+    let way = (t.proxy.clone() ?? "").trim()
+    if way != "" && way != ix.egress.DIRECT {
+        way = found(way, owner)?
+        let _ = ix.egress.proxy_in(way) catch { ix.egress.BadProxy { why } => fail wrong(why) }
+    }
+    let outcome = ix.providers.try_typed(ix.providers.Trial {
+        proxy: way,
+        provider: ix.core.Provider {
+            id: named.clone(), name: if t.name.trim() != "" { t.name.trim() } else if preset is .Some(p) { p.name.clone() } else { "The provider" },
+            kind: ix.core.Kind.from_word(kind) ?? fail wrong("There is no kind \"$kind\"."),
+            billing: ix.core.Billing.from_word(billing) ?? fail wrong("billing must be billed, subscription or free."),
+            prices: t.prices.clone() ?? (if preset is .Some(p) { p.prices.clone() ?? "" } else { "" }),
+            // Empty: then the trial finds out what the address speaks.
+            formats: t.formats.clone() ?? (if preset is .Some(p) { p.formats.clone() } else { [] }), paths: paths.into_entries(), zone: t.zone.clone(), headers: t.headers.clone(),
+        },
+        address: address.clone(), secret: if typed is .Some(x) { x.secret.clone() } else { "" }, answer: t.answer,
+        models: if typed is .Some(x) { x.models.clone() } else { .None }, ask: ix.providers.models_to_ask(known, named, kind, address),
+    }, a.prices, now_ms)
+    note_trial(by, address, outcome.ok)?
+    outcome
+}
+
+/// A trial sends a request to any address, inside the company's network too, and leaves nothing else behind. A saved
+/// provider's address is in the log already.
+priv fn note_trial(by: ix.store.Author, address: str, worked: bool) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    // Without the path, which can hold a secret.
+    let (origin, _) = ix.core.split_address(address)
+    let d = ix.store.Diff.new()
+    d.json("result", "null", if worked { "\"worked\"" } else { "\"failed\"" })
+    ix.store.durable()?
+    sql.tx_write(|mut tx: sql.Tx| ix.store.audit(mut tx, by, ix.store.Deed { action: "try", kind: "address", target: origin.clone(), changes: d.done() })?)?
+}
+
+/// Where a provider is that nobody has seen answer yet.
+priv fn untested_address(id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    for p in sql.tx({ mut tx => ix.store.providers(tx)? })? { if p.id == id && p.is_untested() { return .Some(p.address.clone()) } }
+    .None
+}
+
+// Prices
+
+/// Either `same_as`, or prices for a million tokens.
+@derive(std.Json, ix.openapi.Described)
+@std.Json(deny_unknown_fields)
+priv struct PriceInput {
+    same_as: Option<str> = .None
+    input_nusd: Option<i64> = .None
+    output_nusd: Option<i64> = .None
+    /// Without the last two the cache costs as much as input.
+    cache_read_nusd: Option<i64> = .None
+    cache_write_nusd: Option<i64> = .None
+}
+
+/// `openai/gpt-6.3-astra` from the path, when that provider is there.
+priv fn priced_model(req: http.Request) -> str needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    let provider = segment(req, 0)
+    let model: str = ""
+    std.url.decode_component(req.param(1) ?? "", mut model) catch { std.Malformed { .. } => { model = "" } }
+    if !ix.store.provider_ids()?.contains(provider) { fail ix.store.Refused.NotFound { why: "There is no provider \"$provider\"." } }
+    if !ix.store.is_model(model) { fail wrong("The path has to end with the name of a model.") }
+    "$provider/$model"
+}
+
+/// A million dollars for a million tokens. Nobody means more.
+priv const MOST_PRICE: i64 = 1_000_000_000_000_000
+
+priv fn own_price(a: About, model: str, p: PriceInput, now_ms: i64) -> ix.store.OwnPrice needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    if p.same_as is .Some(other) {
+        if p.input_nusd is .Some(_) || p.output_nusd is .Some(_) { fail wrong("Send either same_as or prices, not both.") }
+        return .SameAs { model: lender(a, model, other, now_ms)? }
+    }
+    if p.input_nusd is .None || p.output_nusd is .None { fail wrong("A price needs input_nusd and output_nusd.") }
+    let fields: Vec<str> = []
+    for (name, nano) in [("in", p.input_nusd), ("out", p.output_nusd), ("read", p.cache_read_nusd), ("short", p.cache_write_nusd)] {
+        let .Some(n) = nano else { continue }
+        if n < 0 || n > MOST_PRICE { fail wrong("A price must be between 0 and $MOST_PRICE.") }
+        // Nanodollars for a million tokens are thousandths of a picodollar for one.
+        fields.push("\"$name\":${(n + 500) / 1000}")
+    }
+    .Rates { json: "[{${std.text.join(fields, ",")}}]" }
+}
+
+/// Whose price `model` takes when it should cost as much as `other`. It has to have one, or every request to `model`
+/// would go without a price in silence.
+priv fn lender(a: About, model: str, other: str, now_ms: i64) -> str needs { sql.Db } fails { sql.Error, ix.store.Refused } {
+    // Who borrows himself names the one he has it from.
+    let from = ix.store.borrowed_prices()?.get_cloned(other) ?? other.clone()
+    if from == model { fail wrong("$model cannot borrow its price from itself.") }
+    let slash = from.find("/") ?? fail wrong("same_as is written like openai/gpt-6.3-astra.")
+    let d = ix.store.load_directory(now_ms)?
+    let at = d.provider_at(from[..slash]) ?? fail wrong("There is no provider \"${from[..slash]}\", or it is off.")
+    let price = a.prices.shown(d.providers[at].provider, from[slash + 1..], d.prices.get_cloned(from), now_ms)
+    if !(price is .Some(p) && p.input is .Some(_)) { fail wrong("$from has no price either.") }
+    from
+}
+
+// How providers have been doing
+
+/// More than half of the requests of the last ten minutes failed, and at least five.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct Trouble {
+    pub failed: i64
+    pub requests: i64
+    /// The most frequent `code` of `GET /api/reasons`.
+    pub reason: str
+    /// When the first of them failed.
+    pub since: str
+}
+
+/// `.None`: it does well enough, or too few have asked.
+pub fn trouble_of(h: ix.store.Health) -> Option<Trouble> {
+    if !h.is_trouble() { return .None }
+    .Some(Trouble { failed: h.failed, requests: h.requests, reason: if h.reason is .Some(r) { r.code() } else { "" }, since: instant_text(h.since_ms) })
+}
+
+/// The last day in half hours, the oldest first.
+@derive(Eq, Show, std.Json, ix.openapi.Described)
+pub struct Health {
+    pub step_minutes: i64
+    pub to: str
+    /// 0: well, 1: some requests failed, 2: most did, -1: there was no request.
+    pub levels: Vec<i64>
+}
+
+priv const STEPS: u64 = 48
+
+/// All providers and accounts over the last day, read once.
+pub struct Conditions {
+    priv first_step: i64
+    priv lately: Vec<ix.store.Health>
+    priv day: ix.store.ProviderDay
+}
+
+pub fn conditions(now_ms: i64) -> Conditions needs { sql.Db } fails { sql.Error } {
+    // The half hour that is running now is the last one.
+    let first_step = now_ms / ix.store.STEP_MS + 1 - STEPS.to_i64()
+    Conditions { first_step, lately: ix.store.provider_health(now_ms)?, day: ix.store.provider_day(first_step, first_step + STEPS.to_i64())? }
+}
+
+pub fn Conditions.trouble(c: Conditions, provider: str) -> Option<Trouble> {
+    for h in c.lately { if h.provider == provider { return trouble_of(h) } }
+    .None
+}
+
+pub fn Conditions.health(c: Conditions, provider: str) -> Health {
+    let sums: Vec<(i64, i64)> = Vec.filled(STEPS, (0, 0))
+    for s in c.day.stretches {
+        if s.provider != provider { continue }
+        let i = (s.step - c.first_step).to_u64()
+        sums[i] = (sums[i].0 + s.requests, sums[i].1 + s.failed)
+    }
+    Health {
+        step_minutes: ix.store.STEP_MS / 60_000, to: instant_text((c.first_step + STEPS.to_i64()) * ix.store.STEP_MS),
+        levels: [if x.0 == 0 { -1i64 } else if x.1 == 0 { 0 } else if x.1 * 2 > x.0 { 2 } else { 1 } for x in sums],
+    }
+}
+
+pub fn Conditions.account(c: Conditions, id: str) -> ix.store.Tries { c.day.accounts.get_cloned(id) ?? ix.store.Tries {} }
