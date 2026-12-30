@@ -1,6 +1,6 @@
 # Installing and releasing
 
-`deploy/` is what people copy to install Intersection, `ops/` builds what is published. What is inside the container: [ARCHITECTURE.md](../ARCHITECTURE.md#one-container).
+`deploy/` is what people copy to install Intersection, `ops/` builds what is published. What is inside the container and how an upgrade works: [internals/running.md](../internals/running.md).
 
 - **The files here are run by the tests as they are,** commands in their comments included. A changed command needs `mise run deploy-test`.
 - **An upgrade loses no request.** The old version finishes its answers while the new one takes the rest. A change of ports, signals, health checks or the volume has to be tried with streams running.

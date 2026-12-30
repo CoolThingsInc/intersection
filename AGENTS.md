@@ -6,7 +6,7 @@ Read the guide of the folder you change before you edit. Skip the rest.
 
 | You change | Read first | Check with |
 |---|---|---|
-| Anything in `ix/` | [ix/AGENTS.md](ix/AGENTS.md) and [ARCHITECTURE.md](ARCHITECTURE.md) | `blood test ix/src/FOLDER`, then `mise run check` |
+| Anything in `ix/` | [ix/AGENTS.md](ix/AGENTS.md), then the page of that part in [internals](internals/README.md) | `blood test ix/src/FOLDER`, then `mise run check` |
 | The path of a request: `ix/src/gate`, `wire`, `usage`, `desk` | [ix/src/gate/AGENTS.md](ix/src/gate/AGENTS.md) | also `mise run sim` and `mise run wire` |
 | Tables and queries: `ix/src/store`, `scribe` | [ix/src/store/AGENTS.md](ix/src/store/AGENTS.md) | also `mise run crash` |
 | `console/` | [console/AGENTS.md](console/AGENTS.md) | `mise run console-check`, and look at it in a browser |
@@ -42,7 +42,7 @@ Breaking one of these is a bug even when all checks are green.
 ## How to work
 
 1. Find the first wrong decision and fix it in the layer that owns it. A symptom patched further out comes back.
-2. Behaviour and its page in `docs/`, in both languages, change in the same commit. So does [ARCHITECTURE.md](ARCHITECTURE.md) when it is no longer true.
+2. Behaviour and its page in `docs/`, in both languages, change in the same commit. So do [ARCHITECTURE.md](ARCHITECTURE.md) and the page in [internals](internals/README.md) when they are no longer true.
 3. Make the smallest change that solves the whole task. Reuse what is there; delete what your change makes useless.
 4. Run the narrow check while you work and the check from the table at the end. Report what you ran and what you did not.
 5. For a bug, write the test that fails first. One that catches it is enough.

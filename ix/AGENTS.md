@@ -7,6 +7,7 @@ The compiler is pinned in `mise.toml`. Blood is young and changes fast, so what 
 | What is it called | `blood map --sig 'std.*hex*'` |
 | What does it do, when does it stop the process | `blood show --docs std.Vec.get_view` |
 | Who calls it | `blood show --callers ix.gate.run` |
+| What does this message of the compiler mean | [internals/blood.md](../internals/blood.md), "What the compiler says" |
 | How does the language work | `blood guide list`; start with `language`, `ownership`, `effects` |
 
 A mistake here stops the whole process, with every answer in it:

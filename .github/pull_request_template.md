@@ -14,6 +14,6 @@
 
 ---
 
-- [ ] `docs/` says the same as the code, or nothing there had to change.
+- [ ] `docs/` and `internals/` say the same as the code, or nothing there had to change.
 - [ ] No keys, real names or addresses, in the pictures either.
 - [ ] I have read all of it, also what an agent wrote.

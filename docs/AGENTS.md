@@ -1,6 +1,6 @@
 # The documentation
 
-For people who use Intersection: programs, keys, limits, installation. The gateway serves these pages itself, for its own version and with the reader's address in the examples. How the code works belongs into [ARCHITECTURE.md](../ARCHITECTURE.md).
+For people who use Intersection: programs, keys, limits, installation. The gateway serves these pages itself, for its own version and with the reader's address in the examples. How the code works is explained in [internals](../internals/README.md).
 
 - **Two languages.** Change `docs/en/PAGE.md` and `docs/ru/PAGE.md` together. The Russian page is written, not translated word by word. If only one had to change, say so: `mise run docs:same PAGE`.
 - **Blocks between `<!-- gen:… -->` and `<!-- /gen -->` come from the program.** Change the program, then run `mise run docs:fill`. Never edit them by hand.

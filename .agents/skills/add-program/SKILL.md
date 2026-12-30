@@ -5,6 +5,8 @@ description: Teach the connecting script of Intersection to set up one more prog
 
 # Add a program to the connecting script
 
+Read [internals/connect.md](../../../internals/connect.md) first. If the script has to work around something in the new program, write it down there with the version you saw.
+
 1. **See how the program really behaves,** in a throwaway home: which file it reads, how it asks for a key, what it does with an unknown model, what an old version does. Write down the version.
 2. **`connect/programs/NAME.sh`,** by the pattern of the made-up Quill in `tests/connect/quill.sh`. The key is read from its file whenever the program can do that. Functions go into `NAME.ps1` for Windows too, under the same names; until then the list there says that it cannot be set up. `connect.sh` and `connect.ps1` themselves do not change.
 3. **What it can be given** in `ix/src/programs`: ways, formats, which models are offered.

@@ -1,5 +1,5 @@
-// The guides for agents are read before any code, so a wrong path or command there costs every time. Links lead to
-// something, commands exist, each guide is short, and Claude Code finds what the others find.
+// The guides for agents and the pages about the inside are read before any code, so a wrong path or command there costs
+// every time. Links lead to something, commands exist, each guide is short, and Claude Code finds what the others find.
 import { existsSync, lstatSync, readFileSync, readlinkSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { expect, test } from 'bun:test'
@@ -9,7 +9,8 @@ const listed = Bun.spawnSync(['git', 'ls-files', '--cached', '--others', '--excl
 const files = listed.filter(file => file && existsSync(join(root, file)))
 const guides = files.filter(file => basename(file) === 'AGENTS.md')
 const skills = files.filter(file => /^\.agents\/skills\/[^/]+\/SKILL\.md$/.test(file))
-const all = [...guides, ...skills, 'CONTRIBUTING.md', 'SECURITY.md']
+const internals = files.filter(file => /^internals\/[^/]+\.md$/.test(file))
+const all = [...guides, ...skills, ...internals, 'ARCHITECTURE.md', 'CONTRIBUTING.md', 'SECURITY.md']
 const text = (file: string) => readFileSync(join(root, file), 'utf8')
 const tasks = new Set(Object.keys((Bun.TOML.parse(text('mise.toml')) as { tasks: object }).tasks))
 /** The name GitHub gives to a heading. */

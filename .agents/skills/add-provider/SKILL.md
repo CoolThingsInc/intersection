@@ -5,7 +5,7 @@ description: Add a provider of models to the presets of Intersection, or correct
 
 # Add a provider
 
-Any address that speaks an OpenAI or Anthropic format already works without us: **Providers**, **Your own address**. A preset only saves typing.
+Any address that speaks an OpenAI or Anthropic format already works without us: **Providers**, **Your own address**. A preset only saves typing. The rules on presets, checks, errors and connections are in [internals/providers.md](../../../internals/providers.md).
 
 1. **Read the provider's manual,** not somebody's list: the address, which formats it speaks, the header of the key, where the list of models is, how it reports usage and cached tokens.
 2. **An entry in `config/presets.json`,** by the pattern of a similar one. `docs` links to the pages you have read. `ask` names a cheap model that will stay.

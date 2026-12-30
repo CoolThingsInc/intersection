@@ -1,6 +1,6 @@
 # Tests from outside
 
-Tests of one part stand beside it in `ix/src`. Here the whole program is run. Which suite catches what: [ARCHITECTURE.md](../ARCHITECTURE.md#how-it-is-tested).
+Tests of one part stand beside it in `ix/src`. Here the whole program is run. Which suite catches what: [internals/testing.md](../internals/testing.md).
 
 | Folder | Runs | Command |
 |---|---|---|
@@ -23,4 +23,4 @@ Tests of one part stand beside it in `ix/src`. Here the whole program is run. Wh
 - **Suites run at the same time.** Take ports, folders and keys of your own.
 - **Expected values come from the vendor's manual or a calculation by hand,** not from what our code printed.
 
-Answers recorded from a provider lose their text and every secret before they get here: `ix replay NUMBER --save FOLDER` does that.
+Answers recorded from a provider lose their text before they get here: `ix replay NUMBER --save FOLDER` does that. It keeps the request line, some headers and short words, so read the files for private data before you commit them.

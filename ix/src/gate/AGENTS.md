@@ -1,6 +1,6 @@
 # The thread that carries every answer
 
-One thread serves all requests. Whatever waits here stops everybody. [How a request travels](../../../ARCHITECTURE.md#the-path-of-a-request).
+One thread serves all requests. Whatever waits here stops everybody. How a request travels, and why: [internals/requests.md](../../../internals/requests.md).
 
 | You need | Do it this way |
 |---|---|

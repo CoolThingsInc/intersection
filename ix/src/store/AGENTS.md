@@ -1,6 +1,6 @@
 # The database
 
-SQLite, and during an upgrade the old and the new version write to the same file for up to an hour. Most rules come from that. Each was paid for with a failure; [how the writing works](../../../ARCHITECTURE.md#the-database).
+SQLite, and during an upgrade the old and the new version write to the same file for up to an hour. Most rules come from that. [internals/database.md](../../../internals/database.md) has the reason for each.
 
 - **Columns are only added.** Add a migration with the next version at the end of `schema.blood`, with a default the old version can live with. Never edit one that is released. Remove or rename a column one release after nobody reads it.
 - **Add nothing to `request`.** The whole table would be read while everybody waits. A new fact goes into its `details`.

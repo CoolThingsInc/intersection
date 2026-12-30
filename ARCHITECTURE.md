@@ -1,6 +1,6 @@
 # Architecture
 
-How Intersection works inside, for whoever wants to change it. How to use it is in the [documentation](docs/en/index.md), and [How it works](docs/en/how-it-works.md) follows one request without any code.
+How Intersection works inside, for whoever wants to change it. How to use it is in the [documentation](docs/en/index.md), and [How it works](docs/en/how-it-works.md) follows one request without any code. The reasons behind each part are in [internals](internals/README.md).
 
 ## One container
 
