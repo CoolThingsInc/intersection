@@ -186,9 +186,10 @@ Once a minute the scribe reports every condition that somebody should know about
 | A provider is in trouble | After it has worked again, which is told too |
 | A provider does not accept an account's key, or the account is out of money | When it happens again after 15 minutes without the trouble |
 | A key or a project ends | When its date changes |
+| The last backup is more than two hours old | When it happens again after 15 minutes without the trouble |
 | The disk is nearly full | After a day with enough space, and once more below 100 MB. The hourly backup makes free space dip, so a shorter time would repeat it |
 
 - **"Works again" needs an answer.** A provider that nobody asks any more has not recovered.
 - **An event that no channel has asked for is not marked as told,** so a channel added later still gets it.
-- **A message is tried up to four times,** with pauses of 5, 30 and 120 seconds. After the fourth failure the console shows the reason beside the channel, and the entry in `notice` is removed. If the trouble lasts, it is then told again, to every channel that wants it, also to those that had the message.
+- **A message is tried up to four times,** with pauses of 5, 30 and 120 seconds. After the fourth failure the console shows the reason beside the channel, and `notice` remembers that this channel has missed the event. While the trouble lasts, the message goes to this channel alone, so a broken webhook does not repeat everything in the others. If it was the only channel, the event counts as not told, and one that is added in its place hears of it.
 - **A process on its way out says nothing.** The one that takes over does.

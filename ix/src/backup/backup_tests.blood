@@ -147,3 +147,10 @@ test "the old database comes back whole, or stays whole where it is" {
         assert files_in(data) == "old log index"
     }
 }
+
+test "a copy is late after two hours without one, and nothing is late before the first owner is there" {
+    let hour: i64 = 3_600_000
+    assert !is_late(.Some(0), .Some(0), 2 * hour) && is_late(.Some(0), .Some(0), 2 * hour + 1)
+    assert !is_late(.None, .Some(hour), 3 * hour) && is_late(.None, .Some(hour), 4 * hour)
+    assert !is_late(.None, .None, 900 * hour)
+}

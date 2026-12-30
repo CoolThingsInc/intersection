@@ -155,8 +155,6 @@ pub fn show_again(actor: ix.access.Actor, asked: AttentionInput) needs { sql.Db 
 priv const DAY_MS: i64 = 86_400_000
 /// For what does not pass by itself. When it changes, it is shown at once.
 priv const LONG_MS: i64 = 30 * DAY_MS
-/// A copy is made every hour. One that takes long is not late yet.
-priv const COPY_LATE_MS: i64 = 7_200_000
 
 /// The most important first. A member hears about themselves, their keys and their projects only.
 priv fn attention(a: About, h: Here, actor: ix.access.Actor, sight: ix.store.Sight) -> Vec<Attention>
@@ -200,8 +198,7 @@ priv fn attention(a: About, h: Here, actor: ix.access.Actor, sight: ix.store.Sig
         }
         priceless(a, h, ix.store.unpriced_models(today - 6)?, mut out)?
         let last = ix.backup.newest(a.config.data)
-        // The first one is due an hour after the gateway has moved in.
-        if h.now_ms - (last ?? ix.store.founded_ms()? ?? h.now_ms) > COPY_LATE_MS { out.push(.BackupLate { at: when(last) }) }
+        if ix.backup.is_late(last, ix.store.founded_ms()?, h.now_ms) { out.push(.BackupLate { at: when(last) }) }
     }
     out
 }

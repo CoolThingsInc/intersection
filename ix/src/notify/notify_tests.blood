@@ -108,6 +108,46 @@ test "a condition is told once, until it changes" {
     }
 }
 
+/// Sends the letters of an event. Those to the operator's webhook do not arrive.
+priv fn without_operator(e: Event, at_ms: i64) needs { sql.Db, sql.sqlite.Sqlite, ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { sql.Error } {
+    for l in address(Note { event: e.clone(), at_ms }, ix.core.Config {})? { settle(l, if l.channel == "chn_2" { .Some("gone") } else { .None })? }
+}
+
+test "a channel that missed an event is told alone, and the others hear of it once" {
+    provide { std.sys.Host, ix.vault.Vault.Plain, Egress.Far } {
+        let dir = std.test.TempDir.with_prefix("ix")?
+        defer dir.close() ?? ()
+        let config = ix.core.Config { data: dir.path().clone() }
+        provide { sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000) } {
+            fill()?
+            let _ = sql"UPDATE channel SET enabled = 1".exec()?
+            // The webhook of the operator fails for good, the other one has got its letter.
+            for i in 0..4i64 { without_operator(trouble(), NOW + i)? }
+            assert channels_told(trouble(), NOW + 5)? == ["chn_2"]
+            // While that letter is on its way, and once it has arrived, nobody gets another.
+            assert channels_told(trouble(), NOW + 6)?.is_empty()
+            // Whoever has not heard of the trouble does not hear that it is over.
+            without_operator(.ProviderRecovered { provider: "openai" }, NOW + 7)?
+            without_operator(trouble(), NOW + 8)?
+            assert channels_told(.ProviderRecovered { provider: "openai" }, NOW + 9)? == ["chn_3"]
+            assert channels_told(trouble(), NOW + 10)? == ["chn_2", "chn_3"]
+            // The same when the address of one cannot be read.
+            let _ = sql"UPDATE channel SET address = x'ff' WHERE id = 'chn_3'".exec()?
+            assert channels_told(reached(), NOW)? == ["chn_1", "chn_2"]
+            for i in 1..3i64 { assert channels_told(reached(), NOW + i)?.is_empty() }
+            assert sql"SELECT what FROM notice WHERE what LIKE 'missed %'".scalar<str>()?.starts_with("missed chn_3 limit_reached ")
+        }
+        // A lone channel: what it missed counts as not told, so one that is added later hears of it.
+        provide { sql.sqlite.Open(std.path.join(dir.path(), "ix.db"), busy_ms: 2000) } {
+            let _ = sql"UPDATE channel SET enabled = (id = 'chn_1')".exec()?
+            let far = Event.LimitNear { who: bot(), limit: monthly(900 * USD), used: 800 * USD, resets_ms: JANUARY }
+            for l in address(Note { event: far.clone(), at_ms: NOW }, config)? { settle(l, .Some("gone"))? }
+            let _ = sql"UPDATE channel SET enabled = 1 WHERE id = 'chn_2'".exec()?
+            assert channels_told(far, NOW + 1)? == ["chn_1", "chn_2"]
+        }
+    }
+}
+
 test "without anybody to tell nothing counts as told" {
     provide { std.sys.Host, ix.vault.Vault.Plain } {
         let dir = std.test.TempDir.with_prefix("ix")?
@@ -165,7 +205,8 @@ test "messages say what happened, how much, until when, and where to fix it" {
         (.AccountRefused { provider: "openai", account: "acc_1", name: "Main" }, "openai does not accept the key of account Main. Replace it.", "#providers/openai"),
         (.ProjectExpires { project: "pilot", name: "Pilot", at_ms: JANUARY }, "Project Pilot ends Jan 1, 01:00 (UTC+1), with all its keys. Extend it if the work goes on.", "#projects/pilot"),
         (.KeyExpires { key: "key_1", name: "Partner API", at_ms: JANUARY }, "Key Partner API expires Jan 1, 01:00 (UTC+1). Extend it if it is still needed.", "#keys/key_1"),
-        (.BackupFailed { why: "the disk is full" }, "The last backup was not made: the disk is full.", "#settings/backups"),
+        (.BackupLate { last_ms: .Some(JANUARY) }, "The last backup was made Jan 1, 01:00 (UTC+1). There should be one every hour. The log of the gateway says what is in the way.", "#settings/backups"),
+        (.BackupLate { last_ms: .None }, "No backup has been made yet. There should be one every hour. The log of the gateway says what is in the way.", "#settings/backups"),
         (.DiskLow { free: 480 << 20, size: 20 << 30 }, "Only 480 MB of 20 GB are free on the gateway's disk. When it is full, the gateway stops. Make room, for example by deleting old copies in the folder backups, or take a larger disk.", "#settings/backups"),
     ]
     for (event, text, link) in wants {
@@ -200,7 +241,7 @@ test "letters go to the path of each webhook, and what goes wrong is kept for th
         assert sent[1].starts_with("POST chn_2 / application/json {\"event\":\"limit_near\",\"installation\":\"Acme\",")
         assert sent[2].contains("\"event\":\"provider_in_trouble\"")
         // Tried four times in all, then left for the next time somebody says it.
-        let letter = Letter { channel: "chn_2", target: "/", body: "{}", what: "provider_in_trouble openai" }
+        let letter = Letter { channel: "chn_2", target: "/", body: "{}", what: "provider_in_trouble openai", at_ms: NOW }
         Far.answer(404)
         for i in 0..PAUSES_S.len() {
             letter = post(Letter { due_ns: 0, ..letter.clone() }, config) ?? { assert false; return }

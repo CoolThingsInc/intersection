@@ -13,8 +13,8 @@ In [Settings](https://ix.example.com/#settings/notifications), an owner or admin
 - A limit has reached 80%, or has run out.
 - More than half of a provider's requests are failing, and later, that it has recovered.
 - A provider refused its key, or its account has run out of money.
-- A key expires in three days.
-- A backup is late. One should be made every hour.
+- A key or a project expires in three days.
+- The last backup is more than two hours old. One should be made every hour.
 - The disk is nearly full.
 
 Each comes once and does not repeat until something changes. Each has a link to the place where it is fixed.

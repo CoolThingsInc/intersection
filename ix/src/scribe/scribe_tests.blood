@@ -41,7 +41,7 @@ priv fn told(e: ix.notify.Event) -> str {
         .AccountUnpaid { provider, name, .. } => "unpaid $provider/$name",
         .KeyExpires { name, .. } => "expires $name",
         .ProjectExpires { name, .. } => "ends $name",
-        .BackupFailed { .. } => "backup",
+        .BackupLate { last_ms } => if last_ms is .Some(_) { "backup is old" } else { "no backup" },
         .DiskLow { free, .. } => "disk ${free >> 20}",
     }
 }
@@ -544,7 +544,7 @@ test "on a disk that is nearly full refusals are only counted, and owners hear o
         let s = scribe()
         reread(mut s, office, NOON)?
         tick(mut s, office, NOON + 60_000)?
-        assert Heard.take() == ["tell disk 499"] && office.low_disk() is .Some(_)
+        assert Heard.take() == ["tell no backup", "tell disk 499"] && office.low_disk() is .Some(_)
         answer_here(office, "k1", 0, 3, NOON)
         spend(office, "r1", NOON, 6)
         write_all(mut s, office)?
@@ -613,14 +613,14 @@ test "people hear what needs them, from the process that stays" {
         assert Heard.take() == ["openai/Main rests"]
         tick(mut s, office, NOON + 60_000)?
         assert std.text.join(Heard.take(), ", ")
-            == "tell near Laptop 4, tell refused openai/Main, tell expires Soon, tell ends Pilot, tell trouble openai 6/7 provider_unreachable"
+            == "tell no backup, tell near Laptop 4, tell refused openai/Main, tell expires Soon, tell ends Pilot, tell trouble openai 6/7 provider_unreachable"
         // Once more in the next minute: `ix.notify` knows what it has told. The account has worked meanwhile.
         spend(office, "r2", NOON, 1)
         for i in 0..6u64 { spend(office, "g$i", NOON, 0) }
         write_all(mut s, office)?
         let _ = Heard.take()
         tick(mut s, office, NOON + 120_000)?
-        assert std.text.join(Heard.take(), ", ") == "openai/Main works, tell reached Laptop 5, tell expires Soon, tell ends Pilot, tell well openai"
+        assert std.text.join(Heard.take(), ", ") == "openai/Main works, tell no backup, tell reached Laptop 5, tell expires Soon, tell ends Pilot, tell well openai"
         s.sign.leaving = true
         // A busy model is no trouble of its account.
         provide { ix.desk.Desk.Live(office.share()) } { ix.desk.Desk.account_failed("a1", "gpt-4o", .Chat, .Limited { retry_after_s: 600 }, NOON + 120_000) }

@@ -64,7 +64,7 @@ sso/index.md 1fdcd5cd79f0 5426728ebc60
 sso/keycloak.md 649827037af5 5b234f046d8a
 sso/okta.md 7e8f94ac4f7a 051bd5e2af86
 sso/zitadel.md 7cf56f31d45a 7721463d4b24
-telemetry.md 45cdb3584a0c d00befe7a6ae
+telemetry.md 862543cf4ee7 70bd15e27974
 troubleshoot.md dfbecbc25554 01252e1926f9
 upgrade.md db544e5b1f8b 4e52c92a95a5
 usage.md 54fc8f1150a2 0fd836062603

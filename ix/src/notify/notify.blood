@@ -29,7 +29,8 @@ pub enum Event {
     KeyExpires { key: str, name: str, at_ms: i64 }
     /// `project` is its id.
     ProjectExpires { project: str, name: str, at_ms: i64 }
-    BackupFailed { why: str }
+    /// When the last whole one was made. `.None`: there is none.
+    BackupLate { last_ms: Option<i64> }
     /// Bytes that are free, and the size of the disk.
     DiskLow { free: u64, size: u64 }
 }
@@ -42,7 +43,7 @@ pub const KINDS: [(str, str); 8] = [
     ("account_refused", "A provider does not accept one of our keys, or no money is left there"),
     ("key_expires", "A key expires within three days"),
     ("project_expires", "A project ends within three days"),
-    ("backup_late", "A backup was not made"),
+    ("backup_late", "The last backup is more than two hours old"),
     ("disk_low", "The disk is nearly full"),
 ]
 
@@ -54,7 +55,7 @@ pub fn Event.kind(e: Event) -> str {
         .AccountRefused { .. } | .AccountUnpaid { .. } => "account_refused",
         .KeyExpires { .. } => "key_expires",
         .ProjectExpires { .. } => "project_expires",
-        .BackupFailed { .. } => "backup_late",
+        .BackupLate { .. } => "backup_late",
         .DiskLow { .. } => "disk_low",
     }
 }

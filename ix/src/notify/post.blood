@@ -5,8 +5,11 @@ priv struct Letter {
     channel: str
     target: str
     body: str
-    /// Under which name the event is remembered, to forget it when nobody could be told.
+    /// Under which name the event is remembered. Empty: it is over, and nobody has to hear of it later.
     what: str
+    at_ms: i64
+    /// Nobody else gets this event.
+    alone: bool = false
     tries: u64 = 0
     due_ns: u64 = 0
 }
@@ -59,7 +62,7 @@ priv fn take_in(note: Note, config: ix.core.Config) -> Vec<Letter>
 @derive(sql.Row)
 priv struct Channel { id: str, kind: str, address: Option<Vec<u8>>, source: str, events: str }
 
-/// Letters to every channel that wants to hear of it, or none when it has been told already.
+/// Letters to every channel that wants to hear of it and has not heard yet.
 fn address(note: Note, config: ix.core.Config) -> Vec<Letter>
     needs { sql.Db, sql.sqlite.Sqlite, ix.vault.Vault, std.sys.Env, std.sys.Fs } fails { sql.Error }
 {
@@ -71,19 +74,32 @@ fn address(note: Note, config: ix.core.Config) -> Vec<Letter>
         if (std.json.decode<Vec<str>>(c.events) catch { std.json.Bad { .. } => [] }).contains(kind) { wanted.push(c.clone()) }
     }
     if wanted.is_empty() { return [] }
-    if note.event is .ProviderRecovered { .. } {
-        if !forget(what)? { return [] }
-    } else if !claim(what, silence_ms, note.at_ms)? {
-        return []
+    let is_over = note.event is .ProviderRecovered { .. }
+    let first = if is_over { forget(what)? } else { claim(what, silence_ms, note.at_ms)? }
+    if is_over && !first { return [] }
+    let hearers: Vec<Channel> = []
+    for c in wanted {
+        let has_missed = pay(c.id, what)?
+        // Whoever has not heard of the trouble need not hear that it is over.
+        if if is_over { !has_missed } else { first || has_missed } { hearers.push(c.clone()) }
     }
+    if hearers.is_empty() { return [] }
     let home = home_of(config)?
     let (text, link) = note.event.message(home, note.at_ms)
-    let out: Vec<Letter> = []
-    for c in wanted {
-        let (_, target) = c.place() catch { Undelivered { why } => { note_error(c.id, .Some(why))?; continue } }
-        out.push(Letter { channel: c.id.clone(), target, body: body_of(c.kind == "slack", kind, text, link, home, note.at_ms), what: what.clone() })
+    let (out, unreachable): (Vec<Letter>, Vec<str>) = ([], [])
+    for c in hearers {
+        let (_, target) = c.place() catch { Undelivered { why } => { note_error(c.id, .Some(why))?; unreachable.push(c.id.clone()); continue } }
+        out.push(Letter {
+            channel: c.id.clone(), target, body: body_of(c.kind == "slack", kind, text, link, home, note.at_ms),
+            what: if is_over { "" } else { what.clone() }, at_ms: note.at_ms, alone: first && wanted.len() == 1,
+        })
     }
-    if out.is_empty() { let _ = forget(what)? }
+    if is_over { return out }
+    if first && out.is_empty() {
+        let _ = forget(what)?
+    } else {
+        for id in unreachable { owe(id, what, note.at_ms)? }
+    }
     out
 }
 
@@ -108,8 +124,7 @@ priv fn Event.mark(e: Event, now_ms: i64) -> (str, i64) {
         .AccountUnpaid { account, .. } => ("account_unpaid $account", SILENCE_MS),
         .KeyExpires { key, at_ms, .. } => ("key_expires $key $at_ms", 40 * DAY_MS),
         .ProjectExpires { project, at_ms, .. } => ("project_expires $project $at_ms", 40 * DAY_MS),
-        // Tried every hour.
-        .BackupFailed { .. } => ("backup_late", 3 * 3_600_000),
+        .BackupLate { .. } => ("backup_late", SILENCE_MS),
         // The hourly copy needs room for a moment, so free space can dip every hour. Below 100 MB it is told once more.
         .DiskLow { free, .. } => (if free < 100 << 20 { "disk_low 100" } else { "disk_low" }, DAY_MS),
     }
@@ -139,6 +154,22 @@ priv fn forget(what: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { sq
     sql"DELETE FROM notice WHERE what = $what".exec()? > 0
 }
 
+/// `channel` has missed an event that others have heard of. It is told alone when somebody says the event again.
+priv fn owe(channel: str, what: str, now_ms: i64) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    ix.store.durable()?
+    let _ = sql"INSERT OR REPLACE INTO notice(what, told_ms, seen_ms) VALUES(${debt(channel, what)}, $now_ms, $now_ms)".exec()?
+}
+
+/// `true`: we owed it, and now no longer. Looks before it writes, because this is asked every minute.
+priv fn pay(channel: str, what: str) -> bool needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let name = debt(channel, what)
+    if sql"SELECT count(*) FROM notice WHERE what = $name".scalar<i64>()? == 0 { return false }
+    forget(name)?
+}
+
+/// Stands in the table `notice` beside the events. None of them begins like that.
+priv fn debt(channel: str, what: str) -> str { "missed $channel $what" }
+
 /// One attempt, if it is time. `.Some`: this letter has to be tried again.
 priv fn post(l: Letter, config: ix.core.Config) -> Option<Letter> needs { ix.egress.Egress, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if std.sys.Clock.now() < l.due_ns { return .Some(l.clone()) }
@@ -154,10 +185,12 @@ priv fn post(l: Letter, config: ix.core.Config) -> Option<Letter> needs { ix.egr
     .None
 }
 
-/// What became of a letter goes to the console. One that nobody got does not count as told.
+/// What became of a letter goes to the console. An event that nobody got does not count as told, and one that only this
+/// channel has missed goes to this channel alone.
 priv fn settle(l: Letter, trouble: Option<str>) needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     note_error(l.channel, trouble)?
-    if trouble is .Some(_) { let _ = forget(l.what)? }
+    if trouble is .None || l.what == "" { return }
+    if l.alone { let _ = forget(l.what)? } else { owe(l.channel, l.what, l.at_ms)? }
 }
 
 /// The console shows it next to the channel. `.None`: all is well.

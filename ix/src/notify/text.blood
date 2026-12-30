@@ -46,7 +46,10 @@ fn Event.message(e: Event, h: Home, now_ms: i64) -> (str, str) {
         .AccountUnpaid { provider, name, .. } => ("No money left at ${name_of(provider)}, account ${name_of(name)}. Top it up there.", "#providers/$provider"),
         .KeyExpires { key, name, at_ms } => ("Key ${name_of(name)} expires ${ix.words.day_and_time(at_ms, h.calendar.offset_ms(at_ms))}. Extend it if it is still needed.", "#keys/$key"),
         .ProjectExpires { project, name, at_ms } => ("Project ${name_of(name)} ends ${ix.words.day_and_time(at_ms, h.calendar.offset_ms(at_ms))}, with all its keys. Extend it if the work goes on.", "#projects/$project"),
-        .BackupFailed { why } => ("The last backup was not made: ${ix.words.clip(why, 200)}.", "#settings/backups"),
+        .BackupLate { last_ms } => {
+            let last = if last_ms is .Some(at) { "The last backup was made ${ix.words.day_and_time(at, h.calendar.offset_ms(at))}" } else { "No backup has been made yet" }
+            ("$last. There should be one every hour. The log of the gateway says what is in the way.", "#settings/backups")
+        },
         .DiskLow { free, size } => (
             "Only ${ix.words.size(free)} of ${ix.words.size(size)} are free on the gateway's disk. When it is full, the gateway stops. Make room, for example by deleting old copies in the folder backups, or take a larger disk.",
             "#settings/backups",

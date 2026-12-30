@@ -326,7 +326,9 @@ priv fn Scribe.tidy(s: Scribe, now_ms: i64) -> bool needs { sql.Db, sql.sqlite.S
 }
 
 /// Says what people should know, again and again while it is true. `ix.notify` remembers what it has told.
-priv fn Scribe.tell_people(s: Scribe, office: ix.desk.Office, now_ms: i64) needs { sql.Db, ix.notify.Notify } fails { sql.Error } {
+priv fn Scribe.tell_people(s: Scribe, office: ix.desk.Office, now_ms: i64) needs { sql.Db, ix.notify.Notify, std.sys.Fs } fails { sql.Error } {
+    let last_ms = ix.backup.newest(s.config.data)
+    if ix.backup.is_late(last_ms, ix.store.founded_ms()?, now_ms) { ix.notify.Notify.happened(.BackupLate { last_ms }, now_ms) }
     if office.low_disk() is .Some(v) { ix.notify.Notify.happened(.DiskLow { free: v.free, size: v.size }, now_ms) }
     for e in office.strained(now_ms) { ix.notify.Notify.happened(e, now_ms) }
     for a in s.resting {
