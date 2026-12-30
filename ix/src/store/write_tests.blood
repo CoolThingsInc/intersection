@@ -372,6 +372,10 @@ test "a limit of a minute sees what another process let in, and not its own" {
         assert gauges[0].window == ix.desk.Window { start_ms: NOON, end_ms: NOON + 60_000 }
         read_gauges(mut gauges, NOON + 5_000, plus_5(), "old")?
         assert [g.stored for g in gauges] == [1, 1, 1, 0]
+        // A project that pays alone takes it off the key and the person here too.
+        let _ = write([.Start { started: ix.core.Started { pays_alone: true, ..begun_at("n2", NOON, .Messages) } }], "new", plus_5())?
+        read_gauges(mut gauges, NOON + 5_000, plus_5(), "old")?
+        assert [g.stored for g in gauges] == [1, 1, 2, 0]
     } }
 }
 

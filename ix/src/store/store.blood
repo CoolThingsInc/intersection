@@ -309,21 +309,26 @@ pub struct Used { pub all: i64 = 0, pub by_person: Vec<(str, i64)> = [] }
 
 /// Requests that began in one minute, by whom they count for.
 @derive(sql.Row)
-priv struct Elsewhere { key: str, person: Option<str>, project: Option<str>, requests: i64 }
+priv struct Elsewhere { key: str, person: Option<str>, project: Option<str>, pays_alone: bool, requests: i64 }
 
 /// What other processes than `instance` let in during `w`. During an upgrade two of them do for a moment. A refusal of ours
 /// is not among them, and neither is what costs nothing.
 priv fn begun_elsewhere(instance: str, w: ix.desk.Window) -> Vec<Elsewhere> needs { sql.Db } fails { sql.Error } {
     sql"""
-    SELECT key, person, project, count(*) AS requests FROM request INDEXED BY request_started
+    SELECT key, person, project, pays_alone, count(*) AS requests FROM request INDEXED BY request_started
     WHERE started_ms >= ${w.start_ms} AND started_ms < ${w.end_ms} AND instance <> $instance
         AND (state = ${ix.core.State.Running.number()} OR usage_state IS NOT NULL) AND family NOT IN ('models', 'count_tokens')
-    GROUP BY key, person, project
+    GROUP BY key, person, project, pays_alone
     """.query_as<Elsewhere>()?
 }
 
+/// As [[ix.desk.shares]] does it: a project that pays alone takes the request off the key and the person.
 priv fn Elsewhere.counts_for(b: Elsewhere, g: ix.desk.Gauge) -> bool {
-    match g.scope { .Key => b.key == g.subject, .Person => b.person == .Some(g.subject.clone()), .Project => b.project == .Some(g.subject.clone()) }
+    match g.scope {
+        .Key => !b.pays_alone && b.key == g.subject,
+        .Person => !b.pays_alone && b.person == .Some(g.subject.clone()),
+        .Project => b.project == .Some(g.subject.clone()),
+    }
 }
 
 /// Moves every gauge to the window that holds `now_ms` and reads what was spent in it. For a limit of a minute `instance` knows

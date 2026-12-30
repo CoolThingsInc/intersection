@@ -33,7 +33,7 @@ A limit can also count only some models (`only`) or each person of a project apa
 
 The limits of the key, of its person and of the project that the request works for. The whole cost goes to each of them. The order is fixed: key, person, project, and for each of them money, tokens, requests. Limits on some models come after all of these. The first one that has run out is named in the refusal.
 
-**When a project pays alone,** what people do for it counts only for the project. Their own limits and those of their keys are neither checked nor charged. The limit of requests per minute is less exact: another process that reads this minute from the journal, during an upgrade for example, counts them for the key and the person too. The journal marks each such request, so that adding up after a crash goes by what held then and not by today's setting. Such a project must have a limit in money for all models, because nothing else would hold the request. The project's own keys keep their limits: somebody set them on purpose.
+**When a project pays alone,** what people do for it counts only for the project. Their own limits and those of their keys are neither checked nor charged. The journal marks each such request, so that adding up after a crash goes by what held then and not by today's setting. Such a project must have a limit in money for all models, because nothing else would hold the request. The project's own keys keep their limits: somebody set them on purpose.
 
 ### On some models
 
